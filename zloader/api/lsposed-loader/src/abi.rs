@@ -1,0 +1,764 @@
+use std::marker::PhantomPinned;
+use std::os::raw::{c_char, c_int, c_void};
+use std::ptr;
+use jni_sys::{jboolean, jint, jintArray, jlong, jobjectArray, jstring};
+use log::info;
+use common::zygote::SpecializeArgs;
+
+#[macro_export]
+macro_rules! compat {
+    ($sdk_var: expr; $( $min: literal, $idx: literal );*) => {
+        { $( if $sdk_var >= $min { $idx } else )* { 0 } }
+    };
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct AppSpecializeArgsV1 {
+    uid: *mut jint,
+    gid: *mut jint,
+    gids: *mut jintArray,
+    runtime_flags: *mut jint,
+    mount_external: *mut jint,
+    se_info: *mut jstring,
+    nice_name: *mut jstring,
+    instruction_set: *mut jstring,
+    app_data_dir: *mut jstring,
+    is_child_zygote: *mut jboolean,
+    is_top_app: *mut jboolean,
+    pkg_data_info_list: *mut jobjectArray,
+    whitelisted_data_info_list: *mut jobjectArray,
+    mount_data_dirs: *mut jboolean,
+    mount_storage_dirs: *mut jboolean,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct AppSpecializeArgsV3 {
+    uid: *mut jint,
+    gid: *mut jint,
+    gids: *mut jintArray,
+    runtime_flags: *mut jint,
+    rlimits: *mut jobjectArray,
+    mount_external: *mut jint,
+    se_info: *mut jstring,
+    nice_name: *mut jstring,
+    instruction_set: *mut jstring,
+    app_data_dir: *mut jstring,
+    fds_to_ignore: *mut jintArray,
+    is_child_zygote: *mut jboolean,
+    is_top_app: *mut jboolean,
+    pkg_data_info_list: *mut jobjectArray,
+    whitelisted_data_info_list: *mut jobjectArray,
+    mount_data_dirs: *mut jboolean,
+    mount_storage_dirs: *mut jboolean
+}
+
+#[repr(C)]
+pub union AppSpecializeArgs {
+    v1: AppSpecializeArgsV1,
+    v3: AppSpecializeArgsV3,
+}
+
+impl AppSpecializeArgs {
+    /// v1.4.3：彻底移除 `unreachable!()`。
+    ///
+    /// 本 crate 用 `panic = "abort"` 编译，任何 panic 都会直接带走目标进程
+    /// （system_server 里就是一次软重启）。未知版本号一律按最宽的 v3 布局兜底：
+    /// API v4/v5 的 `AppSpecializeArgs` 与 v3 字段完全一致（v4 只改了 Api 函数表），
+    /// 给足字段比给错布局安全。
+    pub fn new(args: &SpecializeArgs, api: libc::c_long) -> Self {
+        // v1.0.3：`fds_to_ignore` 不能再给裸 NULL。
+        //
+        // Zygisk v5 的模块（实测 `fuckgetpriority` / Kill UID Seccomp）会在
+        // preAppSpecialize 里直接解引用 `*args->fds_to_ignore` 拿 jintArray 本身。
+        // 我们过去填 `ptr::null_mut()`，它读到的是 NULL 指针的"值"没问题，
+        // 但一旦它继续往这个 NULL jintArray 上调 GetArrayLength 就是 SIGSEGV ——
+        // 表现正是"开模块后目标进程卡启动 / 崩在 native"。
+        //
+        // 正确做法：给一个**有效地址**，其内容是 NULL，语义等于"忽略列表为空"。
+        // 必须是 static：这个槽的地址会被模块长期持有，栈上的临时变量会悬垂。
+        static mut EMPTY_JINT_ARRAY: jintArray = ptr::null_mut();
+        let empty_fds_slot = ptr::addr_of_mut!(EMPTY_JINT_ARRAY) as *mut jintArray;
+
+        if api <= 2 {
+            Self {
+                v1: AppSpecializeArgsV1 {
+                    uid: args.uid,
+                    gid: args.gid,
+                    gids: args.gids,
+                    runtime_flags: args.runtime_flags,
+                    mount_external: args.mount_external,
+                    se_info: args.managed_se_info,
+                    nice_name: args.managed_nice_name,
+                    instruction_set: args.managed_instruction_set,
+                    app_data_dir: args.managed_app_data_dir,
+                    is_child_zygote: args.is_child_zygote,
+                    is_top_app: args.is_top_app,
+                    pkg_data_info_list: args.pkg_data_info_list,
+                    whitelisted_data_info_list: args.allowlisted_data_info_list,
+                    mount_data_dirs: args.mount_data_dirs,
+                    mount_storage_dirs: args.mount_storage_dirs,
+                }
+            }
+        } else {
+            Self {
+                v3: AppSpecializeArgsV3 {
+                    uid: args.uid,
+                    gid: args.gid,
+                    gids: args.gids,
+                    runtime_flags: args.runtime_flags,
+                    rlimits: args.rlimits,
+                    mount_external: args.mount_external,
+                    se_info: args.managed_se_info,
+                    nice_name: args.managed_nice_name,
+                    instruction_set: args.managed_instruction_set,
+                    app_data_dir: args.managed_app_data_dir,
+                    fds_to_ignore: empty_fds_slot,
+                    is_child_zygote: args.is_child_zygote,
+                    is_top_app: args.is_top_app,
+                    pkg_data_info_list: args.pkg_data_info_list,
+                    whitelisted_data_info_list: args.allowlisted_data_info_list,
+                    mount_data_dirs: args.mount_data_dirs,
+                    mount_storage_dirs: args.mount_storage_dirs,
+                }
+            }
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct ServerSpecializeArgsV1 {
+    uid: *mut jint,
+    gid: *mut jint,
+    gids: *mut jintArray,
+    runtime_flags: *mut jint,
+    permitted_capabilities: *mut jlong,
+    effective_capabilities: *mut jlong,
+}
+
+#[repr(C)]
+pub union ServerSpecializeArgs {
+    v1: ServerSpecializeArgsV1,
+}
+
+impl ServerSpecializeArgs {
+    /// v1.4.3：同 AppSpecializeArgs，未知版本按 v1 布局兜底，绝不 panic。
+    pub fn new(args: &SpecializeArgs, _api: libc::c_long) -> Self {
+        Self {
+            v1: ServerSpecializeArgsV1 {
+                uid: args.uid,
+                gid: args.gid,
+                gids: args.gids,
+                runtime_flags: args.runtime_flags,
+                permitted_capabilities: args.permitted_capabilities,
+                effective_capabilities: args.effective_capabilities,
+            }
+        }
+    }
+}
+
+type ModuleImpl = libc::c_void;
+
+#[repr(C)]
+pub struct ModuleAbi {
+    pub version: libc::c_long,
+    pub imp: *const ModuleImpl,
+    pub pras: fn(*const ModuleImpl, *const AppSpecializeArgs),
+    pub poas: fn(*const ModuleImpl, *const AppSpecializeArgs),
+    pub prss: fn(*const ModuleImpl, *const ServerSpecializeArgs),
+    pub poss: fn(*const ModuleImpl, *const ServerSpecializeArgs)
+}
+
+// ============================================================================
+// v1.4.4：ApiTable.impl（+0x00）必须恒指向"宿主内部的模块上下文"
+//
+// 官方 zygisk.hpp：
+//   struct ApiTable {
+//       void *impl;                                      // +0x00
+//       bool (*registerModule)(ApiTable *, ModuleAbi *);  // +0x08
+//       ...
+//   };
+// 模块拿到 api 后，调用 api->getModuleDir() / setOption() / connectCompanion()
+// 时，C++ 包装层传的是 **tbl->impl**，不是 tbl 本身。
+//
+// v1.4.3 及更早把 +0x00 直接当 `module_abi` 用，register 时覆盖成 ModuleAbi*。
+// 第三方模块把 impl 当上下文回传，我们若按 ModuleAbi 解引用（读 version 字段等），
+// 读到的其实是模块自己的 imp 指针 → 解引用非法地址 → system_server SIGSEGV。
+//
+// 现在 +0x00 恒指向 ModuleContext，register 只改 ctx.module_abi，永不覆写 impl。
+// ============================================================================
+pub struct ModuleContext {
+    pub module_id: String,
+    pub module_abi: *const ModuleAbi,
+    pub api_version: libc::c_long,
+    /// 模块调过 `setOption(DLCLOSE_MODULE_LIBRARY)`。
+    /// v1.0.4 起真正生效：post 回调跑完后由 `ZygiskModule::dlclose_if_requested` 卸载。
+    pub dlclose_requested: bool,
+}
+
+impl ModuleContext {
+    fn new(module_id: &str) -> Self {
+        Self {
+            module_id: module_id.to_string(),
+            module_abi: ptr::null(),
+            api_version: 0,
+            dlclose_requested: false,
+        }
+    }
+}
+
+/// 安全取上下文：空指针直接返回 None，绝不解引用。
+unsafe fn ctx_of<'a>(ctx: *mut ModuleContext) -> Option<&'a ModuleContext> {
+    if ctx.is_null() { None } else { Some(&*ctx) }
+}
+
+fn ctx_id(ctx: *mut ModuleContext) -> String {
+    unsafe { ctx_of(ctx).map(|c| c.module_id.clone()).unwrap_or_default() }
+}
+
+impl ModuleAbi {
+    fn is_valid(&self) -> bool {
+        // v1.4.3：支持 API v1–v5（v5 的 Api 表与 v4 同布局，仅多了扩展）。
+        // 超出范围一律返回 false 拒绝注册 —— 绝不 panic（本 crate 是 panic=abort）。
+        if self.version < 1 || self.version > 5 {
+            return false
+        }
+
+        if self.imp.is_null() {
+            return false
+        }
+
+        self.pras as usize & self.poas as usize & self.prss as usize & self.poss as usize != 0
+    }
+}
+
+// ============================================================================
+// Zygisk Api 函数表（按官方 API v4 布局，ARM64 每指针 8 字节）
+//
+//   +0x00 impl
+//   +0x08 registerModule
+//   +0x10 api[0] hookJniNativeMethods(env, class_name, methods, num)
+//   +0x18 api[1] pltHookRegister(dev_t, ino_t, symbol, new_fn, old_fn)   ← v4 整数参数
+//   +0x20 api[2] exemptFd(fd) -> bool
+//   +0x28 api[3] pltHookCommit() -> bool
+//   +0x30 api[4] connectCompanion(api) -> int
+//   +0x38 api[5] setOption(api, opt)
+//   +0x40 api[6] getModuleDir(api) -> int
+//   +0x48 api[7] getFlags(api) -> uint32
+//   +0x50.. api[8..15] 各实现私有扩展，统一填非 NULL 安全桩
+//
+// v1.4.3 修正：v1.4.1 及更早版本把 api[1] 写成 v1–v3 的 (regex, symbol) 签名，
+// 并让 api[2] 当 pltHookExclude。现代 v4 模块传进 api[1] 的首参是 dev_t 整数，
+// 被当成字符串指针解引用 → system_server SIGSEGV → 反复软重启。
+// 现在 api[1]/api[2] 严格按 v4，老模块（version<=3）在 register 时动态换回旧签名。
+// ============================================================================
+
+
+/// 早期 / 高权限上下文里 android_logger 可能初始化失败（system_server 实测一条日志都没有），
+/// 所以直接调 liblog 的 __android_log_write —— 不依赖 logger 初始化。
+pub(crate) fn trace_api(msg: &str) {
+    use std::io::Write;
+    extern "C" {
+        fn __android_log_write(prio: i32, tag: *const std::os::raw::c_char,
+                               text: *const std::os::raw::c_char) -> i32;
+    }
+    bridge::trace_buf(&format!("[{}] {}", std::process::id(), msg));
+    // P3-5：`CString::new(msg).unwrap()` 会在 msg 含内部 NUL 时 panic —— 而这段代码跑在
+    // **目标进程**里（system_server / 普通 App），一次 panic 就是一次进程死亡。msg 里带
+    // NUL 完全可能：模块名、包名、路径都来自外部（C 字符串）。这里把 NUL 转义成可见的
+    // `\0` 再转 CString，构造仍失败时退化为空串 —— 日志少一行，好过整个进程挂掉。
+    let tag = std::ffi::CString::new("ZLBAPI").unwrap_or_default();
+    let text = std::ffi::CString::new(msg.replace('\0', "\\0")).unwrap_or_default();
+    unsafe { __android_log_write(4, tag.as_ptr(), text.as_ptr()); }
+
+    // logcat 在开机早期不可靠（实测整段丢失），所以同时落盘。
+    // 注意目标进程的 uid 不同：system_server(1000) 能写 /data/system，
+    // 普通 App 谁也写不了这些路径 —— 所以这份文件天然只记录高权限进程。
+    for path in ["/data/system/zloader_api.log", "/data/local/tmp/zloader_api.log",
+                 "/data/adb/zloader-vector/api.log"] {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "[{}] {}", std::process::id(), msg);
+            break;
+        }
+    }
+}
+
+extern "C" fn api_hook_jni(
+    _env: *mut c_void, class_name: *const c_char, _methods: *mut c_void, num: c_int,
+) {
+    trace_api(&format!("API hookJniNativeMethods class={:?} n={}", class_name, num));
+}
+
+/// Zygisk API v4 标准签名：
+/// `pltHookRegister(dev_t dev, ino_t inode, const char *symbol, void *new_fn, void **old_fn)`
+///
+/// ⚠ 关键：`dev` / `inode` 是**整数**，不是字符串指针。
+/// v1–v3 的签名是 `(const char *regex, const char *symbol, ...)`，现代 v4 模块
+/// 传进来的第一个参数是 `dev_t`（例如 `0xfe00`），按指针用 `CStr::from_ptr` 解引用
+/// 会在 system_server 里瞬间 SIGSEGV，表现为反复软重启。
+/// 本实现只把 `dev`/`inode` 当数值用于匹配 `/proc/self/maps`，永不作为指针解引用。
+extern "C" fn api_plt_register(
+    dev: libc::dev_t, inode: libc::ino_t, symbol: *const c_char,
+    new_fn: *mut c_void, old: *mut *mut c_void,
+) {
+    let sym = unsafe { cstr(symbol) };
+    let d = dev as u64;
+    let i = inode as u64;
+    let hit = crate::plthook::register_by_dev_ino(d, i, &sym, new_fn as usize, old as usize);
+    trace_api(&format!(
+        "API pltHookRegister[v4] dev={d:#x} ino={i} sym={sym:?} -> {}",
+        if hit { "已登记" } else { "未匹配到库（不崩，仅跳过）" }
+    ));
+}
+
+/// Zygisk API v1–v3 老签名：`pltHookRegister(const char *regex, const char *symbol, ...)`。
+/// 仅在 `register_module` 收到 `module.version <= 3` 时挂到 `api[1]`。
+extern "C" fn api_plt_register_legacy(
+    regex: *const c_char, symbol: *const c_char, new_fn: *mut c_void, old: *mut *mut c_void,
+) {
+    let re = unsafe { cstr(regex) };
+    let sym = unsafe { cstr(symbol) };
+    trace_api(&format!("API pltHookRegister[v1-v3] regex={re:?} sym={sym:?}"));
+    crate::plthook::register(&re, &sym, new_fn as usize, old as usize);
+}
+
+unsafe fn cstr(p: *const c_char) -> String {
+    if p.is_null() { return String::new() }
+    std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+}
+
+/// Zygisk API v4 的 `api[2]`：`exemptFd(int fd) -> bool`。
+/// 官方语义是"让某个 fd 免于被 zygote 关闭/重定向"，返回 true 表示放行。
+/// 我们不干预 fd 表，直接返回 true（安全放行），并打一条 trace 便于排查。
+extern "C" fn api_exempt_fd(fd: c_int) -> bool {
+    trace_api(&format!("API exemptFd[v4] fd={fd} -> true（安全放行）"));
+    true
+}
+
+/// Zygisk API v1–v3 的 `api[2]`：`pltHookExclude(const char *regex, const char *symbol)`。
+/// 仅在老版本模块注册时挂载。
+extern "C" fn api_plt_exclude_legacy(regex: *const c_char, symbol: *const c_char) {
+    let re = unsafe { cstr(regex) };
+    let sym = unsafe { cstr(symbol) };
+    trace_api(&format!("API pltHookExclude[v1-v3] regex={re:?} sym={sym:?}"));
+}
+
+extern "C" fn api_plt_commit() -> bool {
+    let ok = crate::plthook::commit();
+    trace_api(&format!("API pltHookCommit -> {ok}"));
+    ok
+}
+
+/// companion 守护（`bin/zl_companion`）监听的 unix socket。
+/// 由 `post-fs-data.sh` 在我们自己的 tmpfs 目录里创建，权限 0666。
+const COMPANION_SOCKET: &str = "/dev/zloader-lsposed/companion.sock";
+
+/// v1.4.4 companion 双命令协议（首字节区分）：
+///   0x01 = 要一个模块目录 fd（SCM_RIGHTS 回传）
+///   0x02 = 要一个第三方模块的 companion 连接（服务端 dlopen 该模块并调 entry(fd)）
+const REQ_MODULE_DIR: u8 = 0x01;
+const REQ_COMPANION: u8 = 0x02;
+/// 服务端回传目录 fd 时的成功标记字节。
+const REPL_OK: u8 = b'K';
+
+/// 模块 ID 白名单字符集：只允许 `[A-Za-z0-9_-]`，长度 1..=63。
+/// 服务端会用它拼 `/data/adb/modules/<id>`，必须挡住 `/`、`.`、NUL 等路径穿越字符。
+fn is_valid_module_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 63
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// 连一个 AF_UNIX 流式 socket；失败返回 None（不 panic、不泄漏 fd）。
+fn connect_unix(path: &str) -> Option<c_int> {
+    let c_path = std::ffi::CString::new(path).ok()?;
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return None;
+    }
+
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let bytes = c_path.as_bytes_with_nul();
+    if bytes.len() > addr.sun_path.len() {
+        unsafe { libc::close(fd) };
+        return None;
+    }
+    for (i, b) in bytes.iter().enumerate() {
+        addr.sun_path[i] = *b as c_char;
+    }
+    let len = (std::mem::size_of::<libc::sa_family_t>() + bytes.len()) as libc::socklen_t;
+    let rc = unsafe { libc::connect(fd, &addr as *const _ as *const libc::sockaddr, len) };
+    if rc != 0 {
+        unsafe { libc::close(fd) };
+        return None;
+    }
+    Some(fd)
+}
+
+fn write_all(fd: c_int, mut buf: &[u8]) -> bool {
+    while !buf.is_empty() {
+        let n = unsafe { libc::write(fd, buf.as_ptr() as *const c_void, buf.len()) };
+        if n <= 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return false;
+        }
+        buf = &buf[n as usize..];
+    }
+    true
+}
+
+
+/// 发 `[cmd][u16 len][module_id]` 请求头。
+fn send_request(fd: c_int, cmd: u8, id: &str) -> bool {
+    let bytes = id.as_bytes();
+    let mut req = Vec::with_capacity(3 + bytes.len());
+    req.push(cmd);
+    req.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+    req.extend_from_slice(bytes);
+    write_all(fd, &req)
+}
+
+/// 用 `recvmsg` 收一次带 SCM_RIGHTS 的回复。
+/// 返回 (状态字节, 伴随 fd)。没有伴随 fd 时第二项为 None。
+fn recv_with_fd(fd: c_int) -> (Option<u8>, Option<c_int>) {
+    let mut data = [0u8; 8];
+    let mut iov = libc::iovec {
+        iov_base: data.as_mut_ptr() as *mut c_void,
+        iov_len: data.len(),
+    };
+    // CMSG_SPACE(sizeof(int)) 在 64 位下 24 字节，给 64 字节足够冗余
+    let mut cmsg_buf = [0u8; 64];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr() as *mut c_void;
+    msg.msg_controllen = cmsg_buf.len() as _;
+
+    let n = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+    if n <= 0 {
+        return (None, None);
+    }
+    let status = Some(data[0]);
+
+    let mut got: Option<c_int> = None;
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let p = libc::CMSG_DATA(cmsg) as *const c_int;
+                let v = *p;
+                if v >= 0 {
+                    got = Some(v);
+                }
+                break;
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+    (status, got)
+}
+
+/// v1.4.4：`getModuleDir` 的 root 代理。
+///
+/// 为什么必须代理：system_server（uid 1000）与 untrusted_app 都打不开
+/// `/data/adb/modules/<id>`（DAC 0700 root + SELinux 隔离）。`zl_companion`
+/// 以 root 打开目录后，把 dirfd 经 SCM_RIGHTS 传过来 —— fd 一旦落到目标进程，
+/// 后续 `openat`/`fdopendir` 走的是 fd 而非路径，DAC 路径检查被绕过。
+fn request_dir_via_companion(id: &str) -> Option<c_int> {
+    let fd = connect_unix(COMPANION_SOCKET)?;
+    if !send_request(fd, REQ_MODULE_DIR, id) {
+        unsafe { libc::close(fd) };
+        return None;
+    }
+    let (status, dirfd) = recv_with_fd(fd);
+    unsafe { libc::close(fd) };
+
+    match (status, dirfd) {
+        (Some(REPL_OK), Some(dfd)) => Some(dfd),
+        _ => None,
+    }
+}
+
+/// `connectCompanion`：连上 companion 守护，把 fd 交回模块。
+///
+/// 主载荷（LSPosed / Vector-ZD）保持裸连接 —— 它的 `zygisk_companion_entry`
+/// 自己就是协议端。第三方模块先发 `0x02 + module_id` 握手，服务端据此 dlopen
+/// `<模块>/zygisk/arm64-v8a.so` 并把同一个 fd 交给它的 `zygisk_companion_entry`。
+extern "C" fn api_connect_companion(ctx: *mut ModuleContext) -> c_int {
+    let id = ctx_id(ctx);
+    let primary = id.is_empty() || id == "LSPosed" || id == "Vector-ZD";
+
+    let fd = match connect_unix(COMPANION_SOCKET) {
+        Some(fd) => fd,
+        None => {
+            trace_api(&format!(
+                "API connectCompanion({id}): connect {COMPANION_SOCKET} 失败: {}",
+                std::io::Error::last_os_error()
+            ));
+            return -1;
+        }
+    };
+
+    if !primary {
+        if !is_valid_module_id(&id) {
+            trace_api(&format!("API connectCompanion: 模块 ID 非法 {id:?}，断开"));
+            unsafe { libc::close(fd) };
+            return -1;
+        }
+        if !send_request(fd, REQ_COMPANION, &id) {
+            trace_api(&format!("API connectCompanion({id}): 发送握手失败"));
+            unsafe { libc::close(fd) };
+            return -1;
+        }
+    }
+
+    trace_api(&format!(
+        "API connectCompanion({}) -> fd={fd}{}",
+        if id.is_empty() { "?" } else { &id },
+        if primary { "（主载荷，裸连接）" } else { "（第三方 0x02 握手）" }
+    ));
+    fd
+}
+
+extern "C" fn api_set_option(ctx: *mut ModuleContext, opt: c_int) {
+    let id = ctx_id(ctx);
+
+    // Zygisk API v4：`enum Option { DLCLOSE_MODULE_LIBRARY = 1 }`。
+    // v1.0.4 起真正落库：只记标志，真正 dlclose 放到 after_specialize 里做 ——
+    // 模块是在自己的 postAppSpecialize 回调里喊这句话的，此刻它的栈还在库的代码上，
+    // 立刻 dlclose 等于把自己脚下的地板拆了。
+    if opt == 1 && !ctx.is_null() {
+        unsafe {
+            (*ctx).dlclose_requested = true;
+        }
+        trace_api(&format!("API setOption({id}) 1 = DLCLOSE_MODULE_LIBRARY (已登记)"));
+        return;
+    }
+
+    trace_api(&format!("API setOption({id}) {opt}"));
+}
+
+/// api[8..16] 的通用兜底：无参无返回。
+/// 按 Zygisk API v4 官方布局，exemptFd 是 `api[2]`，`api[8..]` 属于各实现的
+/// 私有扩展，语义不统一，但我们**必须给非 NULL 桩**：模块误调用时只拿到无意义
+/// 返回值，绝不跳到 0 地址。
+extern "C" fn api_noop() {}
+
+/// 模块 ID → `/data/adb/modules/<dir>` 里的目录名。
+/// 主载荷（LSPosed）落在 Vector-ZD 的模块目录 `vector_zd`。
+fn module_dir_name(id: &str) -> String {
+    if id.is_empty() || id == "LSPosed" || id == "Vector-ZD" {
+        "vector_zd".to_string()
+    } else {
+        id.to_string()
+    }
+}
+
+/// 打卡目录 fd：只读目录，失败返回 -1。
+fn open_dir(path: &str) -> c_int {
+    let Ok(c) = std::ffi::CString::new(path) else { return -1 };
+    unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    }
+}
+
+/// `getModuleDir`：三条路，v0.1-beta7 热修按 companion → tmpfs 镜像 → 本地 open 排序。
+///
+/// beta6 在 post-fs-data.sh 5.7 节把 *.json / *.conf / *.toml / *.txt / *.db
+/// 从 tmpfs 镜像排除后，镜像目录是残缺的 —— 若仍优先返回它的 fd，第三方模块
+/// （HMA-OSS / FuseHide 等）读自身配置时永远拿不到文件。故改为：
+///
+/// 1. **companion 的 root 代理**（优先）：拿到的是 /data/adb/modules/<id> 真身目录的
+///    dirfd，配置随目录一并可读。安全边界如实记录（不扩大表述）：闸门 1 放行
+///    root / system_server / allow.list 命中的 uid；闸门 2 对 vector_zd 绑定
+///    lsposed_uids.list，对第三方模块**只验 enabled_modules.list**。因此 companion-first
+///    后第三方模块 *.json/*.conf/*.db 的可读面 = **所有作用域内 App**（比 beta5 的
+///    "全机可读"窄、比 beta6 的"仅 root"宽）；按模块作用域绑定需另约定"模块→目标 uid"
+///    来源，本次不做；
+/// 2. **tmpfs 镜像**（`/dev/zloader-lsposed/modules/<id>/`，`system_file` 标签）：
+///    仅当 companion 不可用或被拒绝时兜底，保留 beta6 排除敏感配置的安全镜像特性；
+/// 3. **本地 open**：仅对同域进程（如 root 起的进程）有效，最终兜底。
+///
+/// 可观测性：三条路径的 trace_api 分别以 `via companion` / `via mirror(残缺)` /
+/// `local open` 标注，真机据此确认回退是否发生。已知回退场景：sepolicy 未放行
+/// companion.sock 的域（radio 1001 / shell）仍只能拿残缺镜像；companion 被 supervisor
+/// 重启的窗口内可能瞬时回退，本报告如实记录（不在 API 层加固定 sleep，避免给
+/// 长期无权限的域引入每次调用延迟）。
+extern "C" fn api_get_module_dir(ctx: *mut ModuleContext) -> c_int {
+    let id = ctx_id(ctx);
+    let dir_name = module_dir_name(&id);
+
+    // beta7: companion 优先 —— 只有它返回的 fd 指向完整真身目录，能读到配置。
+    if is_valid_module_id(&dir_name) {
+        if let Some(fd) = request_dir_via_companion(&dir_name) {
+            trace_api(&format!("API getModuleDir({id}) via companion -> fd={fd}"));
+            return fd;
+        }
+        trace_api(&format!(
+            "API getModuleDir({id}): companion 不可用/被拒，回退 tmpfs 镜像"
+        ));
+    }
+
+    // beta7: tmpfs 镜像降为第二顺位（beta6 起已排除敏感配置，仅作兜底）。
+    let mirror = format!("/dev/zloader-lsposed/modules/{dir_name}");
+    let fd = open_dir(&mirror);
+    if fd >= 0 {
+        trace_api(&format!("API getModuleDir({id}) via mirror(残缺) {mirror} -> fd={fd}"));
+        return fd;
+    }
+
+    let mut candidates: Vec<String> = vec![format!("/data/adb/modules/{dir_name}")];
+    // 兜底：模块目录名与 ID 不一致的老模块。
+    candidates.push("/data/adb/modules/vector_zd".to_string());
+    candidates.push("/data/adb/modules/zygisk_vector".to_string());
+    candidates.push("/data/adb/modules/zygisk_lsposed".to_string());
+
+    for dir in candidates {
+        let fd = open_dir(&dir);
+        if fd >= 0 {
+            trace_api(&format!("API getModuleDir({id}) local open {dir} -> fd={fd}"));
+            return fd;
+        }
+    }
+    trace_api(&format!("API getModuleDir({id}): 所有候选目录都打不开 -> -1"));
+    -1
+}
+
+extern "C" fn api_get_flags(ctx: *mut ModuleContext) -> u32 {
+    let id = ctx_id(ctx);
+    trace_api(&format!("API getFlags({id}) -> 0"));
+    0
+}
+
+// ============================================================================
+// ApiTable（严格对应官方 zygisk.hpp，ARM64）
+//
+//   +0x00 impl                     ← *mut ModuleContext，恒不为 NULL，永不覆写
+//   +0x08 registerModule
+//   +0x10 api[0] hookJniNativeMethods(env, class_name, methods, num)
+//   +0x18 api[1] pltHookRegister(dev_t, ino_t, symbol, new_fn, old_fn)
+//   +0x20 api[2] exemptFd(fd) -> bool
+//   +0x28 api[3] pltHookCommit() -> bool
+//   +0x30 api[4] connectCompanion(impl) -> int
+//   +0x38 api[5] setOption(impl, opt)
+//   +0x40 api[6] getModuleDir(impl) -> int
+//   +0x48 api[7] getFlags(impl) -> uint32
+//   +0x50.. api[8..15] 私有扩展，填非 NULL 桩
+// ============================================================================
+
+#[repr(C)]
+pub struct ApiAbi {
+    /// +0x00：模块上下文。register 只写 ctx.module_abi，绝不替换这个指针本身。
+    pub impl_ptr: *mut ModuleContext,
+    register_module: fn(*mut ApiAbi, *const ModuleAbi) -> bool,
+    api: [usize; 16],
+    _pin: PhantomPinned,
+}
+
+impl ApiAbi {
+    pub fn new(module_id: &str) -> Self {
+        let mut api = [0usize; 16];
+        // 默认按 Zygisk API v4 官方布局填满 0..8，老模块在 register 时替换 api[1]/api[2]。
+        api[0] = api_hook_jni as usize;
+        api[1] = api_plt_register as usize;
+        api[2] = api_exempt_fd as usize;
+        api[3] = api_plt_commit as usize;
+        api[4] = api_connect_companion as usize;
+        api[5] = api_set_option as usize;
+        api[6] = api_get_module_dir as usize;
+        api[7] = api_get_flags as usize;
+        // api[8..16]：私有扩展区，一律非 NULL 安全桩（零 NULL 是硬要求）。
+        let noop = api_noop as usize;
+        for slot in api.iter_mut().skip(8) {
+            *slot = noop;
+        }
+
+        // 上下文按模块独立分配，生命周期覆盖整个进程（不做释放）。
+        // 用 into_raw 泄漏是有意的：模块可能在自己的线程里长期持有
+        // 这个指针来调 getModuleDir / connectCompanion，释放即 use-after-free。
+        let ctx = Box::into_raw(Box::new(ModuleContext::new(module_id)));
+
+        Self {
+            impl_ptr: ctx,
+            register_module: ApiAbi::register,
+            api,
+            _pin: PhantomPinned
+        }
+    }
+
+    fn register(api_abi: *mut ApiAbi, module_abi: *const ModuleAbi) -> bool {
+        let api = match unsafe { api_abi.as_mut() } {
+            Some(abi) => abi,
+            None => return false,
+        };
+
+        let module = match unsafe { module_abi.as_ref() } {
+            Some(abi) => abi,
+            None => return false,
+        };
+
+        if !module.is_valid() {
+            trace_api(&format!(
+                "register: 拒绝注册，version={} 不在支持范围（1..=5）",
+                module.version
+            ));
+            return false
+        }
+
+        // 关键：只写上下文里的 module_abi，**绝不覆盖 +0x00 的 impl 指针**。
+        let ctx = match unsafe { api.impl_ptr.as_mut() } {
+            Some(ctx) => ctx,
+            None => {
+                trace_api("register: impl 为空（内部错误），拒绝注册");
+                return false;
+            }
+        };
+        ctx.module_abi = module;
+        ctx.api_version = module.version;
+
+        // 按模块申报的 API 版本选择函数签名。
+        //   v1–v3：pltHookRegister(regex, symbol)，api[2] 是 pltHookExclude(regex, symbol)
+        //   v4–v5：pltHookRegister(dev_t, ino_t, symbol, new, old)，api[2] 是 exemptFd(fd)->bool
+        // 切换发生在 register 之前，模块此后才会拿到 api 指针，因此不存在竞态。
+        if module.version <= 3 {
+            api.api[1] = api_plt_register_legacy as usize;
+            api.api[2] = api_plt_exclude_legacy as usize;
+            trace_api(&format!("register: API v{} 老签名（regex/symbol）", module.version));
+        } else {
+            api.api[1] = api_plt_register as usize;
+            api.api[2] = api_exempt_fd as usize;
+            trace_api(&format!("register: API v{} 标准签名（dev/inode）", module.version));
+        }
+
+        trace_api(&format!(
+            "register module[{}] version={} OK",
+            ctx.module_id, module.version
+        ));
+
+        true
+    }
+}
+
+// ============================================================================
+// 编译期布局断言（改坏了直接编不过，而不是等到设备上 SIGSEGV）
+//   +0x00 impl            +0x08 registerModule
+//   +0x10 api[0] …        +0x88 api[15]
+// ============================================================================
+// v1.0.3：按目标位宽自适应。
+// AArch64 下 `libc::c_long` / 指针都是 8 字节 → impl_ptr@0x00、api@0x10、共 144 字节；
+// AArch32 下都是 4 字节 → impl_ptr@0x00、api@0x08、共 72 字节。布局规则完全一致，
+// 只是槽宽变了，所以断言统一写成 `n * size_of::<usize>()`。
+const _: () = assert!(std::mem::offset_of!(ApiAbi, impl_ptr) == 0x00);
+const _: () = assert!(std::mem::offset_of!(ApiAbi, api) == 2 * std::mem::size_of::<usize>());
+const _: () = assert!(std::mem::size_of::<ApiAbi>() == 18 * std::mem::size_of::<usize>());

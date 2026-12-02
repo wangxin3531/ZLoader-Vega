@@ -1,0 +1,52 @@
+allow system_server system_server process execmem
+
+# ==== v0.1-beta6 红队 P1-C：把原来的单个 zloader_sock 拆成两个类型 ====
+#
+# 旧规则 `allow domain zloader_sock unix_stream_socket { connectto ... }` 一条盖住两个
+# socket，等于把 scope.sock（写作用域的通道）也对 isolated_app、adbd 这些域放开了。
+# 两个 socket 的信任级别完全不同，必须分开：
+#
+#   zloader_companion_sock  /dev/zloader-lsposed/companion.sock
+#     getModuleDir / connectCompanion 的通道，目标 App 与 system_server 必须能连。
+#     来源：{ su zygote system_server untrusted_app untrusted_app_all priv_app platform_app }
+#     不含 isolated_app 与 adbd（adb shell 就是 adbd 域）。
+#
+#   zloader_scope_sock      /dev/zloader-lsposed/scope.sock
+#     改作用域（重写 allow.list + eBPF map）的唯一入口，只有 root 的 vectord 用。
+#     **一条 domain 规则都不给**：普通 App / shell 连 connectto 都拿不到。
+#
+# 写法：纯空格，无分号；每个域单独一行，不用大括号集合，避免 KSU 解析器对
+# 集合语法与换行的边界处理差异。
+type zloader_companion_sock file_type
+typeattribute zloader_companion_sock mlstrustedobject
+# 服务端：zl_companion 运行在 su 域（闭合 beta6 N-3；KSU 上 su 本就 permissive，此为自洽性）
+allow su zloader_companion_sock sock_file { create unlink setattr rename read write open getattr }
+allow su zloader_companion_sock unix_stream_socket { create bind listen accept connectto read write getattr setopt getopt sendto recvfrom }
+# 客户端：zygote 覆盖 pre*Specialize 阶段（uid 0、尚未 setcon）；untrusted_app_all 覆盖 _25/_27/_29/_30 版本化域
+# 客户端不给 create（闭合 beta6 N-6）
+allow zygote zloader_companion_sock sock_file { read write open getattr }
+allow zygote zloader_companion_sock unix_stream_socket { connectto read write getattr sendto recvfrom }
+allow system_server zloader_companion_sock sock_file { read write open getattr }
+allow system_server zloader_companion_sock unix_stream_socket { connectto read write getattr sendto recvfrom }
+allow untrusted_app zloader_companion_sock sock_file { read write open getattr }
+allow untrusted_app zloader_companion_sock unix_stream_socket { connectto read write getattr sendto recvfrom }
+allow untrusted_app_all zloader_companion_sock sock_file { read write open getattr }
+allow untrusted_app_all zloader_companion_sock unix_stream_socket { connectto read write getattr sendto recvfrom }
+allow priv_app zloader_companion_sock sock_file { read write open getattr }
+allow priv_app zloader_companion_sock unix_stream_socket { connectto read write getattr sendto recvfrom }
+allow platform_app zloader_companion_sock sock_file { read write open getattr }
+allow platform_app zloader_companion_sock unix_stream_socket { connectto read write getattr sendto recvfrom }
+
+type zloader_scope_sock file_type
+typeattribute zloader_scope_sock mlstrustedobject
+allow su zloader_scope_sock sock_file { read write open getattr create }
+allow su zloader_scope_sock unix_stream_socket { connectto read write getattr create sendto recvfrom }
+
+# v1.0.2：lsposed_uids.list 分流清单（system_file，0644）
+# 目标 App 进程要读它来决定"这个 uid 该不该加载 LSPosed"，system_server 恒加载。
+allow untrusted_app system_file file { read open getattr }
+allow priv_app system_file file { read open getattr }
+allow platform_app system_file file { read open getattr }
+# zloader 在 su 域里原子发布该文件（写 tmp -> rename），需在 system_file 目录下建/改名
+allow su system_file dir { add_name remove_name write search read }
+allow su system_file file { create write rename setattr read getattr open }

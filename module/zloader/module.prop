@@ -1,0 +1,6 @@
+id=zloader_core
+name=ZLoader-Vega
+version=v0.1-beta8
+versionCode=17
+author=wangxin3531 / XtrLumen / Mufanc
+description=基于 eBPF + ptrace 的进程级按需注入底座（高通/天玑 Android 12–17 · 64/32 位双架构），原生联动 Vector-ZD 并兼容 Zygisk API v4/v5 模块

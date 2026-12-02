@@ -1,0 +1,43 @@
+[package]
+name = "zloader-ebpf"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+aya-ebpf = { git = "https://github.com/aya-rs/aya" }
+aya-log-ebpf = { git = "https://github.com/aya-rs/aya" }
+ebpf-common = { path = "../common" }
+log = "0.4.20"
+seq-macro = "0.3"
+
+[[bin]]
+name = "zloader-ebpf"
+path = "src/main.rs"
+
+[profile.dev]
+codegen-units = 1
+debug = false
+debug-assertions = false
+incremental = false
+lto = true
+opt-level = 3
+overflow-checks = false
+panic = "abort"
+
+rpath = false
+
+[profile.release]
+codegen-units = 1
+lto = true
+panic = "abort"
+
+# === ZLoader 本地补丁：将 aya git 源重定向到本地 vendored 源码 ===
+[patch."https://github.com/aya-rs/aya"]
+aya-ebpf = { path = "../../../third_party/aya/ebpf/aya-ebpf" }
+aya-ebpf-bindings = { path = "../../../third_party/aya/ebpf/aya-ebpf-bindings" }
+aya-ebpf-cty = { path = "../../../third_party/aya/ebpf/aya-ebpf-cty" }
+aya-ebpf-macros = { path = "../../../third_party/aya/aya-ebpf-macros" }
+aya-log-common = { path = "../../../third_party/aya/aya-log-common" }
+aya-log-ebpf = { path = "../../../third_party/aya/ebpf/aya-log-ebpf" }
+aya-log-ebpf-macros = { path = "../../../third_party/aya/aya-log-ebpf-macros" }
+aya-log-parser = { path = "../../../third_party/aya/aya-log-parser" }

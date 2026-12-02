@@ -1,0 +1,1281 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>ZLoader-Vega</title>
+<style>
+  :root {
+    --bg: #f5f6fa;
+    --surface: #ffffff;
+    --surface-2: #f0f2f7;
+    --tonal: #eef1f8;
+    --tonal-ok: #e2f6ea;
+    --tonal-warn: #fdf1dc;
+    --tonal-err: #fdeaea;
+    --text: #1a1c1e;
+    --muted: #646a76;
+    --primary: #3b66d4;
+    --ok: #1b8a4b;
+    --warn: #b56c00;
+    --err: #c62828;
+    --line: rgba(0,0,0,0.07);
+    --radius: 16px;
+    --radius-lg: 22px;
+    --ease: cubic-bezier(.2,.8,.2,1);
+    --spring: cubic-bezier(.34,1.32,.64,1);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1115;
+      --surface: #1a1d23;
+      --surface-2: #22262f;
+      --tonal: #232833;
+      --tonal-ok: #17301f;
+      --tonal-warn: #322712;
+      --tonal-err: #331a1a;
+      --text: #e4e6ec;
+      --muted: #9aa1b0;
+      --primary: #8ab4f8;
+      --ok: #6dd59c;
+      --warn: #f6c365;
+      --err: #f28b82;
+      --line: rgba(255,255,255,0.08);
+    }
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.5 -apple-system, "Segoe UI", Roboto, "Noto Sans SC", "Noto Sans TC", sans-serif;
+    padding: 0 14px 36px;
+    max-width: 720px;
+    margin: 0 auto;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* ---------- 顶栏：标题永不换行 ----------
+     胶囊用 flex:0 0 auto 钉住宽度，标题用 min-width:0 + nowrap + ellipsis
+     吸收剩余空间。旧版让两者都参与收缩，窄屏上版本胶囊会被挤到第二行。 */
+  header {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 22px 2px 12px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    /* flex-basis 归零：只占「剩余宽度」，不按内容宽度参与分配。
+       配合 min-width:0 + overflow:hidden，标题再长也只会自己省略，
+       不会把右侧两个按钮顶出屏幕（旧版在 320dp 窄屏上就会）。 */
+    flex: 1 1 0;
+    min-width: 0;
+    overflow: hidden;
+  }
+  h1 {
+    margin: 0;
+    flex: 0 1 auto;
+    font-size: clamp(17px, 5.2vw, 21px);
+    font-weight: 680;
+    letter-spacing: -0.3px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+  .ver {
+    flex: 0 0 auto;
+    max-width: 44%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: 11.5px;
+    font-weight: 650;
+    color: var(--primary);
+    background: var(--tonal);
+    padding: 3px 9px;
+    border-radius: 999px;
+    white-space: nowrap;
+    letter-spacing: 0;
+  }
+  .acts { display: flex; gap: 7px; flex: 0 0 auto; }
+  .ico {
+    width: 34px; height: 34px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 15px;
+    font-weight: 700;
+    border-radius: 11px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--muted);
+    cursor: pointer;
+    line-height: 1;
+    transition: background .18s var(--ease), transform .12s var(--ease);
+  }
+  .ico:active { transform: scale(.94); background: var(--surface-2); }
+  #btn-refresh.spin span { display: inline-block; animation: spin .7s linear; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* ---------- Hero 状态卡 ---------- */
+  .hero {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 18px 18px;
+    border-radius: var(--radius-lg);
+    background: linear-gradient(135deg, var(--tonal-ok) 0%, var(--surface) 72%);
+    border: 1px solid var(--line);
+    margin-bottom: 14px;
+    transition: background .25s var(--ease);
+  }
+  .hero.stopped { background: linear-gradient(135deg, var(--tonal-err) 0%, var(--surface) 72%); }
+  .hero.breaker { background: linear-gradient(135deg, var(--tonal-warn) 0%, var(--surface) 72%); }
+  .hero-icon {
+    flex: 0 0 auto;
+    width: 44px; height: 44px;
+    border-radius: 14px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 18px;
+    font-weight: 700;
+    color: #fff;
+    background: var(--ok);
+    box-shadow: 0 4px 14px rgba(27,138,75,.22);
+  }
+  .hero.stopped .hero-icon { background: var(--err); box-shadow: 0 4px 14px rgba(198,40,40,.2); }
+  .hero.breaker .hero-icon { background: var(--warn); box-shadow: 0 4px 14px rgba(181,108,0,.2); }
+  .hero-main { min-width: 0; flex: 1 1 auto; }
+  .hero-title {
+    font-size: 19px;
+    font-weight: 680;
+    letter-spacing: -0.2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .hero-meta {
+    margin-top: 3px;
+    font-size: 12px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* ---------- 卡片 ---------- */
+  .card {
+    background: var(--surface);
+    border-radius: var(--radius);
+    padding: 4px 16px;
+    margin-bottom: 12px;
+    border: 1px solid var(--line);
+  }
+  .card > h2 {
+    font-size: 12px;
+    font-weight: 650;
+    color: var(--muted);
+    letter-spacing: .4px;
+    margin: 14px 0 4px;
+  }
+
+  /* 阶梯淡入：只动 transform / opacity，全部走 GPU 合成 */
+  @keyframes rise {
+    from { opacity: 0; transform: translate3d(0, 10px, 0); }
+    to   { opacity: 1; transform: translate3d(0, 0, 0); }
+  }
+  .anim { animation: rise .26s var(--ease) both; }
+  .anim:nth-of-type(1) { animation-delay: 0s; }
+  .anim:nth-of-type(2) { animation-delay: .03s; }
+  .anim:nth-of-type(3) { animation-delay: .06s; }
+  .anim:nth-of-type(4) { animation-delay: .09s; }
+  .anim:nth-of-type(5) { animation-delay: .12s; }
+
+  .row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 11px 0;
+    border-bottom: 1px solid var(--line);
+    min-height: 44px;
+  }
+  .row:last-child { border-bottom: none; }
+  .row .k { color: var(--muted); font-size: 14px; flex: 0 0 auto; }
+  .row .v {
+    font-size: 14px;
+    font-weight: 560;
+    text-align: right;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+  .v.ok { color: var(--ok); }
+  .v.warn { color: var(--warn); }
+  .v.err { color: var(--err); }
+  .v.mono { font-variant-numeric: tabular-nums; }
+
+  /* ---------- 操作行（Action Row） ----------
+     瞬时动作不该长得像开关：整行可点 + 右侧箭头 + 按下微缩放。 */
+  .action {
+    cursor: pointer;
+    border-radius: 12px;
+    margin: 0 -8px;
+    padding: 11px 8px;
+    transition: background .16s var(--ease), transform .12s var(--ease);
+  }
+  .action:active { transform: scale(.985); background: var(--surface-2); }
+  .action .row-main { min-width: 0; flex: 1 1 auto; }
+  .action .row-t { font-size: 14px; font-weight: 600; }
+  .action .row-d {
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-top: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .chev {
+    flex: 0 0 auto;
+    color: var(--muted);
+    font-size: 17px;
+    line-height: 1;
+    padding-left: 4px;
+    transition: transform .16s var(--ease);
+  }
+  .action:active .chev { transform: translateX(2px); }
+  .action.busy { pointer-events: none; opacity: .55; }
+
+  .sw-row .row-main { min-width: 0; flex: 1 1 auto; }
+  .sw-row .row-t { font-size: 14px; font-weight: 600; }
+  .sw-row .row-d {
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+
+  /* ---------- Switch ---------- */
+  .sw {
+    position: relative;
+    width: 46px; height: 27px;
+    flex: 0 0 auto;
+    border-radius: 999px;
+    background: var(--tonal);
+    border: 1px solid var(--line);
+    cursor: pointer;
+    transition: background .22s var(--ease);
+  }
+  .sw::after {
+    content: "";
+    position: absolute;
+    top: 2px; left: 2px;
+    width: 21px; height: 21px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 3px rgba(0,0,0,.28);
+    transition: transform .26s var(--spring);
+  }
+  .sw.on { background: var(--primary); border-color: transparent; }
+  .sw.on::after { transform: translateX(19px); }
+  .sw.locked { opacity: .45; pointer-events: none; }
+
+  /* ---------- 模块列表 ---------- */
+  .mod {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    padding: 12px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .mod:last-child { border-bottom: none; }
+  .mod .meta { flex: 1 1 auto; min-width: 0; }
+  .mod .name {
+    font-size: 14.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .mod .id {
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-top: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .badges { display: flex; gap: 5px; margin-top: 6px; flex-wrap: wrap; }
+  .badge {
+    font-size: 10.5px;
+    font-weight: 650;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: var(--tonal);
+    color: var(--muted);
+  }
+  .badge.b64 { background: var(--tonal-ok); color: var(--ok); }
+  .badge.b32 { background: var(--tonal-warn); color: var(--warn); }
+  .badge.both { background: var(--tonal-ok); color: var(--ok); }
+  .badge.pb { background: var(--tonal); color: var(--primary); }
+
+  .empty {
+    padding: 22px 0;
+    text-align: center;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.7;
+  }
+
+  /* ---------- 诊断 2×2 网格 ---------- */
+  .grid2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 9px;
+    padding: 10px 0 14px;
+  }
+  .tile {
+    font: inherit;
+    font-size: 13.5px;
+    font-weight: 600;
+    padding: 14px 10px;
+    border-radius: 13px;
+    border: 1px solid var(--line);
+    background: var(--surface-2);
+    color: var(--text);
+    cursor: pointer;
+    text-align: center;
+    transition: transform .12s var(--ease), background .16s var(--ease);
+  }
+  .tile:active { transform: scale(.97); }
+  /* 清理熔断默认中性：只有真的存在熔断标记时由 JS 加 .attn 才轻微高亮 */
+  .tile.attn {
+    background: var(--tonal-warn);
+    color: var(--warn);
+    border-color: transparent;
+  }
+  .tile.danger { color: var(--err); background: var(--tonal-err); border-color: transparent; }
+
+  footer {
+    text-align: center;
+    color: var(--muted);
+    font-size: 11.5px;
+    line-height: 1.7;
+    padding: 8px 0 6px;
+  }
+  footer .dim { opacity: .65; }
+
+  /* ---------- Toast ---------- */
+  #toast {
+    position: fixed;
+    left: 50%; bottom: 26px;
+    transform: translate3d(-50%, 8px, 0);
+    background: rgba(20,22,26,.94);
+    color: #fff;
+    font-size: 13px;
+    padding: 11px 18px;
+    border-radius: 12px;
+    max-width: 82vw;
+    text-align: center;
+    opacity: 0;
+    pointer-events: none;
+    z-index: 99;
+    word-break: break-all;
+    transition: opacity .2s var(--ease), transform .22s var(--ease);
+  }
+  #toast.show { opacity: 1; transform: translate3d(-50%, 0, 0); }
+
+  /* ---------- 底部弹层 ---------- */
+  .sheet {
+    position: fixed; inset: 0;
+    background: rgba(0,0,0,.42);
+    display: flex;
+    align-items: flex-end;
+    opacity: 0;
+    pointer-events: none;
+    z-index: 90;
+    transition: opacity .2s var(--ease);
+  }
+  .sheet.open { opacity: 1; pointer-events: auto; }
+  .sheet-body {
+    background: var(--surface);
+    width: 100%;
+    max-height: 82vh;
+    border-radius: 20px 20px 0 0;
+    padding: 18px 18px 26px;
+    overflow: auto;
+    transform: translate3d(0, 14px, 0);
+    transition: transform .24s var(--ease);
+  }
+  .sheet.open .sheet-body { transform: translate3d(0, 0, 0); }
+  .sheet-title {
+    font-size: 15px;
+    font-weight: 650;
+    display: block;
+    margin-bottom: 12px;
+  }
+  pre {
+    background: var(--bg);
+    border-radius: 11px;
+    padding: 12px;
+    font-size: 11.5px;
+    line-height: 1.55;
+    overflow: auto;
+    max-height: 56vh;
+    white-space: pre-wrap;
+    word-break: break-all;
+    margin: 0;
+    color: var(--text);
+  }
+  .sheet-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 9px;
+    margin-top: 14px;
+  }
+  .sheet-actions button {
+    font: inherit;
+    font-size: 14px;
+    font-weight: 600;
+    padding: 13px 10px;
+    border-radius: 13px;
+    border: 1px solid var(--line);
+    background: var(--surface-2);
+    color: var(--text);
+    cursor: pointer;
+    transition: transform .12s var(--ease);
+  }
+  .sheet-actions button:active { transform: scale(.97); }
+  .sheet-actions button.danger { background: var(--err); color: #fff; border-color: transparent; }
+  .confirm-text {
+    margin: 0 0 4px;
+    font-size: 13.5px;
+    line-height: 1.7;
+    color: var(--muted);
+  }
+
+  /* 低动态偏好：全部动画/过渡归零，布局保持原样 */
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation: none !important;
+      transition: none !important;
+    }
+    #toast { transform: translate3d(-50%, 0, 0); }
+    .sheet-body { transform: none; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <h1>ZLoader-Vega</h1>
+    <span class="ver" id="ver">…</span>
+  </div>
+  <div class="acts">
+    <button class="ico" id="btn-refresh" aria-label="refresh"><span>&#8635;</span></button>
+    <button class="ico" id="btn-lang">中</button>
+  </div>
+</header>
+
+<section class="hero anim" id="hero">
+  <div class="hero-icon" id="hero-icon">·</div>
+  <div class="hero-main">
+    <div class="hero-title" id="hero-title">…</div>
+    <div class="hero-meta" id="hero-meta">&nbsp;</div>
+  </div>
+</section>
+
+<section class="card anim">
+  <div class="row"><span class="k" data-i18n="stInj">注入器</span><span class="v" id="st-zloader">…</span></div>
+  <div class="row"><span class="k" data-i18n="stScope">作用域条目</span><span class="v" id="st-scope">…</span></div>
+  <div class="row"><span class="k" data-i18n="stSock">scope.sock</span><span class="v" id="st-sock">…</span></div>
+  <div class="row"><span class="k" data-i18n="stThird">第三方模块</span><span class="v" id="st-third">…</span></div>
+  <div class="row"><span class="k" data-i18n="stLog">日志占用</span><span class="v mono" id="st-log">…</span></div>
+</section>
+
+<section class="card anim">
+  <h2 data-i18n="secMods">支持的 KSU 模块</h2>
+  <div id="mod-list"><div class="empty" data-i18n="scanning">正在扫描…</div></div>
+</section>
+
+<section class="card anim">
+  <h2 data-i18n="secAdv">高级选项</h2>
+  <div class="row sw-row">
+    <div class="row-main">
+      <div class="row-t" data-i18n="syncT">作用域实时同步</div>
+      <div class="row-d" data-i18n="syncD">inotifyd 监听 Vector 作用域库，勾选即生效</div>
+    </div>
+    <div class="sw" id="sw-sync" role="switch" aria-checked="false"></div>
+  </div>
+  <div class="row action" id="row-reload" role="button" tabindex="0">
+    <div class="row-main">
+      <div class="row-t" data-i18n="reloadT">热重载注入器</div>
+      <div class="row-d" data-i18n="reloadD">重启 zloader 使模块白名单变更生效</div>
+    </div>
+    <div class="chev">&#8250;</div>
+  </div>
+  <div class="row action" id="row-open" role="button" tabindex="0">
+    <div class="row-main">
+      <div class="row-t" data-i18n="openT">打开 Vector-ZD</div>
+      <div class="row-d" data-i18n="openD">进入管理器配置作用域与模块</div>
+    </div>
+    <div class="chev">&#8250;</div>
+  </div>
+</section>
+
+<section class="card anim">
+  <h2 data-i18n="secDiag">诊断与维护</h2>
+  <div class="grid2">
+    <button class="tile" id="btn-log" data-i18n="btnLog">运行日志</button>
+    <button class="tile" id="btn-avc" data-i18n="btnAvc">AVC 拒绝</button>
+    <button class="tile" id="btn-clear" data-i18n="btnClear">清理熔断</button>
+    <button class="tile danger" id="btn-stop" data-i18n="btnStop">紧急停止</button>
+  </div>
+</section>
+
+<footer>
+  <div id="foot-line">ZLoader-Vega</div>
+  <div id="foot-authors">wangxin3531 / XtrLumen / Mufanc</div>
+  <div class="dim" data-i18n="thanks">致谢 ZLoader 原作者 Mufanc / XtrLumen</div>
+</footer>
+
+<div class="sheet" id="sheet">
+  <div class="sheet-body">
+    <span class="sheet-title" id="sheet-title" data-i18n="logTitle">日志</span>
+    <pre id="sheet-content">…</pre>
+    <div class="sheet-actions">
+      <button id="sheet-close" data-i18n="close">关闭</button>
+    </div>
+  </div>
+</div>
+
+<div class="sheet" id="confirm">
+  <div class="sheet-body">
+    <span class="sheet-title" id="confirm-title">…</span>
+    <p class="confirm-text" id="confirm-text">…</p>
+    <div class="sheet-actions">
+      <button id="confirm-cancel" data-i18n="cancel">取消</button>
+      <button id="confirm-ok" class="danger" data-i18n="confirmStopOk">停止并禁用</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+"use strict";
+
+/* ============================================================================
+ * 多语言词典：zh-CN / zh-TW / en
+ * 所有界面文字（含 Toast、弹窗、Hero 状态）都从这里取；新增文案必须三语齐补。
+ * ==========================================================================*/
+var I18N = {
+  "zh-CN": {
+    stInj: "注入器",
+    stScope: "作用域条目",
+    stSock: "scope.sock",
+    stThird: "第三方模块",
+    stLog: "日志占用",
+    running: "运行中",
+    stopped: "未运行",
+    disabled: "已停用",
+    breaker: "已熔断",
+    unknown: "未知",
+    ready: "就绪",
+    notReady: "未就绪",
+    nItems: "{n} 条",
+    nEnabled: "{n} 个已启用",
+    kb: "{n} KB",
+    kbZero: "0 KB",
+    secMods: "支持的 KSU 模块",
+    scanning: "正在扫描…",
+    noMods: "未发现带 zygisk/*.so 的模块",
+    badgePrimary: "主框架载荷 · 始终加载",
+    badgeBoth: "64+32 位",
+    badge64: "64 位",
+    badge32: "仅 32 位（暂不支持）",
+    badgeOff: "已禁用",
+    secAdv: "高级选项",
+    syncT: "作用域实时同步",
+    syncD: "inotifyd 监听 Vector 作用域库，勾选即生效",
+    reloadT: "热重载注入器",
+    reloadD: "重启 zloader 使模块白名单变更生效",
+    openT: "打开 Vector-ZD",
+    openD: "进入管理器配置作用域与模块",
+    secDiag: "诊断与维护",
+    btnLog: "运行日志",
+    btnAvc: "AVC 拒绝",
+    btnClear: "清理熔断",
+    btnStop: "紧急停止",
+    logTitle: "运行日志",
+    avcTitle: "AVC 拒绝",
+    avcNone: "无 AVC 拒绝记录",
+    emptyText: "(空)",
+    close: "关闭",
+    cancel: "取消",
+    noKsu: "未检测到 KSU WebUI 接口",
+    writeFail: "写入失败：",
+    badModuleId: "模块名非法，已拒绝：",
+    unknownErr: "未知错误",
+    modOn: "已启用 · 重启注入器后生效",
+    modOff: "已停用 · 重启注入器后生效",
+    syncOff: "已暂停实时同步",
+    syncOn: "实时同步已开启",
+    syncNoDir: "作用域目录不存在，Vector 尚未初始化",
+    reloading: "正在重启注入器…",
+    reloaded: "注入器已重启，约 30 秒内恢复",
+    cleared: "已清理熔断标记与禁用状态",
+    clearFail: "清理失败：",
+    stoppedMsg: "已紧急停止并禁用模块",
+    stopFail: "停止失败：",
+    confirmStopTitle: "确认紧急停止？",
+    confirmStopText: "将立即杀掉注入器与 companion，并写入 disable 标记。开机后模块不会自动启动，直到你在管理器里重新启用或点「清理熔断」。",
+    confirmStopOk: "停止并禁用",
+    langLabel: "中",
+    refreshT: "刷新状态",
+    heroMode: "eBPF + ptrace",
+    archBoth: "64+32 位",
+    arch64: "64 位",
+    thanks: "致谢 ZLoader 原作者 Mufanc / XtrLumen"
+  },
+  "zh-TW": {
+    stInj: "注入器",
+    stScope: "作用域條目",
+    stSock: "scope.sock",
+    stThird: "第三方模組",
+    stLog: "日誌佔用",
+    running: "執行中",
+    stopped: "未執行",
+    disabled: "已停用",
+    breaker: "已熔斷",
+    unknown: "未知",
+    ready: "就緒",
+    notReady: "未就緒",
+    nItems: "{n} 條",
+    nEnabled: "{n} 個已啟用",
+    kb: "{n} KB",
+    kbZero: "0 KB",
+    secMods: "支援的 KSU 模組",
+    scanning: "正在掃描…",
+    noMods: "未發現帶 zygisk/*.so 的模組",
+    badgePrimary: "主框架載荷 · 始終載入",
+    badgeBoth: "64+32 位元",
+    badge64: "64 位元",
+    badge32: "僅 32 位元（暫不支援）",
+    badgeOff: "已停用",
+    secAdv: "進階選項",
+    syncT: "作用域即時同步",
+    syncD: "inotifyd 監聽 Vector 作用域庫，勾選即生效",
+    reloadT: "熱重載注入器",
+    reloadD: "重啟 zloader 使模組白名單變更生效",
+    openT: "開啟 Vector-ZD",
+    openD: "進入管理器設定作用域與模組",
+    secDiag: "診斷與維護",
+    btnLog: "執行日誌",
+    btnAvc: "AVC 拒絕",
+    btnClear: "清理熔斷",
+    btnStop: "緊急停止",
+    logTitle: "執行日誌",
+    avcTitle: "AVC 拒絕",
+    avcNone: "無 AVC 拒絕記錄",
+    emptyText: "(空)",
+    close: "關閉",
+    cancel: "取消",
+    noKsu: "未偵測到 KSU WebUI 介面",
+    writeFail: "寫入失敗：",
+    badModuleId: "模組名稱不合法，已拒絕：",
+    unknownErr: "未知錯誤",
+    modOn: "已啟用 · 重啟注入器後生效",
+    modOff: "已停用 · 重啟注入器後生效",
+    syncOff: "已暫停即時同步",
+    syncOn: "即時同步已開啟",
+    syncNoDir: "作用域目錄不存在，Vector 尚未初始化",
+    reloading: "正在重啟注入器…",
+    reloaded: "注入器已重啟，約 30 秒內恢復",
+    cleared: "已清理熔斷標記與停用狀態",
+    clearFail: "清理失敗：",
+    stoppedMsg: "已緊急停止並停用模組",
+    stopFail: "停止失敗：",
+    confirmStopTitle: "確認緊急停止？",
+    confirmStopText: "將立即終止注入器與 companion，並寫入 disable 標記。開機後模組不會自動啟動，直到你在管理器重新啟用或點「清理熔斷」。",
+    confirmStopOk: "停止並停用",
+    langLabel: "繁",
+    refreshT: "重新整理狀態",
+    heroMode: "eBPF + ptrace",
+    archBoth: "64+32 位元",
+    arch64: "64 位元",
+    thanks: "致謝 ZLoader 原作者 Mufanc / XtrLumen"
+  },
+  "en": {
+    stInj: "Injector",
+    stScope: "Scope entries",
+    stSock: "scope.sock",
+    stThird: "Third-party modules",
+    stLog: "Log size",
+    running: "Running",
+    stopped: "Stopped",
+    disabled: "Disabled",
+    breaker: "Tripped",
+    unknown: "Unknown",
+    ready: "Ready",
+    notReady: "Not ready",
+    nItems: "{n} entries",
+    nEnabled: "{n} enabled",
+    kb: "{n} KB",
+    kbZero: "0 KB",
+    secMods: "Supported KSU modules",
+    scanning: "Scanning…",
+    noMods: "No module with zygisk/*.so found",
+    badgePrimary: "Primary · Always Loaded",
+    badgeBoth: "64-bit + 32-bit",
+    badge64: "64-bit",
+    badge32: "32-bit only (Unsupported)",
+    badgeOff: "Disabled",
+    secAdv: "Advanced",
+    syncT: "Live scope sync",
+    syncD: "Watches Vector's scope store with inotifyd; toggle takes effect at once",
+    reloadT: "Hot reload injector",
+    reloadD: "Restart zloader to apply module list changes",
+    openT: "Open Vector-ZD",
+    openD: "Configure scope and modules in the manager",
+    secDiag: "Diagnostics",
+    btnLog: "Log",
+    btnAvc: "AVC denials",
+    btnClear: "Clear breaker",
+    btnStop: "Stop",
+    logTitle: "Log",
+    avcTitle: "AVC denials",
+    avcNone: "No AVC denial recorded",
+    emptyText: "(empty)",
+    close: "Close",
+    cancel: "Cancel",
+    noKsu: "KSU WebUI bridge not detected",
+    writeFail: "Write failed: ",
+    badModuleId: "Invalid module id, rejected: ",
+    unknownErr: "unknown error",
+    modOn: "Enabled · takes effect after injector restart",
+    modOff: "Disabled · takes effect after injector restart",
+    syncOff: "Live sync paused",
+    syncOn: "Live sync enabled",
+    syncNoDir: "Scope directory missing; Vector is not initialized yet",
+    reloading: "Restarting injector…",
+    reloaded: "Injector restarted; back in about 30s",
+    cleared: "Breaker flags and disable state cleared",
+    clearFail: "Clear failed: ",
+    stoppedMsg: "Stopped and disabled the module",
+    stopFail: "Stop failed: ",
+    confirmStopTitle: "Stop the module now?",
+    confirmStopText: "This kills the injector and companion immediately and writes the disable flag. The module will not start on boot until you re-enable it or use \"Clear breaker\".",
+    confirmStopOk: "Stop and disable",
+    langLabel: "EN",
+    refreshT: "Refresh status",
+    heroMode: "eBPF + ptrace",
+    archBoth: "64-bit + 32-bit",
+    arch64: "64-bit",
+    thanks: "Thanks to the original ZLoader authors, Mufanc / XtrLumen"
+  }
+};
+
+var LANGS = ["zh-CN", "zh-TW", "en"];
+var LANG_KEY = "zl.lang";
+var LANG = "zh-CN";
+
+function detectLang() {
+  var saved = null;
+  try { saved = localStorage.getItem(LANG_KEY); } catch (e) { saved = null; }
+  if (saved && LANGS.indexOf(saved) >= 0) return saved;
+  var nav = (navigator.language || navigator.userLanguage || "").toLowerCase();
+  if (nav.indexOf("zh") === 0) {
+    if (nav.indexOf("tw") >= 0 || nav.indexOf("hk") >= 0 || nav.indexOf("mo") >= 0 ||
+        nav.indexOf("hant") >= 0) return "zh-TW";
+    return "zh-CN";
+  }
+  return "en";
+}
+
+function t(key, n) {
+  var dict = I18N[LANG] || I18N["zh-CN"];
+  var s = dict[key];
+  if (s === undefined) s = (I18N["zh-CN"][key] !== undefined ? I18N["zh-CN"][key] : key);
+  if (n !== undefined) s = s.replace("{n}", n);
+  return s;
+}
+
+function applyStatic() {
+  document.documentElement.lang = LANG;
+  var nodes = document.querySelectorAll("[data-i18n]");
+  for (var i = 0; i < nodes.length; i++) {
+    var k = nodes[i].getAttribute("data-i18n");
+    nodes[i].textContent = t(k);
+  }
+  var lb = document.getElementById("btn-lang");
+  if (lb) lb.textContent = t("langLabel");
+  var rb = document.getElementById("btn-refresh");
+  if (rb) { rb.title = t("refreshT"); rb.setAttribute("aria-label", t("refreshT")); }
+  var ab = document.getElementById("confirm-title");
+  if (ab) ab.textContent = t("confirmStopTitle");
+  var at = document.getElementById("confirm-text");
+  if (at) at.textContent = t("confirmStopText");
+}
+
+function saveLang(v) {
+  try { localStorage.setItem(LANG_KEY, v); } catch (e) { /* 忽略 */ }
+}
+
+/* ---------- KSU 桥接 ---------- */
+var cbSeq = 0;
+function sh(cmd) {
+  return new Promise(function (resolve) {
+    if (typeof ksu === "undefined" || !ksu.exec) {
+      return resolve({ errno: 1, stdout: "", stderr: t("noKsu") });
+    }
+    var name = "_zl_cb_" + (++cbSeq);
+    window[name] = function (errno, stdout, stderr) {
+      delete window[name];
+      resolve({ errno: errno, stdout: stdout || "", stderr: stderr || "" });
+    };
+    try {
+      ksu.exec(cmd, "{}", name);
+    } catch (e) {
+      delete window[name];
+      resolve({ errno: 1, stdout: "", stderr: String(e) });
+    }
+  });
+}
+
+var VARDIR = "/data/adb/zloader-vector";
+var MODDIR = "/data/adb/modules/zloader_core";
+var LIST = VARDIR + "/enabled_modules.list";
+
+var toastTimer = null;
+function toast(msg) {
+  var el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(function () { el.classList.remove("show"); }, 2400);
+}
+
+function setText(id, text, cls) {
+  var el = document.getElementById(id);
+  if (!el) return;
+  el.textContent = text;
+  el.className = "v" + (cls ? " " + cls : "");
+}
+
+function fmtKB(bytes) {
+  var n = parseInt(bytes, 10);
+  if (!isFinite(n) || n <= 0) return t("kbZero");
+  var kb = Math.round(n / 1024);
+  return t("kb", kb < 1 ? 1 : kb);
+}
+
+/* ---------- 单次批量探测 ----------
+ * 旧版每次刷新要 3 次 ksu.exec（状态 + 模块扫描 + 白名单），每次都是一次
+ * fork/exec + WebView 回调，冷启动能明显看到两段跳变。这里合成一条命令：
+ * 一行 ZL| 汇总状态，若干行 M| 描述模块，一次拿全。
+ *
+ * 全部用双引号，避免与外层 JS 单引号打架；pgrep 模式仍写成 [b]in 形式，
+ * 免得进程自己的命令行被匹配到。
+ */
+function probeCmd() {
+  return "V=" + VARDIR + "; M=" + MODDIR + "; " +
+    "P=0; _p=$(cat $V/zloader.pid 2>/dev/null); if [ \"x$_p\" != \"x\" ]; then kill -0 $_p 2>/dev/null && P=1; fi; " +
+    "if [ \"$P\" = 0 ]; then pgrep -f \"[b]in/zloader\" >/dev/null 2>&1 && P=1; fi; " +
+    "A=0; if [ -f $V/allow.list ]; then A=$(grep -vc \"^#\" $V/allow.list 2>/dev/null); fi; " +
+    "S=0; if [ -S /dev/zloader-lsposed/scope.sock ]; then S=1; fi; " +
+    "T=0; if [ -f $V/enabled_modules.list ]; then T=$(grep -vc \"^#\" $V/enabled_modules.list 2>/dev/null); fi; " +
+    "I=0; pgrep -f \"[i]notifyd.*on_scope_change.sh\" >/dev/null 2>&1 && I=1; " +
+    "D=0; if [ -e $M/disable ]; then D=1; fi; " +
+    "W=0; if [ -e $V/watchdog_fired ]; then W=1; fi; " +
+    "Y=0; if [ -e $V/trying ]; then Y=1; fi; " +
+    "B=0; if [ -f /system/lib/libandroid_runtime.so ]; then B=1; fi; " +
+    "VE=$(grep -m1 \"^version=\" $M/module.prop 2>/dev/null | cut -d= -f2-); " +
+    "LS=$(stat -c %s $V/zloader.out 2>/dev/null || echo 0); " +
+    "GS=$(stat -c %s /data/adb/zloader-vector.log 2>/dev/null || echo 0); " +
+    "echo \"ZL|$P|$A|$S|$T|$I|$D|$W|$Y|$B|$VE|$LS|$GS\"; " +
+    "for m in /data/adb/modules/*; do " +
+      "[ -d \"$m\" ] || continue; " +
+      "id=${m##*/}; h64=0; h32=0; " +
+      "[ -f \"$m/zygisk/arm64-v8a.so\" ] && h64=1; " +
+      "[ -f \"$m/zygisk/armeabi-v7a.so\" ] && h32=1; " +
+      "[ \"$h64\" = 0 ] && [ \"$h32\" = 0 ] && continue; " +
+      "nm=$(grep -m1 \"^name=\" \"$m/module.prop\" 2>/dev/null | cut -d= -f2-); " +
+      "vr=$(grep -m1 \"^version=\" \"$m/module.prop\" 2>/dev/null | cut -d= -f2-); " +
+      "ds=0; [ -e \"$m/disable\" ] && ds=1; " +
+      "echo \"M|$id|$nm|$vr|$h64|$h32|$ds\"; " +
+    "done; " +
+    /* 白名单条目一起带出来：否则刷新还要再发一次 exec 去 grep，
+       两次往返在冷启动时能明显看出第二段跳变。 */
+    "if [ -f " + LIST + " ]; then " +
+      "while read -r _e; do " +
+        "case \"$_e\" in \"\"|\"#\"*) continue ;; esac; " +
+        "echo \"E|$_e\"; " +
+      "done < " + LIST + "; " +
+    "fi";
+}
+
+var STATE = { running: false, breaker: false, disabled: false, ver: "", arch32: false };
+
+function renderState(zl) {
+  var running = zl[0] === "1";
+  var scope = zl[1] || "0";
+  var sock = zl[2] === "1";
+  var third = zl[3] || "0";
+  var inotify = zl[4] === "1";
+  var dis = zl[5] === "1";
+  var watchdog = zl[6] === "1";
+  var trying = zl[7] === "1";
+  var arch32 = zl[8] === "1";
+  var ver = zl[9] || "";
+  var logOut = zl[10] || "0";
+  var logMain = zl[11] || "0";
+
+  STATE.running = running;
+  STATE.disabled = dis;
+  STATE.breaker = watchdog || trying;
+  STATE.ver = ver;
+  STATE.arch32 = arch32;
+
+  var hero = document.getElementById("hero");
+  var icon = document.getElementById("hero-icon");
+  var title = document.getElementById("hero-title");
+  var meta = document.getElementById("hero-meta");
+
+  // 只增删状态类，不重设 className：重设会让入场动画每 30s 重播一次
+  hero.classList.remove("stopped", "breaker");
+  var titleText, iconText;
+  if (dis) {
+    hero.classList.add("stopped");
+    titleText = t("disabled"); iconText = "\u00d7";
+  } else if (watchdog || trying) {
+    hero.classList.add("breaker");
+    titleText = t("breaker"); iconText = "!";
+  } else if (running) {
+    titleText = t("running"); iconText = "\u25cf";
+  } else {
+    hero.classList.add("stopped");
+    titleText = t("stopped"); iconText = "\u25cf";
+  }
+  title.textContent = titleText;
+  icon.textContent = iconText;
+
+  var parts = [];
+  if (ver) parts.push(ver);
+  parts.push(arch32 ? t("archBoth") : t("arch64"));
+  parts.push(t("heroMode"));
+  meta.textContent = parts.join(" \u00b7 ");
+
+  setText("st-zloader", running ? t("running") : t("stopped"), running ? "ok" : "err");
+  setText("st-scope", t("nItems", scope));
+  setText("st-sock", sock ? t("ready") : t("notReady"), sock ? "ok" : "warn");
+  setText("st-third", t("nEnabled", third));
+
+  var total = (parseInt(logOut, 10) || 0) + (parseInt(logMain, 10) || 0);
+  setText("st-log", fmtKB(total));
+
+  var sw = document.getElementById("sw-sync");
+  sw.classList.toggle("on", inotify);
+  sw.setAttribute("aria-checked", inotify ? "true" : "false");
+
+  /* 熔断标记存在时才让「清理熔断」轻微高亮：普通状态下它只是个中性按钮 */
+  var clearBtn = document.getElementById("btn-clear");
+  if (dis || watchdog || trying) clearBtn.classList.add("attn");
+  else clearBtn.classList.remove("attn");
+
+  if (ver) {
+    document.getElementById("ver").textContent = ver;
+    document.getElementById("foot-line").textContent = "ZLoader-Vega " + ver + " \u00b7 " + t("heroMode");
+    document.title = "ZLoader-Vega " + ver;
+  }
+}
+
+function makeBadge(text, cls) {
+  var b = document.createElement("span");
+  b.className = "badge" + (cls ? " " + cls : "");
+  b.textContent = text;
+  return b;
+}
+
+function renderModules(lines, enabledSet) {
+  var box = document.getElementById("mod-list");
+  while (box.firstChild) box.removeChild(box.firstChild);
+
+  if (!lines.length) {
+    var d = document.createElement("div");
+    d.className = "empty";
+    d.textContent = t("noMods");
+    box.appendChild(d);
+    return;
+  }
+
+  lines.forEach(function (line) {
+    var f = line.split("|");
+    if (f.length < 7) return;
+    var id = f[1] || "";
+    if (!id) return;
+    var name = f[2] || id;
+    var ver = f[3] || "";
+    var h64 = f[4] === "1";
+    var h32 = f[5] === "1";
+    var disabled = f[6] === "1";
+    var isPrimary = (id === "vector_zd");
+
+    var row = document.createElement("div");
+    row.className = "mod";
+
+    var meta = document.createElement("div");
+    meta.className = "meta";
+
+    var nm = document.createElement("div");
+    nm.className = "name";
+    nm.textContent = name;
+    meta.appendChild(nm);
+
+    var ids = document.createElement("div");
+    ids.className = "id";
+    ids.textContent = id + (ver ? " \u00b7 " + ver : "");
+    meta.appendChild(ids);
+
+    var badges = document.createElement("div");
+    badges.className = "badges";
+    if (isPrimary) badges.appendChild(makeBadge(t("badgePrimary"), "pb"));
+    if (h64 && h32) badges.appendChild(makeBadge(t("badgeBoth"), "both"));
+    else if (h64) badges.appendChild(makeBadge(t("badge64"), "b64"));
+    else if (h32) badges.appendChild(makeBadge(t("badge32"), "b32"));
+    if (disabled) badges.appendChild(makeBadge(t("badgeOff"), ""));
+    meta.appendChild(badges);
+    row.appendChild(meta);
+
+    var sw = document.createElement("div");
+    sw.className = "sw";
+    if (isPrimary) {
+      sw.classList.add("on", "locked");
+    } else if (h32 && !h64) {
+      sw.classList.add("locked");
+      sw.title = t("badge32");
+    } else {
+      if (enabledSet.has(id)) sw.classList.add("on");
+      sw.addEventListener("click", function () { toggleModule(id, sw); });
+    }
+    row.appendChild(sw);
+    box.appendChild(row);
+  });
+}
+
+/* 一次刷新 = 一次 ksu.exec（状态 + 模块 + 白名单三合一） */
+function refresh() {
+  return sh(probeCmd()).then(function (r) {
+    var out = r.stdout || "";
+    var zl = null;
+    var mods = [];
+    var enabledSet = new Set();
+    out.split("\n").forEach(function (l) {
+      if (l.indexOf("ZL|") === 0) zl = l.slice(3).split("|");
+      else if (l.indexOf("M|") === 0) mods.push(l);
+      else if (l.indexOf("E|") === 0) {
+        var id = l.slice(2).trim();
+        if (id) enabledSet.add(id);
+      }
+    });
+    if (!zl) {
+      setText("st-zloader", t("unknown"), "warn");
+      return;
+    }
+    renderState(zl);
+    renderModules(mods, enabledSet);
+  });
+}
+
+/* 模块 ID 白名单：KSU 模块目录名来自 module.prop，但目录名本身可以是任意字符。
+   拼进 shell 前必须过一遍字符集 —— 忘了这一步，一个名为 `x"; rm -rf /data; #`
+   的模块目录就是一条 root 命令注入（红队 P1）。 */
+var MOD_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+
+async function toggleModule(id, sw) {
+  if (typeof id !== "string" || !MOD_ID_RE.test(id)) {
+    toast(t("badModuleId") + String(id).slice(0, 32));
+    return;
+  }
+  if (sw.dataset.busy === "1") return;
+  sw.dataset.busy = "1";
+  var wantOn = !sw.classList.contains("on");
+  // 单引号包裹：id 已过字符集校验，不含单引号，这里再包一层就够安全；
+  // grep 用 -F 固定串匹配，避免 id 里的 . 被当正则。
+  var q = "'" + id + "'";
+  var cmd =
+    "mkdir -p " + VARDIR + "; L=" + LIST + "; T=\"${L}.tmp\"; " +
+    "if [ -f \"$L\" ]; then grep -vxF " + q + " \"$L\" > \"$T\" 2>/dev/null; else : > \"$T\"; fi; " +
+    (wantOn ? "printf '%s\\n' " + q + " >> \"$T\"; " : "") +
+    "mv -f \"$T\" \"$L\"; chmod 0644 \"$L\" 2>/dev/null; " +
+    "for D in /dev/zloader-lsposed /debug_ramdisk/zloader-lsposed; do " +
+      "if [ -d \"$D\" ]; then " +
+        "cp -f \"$L\" \"$D/enabled_modules.list\" 2>/dev/null; " +
+        "chmod 0644 \"$D/enabled_modules.list\" 2>/dev/null; " +
+        "chcon u:object_r:system_file:s0 \"$D/enabled_modules.list\" 2>/dev/null; " +
+      "fi; " +
+    "done; " +
+    "grep -vc \"^#\" \"$L\" 2>/dev/null; true";
+  var r;
+  try {
+    r = await sh(cmd);
+  } finally {
+    delete sw.dataset.busy;
+  }
+  if (r.errno !== 0) { toast(t("writeFail") + (r.stderr || t("unknownErr"))); return; }
+  sw.classList.toggle("on", wantOn);
+  toast(wantOn ? t("modOn") : t("modOff"));
+  setText("st-third", t("nEnabled", (r.stdout || "0").trim()));
+}
+
+/* ---------- 开关：作用域实时同步 ---------- */
+document.getElementById("sw-sync").addEventListener("click", async function () {
+  var on = this.classList.contains("on");
+  var r;
+  if (on) {
+    r = await sh("for p in $(pgrep -f \"[i]notifyd.*on_scope_change.sh\" 2>/dev/null); do kill \"$p\" 2>/dev/null; done; echo done");
+    if (r.errno === 0) { this.classList.remove("on"); toast(t("syncOff")); }
+  } else {
+    r = await sh(
+      "if [ -d /data/adb/lspd/config ]; then " +
+      "setsid inotifyd " + MODDIR + "/bin/on_scope_change.sh /data/adb/lspd/config:cwy >/dev/null 2>&1 & " +
+      "echo ok; else echo nodir; fi"
+    );
+    if ((r.stdout || "").trim() === "ok") { this.classList.add("on"); toast(t("syncOn")); }
+    else toast(t("syncNoDir"));
+  }
+});
+
+/* ---------- Action Row：热重载 ---------- */
+document.getElementById("row-reload").addEventListener("click", async function () {
+  // 防重入：连点会并发拉起多个 reload_zloader.sh，虽然脚本里有 mkdir 锁兜底，
+  // 但每次都要走一遍 pgrep + kill，没必要。
+  if (this.classList.contains("busy")) return;
+  this.classList.add("busy");
+  toast(t("reloading"));
+  // 交给 reload_zloader.sh 自己处理：它内部有原子 mkdir 互斥锁 + trap 清理，
+  // 还会把自身迁回根 cgroup、刷新退避时间戳。旧实现在这里先 kill 所有 zloader
+  // 再 rm -rf reload.lock —— 等于在脚本持锁期间把锁拆了，第二个请求就能进来，
+  // 正是"热重载后双实例"的来源（红队 P1）。
+  await sh("setsid sh " + MODDIR + "/bin/reload_zloader.sh </dev/null >/dev/null 2>&1 & echo started");
+  var el = this;
+  setTimeout(async function () {
+    el.classList.remove("busy");
+    await refresh();
+    toast(t("reloaded"));
+  }, 1600);
+});
+
+/* ---------- Action Row：打开 Vector-ZD ---------- */
+document.getElementById("row-open").addEventListener("click", async function () {
+  if (this.classList.contains("busy")) return;
+  this.classList.add("busy");
+  await sh("monkey -p org.matrix.vector.manager -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || am start -n org.matrix.vector.manager/.activity.MainActivity >/dev/null 2>&1; echo done");
+  var el = this;
+  setTimeout(function () { el.classList.remove("busy"); }, 700);
+});
+
+/* ---------- 弹层 ---------- */
+function openSheet(titleKey, text, fallbackKey) {
+  document.getElementById("sheet-title").textContent = t(titleKey);
+  document.getElementById("sheet-content").textContent =
+    text || t(fallbackKey || "emptyText");
+  document.getElementById("sheet").classList.add("open");
+}
+document.getElementById("sheet").addEventListener("click", function (e) {
+  if (e.target === this) this.classList.remove("open");
+});
+document.getElementById("sheet-close").addEventListener("click", function () {
+  document.getElementById("sheet").classList.remove("open");
+});
+
+/* ---------- 诊断按钮 ---------- */
+document.getElementById("btn-log").addEventListener("click", async function () {
+  var r = await sh(
+    "echo \"--- zloader-vector.log (tail 40) ---\"; tail -n 40 /data/adb/zloader-vector.log 2>/dev/null; " +
+    "echo; echo \"--- zloader.out (tail 40) ---\"; tail -n 40 " + VARDIR + "/zloader.out 2>/dev/null; " +
+    "echo; echo \"--- zloader.exit (tail 20) ---\"; tail -n 20 " + VARDIR + "/zloader.exit 2>/dev/null"
+  );
+  openSheet("logTitle", r.stdout + (r.stderr ? "\n[stderr]\n" + r.stderr : ""));
+});
+
+document.getElementById("btn-avc").addEventListener("click", async function () {
+  var r = await sh("dmesg 2>/dev/null | grep -i avc | tail -n 40");
+  openSheet("avcTitle", r.stdout, "avcNone");
+});
+
+document.getElementById("btn-clear").addEventListener("click", async function () {
+  var r = await sh(
+    "rm -f " + VARDIR + "/trying " + VARDIR + "/watchdog_fired 2>/dev/null; " +
+    "rm -f " + MODDIR + "/disable 2>/dev/null; " +
+    "echo cleared"
+  );
+  if (r.errno === 0) { toast(t("cleared")); await refresh(); }
+  else toast(t("clearFail") + (r.stderr || t("unknownErr")));
+});
+
+/* 紧急停止：二次确认，避免在维护网格里误触 */
+var stopArmed = false;
+document.getElementById("btn-stop").addEventListener("click", function () {
+  if (stopArmed) return;
+  document.getElementById("confirm").classList.add("open");
+});
+document.getElementById("confirm-cancel").addEventListener("click", function () {
+  document.getElementById("confirm").classList.remove("open");
+});
+document.getElementById("confirm").addEventListener("click", function (e) {
+  if (e.target === this) this.classList.remove("open");
+});
+document.getElementById("confirm-ok").addEventListener("click", async function () {
+  if (stopArmed) return;
+  stopArmed = true;
+  var self = this;
+  self.disabled = true;
+  var r = await sh(
+    "for p in $(pgrep -f \"[b]in/zloader\" 2>/dev/null); do kill -9 \"$p\" 2>/dev/null; done; " +
+    "for p in $(pgrep -f \"[z]l_companion\" 2>/dev/null); do kill -9 \"$p\" 2>/dev/null; done; " +
+    "for p in $(pgrep -f \"[i]notifyd.*on_scope_change.sh\" 2>/dev/null); do kill \"$p\" 2>/dev/null; done; " +
+    "touch " + MODDIR + "/disable; echo stopped"
+  );
+  document.getElementById("confirm").classList.remove("open");
+  self.disabled = false;
+  stopArmed = false;
+  if (r.errno === 0) { toast(t("stoppedMsg")); await refresh(); }
+  else toast(t("stopFail") + (r.stderr || t("unknownErr")));
+});
+
+document.getElementById("btn-refresh").addEventListener("click", async function () {
+  var el = this;
+  el.classList.remove("spin");
+  void el.offsetWidth;
+  el.classList.add("spin");
+  await refresh();
+});
+
+document.getElementById("btn-lang").addEventListener("click", async function () {
+  var idx = LANGS.indexOf(LANG);
+  LANG = LANGS[(idx + 1) % LANGS.length];
+  saveLang(LANG);
+  applyStatic();
+  await refresh();
+});
+
+/* 回到前台才刷新：不做任何定时轮询 */
+document.addEventListener("visibilitychange", function () {
+  if (!document.hidden) refresh();
+});
+
+(async function init() {
+  LANG = detectLang();
+  applyStatic();
+  await refresh();
+})();
+</script>
+</body>
+</html>

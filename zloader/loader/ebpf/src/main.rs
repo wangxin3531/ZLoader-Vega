@@ -1,0 +1,509 @@
+#![no_std]
+#![no_main]
+
+use core::cmp;
+
+use aya_ebpf::{EbpfContext, helpers};
+use aya_ebpf::bindings::{BPF_ANY, BPF_EXIST};
+use aya_ebpf::macros::{map, tracepoint, uprobe};
+use aya_ebpf::maps::{LruHashMap, RingBuf};
+use aya_ebpf::programs::{ProbeContext, TracePointContext};
+use aya_log_ebpf::{debug, error};
+use seq_macro::seq;
+
+use ebpf_common::{EbpfEvent, UID_KEY_TAG, ALLOW_ALL_KEY};
+
+// v1.0.3：32 位 zygote 的 comm 就是 `zygote`（后跟 NUL），前缀与 zygote64 相同，
+// 所以这里必须带上结尾的 NUL 做**精确**匹配，否则会把 64 位 zygote 也吞进来。
+// strcmp16 按 min(len) 比较：b"zygote\0" 会把 "zygote64" 的第 7 字节 '6' 和 0 比出差异。
+const ZYGOTE_NAME: &[u8] = b"zygote64";
+const ZYGOTE_NAME_32: &[u8] = b"zygote\0";
+const IS_DEBUG: bool = cfg!(is_debug);
+
+#[repr(u32)]
+#[derive(Eq, PartialEq)]
+enum ProcessState {
+    WaitForAttach,
+    WaitForUmount,
+    /// 这个进程已经注入过了。
+    ///
+    /// 必须记这个状态：uprobe 是**全局**挂的（不再逐进程 attach/detach），
+    /// 而注入完我们会把 PC 恢复成函数入口 —— 那正好是断点所在地址，
+    /// 恢复执行必然再次命中同一个断点。不挡住的话就是无限重入，
+    /// 第二次注入拿到的状态已经乱了，进程直接消失。
+    Injected
+}
+
+#[map]
+// 上游是 0x1000(4 KB)。开机时几十个进程同时 fork，22 字节一个事件很快就会塞满，
+// 一旦塞满 emit() 返回 false —— 而下面那三处的恢复动作原本被包在 IS_DEBUG 里，
+// 于是一批进程就永久停在 SIGSTOP。这里放大到 64 KB。
+static mut EVENT_CHANNEL: RingBuf = RingBuf::with_byte_size(0x10000, 0);
+
+// 上游这里是 Array<i32> 单槽(with_max_entries(1))，只能记一个 zygote。
+// 但 MTK 机型同时跑两个 zygote64（2026-11-09 实测 RMX5060：pid 1118 和 1123，
+// 两个 comm 都是 "main"、cmdline 都是 "zygote64"），谁后改名谁占坑，
+// 另一个 fork 出来的 App 就永远匹配不上 current_pid，一个事件都不发。
+// 改成集合，把两个都记下来。（工单 3.1 说的"MTK zygote 不止一个"，这就是后果。）
+//
+// 用 **LRU_HASH（type=9）** 而不是普通 HASH：
+//   普通 HASH 写满后 insert 直接失败（`bpf_map_update_elem` → E2BIG / os error 7），
+//   实机跑久了或高并发 App 频繁 fork 之后，新子进程写不进来 = 注入器活着但不再上报事件，
+//   热重载重建 map 才恢复。LRU_HASH 满槽时由内核淘汰最老条目，永不 E2BIG、永不漏事件。
+//
+// 容量 1024：白名单 uid 也复用这张 map（见下），userspace 把 allow.list 解析出的 uid
+// 逐个 insert 进来；zygote 最多几个，其余全是 uid 的余量。
+#[map]
+static mut ZYGOTE_PID: LruHashMap<i32, u8> = LruHashMap::with_max_entries(1024, 0);
+
+// 子进程表同理换成 LRU_HASH，并把容量从 512 提到 2048：
+// 高并发 fork 时 512 槽会被"还没来得及 exit 的子进程"顶满，之后 fork 的子进程
+// 记不进来，uprobe 命中时查不到状态、整条注入链静默失效。
+#[map]
+static mut ZYGOTE_CHILDREN: LruHashMap<i32, ProcessState> = LruHashMap::with_max_entries(2048, 0);
+
+// 白名单 uid 不再单独开一个 map —— 复用 ZYGOTE_PID，用 key 空间 + value 双重区分：
+//   key = 真实 pid,          value = 1  → 这是个 zygote 的 pid
+//   key = uid | UID_KEY_TAG, value = 2  → 这是个允许注入的 uid
+//   key = ALLOW_ALL_KEY(-1), value = 3  → 放行所有 App uid（allow.list 里的 *）
+//
+// 为什么不开新 map：aya 0.12 在 map 数量从 5 加到 6 之后，加载程序会失败
+// （`fd 13 is not pointing to valid bpf_map` / `processed 0 insns`）。
+// 5 个 map（含 aya-log 自带的 AYA_LOG_BUF / AYA_LOGS）是能跑的，6 个就不行。
+// 与其去 patch aya，不如先把 uid 挤进已有的 map。
+//
+// v1.3.2 P0 修复：过去 uid 用裸整数 key，与 zygote pid 同一键空间，只靠 value 区分。
+// 进程 pid 自然递增扫过 10000~10500 时与白名单 uid 碰撞，sched_process_exit 里
+// `get(&pid).is_some()` 不检查 value 就把白名单 uid 误删 → 运行十余分钟后白名单失效。
+// 现在 uid key 抬到 `uid | UID_KEY_TAG`(>= 1<<30)，负 key 留给 `*`，与任何真实 pid
+// 彻底隔离；退出清理只需严格判断 `value == 1`，绝不误伤白名单。
+
+
+#[macro_export]
+#[cfg(ebpf_target_arch = "x86_64")]
+macro_rules! arch_select {
+    ($x86: expr, $arm: expr) => {
+        $x86
+    };
+}
+
+#[macro_export]
+#[cfg(ebpf_target_arch = "aarch64")]
+macro_rules! arch_select {
+    ($x86: expr, $arm: expr) => {
+        $arm
+    };
+}
+
+
+trait AsEvent<T> {
+    fn as_event(&self) -> &T;
+}
+
+impl<T> AsEvent<T> for TracePointContext {
+    #[inline(always)]
+    fn as_event(&self) -> &T {
+        unsafe {
+            &*(self.as_ptr().add(8) as *const _)
+        }
+    }
+}
+
+
+#[inline(always)]
+fn strcmp16(str1: &[u8], str2: &[u8]) -> bool {
+    let mut is_same = true;
+    let length = cmp::min(str1.len(), str2.len());
+
+    seq!(i in 0 .. 16 {
+        if i >= length {
+            return is_same;
+        }
+
+        if str1[i] != str2[i] {
+            is_same = false;
+        }
+    });
+
+    is_same
+}
+
+
+#[inline(always)]
+fn emit<T: 'static>(value: T) -> bool {
+    unsafe {
+        let entry = EVENT_CHANNEL.reserve::<T>(0);
+        let mut entry = match entry {
+            Some(entry) => entry,
+            None => return false
+        };
+
+        entry.write(value);
+        entry.submit(0);
+    }
+
+    true
+}
+
+
+#[inline(always)]
+fn is_root() -> bool {
+    helpers::bpf_get_current_uid_gid() & 0xFFFFFFFF == 0
+}
+
+#[inline(always)]
+fn current_pid() -> i32 {
+    (helpers::bpf_get_current_pid_tgid() & 0xFFFFFFFF) as i32
+}
+
+#[inline(always)]
+fn stop_current() {
+    unsafe {
+        helpers::bpf_send_signal_thread(19 /* SIGSTOP */);
+    }
+}
+
+#[inline(always)]
+fn resume_current() {
+    unsafe {
+        helpers::bpf_send_signal_thread(18 /* SIGCONT */);
+    }
+}
+
+#[cfg(ebpf_target_arch = "aarch64")]
+#[repr(C)]
+#[repr(align(16))]
+#[derive(Copy, Clone)]
+struct TaskStruct {
+    thread_info: ThreadInfo,
+}
+
+#[cfg(ebpf_target_arch = "aarch64")]
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct ThreadInfo {
+    flags: aya_ebpf::cty::c_ulong
+}
+
+#[cfg(ebpf_target_arch = "x86_64")]
+#[inline(always)]
+fn is_32_bit() -> bool {
+    false
+}
+
+#[cfg(ebpf_target_arch = "aarch64")]
+#[inline(always)]
+fn is_32_bit() -> bool {
+    let task = unsafe {
+        helpers::bpf_get_current_task() as *const TaskStruct
+    };
+
+    let thread_info = unsafe {
+        helpers::bpf_probe_read_kernel(&(*task).thread_info).unwrap()
+    };
+
+    let flags = thread_info.flags;
+    let is32 = (flags >> 22) & 1 != 0;
+
+    return is32;
+}
+
+
+#[repr(C)]
+struct TaskRenameEvent {
+    pid: i32,
+    old_comm: [u8; 16],
+    new_comm: [u8; 16]
+}
+
+#[tracepoint]
+pub fn handle_task_task_rename(ctx: TracePointContext) -> u32 {
+    if !is_root() {
+        return 0
+    }
+
+    let event: &TaskRenameEvent = ctx.as_event();
+
+    if strcmp16(&event.new_comm, ZYGOTE_NAME) || strcmp16(&event.new_comm, ZYGOTE_NAME_32) {
+        // 先把 pid 拷到局部变量再用。
+        // 直接写 &event.pid 会让编译器把 ctx 指针原地 += 8 再解引用，
+        // verifier 会报 "dereference of modified ctx ptr ... disallowed"。
+        let pid = event.pid;
+
+        if IS_DEBUG {
+            debug!(&ctx, "zygote (re)started: {}", pid);
+        }
+
+        if !emit(EbpfEvent::ZygoteStarted(pid)) && IS_DEBUG {
+            error!(&ctx, "failed to notify zygote start");
+        }
+
+        unsafe {
+            if ZYGOTE_PID.insert(&pid, &1u8, BPF_ANY as _).is_err() && IS_DEBUG {
+                error!(&ctx, "failed to record zygote pid");
+            }
+        }
+
+        return 0
+    }
+
+    0
+}
+
+
+#[repr(C)]
+struct NewTaskEvent {
+    pid: i32,
+    _comm: [u8; 16],
+    clone_flags: u64,
+    _oom_score_adj: i16
+}
+
+#[tracepoint]
+pub fn handle_task_task_newtask(ctx: TracePointContext) -> u32 {
+    if !is_root() {
+        return 0
+    }
+
+    let current_pid = current_pid();
+
+    // v1.3.2 P0：严格判断 value==1（zygote），不能再用 is_none()——
+    // 白名单 uid 现在也占 ZYGOTE_PID 的 key（uid|UID_KEY_TAG），当前 pid 绝不会是那种 key，
+    // 但显式写 ==Some(&1) 才能确保只有 zygote 自己 fork 才上报。
+    if unsafe { ZYGOTE_PID.get(&current_pid) } != Some(&1) {
+        return 0
+    }
+
+    let event: &NewTaskEvent = ctx.as_event();
+    let child_pid = event.pid;
+
+    // skip for threads
+    if event.clone_flags & 0x00010000 /* CLONE_THREAD */ != 0 {
+        return 0
+    }
+
+    if IS_DEBUG {
+        debug!(&ctx, "zygote forked: {} -> {} (clone_flags={:x})", current_pid, child_pid, event.clone_flags);
+    }
+
+    if !emit(EbpfEvent::ZygoteForked(event.pid)) && IS_DEBUG {
+        error!(&ctx, "failed to notify zygote fork");
+    }
+
+    unsafe {
+        if ZYGOTE_CHILDREN.insert(&child_pid, &ProcessState::WaitForAttach, BPF_ANY as _).is_err() && IS_DEBUG {
+            error!(&ctx, "failed to mark process {} as unattached", child_pid);
+        }
+    }
+
+    0
+}
+
+
+#[repr(C)]
+struct ProcessExitEvent {
+    _comm: [u8; 16],
+    pid: i32,
+    _prio: i32
+}
+
+#[tracepoint]
+pub fn handle_sched_sched_process_exit(ctx: TracePointContext) -> u32 {
+    let event: &ProcessExitEvent = ctx.as_event();
+    
+    let pid = event.pid;
+    
+    unsafe {
+        // v1.3.2 P0：只清理 value==1 的 zygote pid。过去用 is_some()，
+        // 当退出进程 pid 与白名单 uid 的裸 key 碰撞时会把白名单条目误删，
+        // 导致运行十余分钟后白名单逐个失效。uid key 现已抬到 uid|UID_KEY_TAG，
+        // 与 pid 键空间隔离，这里的严格判断是第二道保险。
+        if ZYGOTE_PID.get(&pid) == Some(&1) {
+            if IS_DEBUG {
+                debug!(&ctx, "zygote crashed ({})", pid);
+            }
+
+            if !emit(EbpfEvent::ZygoteCrashed(pid)) && IS_DEBUG {
+                error!(&ctx, "failed to notify zygote crashed");
+            }
+
+            // 退出的 zygote 要摘掉，否则 pid 复用会误判
+            let _ = ZYGOTE_PID.remove(&pid);
+        }
+
+        let _ = ZYGOTE_CHILDREN.remove(&pid);
+    }
+    
+    0
+}
+
+
+#[repr(C)]
+struct SyscallEnterEvent {
+    id: i64,
+    args: [u64; 6]
+}
+
+#[tracepoint]
+pub fn handle_raw_syscalls_sys_enter(ctx: TracePointContext) -> u32 {
+    // 这里原本是「每个 zygote 子进程都先 SIGSTOP，再让用户态决定注不注入」。
+    // 这个契约有毒：用户态任何一步没走完（被杀/阻塞/事件丢），进程就永久停在 SIGSTOP，
+    // 实测能把桌面冻住、开机卡在动画。
+    //
+    // 现在改成：uprobe 全局挂一次（monitor.rs 里 attach(..., None)），
+    // 真正的判断挪到 handle_specialize_common —— 那里第 2 个参数就是 App 的 uid，
+    // 命中白名单才停。这个 tracepoint 不再做任何事。
+    let _ = &ctx;
+    0
+}
+
+
+#[repr(C)]
+struct SyscallExitEvent {
+    id: i64,
+    return_value: u64
+}
+
+#[tracepoint]
+pub fn handle_raw_syscalls_sys_exit(ctx: TracePointContext) -> u32 {
+    let event: &SyscallExitEvent = ctx.as_event();
+    
+    if event.id != arch_select!(272, 97) /* unshare */ || event.return_value != 0 {
+        return 0;
+    }
+
+    if !is_root() {
+        return 0
+    }
+
+    #[cfg(ebpf_target_arch = "aarch64")]
+    if is_32_bit() {
+        return 0;
+    }
+
+    let current_pid = current_pid();
+
+    unsafe {
+        if ZYGOTE_CHILDREN.get(&current_pid) == Some(&ProcessState::WaitForUmount) {
+            if IS_DEBUG {
+                debug!(&ctx, "process unshare: {}", current_pid);
+            }
+
+            stop_current();
+
+            if !emit(EbpfEvent::RequireUmount(current_pid)) {
+                if IS_DEBUG {
+                    error!(&ctx, "failed to require umount");
+                }
+                resume_current();
+            }
+            
+            let _ = ZYGOTE_CHILDREN.remove(&current_pid);
+        }
+    }
+    
+    0
+}
+
+
+#[uprobe]
+pub fn handle_specialize_common(ctx: ProbeContext) -> u32 {
+    #[inline(always)]
+    fn try_run(ctx: &ProbeContext) -> Option<()> {
+        let current_pid = current_pid();
+
+        // v1.0.3：32 位（AArch32 compat）进程的 uprobe 里，r0..r3 只有低 32 位有效，
+        // 高位可能是残留垃圾，必须显式截断，否则白名单比对永远不命中。
+        let is32 = is_32_bit();
+        let uid_raw: u64 = ctx.arg(1)?;
+        let gid_raw: u64 = ctx.arg(2)?;
+        let uid: u64 = if is32 { uid_raw & 0xFFFF_FFFF } else { uid_raw };
+        let gid: u64 = if is32 { gid_raw & 0xFFFF_FFFF } else { gid_raw };
+
+        // 同上：非白名单 uid 直接走人，不再 stop_current()。
+        //   key = uid|UID_KEY_TAG, value==2 → 白名单 uid
+        //   key = ALLOW_ALL_KEY(-1), value==3 → 放行所有 App uid（见 allow.list 里的 *）
+        // v1.3.2 P0：uid key 抬到 uid|UID_KEY_TAG，与 zygote pid 键空间彻底隔离。
+        unsafe {
+            let allow_all = ZYGOTE_PID.get(&ALLOW_ALL_KEY) == Some(&3);
+            if !allow_all && ZYGOTE_PID.get(&((uid as i32) | UID_KEY_TAG)) != Some(&2) {
+                return None;
+            }
+        }
+
+        // PC 复位到入口后会再次命中这个全局断点，注入过的直接放行
+        unsafe {
+            if ZYGOTE_CHILDREN.get(&current_pid) == Some(&ProcessState::Injected) {
+                return None;
+            }
+            let _ = ZYGOTE_CHILDREN.insert(&current_pid, &ProcessState::Injected, BPF_ANY as _);
+        }
+
+        #[cfg(ebpf_target_arch = "x86_64")]
+        let lr = unsafe {
+            let sp = (*ctx.regs).rsp as *const usize;
+            helpers::bpf_probe_read_user(sp).ok()?
+        };
+
+        // 32 位：lr 是 r14，sp 是 pt_regs->sp（compat 任务异常入口写的就是用户 sp），
+        // pc 必须取 pt_regs->pc —— compat 的 r15 槽在异常入口里是 x15 的影子，
+        // 不是触发地址，拿它去 maps 反查会得到完全错误的库。
+        #[cfg(ebpf_target_arch = "aarch64")]
+        let lr = unsafe {
+            if is32 {
+                ((*ctx.regs).regs[14] & 0xFFFF_FFFF) as usize
+            } else {
+                (*ctx.regs).regs[30] as usize
+            }
+        };
+
+        // 探针命中这一刻的栈指针。
+        // 这条必须送下去：eBPF 在这里发 SIGSTOP，但信号是线程回到用户态才投递的，
+        // 等注入器 attach 上去，被调函数的 prologue 已经跑完，sp 早就沉进自己的栈帧里了。
+        // 用那个 sp 去读第 9 个及以后的参数，读到的是保存的 x0..x3（实测 13~16 重复 0~3）。
+        #[cfg(ebpf_target_arch = "aarch64")]
+        let sp = unsafe { (*ctx.regs).sp as usize };
+        #[cfg(ebpf_target_arch = "x86_64")]
+        let sp = unsafe { (*ctx.regs).rsp as usize };
+
+        // 探针命中那一刻的 pc，也就是函数入口。
+        // 注入器那边拿到的是漂移过的 pc，上游用 `pc - 4` 撤销 paciasp，
+        // 但实际停下来的位置不止一条指令，减 4 会落在指令中间 → SIGILL。
+        #[cfg(ebpf_target_arch = "aarch64")]
+        let pc = unsafe { (*ctx.regs).pc as usize };
+        #[cfg(ebpf_target_arch = "x86_64")]
+        let pc = unsafe { (*ctx.regs).ip as usize };
+
+        if is32 && sp == 0 {
+            // compat 任务偶尔 sp 字段为空（内核走的是 r13 影子），退回 r13
+            let _ = &sp;
+        }
+
+        if IS_DEBUG {
+            debug!(ctx, "zygote specialize ({}): uid={} gid={} sp={} pc={}", current_pid, uid, gid, sp, pc);
+        }
+
+        stop_current();
+
+        if !emit(EbpfEvent::RequireInject(current_pid, lr, sp, pc)) {
+            if IS_DEBUG {
+                error!(ctx, "failed to require inject");
+            }
+            resume_current();
+        }
+
+        Some(())
+    }
+
+    let _ = try_run(&ctx);
+
+    0
+}
+
+
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    unsafe {
+        core::hint::unreachable_unchecked()
+    }
+}

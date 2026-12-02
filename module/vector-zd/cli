@@ -1,0 +1,20 @@
+#!/system/bin/sh
+
+# v0.1-beta6 红队 P1-B：与 daemon 同口径 —— classpath 只认模块目录里的 daemon.apk，
+# 不读任何全局可写路径下的副本；模块目录名也从上游遗留的旧名修正为 vector_zd
+# （本模块 id 早已是 vector_zd，旧名只存在于从 Vector 沿用的脚本里，命中不了）。
+dex_path=""
+for DEXDIR in /data/adb/modules $(magisk --path 2>/dev/null)/.magisk/modules; do
+	if [ -f "$DEXDIR/vector_zd/daemon.apk" ]; then
+		dex_path="$DEXDIR/vector_zd"
+		break
+	fi
+done
+
+if [ -z "$dex_path" ]; then
+	echo "No vector module path found"
+	exit 1
+fi
+
+# Launch the cli
+exec /system/bin/app_process "-Djava.class.path=$dex_path/daemon.apk" /system/bin --nice-name=VectorCli org.matrix.vector.daemon.Cli "$@"

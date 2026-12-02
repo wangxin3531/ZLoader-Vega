@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = ["xbuild", "common", "loader/*", "api/*"]
+exclude = ["loader/ebpf"]
+
+[profile.dev]
+lto = true
+codegen-units = 4
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+# ---------------------------------------------------------------------------
+# v1.0.4 本地构建补丁（不进入产物，仅解决离线环境无法更新 aya 的 libbpf 子模块）
+# aya 的 git 源带 submodule xtask/libbpf，cargo 每次解析都会尝试 `git submodule
+# update`，而本机无法访问 GitHub。这里把 4 个被依赖的 crate 钉到已 checkout 的
+# 本地副本上，完全绕过 git 源。
+# ---------------------------------------------------------------------------
+[patch."https://github.com/aya-rs/aya"]
+aya = { path = "../third_party/aya/aya" }
+aya-log = { path = "../third_party/aya/aya-log" }
+aya-log-common = { path = "../third_party/aya/aya-log-common" }
+aya-obj = { path = "../third_party/aya/aya-obj" }

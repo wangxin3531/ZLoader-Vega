@@ -1,0 +1,1562 @@
+use std::{env, mem, process};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::{c_char, CString};
+use std::fs::File;
+use std::mem::size_of;
+use std::os::fd::{AsFd, OwnedFd};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use aya::{Ebpf, include_bytes_aligned};
+use aya::maps::RingBuf;
+use aya::programs::{TracePoint, UProbe};
+use aya::programs::trace_point::TracePointLinkId;
+use aya_log::EbpfLogger;
+use libloading::{Library, Symbol};
+use log::{debug, error, info, warn};
+use nix::errno::Errno;
+use nix::libc;
+use nix::libc::RLIM_INFINITY;
+use nix::sys::resource::{Resource, setrlimit};
+use nix::sys::signal::{kill, Signal};
+use nix::unistd::Pid;
+use procfs::process::{MountInfo, Process};
+use rustix::path::Arg;
+use rustix::thread;
+use tokio::io::unix::AsyncFd;
+use tokio::task;
+
+use ebpf_common::{EbpfEvent, UID_KEY_TAG, ALLOW_ALL_KEY};
+
+use crate::{loader, symbols};
+use crate::loader::BridgeConfig;
+use crate::symbols::ArgCounter;
+
+const BOOTLOOP_DETECT_DURATION: Duration = Duration::from_mins(5);
+const BOOTLOOP_DETECT_THRESHOLD: usize = 3;
+
+struct BootloopTracker {
+    duration: Duration,
+    threshold: usize,
+    queue: VecDeque<Instant>
+}
+
+impl BootloopTracker {
+    fn new(duration: Duration, threshold: usize) -> Self {
+        Self {
+            duration,
+            threshold,
+            queue: VecDeque::new()
+        }
+    }
+
+    /// 记一次 zygote 退出，返回**当前窗口内**的累计次数。
+    ///
+    /// 【重要】返回值只用于日志与告警，**绝不能再拿它当退出条件**：
+    /// 之前 `ZyGoteCrashed` 分支用它 `break` 出主循环 → monitor::main 返回 Ok(())
+    /// → 进程 code=0 静默退出（实机开机 1~2 分钟后复现），重拉空档期内新建进程漏注。
+    fn zygote_crashed(&mut self) -> usize {
+        let now = Instant::now();
+
+        while let Some(time) = self.queue.front() {
+            if *time + self.duration <= now {
+                self.queue.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        self.queue.push_back(now);
+        self.queue.len()
+    }
+}
+
+fn bump_rlimit() {
+    if let Err(err) = setrlimit(Resource::RLIMIT_MEMLOCK, RLIM_INFINITY, RLIM_INFINITY) {
+        error!("failed to remove limit on locked memory: {}", err);
+    }
+}
+
+fn load_ebpf() -> Result<Ebpf> {
+    let program_data = include_bytes_aligned!(
+        concat!(
+            env!("PROJECT_ROOT"), 
+            "/target/", 
+            env!("EBPF_TARGET"),
+            "/", 
+            env!("PROFILE"), 
+            "/zloader-ebpf"
+        )
+    );
+    
+    Ok(Ebpf::load(program_data)?)
+}
+
+/// eBPF 加载失败的**中文可读诊断**。
+///
+/// 老内核 / 厂商魔改内核上，aya 的原始报错是英文而且埋在多层 anyhow 链里，
+/// 用户在 zloader.out 里根本看不出"是内核不支持 RingBuf 还是 SELinux 拦了"。
+/// 这里按关键词归类，给出"原因 + 建议"，再原样附上原始错误供开发者排查。
+fn diagnose_ebpf_failure(e: &anyhow::Error) -> String {
+    let raw = format!("{e:#}");
+    let low = raw.to_lowercase();
+
+    let hint = if low.contains("ringbuf") || low.contains("ring buffer") || low.contains("ring_buf") {
+        "内核不支持 BPF Ring Buffer（需 Linux 5.8+，Android 12+ 内核通常具备）。\
+         旧内核请改用 perf_event_array 事件通道的兼容构建。"
+    } else if low.contains("lruhash") || low.contains("lru_hash") || low.contains("lru") {
+        "内核不支持 BPF_MAP_TYPE_LRU_HASH。旧内核请改用 BPF_MAP_TYPE_HASH（需自行处理容量上限）。"
+    } else if low.contains("uprobe") || low.contains("u_probe") || low.contains("uprobes") {
+        "内核不支持 uprobe（CONFIG_UPROBES / CONFIG_KPROBE_EVENTS 未开启），无法在 ART 函数上下断点。"
+    } else if low.contains("operation not permitted")
+        || low.contains("eperm")
+        || low.contains("permission denied")
+        || low.contains("eacces")
+    {
+        "无权限加载 eBPF：内核未允许 root 加载 BPF，或 SELinux 拒绝了 bpf 系统调用。\
+         请确认内核 bpf 未设 unprivileged_bpf_disabled=2，且 sepolicy 允许本域 bpf { map_create prog_load }。"
+    } else if low.contains("not supported")
+        || low.contains("unsupported")
+        || low.contains("einval")
+        || low.contains("invalid argument")
+        || low.contains("unknown")
+    {
+        "内核版本过低或缺少所需 BPF 特性（tracepoint / uprobe / map 类型），无法加载本模块的 eBPF 程序。"
+    } else {
+        "eBPF 程序加载失败，具体原因见下方原始错误。"
+    };
+
+    format!(
+        "【ZLoader 启动失败】eBPF 无法加载：{hint}\n\
+         原始错误：{raw}\n\n\
+         {}",
+        crate::compat::KERNEL_CONFIG_HINTS
+    )
+}
+
+/// 把致命诊断同时写到 stderr（= zloader.out 的重定向目标）和状态目录，
+/// 保证换机器/手工起进程时也能看到"为什么没起来"。
+fn report_fatal(msg: &str) {
+    use std::io::Write;
+    eprintln!("{msg}");
+    let _ = std::io::stderr().flush();
+    for path in [
+        "/data/adb/zloader-vector/zloader.out",
+        "/data/adb/zloader-vector/zloader.exit",
+    ] {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{msg}");
+            let _ = f.flush();
+            break;
+        }
+    }
+}
+
+fn attach_tracepoint(bpf: &mut Ebpf, category: &str, name: &str) -> Result<TracePointLinkId> {
+    let program_name = &format!("handle_{category}_{name}");
+    let program: &mut TracePoint = bpf.program_mut(program_name).unwrap().try_into()?;
+
+    program.load().context(format!("failed to load program {program_name}"))?;
+
+    program.attach(category, name)
+        .context(format!("failed to attach tracepoint: {category}/{name}"))
+}
+
+fn fork_daemon(func: impl Fn()) {
+    unsafe {
+        let p = libc::fork();
+        if p < 0 {
+            error!("fork 1")
+        } else if p == 0 {
+            let p = libc::fork();
+            if p < 0 {
+                error!("fork 2");
+            } else if p > 0 {
+                func()
+            } else {
+                libc::exit(0);
+            }
+        } else {
+            let mut s: i32 = 0;
+            libc::waitpid(p, &mut s as *mut _, libc::__WALL);
+        }
+    }
+}
+
+fn umount_module_files(pid: i32) {
+    fn filter_mounts_kernelsu(mounts: Vec<MountInfo>) -> Vec<PathBuf> {
+        let module_dir = PathBuf::from("/data/adb/modules");
+        
+        let mut mp = Vec::new();
+        let mut loop_dev = None;
+
+        for info in &mounts {
+            if info.mount_point == module_dir {
+                if let Some(source) = &info.mount_source {
+                    loop_dev.replace(source.to_owned());
+                    debug!("found KernelSU loop device: {}", source);
+                    continue
+                }
+            }
+
+            if info.mount_point.starts_with("/data/adb") {
+                mp.push(info.mount_point.clone());
+                continue
+            }
+
+            if info.mount_source == Some("KSU".into()) && (info.fs_type == "overlay" || info.fs_type == "tmpfs") {
+                mp.push(info.mount_point.clone());
+                continue
+            }
+        }
+
+        for info in mounts {
+            if info.mount_source == loop_dev && info.mount_point != module_dir {
+                mp.push(info.mount_point);
+            }
+        }
+
+        mp
+    }
+
+    fn filter_mounts_magisk(mounts: Vec<MountInfo>) -> Vec<PathBuf> {
+        let mut mp = Vec::new();
+
+        for info in mounts {
+            if let Some(source) = &info.mount_source {
+                if source == "magisk" || source == "worker" {
+                    mp.push(info.mount_point);
+                    continue
+                }
+            }
+
+            if info.root.starts_with("/adb/modules") {
+                mp.push(info.mount_point);
+                continue
+            }
+        }
+
+        mp
+    }
+
+    let res: Result<()> = try {
+        let link: OwnedFd = File::open(format!("/proc/{}/ns/mnt", pid))?.into();
+        debug!("switching into mount namespace: {pid}");
+        thread::move_into_link_name_space(link.as_fd(), None)?;
+
+        let proc = Process::myself()?;
+
+        let mounts: Vec<MountInfo> = proc.mountinfo()?.into_iter().collect();
+        let mounts = if env::var("KSU").is_ok() {
+            filter_mounts_kernelsu(mounts)
+        } else {
+            filter_mounts_magisk(mounts)
+        };
+        
+        debug!("[{pid}] found {} files to umount", mounts.len());
+
+        for mount in mounts.into_iter().rev() {
+            let mp = CString::new(mount.to_string_lossy().to_string())?;
+            debug!("[{pid}] umount: {}", mp.as_str()?);
+
+            unsafe {
+                libc::umount2(mp.as_ptr(), libc::MNT_DETACH);
+            }
+        }
+    };
+
+    if let Err(err) = res {
+        error!("failed to umount module files: {err}");
+    }
+
+    let _ = kill(Pid::from_raw(pid), Signal::SIGCONT);
+}
+
+/// 把"启动时已经在跑"的 zygote 直接写进 eBPF 的 ZYGOTE_PID 集合。
+///
+/// 为什么需要：
+///   * 注入器如果在 zygote 改名之后才起来（手动重启、模块热更新、重启后时序错开），
+///     task_rename 钩子就永远等不到事件，ZYGOTE_PID 一直是空的，
+///     后面所有 fork 都会被挡掉，表现为"注入器活着但一条日志都没有"。
+///   * 调试时也不用每次重启手机。
+///
+/// 判断用 cmdline 而不是 comm：Android 12+ 的 zygote 主线程名字会被 ART 改成 "main"，
+/// /proc/<pid>/comm 读出来是 main（2026-11-09 RMX5060 实测），cmdline 才是 zygote64。
+/// 状态目录：阶段 1 模块用 zloader-probe，阶段 2 用 zloader-vector。
+/// 之前把 allow.list / seed.log 路径写死成 zloader-probe，
+/// 导致阶段 2 的白名单根本没被读到（uid 集合空 → 一个进程都不注入）。
+pub(crate) fn state_dir() -> &'static str {
+    const CANDIDATES: [&str; 2] = ["/data/adb/zloader-vector", "/data/adb/zloader-probe"];
+    for d in CANDIDATES {
+        if std::path::Path::new(d).exists() {
+            return d;
+        }
+    }
+    CANDIDATES[1]
+}
+
+// ============================================================================
+// v1.4.4：随第三方 Zygisk 模块启用的目标进程自动扩白名单
+//
+// 背景：FuseHide 这类模块必须在 MediaProvider（com.android.providers.media.module）
+// 里跑，HMA-OSS 必须在 system_server（uid 1000）里跑，但它们不一定会把作用域
+// 自己同步到 allow.list —— 用户开了模块却完全没注入，表现为"模块已启用、无效果"。
+//
+// 这里从 enabled_modules.list 反推必需的目标，作为**内存里的附加条目**参与
+// eBPF 白名单计算；不写回 allow.list（那是 Vector-ZD 推下来的作用域，
+// 不应被我们污染）。
+// ============================================================================
+
+const MODULE_ENABLED_LISTS: [&str; 2] = [
+    "/data/adb/zloader-vector/enabled_modules.list",
+    "/dev/zloader-lsposed/enabled_modules.list",
+];
+
+/// 读已启用的 Zygisk 模块 ID（去重、忽略注释与空行）。
+fn enabled_module_ids() -> Vec<String> {
+    let mut text: Option<String> = None;
+    for p in MODULE_ENABLED_LISTS {
+        if let Ok(t) = std::fs::read_to_string(p) {
+            text = Some(t);
+            break;
+        }
+    }
+    let Some(text) = text else { return Vec::new() };
+    let mut out: Vec<String> = Vec::new();
+    for l in text.lines() {
+        let l = l.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        if !out.iter().any(|x| x == l) {
+            out.push(l.to_string());
+        }
+    }
+    out
+}
+
+/// 包名合法性：至少一个点，只允许 [A-Za-z0-9._]，不含 `/`。
+fn plausible_package(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 127
+        && name.contains('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+}
+
+/// 从 `injector.toml` 里尽最大努力抠出目标包名。
+///
+/// **v0.1-beta 起只在 `omk_expand_scoop.flag` 存在时才会被调用**：默认路径完全不读
+/// 这个文件，普通 App 的包名没有机会进白名单。
+///
+/// 不引入 toml 依赖：只认 `package = "x"` / `packages = ["a", "b"]` / `scoop = ["a@0"]` 这类行，
+/// 抠不到就跳过（Oh My Keymint 也支持运行时选择，不阻塞其余逻辑）。
+///
+/// `scoop` 是 Oh My Keymint 实际写出的键名（`scoop = ["com.android.settings@0"]`），
+/// 早期只看 `package*` 的版本会把它整条漏掉，于是钥匙串目标永远进不了白名单。
+/// 值里的 `@user_id` 是工作资料后缀，不是包名的一部分，先摘掉再校验。
+fn packages_from_injector_toml(path: &str) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    let mut out: Vec<String> = Vec::new();
+    // 跨行数组状态：`scoop = [` 之后的行都属于数组，直到遇到 `]`。
+    // OMK 实际写出的就是多行形式，只按行解析会整段漏掉。
+    let mut collecting = false;
+
+    for raw in text.lines() {
+        let line = strip_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        if collecting {
+            add_quoted_targets(line, &mut out);
+            if line.contains(']') {
+                collecting = false;
+            }
+            continue;
+        }
+
+        let Some((key, val)) = line.split_once('=') else { continue };
+        let k = key.trim().to_ascii_lowercase();
+        if !k.contains("package") && k != "scoop" {
+            continue;
+        }
+        let val = val.trim();
+        add_quoted_targets(val, &mut out);
+        // 本行开了 [ 却没闭合 -> 后续行继续收
+        if val.starts_with('[') && !val.contains(']') {
+            collecting = true;
+        }
+    }
+    out
+}
+
+/// 去掉引号外的 `#` 注释。包名里不会出现 `#`，但 `"#"` 这种值不该被截断。
+fn strip_comment(line: &str) -> &str {
+    let mut in_str = false;
+    for (i, c) in line.char_indices() {
+        match c {
+            '"' => in_str = !in_str,
+            '#' if !in_str => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
+/// 把一段文本里所有双引号包起来的值当候选包名塞进 `out`（去 `@user_id`、去重）。
+fn add_quoted_targets(text: &str, out: &mut Vec<String>) {
+    let mut rest = text;
+    while let Some(start) = rest.find('"') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('"') else { break };
+        let raw = &after[..end];
+        // `com.foo@0` → `com.foo`；保留原始大小写，只按 `@` 切一次
+        let name = raw.split('@').next().unwrap_or("").trim();
+        if plausible_package(name) && !out.iter().any(|x| x == name) {
+            out.push(name.to_string());
+        }
+        rest = &after[end + 1..];
+    }
+}
+
+/// FuckGetPriority：目标包名由它自己的 config 指定，格式是「一行一个包名」。
+/// 只有配置里明确 `Enabled=1`（或 `enabled=true`）才生效——模块停用时
+/// 不该继续把它的目标拉进白名单，那等于替一个没运行的模块开洞。
+fn packages_from_fuckgetpriority() -> Vec<String> {
+    const CANDIDATES: [&str; 3] = [
+        "/data/adb/fuckgetpriority/config",
+        "/data/adb/modules/fuckgetpriority/config",
+        "/data/adb/modules/fuckgetpriority_zygisk/config",
+    ];
+    let Some(text) = CANDIDATES.iter().find_map(|p| std::fs::read_to_string(p).ok()) else {
+        return Vec::new();
+    };
+
+    let mut enabled = false;
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = l.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("enabled") {
+                let v = v.trim().trim_matches('"').to_ascii_lowercase();
+                enabled = v == "1" || v == "true" || v == "yes" || v == "on";
+            }
+            continue;
+        }
+        if plausible_package(l) && !out.iter().any(|x| x == l) {
+            out.push(l.to_string());
+        }
+    }
+    if enabled { out } else { Vec::new() }
+}
+
+/// 按已启用模块返回需要额外放行的目标（包名或 `uid:N`）。
+///
+/// v0.1-beta：keymint 的默认结果恒为 `["uid:1000"]`，不再随 injector.toml 的
+/// `scoop` 浮动；热更新签名与首次 seed 共用本函数，两处口径天然一致。
+///
+/// v0.1-beta6 P3-1：模块判定从子串模糊匹配改成**精确 ID 集合**匹配。
+/// 旧实现是 `modules.iter().any(|m| m.to_ascii_lowercase().contains(k))`，
+/// 于是 `hmah_backup`、`oh_my_keymint_test`、`fake_fusehide` 这类完全无关的模块名
+/// 也会命中，把 uid:1000 或第三方目标拉进作用域 —— 一个只为测试留下的模块名就能
+/// 悄悄扩大注入面。现在只认下面这几张别名表里的**完整 ID**，新增别名只能往表里加全名。
+const FUSEHIDE_IDS: [&str; 2] = ["fusehide", "zygisk_fusehide"];
+const KEYMINT_IDS: [&str; 3] = ["oh_my_keymint", "oh-my-keymint", "keymint"];
+const HMA_IDS: [&str; 4] = ["hmah", "hmah_oss", "hma_oss", "hma_oss_zygisk"];
+const FUCKGETPRIORITY_IDS: [&str; 3] = ["fuckgetpriority", "fuckgetpriority_zygisk", "fuck_get_priority"];
+
+fn extra_scope_entries(modules: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let ids: std::collections::BTreeSet<String> =
+        modules.iter().map(|m| m.trim().to_ascii_lowercase()).collect();
+    let has = |table: &[&str]| table.iter().any(|k| ids.contains(*k));
+
+    // Zygisk - FuseHide：挂 MediaProvider 的 FUSE worker
+    if has(&FUSEHIDE_IDS) {
+        for p in [
+            "com.android.providers.media.module",
+            "com.google.android.providers.media.module",
+        ] {
+            out.push(p.to_string());
+        }
+    }
+
+    // Oh My Keymint：默认只放行系统侧上下文，不再把 injector.toml 的 scoop 全量并入。
+    //
+    // v0.1-beta 根因修复：`scoop` 是 OMK 服务端过滤调用方用的名单，不是「要注入的
+    // 进程」。旧实现把它整段并进白名单，于是 com.luna.music 这类普通 App 进程里也挂上
+    // 了 liblsposed_loader.so，触发「当前版本不安全，请在正规应用市场下载」风控。
+    // 现在默认只给 uid:1000（system_server / keystore 系统侧），只有显式开关文件
+    // omk_expand_scoop.flag 存在时才展开 —— 人在环，默认关。
+    if has(&KEYMINT_IDS) {
+        let expand = common::scope::expand_flag_present(common::scope::OMK_EXPAND_FLAG);
+        let targets = if expand {
+            packages_from_injector_toml(common::scope::OMK_INJECTOR_TOML)
+        } else {
+            Vec::new()
+        };
+        for e in common::scope::keymint_scope(expand, &targets) {
+            out.push(e);
+        }
+    }
+
+    // HMA-OSS：必须在 system_server（uid 1000）里完成 dex 加载
+    if has(&HMA_IDS) {
+        out.push("uid:1000".to_string());
+    }
+
+    // FuckGetPriority：目标由它自己的 config 逐行列出
+    if has(&FUCKGETPRIORITY_IDS) {
+        for p in packages_from_fuckgetpriority() {
+            out.push(p);
+        }
+    }
+
+    out
+}
+
+/// 把附加条目并入一份 allow 条目列表（去重、保持顺序）。
+fn augment_with_module_targets(items: &mut Vec<String>) {
+    let modules = enabled_module_ids();
+    if modules.is_empty() {
+        return;
+    }
+    for e in extra_scope_entries(&modules) {
+        if !items.iter().any(|x| x == &e) {
+            items.push(e);
+        }
+    }
+}
+
+fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<()> {
+    // 用 map_mut 而不是 take_map：take 会把 map 从集合里摘掉，
+    // 而后面 uprobe.load() 还要解析这个 map 的引用。
+    // eBPF 侧 ZYGOTE_PID 是 BPF_MAP_TYPE_LRU_HASH（type=9）。
+    // userspace 这里仍用 `aya::maps::HashMap`：aya 的 impl_try_from_map! 明确写了
+    // `HashMap from HashMap|LruHashMap`，同一个封装同时接受两种 map 类型 ——
+    // 换成不存在的 userspace 类型反而编译不过。insert/remove 语义与普通 HASH 一致。
+    let map = bpf.map_mut("ZYGOTE_PID").context("ZYGOTE_PID map missing")?;
+    let mut zygotes: aya::maps::HashMap<_, i32, u8> = aya::maps::HashMap::try_from(&mut *map)?;
+
+    let mut seeded = 0;
+
+    for entry in std::fs::read_dir("/proc")? {
+        let Ok(entry) = entry else { continue };
+        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else {
+            continue;
+        };
+
+        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else { continue };
+        let argv0 = cmdline.split(|b| *b == 0).next().unwrap_or(&[]);
+        if argv0.starts_with(b"zygote") {
+            // v1.3.2 P2：只做 map seeding，不再在此 spawn catch-up 注入实验线程。
+            // 真正的注入由 ZygoteStarted 事件 + uprobe 全局钩子负责，避免开机期重复 ptrace。
+            zygotes.insert(pid, 1u8, 0)?;
+            seeded += 1;
+        }
+    }
+
+    if seeded > 0 {
+        info!("seeded {seeded} running zygote(s) into ZYGOTE_PID");
+    }
+
+    // v1.3.2 P2：移除了三个废弃实验线程——
+    //   * reinject_ss（开机后对 system_server 单发重入，实测会让 serial 注册更乱）
+    //   * zygote-snap（180s /proc 轮询快照，开机期 I/O 噪声）
+    //   * zygote-inject post-boot（开机后 20s 再次注入全部 zygote）
+    // 注入统一由 ZygoteStarted 事件 + 全局 uprobe 负责，减少开机期后台线程与 I/O 开销。
+
+    // 结果同时落盘：手机拔线之后没有 logcat，只能靠文件看注入器到底认了谁。
+    let mut report = format!("seeded zygotes = {seeded}\n");
+
+    // 白名单 uid 也写进同一个 map（value=2），同一个 map 只能 take_map 一次，
+    // 所以必须并在这里做，不能单独开一个函数。
+    // ZLOADER_ALLOW 环境变量优先（逗号或空格分隔，支持 uid:N 和 *）。
+    // 用途：调试时可以临时指定目标，不用改 allow.list —— 那个目录在 su 上下文里
+    // 常常写不进去（SELinux），而 loader 由开机脚本拉起来时是另一套上下文。
+    let env_allow = std::env::var("ZLOADER_ALLOW").ok();
+    let allow_list = format!("{}/allow.list", state_dir());
+    let allow_list = allow_list.as_str();
+    const PACKAGES: &str = "/data/system/packages.list";
+
+    let allow_text = match &env_allow {
+        Some(v) => Ok(v.replace(',', "\n")),
+        None => std::fs::read_to_string(allow_list),
+    };
+
+    match allow_text {
+        Ok(text) => {
+            let packages = std::fs::read_to_string(PACKAGES).unwrap_or_default();
+            let mut wanted: Vec<String> = text
+                .lines()
+                .map(|l| l.split('#').next().unwrap_or("").trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+
+            // v1.0.2：先用「未扩白」的原始条目算出 LSPosed 分流清单，
+            // 之后才把第三方模块的目标并进注入白名单——顺序反了就等于没分流。
+            refresh_lsposed_uids(&wanted, &packages, "seed");
+
+            // v1.4.4：模块自带的目标进程一并纳入（FuseHide -> MediaProvider 等）
+            augment_with_module_targets(&mut wanted);
+
+            let mut hits = 0;
+
+            // allow.list 支持 uid:<N> 直接按 uid 放行（system_server 不是包，只能这样写）。
+            // Vector 这类框架必须注入 system_server 才能初始化 ——
+            // 它的日志是 "No Vector module reached system_server; leaving it running"。
+            for entry in wanted.clone() {
+                if let Some(num) = entry.strip_prefix("uid:") {
+                    if let Ok(u) = num.trim().parse::<i32>() {
+                        // v1.3.2 P0：uid key 抬到 u|UID_KEY_TAG，与 zygote pid 键空间隔离。
+                        zygotes.insert(u | UID_KEY_TAG, 2u8, 0)?;
+                        info!("allow uid(by number): {u}");
+                        report.push_str(&format!("allow uid: {u}\n"));
+                        hits += 1;
+                    }
+                }
+            }
+            wanted.retain(|w| !w.starts_with("uid:"));
+
+            // allow.list 里写一个 * 表示"放行所有 App uid"（key=ALLOW_ALL_KEY, value=3）。
+            // 阶段 2 注入框架时用；默认不开，避免又退回"停所有进程"。
+            if wanted.iter().any(|w| w == "*") {
+                zygotes.insert(ALLOW_ALL_KEY, 3u8, 0)?;
+                info!("allow.list 含 *：放行所有 App uid");
+                report.push_str("allow all app uids\n");
+                wanted.retain(|w| w != "*");
+            }
+            for line in packages.lines() {
+                let mut it = line.split_whitespace();
+                let (Some(name), Some(uid)) = (it.next(), it.next().and_then(|v| v.parse::<i32>().ok())) else {
+                    continue;
+                };
+                if let Some(pos) = wanted.iter().position(|w| w == name) {
+                    // v1.3.2 P0：uid key 抬到 uid|UID_KEY_TAG，与 eBPF 侧判断严格对应。
+                    zygotes.insert(uid | UID_KEY_TAG, 2u8, 0)?;
+                    info!("allow uid: {name} -> {uid}");
+                    report.push_str(&format!("allow uid: {name} -> {uid}\n"));
+                    wanted.swap_remove(pos);
+                    hits += 1;
+                }
+            }
+
+            for missing in &wanted {
+                info!("allow.list 里的 {missing} 没装，跳过");
+                report.push_str(&format!("missing: {missing}\n"));
+            }
+            if hits == 0 {
+                info!("没有任何白名单包解析到 uid，不会注入");
+            }
+            report.push_str(&format!("hits = {hits}\n"));
+        }
+        Err(err) => {
+            info!("读不到 {allow_list}: {err}，不会注入任何进程");
+            report.push_str(&format!("read allow.list failed: {err}\n"));
+        }
+    }
+
+    let _ = std::fs::write(format!("{}/seed.log", state_dir()), &report);
+
+    Ok(())
+}
+
+/// v1.3.2 P0-B：allow.list 白名单热更新（零重启生效）。
+///
+/// 开机时 seed_existing_zygotes() 已把白名单 uid 写进 ZYGOTE_PID；但 WebUI 改作用域后
+/// 従来只能靠 service.sh 强杀重启 zloader 才生效。这里起一个轻量异步任务，定期检测
+/// allow.list（及 packages.list）内容变化，增量 diff eBPF map 里的白名单 key：
+///   - 新增的 uid → insert(uid|UID_KEY_TAG, 2)
+///   - 取消的 uid → remove(uid|UID_KEY_TAG)
+///   - `*` → insert(ALLOW_ALL_KEY, 3) / 取消 → remove(ALLOW_ALL_KEY)
+/// 铁律：**只动 value==2/3 的白名单 key，绝不 remove value==1 的 zygote pid**，
+/// 否则 zygote 跟踪丢失会让整条注入链静默失效。全程不重启进程，日志追加到 seed.log。
+///
+/// `map` 由 main 在 uprobe.load()/attach() 之后 take_map 得到（此时 map fd 已固化进
+/// eBPF 指令，take 只移走 Rust 侧句柄，不影响已加载程序），MapData 内含 OwnedFd 可 Send。
+type ScopeMap = aya::maps::HashMap<aya::maps::MapData, i32, u8>;
+
+const PACKAGES_LIST: &str = "/data/system/packages.list";
+const SCOPE_SOCK: &str = "/dev/zloader-lsposed/scope.sock";
+/// v0.1-beta6 P1-C：scope.sock 与 companion.sock 拆成两个 SELinux 类型。
+/// scope.sock 是"改作用域"的唯一入口，只允许 root 域建/连；companion.sock 才需要
+/// 对 App 与 system_server 放行。两者合成一个 zloader_sock 时，写作用域的通道
+/// 等于对 isolated_app / adbd 全域开放。
+const SCOPE_SOCK_CONTEXT: &str = "u:object_r:zloader_scope_sock:s0";
+
+/// 取对端真实凭据（AF_UNIX + SO_PEERCRED，内核在 connect 时写死，对端伪造不了）。
+///
+/// 自己定义 `struct ucred` 而不是用 `libc::ucred`：Android 的 libc 在不同 NDK 版本里
+/// 对它的 cfg 门控不一致，三字段 32 位布局才是内核 ABI 的硬约束。
+///
+/// v0.1-beta7 热修（修订版）：返回**完整** PeerUcred（pid/uid/gid），不再只取 uid。
+/// scope.sock 的准入要按 (uid, gid) 双字段判定 —— 单看 uid 会把 gid=1000 的
+/// system_server 与 uid=1000/gid=0 的 vectord 混为一谈（详见热修报告附录 B）。
+#[repr(C)]
+struct PeerUcred {
+    pid: i32,
+    uid: u32,
+    gid: u32,
+}
+
+fn peer_cred(stream: &tokio::net::UnixStream) -> Option<PeerUcred> {
+    use std::os::fd::AsRawFd;
+    let mut cred = PeerUcred { pid: 0, uid: 0, gid: 0 };
+    let mut len = std::mem::size_of::<PeerUcred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc != 0 || len as usize != std::mem::size_of::<PeerUcred>() {
+        return None;
+    }
+    Some(cred)
+}
+
+/// v1.0.2：需要加载 LSPosed 载荷（Vector-ZD）的 uid 清单。
+///
+/// allow.list 里混着两类目标：
+///   * Vector-ZD 作用域内的 App —— 要 LSPosed；
+///   * 仅被第三方 Zygisk 模块（fusehide / keymint / fuckgetpriority…）拉进来的进程 ——
+///     **只**要第三方模块，不能把 liblsposed.so 也塞进去。
+/// 以前两者共用一份 allow.list，loader 无从区分，只能一律加载 LSPosed，
+/// 于是春秋这类检测在纯第三方目标里直接看到
+/// `Zygisk detected: loader=/dev/zloader-lsposed/liblsposed.so`。
+/// 现在把"要 LSPosed 的 uid"单独摊成一份纯数字清单，loader 按 uid 精确匹配。
+const LSPOSED_UIDS: &str = "/dev/zloader-lsposed/lsposed_uids.list";
+const LSPOSED_UIDS_TMP: &str = "/dev/zloader-lsposed/.lsposed_uids.list.tmp";
+const LSPOSED_UIDS_CONTEXT: &str = "u:object_r:system_file:s0";
+/// system_server：无论清单内容如何都必须加载，否则系统服务直接哑火。
+const SYSTEM_UID: i32 = 1000;
+
+/// 给文件设 SELinux 标签。用 setxattr 而不是 fork 一个 chcon：
+/// 热更新每秒都在跑，fork 的代价和"二进制可能不存在"的风险都不划算。
+fn set_selinux_context(path: &str, ctx: &str) -> bool {
+    let (Ok(c_path), Ok(c_name)) = (
+        CString::new(path),
+        CString::new("security.selinux"),
+    ) else {
+        return false;
+    };
+    let mut val: Vec<u8> = ctx.as_bytes().to_vec();
+    val.push(0);
+    unsafe {
+        libc::setxattr(
+            c_path.as_ptr(),
+            c_name.as_ptr(),
+            val.as_ptr() as *const libc::c_void,
+            val.len(),
+            0,
+        ) == 0
+    }
+}
+
+/// 从**未经扩白**的 allow.list 条目里算出"该加载 LSPosed"的 uid 集合。
+///
+/// 入参必须是 Vector-ZD 推下来的原始条目：`augment_with_module_targets` 之后
+/// 第三方模块的目标也在里面了，那样等于没分流。
+///
+/// `*`（放行全部）时无法枚举"任意未来 uid"，退化为 packages.list 里现有的全部
+/// uid —— 保持"全放行即全加载"的语义，同时守住纯数字格式。
+fn lsposed_uids_from(entries: &[String], packages_text: &str) -> Vec<i32> {
+    let mut out: std::collections::BTreeSet<i32> = std::collections::BTreeSet::new();
+    out.insert(SYSTEM_UID);
+
+    let mut items: Vec<String> = entries
+        .iter()
+        .map(|l| l.split('#').next().unwrap_or("").trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    for e in &items {
+        if let Some(num) = e.strip_prefix("uid:") {
+            if let Ok(u) = num.trim().parse::<i32>() {
+                out.insert(u);
+            }
+        }
+    }
+    let allow_all = items.iter().any(|w| w == "*");
+    items.retain(|w| !w.starts_with("uid:") && w != "*");
+
+    for line in packages_text.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(name), Some(uid)) = (it.next(), it.next().and_then(|v| v.parse::<i32>().ok()))
+        else {
+            continue;
+        };
+        if allow_all || items.iter().any(|w| w == name) {
+            out.insert(uid);
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// 原子发布 lsposed_uids.list。
+///
+/// 顺序是有讲究的：临时文件写内容 → fsync → 0644 → 打 SELinux 标签 → rename。
+/// 目标进程随时可能 `open` 这个文件，直接截断覆写会让它读到半截清单，
+/// 那一瞬间的 fork 就会漏掉 LSPosed。rename 是原子替换，读方要么看到旧的，
+/// 要么看到新的，不存在中间态。
+fn write_lsposed_uids(uids: &[i32]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Some(dir) = std::path::Path::new(LSPOSED_UIDS).parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    let mut content = String::with_capacity(uids.len() * 6);
+    for u in uids {
+        content.push_str(&u.to_string());
+        content.push('\n');
+    }
+    {
+        let mut f = std::fs::File::create(LSPOSED_UIDS_TMP)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+    }
+    // 受注入的 App 进程（untrusted_app）要能读，只能是 0644
+    let _ = std::fs::set_permissions(LSPOSED_UIDS_TMP, std::fs::Permissions::from_mode(0o644));
+    if !set_selinux_context(LSPOSED_UIDS_TMP, LSPOSED_UIDS_CONTEXT) {
+        // 标签没打上不算致命：system_file 是兜底标签，多数情况下父目录的
+        // 默认上下文已经是对的。真被拒读时 loader 侧会打 errno 日志。
+        warn!("lsposed_uids.list: setxattr({LSPOSED_UIDS_CONTEXT}) 失败");
+    }
+    std::fs::rename(LSPOSED_UIDS_TMP, LSPOSED_UIDS)
+}
+
+/// 由原始条目刷新清单，失败只记日志（分流失效会退回"所有目标都加载 LSPosed"，
+/// 宁可多加载也不能让 LSPosed 整体不工作）。
+fn refresh_lsposed_uids(entries: &[String], packages_text: &str, tag: &str) {
+    let uids = lsposed_uids_from(entries, packages_text);
+    match write_lsposed_uids(&uids) {
+        Ok(()) => info!("[{tag}] lsposed_uids.list <- {} uid(s): {:?}", uids.len(), uids),
+        Err(e) => {
+            // 分流清单写不进去 = 除 system_server 外的进程都不再加载 LSPosed，
+            // 这是"看起来模块坏了"级别的故障，必须同时落到 seed.log（WebUI 能看）
+            warn!("[{tag}] 写 {LSPOSED_UIDS} 失败: {e}");
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(format!("{}/seed.log", state_dir()))
+            {
+                let _ = writeln!(f, "[{tag}] write {LSPOSED_UIDS} failed: {e}");
+            }
+        }
+    }
+}
+
+/// 把一批 allow 条目（uid:N / 包名 / *）解析成目标白名单 key 集合。
+/// 包名通过 packages.list 映射到 uid；映射不到的包名忽略（不阻塞其余条目）。
+fn parse_scope_entries(
+    entries: &[String],
+    packages_text: &str,
+) -> (HashSet<i32>, bool) {
+    let mut wanted_keys: HashSet<i32> = HashSet::new();
+    let mut want_allow_all = false;
+
+    let mut items: Vec<String> = entries
+        .iter()
+        .map(|l| l.split('#').next().unwrap_or("").trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    // v1.4.4：已启用模块的必需目标进程（MediaProvider / system_server / Keymint 目标 App）
+    augment_with_module_targets(&mut items);
+
+    for entry in &items {
+        if let Some(num) = entry.strip_prefix("uid:") {
+            if let Ok(u) = num.trim().parse::<i32>() {
+                wanted_keys.insert(u | UID_KEY_TAG);
+            }
+        }
+    }
+    items.retain(|w| !w.starts_with("uid:"));
+
+    if items.iter().any(|w| w == "*") {
+        want_allow_all = true;
+        items.retain(|w| w != "*");
+    }
+
+    for line in packages_text.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(name), Some(uid)) =
+            (it.next(), it.next().and_then(|v| v.parse::<i32>().ok()))
+        else {
+            continue;
+        };
+        if items.iter().any(|w| w == name) {
+            wanted_keys.insert(uid | UID_KEY_TAG);
+        }
+    }
+
+    (wanted_keys, want_allow_all)
+}
+
+/// 对 ZYGOTE_PID eBPF map 做原子增量增删。
+/// 铁律：value==1（zygote pid）一律跳过；只对 value==2/3 做增删。
+/// 返回 (added, removed, total_whitelist_keys)。
+fn apply_scope_map(
+    map: &mut ScopeMap,
+    wanted_keys: &HashSet<i32>,
+    want_allow_all: bool,
+) -> (usize, usize, usize) {
+    let existing: Vec<i32> = map.keys().filter_map(|k| k.ok()).collect();
+    let mut added = 0usize;
+    let mut removed = 0usize;
+
+    for key in existing {
+        let value = map.get(&key, 0).unwrap_or(0);
+        if value == 1 {
+            continue; // 绝不动 zygote pid
+        }
+        let keep = (value == 2 && wanted_keys.contains(&key))
+            || (value == 3 && key == ALLOW_ALL_KEY && want_allow_all);
+        if !keep && map.remove(&key).is_ok() {
+            removed += 1;
+        }
+    }
+
+    for key in wanted_keys {
+        if map.get(key, 0).ok() != Some(2) && map.insert(key, &2u8, 0).is_ok() {
+            added += 1;
+        }
+    }
+    if want_allow_all && map.get(&ALLOW_ALL_KEY, 0).ok() != Some(3) {
+        let _ = map.insert(&ALLOW_ALL_KEY, &3u8, 0);
+    }
+
+    let total = map.keys().filter_map(|k| k.ok())
+        .filter(|k| map.get(k, 0).ok() != Some(1))
+        .count();
+    (added, removed, total)
+}
+
+/// 原子写回 allow.list：写临时文件 + fsync + rename，避免读到半截内容。
+fn atomic_write_allow(allow_path: &str, entries: &[String]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut content = String::from("# Vector-ZD scope (pushed by vectord via scope.sock)\n");
+    for e in entries {
+        content.push_str(e.trim());
+        content.push('\n');
+    }
+    let tmp = format!("{allow_path}.tmp");
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, allow_path)
+}
+
+async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap>>) {
+    const INTERVAL: Duration = Duration::from_millis(1500); // 防抖 1~2 秒
+
+    let state = state_dir().to_string();
+    let allow_path = format!("{state}/allow.list");
+    let log_path = format!("{state}/seed.log");
+
+    let log = |line: String| {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+            let _ = writeln!(f, "[hotreload] {line}");
+        }
+    };
+
+    // 记录上一次已经应用的 (allow.list 内容, packages.list 内容, 已启用模块) 组合。
+    // 用内容而非 mtime：WebUI 原子替换文件时 mtime 可能不变，且内容哈希能防抖去重。
+    // v1.4.4：把 enabled_modules.list 也纳入签名 —— 用户开关模块会改变目标进程集合，
+    // 不监控它就会出现"开了 FuseHide 但 MediaProvider 始终不进白名单"。
+    let mut last_sig: Option<(String, String, String)> = None;
+
+    loop {
+        tokio::time::sleep(INTERVAL).await;
+
+        let allow_text = std::fs::read_to_string(&allow_path).unwrap_or_default();
+        let packages_text = std::fs::read_to_string(PACKAGES_LIST).unwrap_or_default();
+        // 签名里放"算出来的扩白结果"而不只是模块名：OMK 的 injector.toml、
+        // FuckGetPriority 的 config 都是用户随时会改的文件，只盯模块名的话
+        // 改完这些配置要等重启才生效。
+        let modules = enabled_module_ids();
+        let extra = extra_scope_entries(&modules).join("\n");
+        let enabled_text = format!("{}\n--\n{}", modules.join("\n"), extra);
+        let sig = (allow_text.clone(), packages_text.clone(), enabled_text);
+
+        if last_sig.as_ref() == Some(&sig) {
+            continue; // 无变化，不写 map、不写日志
+        }
+
+        let entries: Vec<String> = allow_text.lines().map(|s| s.to_string()).collect();
+        // 分流清单跟着 allow.list 一起刷新：Vector-ZD 勾/取消作用域后，
+        // 目标 App 下一次 spawn 就该按新清单决定是否加载 LSPosed，无需重启。
+        refresh_lsposed_uids(&entries, &packages_text, "hotreload");
+        let (wanted_keys, want_allow_all) = parse_scope_entries(&entries, &packages_text);
+        // 锁内只做同步 map 操作，不跨 await
+        let (added, removed, total) = {
+            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            apply_scope_map(&mut guard, &wanted_keys, want_allow_all)
+        };
+
+        last_sig = Some(sig);
+        log(format!(
+            "applied: added={added} removed={removed} total={total} allow_all={want_allow_all} uids={} (poll backend)",
+            wanted_keys.len()
+        ));
+        info!("[hotreload] applied added={added} removed={removed} total={total} allow_all={want_allow_all}");
+    }
+}
+
+/// v1.4.0：Vector-ZD ↔ ZLoader-Vega 专属直连通道。
+/// 监听 /dev/zloader-lsposed/scope.sock，短连接行协议：
+///   SYNC_SCOPE\n  然后每行 uid:<N> / 包名 / *  END\n
+/// 收到后立即原子刷新 eBPF map + 原子写回 allow.list，回复 OK added=A removed=R total=T\n。
+async fn spawn_scope_server(map: std::sync::Arc<std::sync::Mutex<ScopeMap>>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let state = state_dir().to_string();
+    let allow_path = format!("{state}/allow.list");
+    let log_path = format!("{state}/seed.log");
+
+    let log = |line: String| {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+            let _ = writeln!(f, "[scope.sock] {line}");
+        }
+    };
+
+    if let Some(parent) = std::path::Path::new(SCOPE_SOCK).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    // 用 nix 手动建 socket：必须在 socket() 那一刻写 sockcreate 上下文，
+    // 才能让 socket 对象带上 zloader_scope_sock SID（connectto 校验的是对象 SID，不是路径标签）。
+    let raw_fd = {
+        let _ = std::fs::write("/proc/self/attr/sockcreate", SCOPE_SOCK_CONTEXT.as_bytes());
+        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        let _ = std::fs::write("/proc/self/attr/sockcreate", b"\0");
+        fd
+    };
+    if raw_fd < 0 {
+        log("socket() failed, scope.sock server disabled".into());
+        return;
+    }
+
+    let _ = std::fs::remove_file(SCOPE_SOCK);
+    let cpath = match std::ffi::CString::new(SCOPE_SOCK) {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let bytes = cpath.as_bytes_with_nul();
+    if bytes.len() > addr.sun_path.len() {
+        unsafe { libc::close(raw_fd) };
+        log("scope.sock path too long".into());
+        return;
+    }
+    for (i, b) in bytes.iter().enumerate() {
+        addr.sun_path[i] = *b as libc::c_char;
+    }
+    let addr_len = (std::mem::size_of::<libc::sa_family_t>() + bytes.len()) as libc::socklen_t;
+    if unsafe { libc::bind(raw_fd, &addr as *const _ as *const libc::sockaddr, addr_len) } != 0 {
+        unsafe { libc::close(raw_fd) };
+        log(format!("bind scope.sock failed: {}", std::io::Error::last_os_error()));
+        return;
+    }
+    // v0.1-beta7 热修（修订版）：0660 root:root —— vectord 降权后的身份是
+    // euid=1000 / egid=0 / ruid=0（VectorDaemon.kt 只有 seteuid，全程无 setgid/setegid）。
+    // connect() 的 DAC 用 fsgid=0 做 MAY_WRITE 检查，所以属组必须是 root(0)，0660 的
+    // 组写位才会放行它；绝不能 chown 0:1000 —— 那既匹配不到 vectord(gid 非 1000)，
+    // 又会把 gid 恰为 1000 的 system_server 放进写作用域通道（见热修报告附录 B）。
+    // 其余主体在 DAC 层全部 EACCES：system_server/共享 uid(1000:1000)、shell(2000)、
+    // radio(1001)、普通 App(>=10000) 的 fsgid 均非 0。
+    unsafe {
+        libc::chmod(cpath.as_ptr(), 0o660);
+        libc::chown(cpath.as_ptr(), 0, 0);
+    }
+    if unsafe { libc::listen(raw_fd, 16) } != 0 {
+        unsafe { libc::close(raw_fd) };
+        log("listen scope.sock failed".into());
+        return;
+    }
+
+    // 移交给 tokio 管理（FromRawFd -> UnixListener::from_std）
+    use std::os::unix::net::UnixListener as StdUnixListener;
+    use std::os::fd::FromRawFd;
+    let std_listener = unsafe { StdUnixListener::from_raw_fd(raw_fd) };
+    let listener = match tokio::net::UnixListener::from_std(std_listener) {
+        Ok(l) => l,
+        Err(e) => {
+            log(format!("tokio UnixListener::from_std failed: {e}"));
+            return;
+        }
+    };
+
+    // chcon 路径标签（best-effort；失败不影响 connectto，因为对象 SID 已设）
+    if let Ok(status) = std::process::Command::new("chcon")
+        .arg(SCOPE_SOCK_CONTEXT).arg(SCOPE_SOCK).output()
+    {
+        if !status.status.success() {
+            log("chcon scope.sock failed (best-effort)".into());
+        }
+    }
+
+    log("scope.sock server listening (0660 root:root zloader_scope_sock)".into());
+
+    loop {
+        let (stream, _) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                log(format!("accept failed: {e}"));
+                continue;
+            }
+        };
+        // P1-C / beta7 热修（修订版）：accept 之后立刻按 SO_PEERCRED 核真实 (uid, gid)。
+        // 放行 euid==0（root），或 euid==1000 且 egid==0（= root 拉起后仅 seteuid 的 vectord）。
+        // 双字段缺一不可：裸放行 uid==1000 会把 gid=1000 的 system_server（所有第三方
+        // 模块与 LSPlant hook 的宿主）也放进可重写 allow.list / eBPF map 的通道。
+        //
+        // 文件权限 0660 root:root 是 DAC 层的闸（挡普通 App/radio/shell/system_server），
+        // 但它挡不住 ① root 域里被攻破的进程；② 某些 ROM 上 su 域内 setuid 后丢权限的进程。
+        // 作用域被改写的后果是注入范围整体被接管，所以这里必须再做身份核验 —— 非授权
+        // 主体直接 close，一个字节都不回（连"你被拒绝了"都不告诉对方）。
+        match peer_cred(&stream) {
+            Some(c) if c.uid == 0 || (c.uid == 1000 && c.gid == 0) => {}
+            Some(c) => {
+                log(format!("[scope.sock] 拒绝非授权客户端: uid={} gid={}", c.uid, c.gid));
+                continue;
+            }
+            None => {
+                log("[scope.sock] 取不到对端凭据，关闭连接".into());
+                continue;
+            }
+        }
+        let mut reader = BufReader::new(stream);
+        let mut first = String::new();
+        let mut entries: Vec<String> = Vec::new();
+
+        let ok = loop {
+            first.clear();
+            let n = match reader.read_line(&mut first).await {
+                Ok(n) => n,
+                Err(_) => break false,
+            };
+            if n == 0 {
+                break false;
+            }
+            let line = first.trim_end_matches(['\r', '\n']).to_string();
+            if line == "SYNC_SCOPE" {
+                continue;
+            }
+            if line == "END" {
+                break true;
+            }
+            entries.push(line);
+        };
+        if !ok {
+            continue;
+        }
+
+        let packages_text = std::fs::read_to_string(PACKAGES_LIST).unwrap_or_default();
+        let (wanted_keys, want_allow_all) = parse_scope_entries(&entries, &packages_text);
+        let (added, removed, total) = {
+            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+            apply_scope_map(&mut guard, &wanted_keys, want_allow_all)
+        };
+        let _ = atomic_write_allow(&allow_path, &entries);
+        // scope.sock 是 Vector-ZD 推作用域的主通道，分流清单必须同步落盘
+        refresh_lsposed_uids(&entries, &packages_text, "scope.sock");
+
+        log(format!(
+            "SYNC_SCOPE: added={added} removed={removed} total={total} entries={} allow_all={want_allow_all}",
+            entries.len()
+        ));
+        info!("[scope.sock] SYNC_SCOPE added={added} removed={removed} total={total}");
+
+        let reply = format!("OK added={added} removed={removed} total={total}\n");
+        let _ = reader.write_all(reply.as_bytes()).await;
+        let _ = reader.flush().await;
+    }
+}
+
+pub async fn main(bridge: &str, filter: Option<&str>) -> Result<()> {
+    bump_rlimit();
+
+    // v1.0.5：Pre-flight 体检先落盘，再碰 eBPF。
+    // 后面任何一步失败（内核缺 CONFIG、符号对不上、SDK 不支持），
+    // 用户都能在 compat_check.log 里看到完整上下文，而不是只有一句英文报错。
+    crate::compat::begin();
+
+    let mut ebpf = match load_ebpf() {
+        Ok(b) => b,
+        Err(e) => {
+            // 分类诊断 → 中文写盘 → 优雅退出（交给 service.sh 30s 退避 + trying 熔断）
+            let diag = diagnose_ebpf_failure(&e);
+            report_fatal(&diag);
+            crate::compat::record_ebpf_failure(&diag);
+            return Err(e);
+        }
+    };
+
+    if EbpfLogger::init(&mut ebpf).is_err() {
+        debug!("ebpf logs are not available on release build");
+    }
+
+    let channel = ebpf.take_map("EVENT_CHANNEL").expect("failed to take event channel");
+    let channel = RingBuf::try_from(channel).unwrap();
+
+    attach_tracepoint(&mut ebpf, "task", "task_rename")?;
+    attach_tracepoint(&mut ebpf, "task", "task_newtask")?;
+    attach_tracepoint(&mut ebpf, "sched", "sched_process_exit")?;
+    attach_tracepoint(&mut ebpf, "raw_syscalls", "sys_enter")?;
+    attach_tracepoint(&mut ebpf, "raw_syscalls", "sys_exit")?;
+
+
+
+    crate::loader::tlog(format!("=== loader start pid={} ===", std::process::id()));
+
+    let uprobe_lib = "/system/lib64/libandroid_runtime.so";
+
+    // 只用基名匹配，不要带参数表。
+    // 上游这里写死了完整 mangled name，那是 SDK 31-34 的 20 参数版：
+    //   ...P13_jobjectArray l l i P8_jstring...S5_ b b
+    // Android 15(SDK 35) 多出 bounding_capabilities 和 mount_sysprop_overrides：
+    //   ...P13_jobjectArray l l l i P8_jstring...S5_ b b b   (22 个参数)
+    // 带参数表去 starts_with 必然 False -> resolve_for_uprobe 返回 Err -> 启动即退出。
+    // 用基名后由 ArgCounter 从符号名数出真实参数个数，
+    // SpecializeArgs 的 arg!(35, N) 表本来就按 22 个字段排的，两边正好对上。
+    let specialize_prefix = "_ZN12_GLOBAL__N_116SpecializeCommonE";
+    let (func_name, func_addr) = match symbols::resolve_for_uprobe(uprobe_lib, specialize_prefix) {
+        Ok(v) => v,
+        Err(err) => {
+            let msg = format!("64 位 libandroid_runtime.so 里找不到 SpecializeCommon：{err:#}");
+            crate::compat::record_error(&msg);
+            return Err(err.context(msg));
+        }
+    };
+
+    // v1.0.5：按 SDK 校验参数表。
+    //   SDK 31–34 → 必须 20 参
+    //   SDK 35–36 → 必须 22 参
+    //   SDK 37    → 22 参，或 >22 参且前 22 个核心参数类型一致（Android 17 尾部追加）
+    // 校验不过就**在加载 uprobe 之前**退出：带着错位的参数表注入只会把 zygote 弄崩。
+    let sdk = common::zygote::sdk_version();
+    let actual_argc = match ArgCounter::count(&func_name) {
+        Ok(n) => n,
+        Err(err) => {
+            let msg = format!("无法从符号名数出参数个数：{err:#}（sym={func_name}）");
+            crate::compat::record_error(&msg);
+            return Err(err.context(msg));
+        }
+    };
+    let type_sig = common::signature::signature_of(&func_name).unwrap_or_default();
+    let core_ok = common::zygote::core_signature_matches(&type_sig, sdk);
+    let expect_argc = common::zygote::argc_for(sdk).unwrap_or(0);
+    let arg_check = common::zygote::check_argc(sdk, actual_argc, core_ok);
+    crate::compat::record_specialize(&func_name, sdk, actual_argc, expect_argc, arg_check);
+    info!(
+        "SpecializeCommon: sdk={sdk} argc={actual_argc} expect={expect_argc} -> {}",
+        arg_check.label()
+    );
+
+    if !arg_check.is_pass() {
+        let msg = format!(
+            "SpecializeCommon 参数表校验失败：sdk={sdk} actual_argc={actual_argc} \
+             expect={expect_argc} result={}（sym={func_name}）",
+            arg_check.label()
+        );
+        crate::compat::record_error(&msg);
+        report_fatal(&msg);
+        bail!("{msg}");
+    }
+
+    // 只解释已知前缀：Android 17 尾部多出来的参数原样透传给 ART。
+    let args_count = common::zygote::inject_slots(sdk, actual_argc, false)
+        .unwrap_or(actual_argc.min(22));
+    info!("SpecializeCommon has {actual_argc} arguments, injecting first {args_count}");
+
+    // PAC 检测：读**磁盘文件**入口的 16 字节。
+    // uprobe 挂上之后进程内存里的入口第一条指令是 BRK #5，读内存永远判成 None。
+    let pac = crate::compat::detect_pac_of(uprobe_lib, func_addr);
+    crate::compat::record_pac(pac, uprobe_lib, func_addr);
+    crate::loader::tlog(format!(
+        "PAC: {} ({uprobe_lib}+{func_addr:#x})",
+        pac.label()
+    ));
+
+    // 必须在 uprobe.load() 之前把白名单 uid 写进 ZYGOTE_PID，
+    // 但**不能 take_map**：uprobe 程序现在也引用 ZYGOTE_PID，
+    // take_map 会把它从 Ebpf 的 map 集合里移走，之后 uprobe.load() 解析不到，
+    // 往指令里塞无效 fd → "fd 13 is not pointing to valid bpf_map / processed 0 insns"。
+    // 所以这里用 map_mut 借用，map 留在集合里。
+    seed_existing_zygotes(&mut ebpf)?;
+
+    let uprobe: &mut UProbe = ebpf.program_mut("handle_specialize_common").unwrap().try_into()?;
+    uprobe.load()?;
+
+    // 全局挂一次（pid=None），不按进程逐个 attach。
+    // 这样不需要"先停住所有 fork、再挂 uprobe、再放行"那一套，
+    // 也就没有"停了没放"的泄漏面。非白名单进程只是多跑一次极短的 BPF 程序。
+    crate::loader::tlog(format!("uprobe: {func_name} @ {func_addr:#x} in {uprobe_lib}"));
+
+    let global_link = uprobe.attach(None, func_addr, uprobe_lib, None)?;
+    info!("global uprobe attached: {global_link:?}");
+    crate::loader::tlog(format!("uprobe attached: {global_link:?}"));
+
+    // ---- v1.0.3：32 位（armeabi-v7a）链路 ----
+    //
+    // 纯 64 位系统上 /system/lib/libandroid_runtime.so 不存在（或没有 32 位 zygote），
+    // 这里必须**静默跳过**：不打 error、不 return Err，64 位主链路完全不受影响。
+    let uprobe_lib_32 = "/system/lib/libandroid_runtime.so";
+    let mut bridge_32 = String::new();
+    let mut args_count_32 = 0usize;
+    let mut link_32: Option<aya::programs::uprobe::UProbeLinkId> = None;
+
+    if std::path::Path::new(uprobe_lib_32).exists() {
+        match symbols::resolve_for_uprobe(uprobe_lib_32, specialize_prefix) {
+            Ok((func_name_32, func_addr_32)) => {
+                let params = ArgCounter::count(&func_name_32).unwrap_or(0);
+
+                // v1.0.5：32 位同样过一遍参数表校验。
+                // AAPCS32 下 jlong 占两个 4 字节槽，但**参数个数**与 64 位一致（20 / 22），
+                // 所以判定规则完全复用 check_argc。
+                // 32 位是可选链路：校验不过就整段跳过，64 位主链路不受影响。
+                let sig32 = common::signature::signature_of(&func_name_32).unwrap_or_default();
+                let core32 = common::zygote::core_signature_matches(&sig32, sdk);
+                let expect32 = common::zygote::argc_for(sdk).unwrap_or(0);
+                let check32 = common::zygote::check_argc(sdk, params, core32);
+                crate::compat::record_specialize_32(&func_name_32, sdk, params, expect32, check32);
+
+                if !check32.is_pass() {
+                    crate::loader::tlog(format!(
+                        "uprobe32: 参数表校验失败（sdk={sdk} params={params} result={}），32 位链路跳过",
+                        check32.label()
+                    ));
+                } else {
+                    // AAPCS32：每个 jlong 占两个 4 字节槽；Android 17 的尾部参数同样只透传。
+                    args_count_32 = common::zygote::inject_slots(sdk, params, true).unwrap_or(0);
+
+                    // v1.0.4：ARM32 的 SpecializeCommon 是 Thumb-2 函数，ELF 符号给的
+                    // 偏移带着 bit0 的 Thumb 标记（实机是奇数 0x162c21）。uprobe 走
+                    // perf_event_open，内核要求挂点偶对齐，传奇数直接 EINVAL ——
+                    // 这就是 "uprobe32 attach failed: perf_event_open failed" 的根因。
+                    let uprobe_offset_32 = func_addr_32 & !1u64;
+                    crate::loader::tlog(format!(
+                        "uprobe32: {func_name_32} @ {func_addr_32:#x} (attach {uprobe_offset_32:#x}) \
+                         in {uprobe_lib_32} (params={params} slots={args_count_32})"
+                    ));
+
+                    match uprobe.attach(None, uprobe_offset_32, uprobe_lib_32, None) {
+                        Ok(link) => {
+                            info!("32-bit uprobe attached: {link:?}");
+                            crate::loader::tlog("uprobe32 attached");
+                            // 从 64 位载荷路径推导 32 位路径：post-fs-data 可能把
+                            // tmpfs 建在 /dev 或 /debug_ramdisk，写死 /dev 会在后者上落空。
+                            bridge_32 = if bridge.ends_with("liblsposed_loader.so") {
+                                bridge.replace("liblsposed_loader.so", "liblsposed_loader32.so")
+                            } else {
+                                "/dev/zloader-lsposed/liblsposed_loader32.so".to_string()
+                            };
+                            link_32 = Some(link);
+                        }
+                        Err(err) => {
+                            // 挂不上就放弃 32 位，不影响 64 位
+                            crate::loader::tlog(format!("uprobe32 attach failed (忽略): {err}"));
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                crate::loader::tlog(format!("uprobe32 符号解析失败（忽略）: {err}"));
+            }
+        }
+    } else {
+        crate::loader::tlog("uprobe32: 无 /system/lib/libandroid_runtime.so，32 位链路跳过");
+    }
+    let _ = &link_32; // 活到主循环结束，避免 LinkId 提前 drop
+
+    // v1.4.0：uprobe 已 load + attach，eBPF 指令里的 ZYGOTE_PID fd 引用已固化；
+    // 此时 take_map 只移走 Rust 侧的 map 句柄，不影响已加载程序。
+    // 该句柄由两个后端共享：① allow.list 轮询热更新（冷启动/手工编辑兜底）
+    // ② scope.sock 直连服务端（Vector-ZD 推送，毫秒级生效）。
+    // 用 Arc<Mutex> 共享，锁内只做同步 map 操作、不跨 await。
+    match ebpf.take_map("ZYGOTE_PID") {
+        Some(raw_map) => {
+            match aya::maps::HashMap::<aya::maps::MapData, i32, u8>::try_from(raw_map) {
+                Ok(scope_map) => {
+                    let shared = std::sync::Arc::new(std::sync::Mutex::new(scope_map));
+                    // ① 轮询后端（冷启动 + WebUI 手工编辑兼容回退）
+                    task::spawn(spawn_allowlist_hotreload(shared.clone()));
+                    // ② scope.sock 直连服务端（Vector-ZD 推送，毫秒级生效）
+                    task::spawn(spawn_scope_server(shared));
+                    crate::loader::tlog("scope.sock + allow.list hotreload started");
+                }
+                Err(err) => {
+                    warn!("failed to wrap ZYGOTE_PID map: {err}");
+                }
+            }
+        }
+        None => {
+            warn!("ZYGOTE_PID map missing after uprobe load, scope backends disabled");
+        }
+    }
+
+    let mut tracker = BootloopTracker::new(
+        BOOTLOOP_DETECT_DURATION,
+        BOOTLOOP_DETECT_THRESHOLD
+    );
+    
+    let check_process = if let Some(filter) = filter {
+        unsafe {
+            let library = Box::new(Library::new(filter)?);
+            let library = Box::leak(library);  // Fixme: don't leak memory
+            let func: Symbol<extern "C" fn(libc::uid_t, *const c_char, *const c_char) -> bool> = library.get(b"check_process")?;
+            Some(func)
+        }
+    } else {
+        None
+    };
+
+    let mut async_channel = AsyncFd::new(channel)?;
+    let started = Instant::now();
+
+    loop {
+        // 这里是唯一"真正不可恢复"的面：ring buffer 的 fd 已经不可用（eBPF 程序被卸载、
+        // fd 被关、或内核返回硬错误）。瞬时 EINTR / EWOULDBLOCK 由 AsyncFd 内部消化，
+        // 走不到这里；真走到这里就把上下文塞进 anyhow，main 会连同上行写进 zloader.out。
+        let mut lock = async_channel.readable_mut().await.with_context(|| {
+            format!(
+                "ring buffer 读取失败（不可恢复）：pid={} uptime={:?}",
+                process::id(),
+                started.elapsed()
+            )
+        })?;
+        let entry = lock.get_inner_mut().next();
+
+        if entry.is_none() {
+            drop(entry);
+            lock.clear_ready();
+            continue
+        }
+
+        let res: Result<()> = try {
+            let buffer: [u8; size_of::<EbpfEvent>()] = (*entry.unwrap()).try_into()?;
+            let event: EbpfEvent = unsafe { mem::transmute(buffer) };
+
+            match event {
+                EbpfEvent::ZygoteStarted(pid) => {
+                    // v1.3.2 P2：移除了历史上的 zygote 探针/自检/注入实验线程
+                    // （zygote_selftest / zygote_inject / probe_zygote）。
+                    // 真正的注入统一由全局 uprobe 的 RequireInject 事件驱动，
+                    // 这里只记录事件，避免对每个 zygote 反复 ptrace 造成开机期副作用。
+                    info!("zygote (re)started: {pid}");
+                    crate::loader::tlog(format!("[zygote-event] started pid={pid} (no probe thread)"));
+                }
+                EbpfEvent::ZygoteForked(pid) => {
+                    debug!("zygote forked: {pid}");
+                }
+                EbpfEvent::ZygoteCrashed(pid) => {
+                    let crashes = tracker.zygote_crashed();
+
+                    // 【不要在这里退出】zygote 崩溃由 init 负责重启，而 uprobe 是
+                    // 全局挂在库文件上的（attach(None, ...)），新一代 zygote 起来照样命中，
+                    // 这里没有任何必须重置的状态。
+                    //
+                    // 历史：这一支原来是
+                    //     if tracker.zygote_crashed() { error!(...); break }
+                    // break 出主循环 → monitor::main 返回 Ok(()) → main 打
+                    // "monitor::main returned Ok (loader should never return)" 后 exit 0。
+                    // 实测开机 1~2 分钟后复现，重拉空档期内新建的 Vector 管理器/App 全部漏注。
+                    crate::loader::tlog(format!(
+                        "[zygote-event] CRASHED pid={pid} count={crashes}/{} window={}s（继续监听，不退出）",
+                        tracker.threshold,
+                        BOOTLOOP_DETECT_DURATION.as_secs()
+                    ));
+
+                    if crashes >= tracker.threshold {
+                        // 只在刚跨过阈值时打一次 error，避免刷屏；仍然不退出。
+                        if crashes == tracker.threshold {
+                            error!(
+                                "zygote 在 {}s 内退出 {crashes} 次（阈值 {}）：继续监听，不退出。\
+                                 若持续发生，检查 config/zygote_inject 门控下的注入是否把 zygote 弄崩。",
+                                BOOTLOOP_DETECT_DURATION.as_secs(),
+                                tracker.threshold
+                            );
+                        }
+                    } else {
+                        warn!("zygote crashed: {pid}（{crashes}/{} 次）", tracker.threshold);
+                    }
+                }
+                EbpfEvent::RequireUprobeAttach(pid) => {
+                    // uprobe 已经全局挂好，这里什么都不用做。
+                    debug!("[{pid}] fork seen (global uprobe already attached)");
+                }
+                EbpfEvent::RequireInject(pid, return_addr, entry_sp, entry_pc) => {
+                    debug!("[{pid}] inject required");
+                    // resume_later!(pid);
+
+                    // 全局 uprobe 不需要逐进程 detach
+
+                    let config = BridgeConfig {
+                        library: bridge.into(),
+                        library32: bridge_32.clone(),
+                        filter_fn: check_process.clone(),
+                        args_count,
+                        args_count_32,
+                        return_addr,
+                        entry_sp,
+                        entry_pc,
+                        pac,
+                    };
+
+                    task::spawn(async move {
+                        if let Err(err) = loader::handle_proc(pid, &config) {
+                            error!("failed to inject {pid}: {err}");
+                        }
+                    });
+                }
+                EbpfEvent::RequireUmount(pid) => {
+                    // 阶段 1 故意不卸载。
+                    //
+                    // 上游在这里 fork 一个 daemon，切进目标进程的 mount namespace，
+                    // 把"看起来像 KSU 模块挂载"的挂载点全部 MNT_DETACH 掉。
+                    // 这是**阶段 4 的隐藏功能**（让 App 看不到模块文件），
+                    // 而且它对**每个**进程都做，不管在不在注入白名单里。
+                    //
+                    // 2026-11-09 RMX5060 实测：filter_mounts_kernelsu() 把 /config、
+                    // /sys/fs/cgroup、/dev/memcg、/dev/cpuset 这些也判成了模块挂载
+                    // （挂载源是这个机型上 KSU 的 loop 设备），于是一路卸下去。
+                    // App 的 namespace 里没有 /sys/fs/cgroup 之后直接废掉 ——
+                    // 表现为开机卡在动画、sys.boot_completed 永远不置位，
+                    // 但 zygote / system_server 都还活着，非常难查。
+                    //
+                    // 阶段 1 只要"注入成功 + App 不崩"，不需要隐藏，所以这里只记日志。
+                    // 等阶段 4 要开这个功能时，必须先把 filter 收紧成只认真正的模块路径，
+                    // 并且只对白名单内的进程做。
+                    debug!("[{pid}] umount event ignored (阶段 1 不卸挂载)");
+                }
+            }
+
+            debug!("finish handling: {:?}", event);
+        };
+
+        if let Err(err) = res {
+            error!("error while handling event: {err}");
+        }
+
+    }
+
+    Ok(())
+}

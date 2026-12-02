@@ -1,0 +1,6 @@
+# ZLoader Core 注入白名单（WebUI 可随时可视化编辑并热重载）
+uid:1000
+uid:1001
+org.matrix.vector.manager
+com.coloros.calculator
+uid:2000

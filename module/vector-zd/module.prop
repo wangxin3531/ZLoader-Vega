@@ -1,0 +1,6 @@
+id=vector_zd
+name=Vector-ZD
+version=v0.1-beta8
+versionCode=1002
+author=wangxin3531 / JingMatrix / LSPosed
+description=基于 Vector 源码构建（致谢 JingMatrix / Vector 及上游 LSPosed），适配 ZLoader-Vega 注入底座的 Xposed 框架 · 0.1 内测版第八迭代

@@ -1,0 +1,138 @@
+use std::fmt::{Debug, Formatter};
+use std::mem;
+use std::os::fd::{AsFd, OwnedFd};
+use std::pin::Pin;
+
+use anyhow::Result;
+use fragile::Fragile;
+use jni_sys::JNIEnv;
+use common::zygote::SpecializeArgs;
+
+use crate::abi::{ApiAbi, AppSpecializeArgs, ModuleAbi, ServerSpecializeArgs};
+use crate::dlfcn::{dlopen_fd, dlsym, LibraryHandle};
+
+pub struct ZygiskModule {
+    id: String,
+    entry: fn(*const ApiAbi, JNIEnv),
+    api: Fragile<Pin<Box<ApiAbi>>>,
+    /// v1.0.4：dlopen 句柄。模块喊 `DLCLOSE_MODULE_LIBRARY` 时用它真正卸载，
+    /// 让 .so 从 `/proc/self/maps` 里消失（否则一开模块就全网裸奔）。
+    handle: LibraryHandle,
+}
+
+impl Debug for ZygiskModule {
+    fn fmt(&self, fmt: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(fmt, "ZygiskModule {{ id = {} }}", self.id)
+    }
+}
+
+macro_rules! impl_callback {
+    ($name: ident, $args_type: ty) => {
+        pub fn $name(&self, args: $args_type) -> bool {
+            let Some(module) = self.module() else {
+                return false;
+            };
+            (module.$name)(module.imp, args);
+            true
+        }
+    };
+}
+
+impl ZygiskModule {
+    pub fn new(name: &str, fd: OwnedFd) -> Result<Pin<Box<Self>>> {
+        let handle = dlopen_fd(fd.as_fd(), libc::RTLD_NOW)?;
+        let entry_fn: fn(*const ApiAbi, JNIEnv) = unsafe {
+            mem::transmute(dlsym(handle, "zygisk_module_entry")?)
+        };
+        
+        Ok(Box::pin(Self {
+            id: name.into(),
+            entry: entry_fn,
+            api: Fragile::new(Box::pin(ApiAbi::new(name))),
+            handle,
+        }))
+    }
+    
+    #[allow(dead_code)]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    
+    fn api(&self) -> &ApiAbi {
+        self.api.get()
+    }
+    
+    /// v1.4.4：`+0x00` 现在是 ModuleContext 指针，module_abi 挂在上下文里。
+    /// 模块若从未注册（entry 里没调 registerModule），这里返回 None ——
+    /// 调用方跳过回调即可，绝不解引用空指针（本 crate 是 panic=abort，
+    /// 一次空指针解引用就是 system_server 软重启）。
+    fn module(&self) -> Option<&ModuleAbi> {
+        unsafe {
+            let impl_ptr = self.api().impl_ptr;
+            if impl_ptr.is_null() {
+                return None;
+            }
+            let abi = (*impl_ptr).module_abi;
+            if abi.is_null() {
+                None
+            } else {
+                Some(&*abi)
+            }
+        }
+    }
+    
+    pub fn entry(&self, env: JNIEnv) {
+        (self.entry)(self.api(), env);
+    }
+
+    // ========================================================================
+    // v1.0.4：DLCLOSE_MODULE_LIBRARY
+    // ========================================================================
+
+    /// 模块是否调过 `setOption(DLCLOSE_MODULE_LIBRARY)`。
+    pub fn dlclose_requested(&self) -> bool {
+        unsafe {
+            let ctx = self.api().impl_ptr;
+            !ctx.is_null() && (*ctx).dlclose_requested
+        }
+    }
+
+    /// 真正卸载本模块的 `.so`；返回 `true` 表示本次执行了 dlclose。
+    ///
+    /// 顺序有讲究：**先把 `ModuleContext.module_abi` 置空再 dlclose**。
+    /// 置空后 `module()` 一律返回 `None`，任何迟到的回调都会走"未注册"分支
+    /// 直接返回 false，绝不会跳进已卸载的代码页；反过来做就是 UAF。
+    /// 模块自己的 `entry` 指针同样悬垂，但 `entry` 只在 zygote 阶段调用过，
+    /// 那时还没到 dlclose。
+    pub fn dlclose_if_requested(&mut self) -> bool {
+        if !self.dlclose_requested() {
+            return false;
+        }
+        let raw = self.handle.as_ptr();
+        if raw.is_null() {
+            return false;
+        }
+        unsafe {
+            let ctx = self.api().impl_ptr;
+            if !ctx.is_null() {
+                (*ctx).module_abi = std::ptr::null();
+            }
+            libc::dlclose(raw);
+        }
+        self.handle = LibraryHandle::null();
+        true
+    }
+
+    pub fn args_app(&self, args: &SpecializeArgs) -> Option<AppSpecializeArgs> {
+        self.module().map(|m| AppSpecializeArgs::new(args, m.version))
+    }
+
+    pub fn args_server(&self, args: &SpecializeArgs) -> Option<ServerSpecializeArgs> {
+        self.module().map(|m| ServerSpecializeArgs::new(args, m.version))
+    }
+    
+    impl_callback!(pras, &AppSpecializeArgs);
+    impl_callback!(poas, &AppSpecializeArgs);
+    impl_callback!(prss, &ServerSpecializeArgs);
+    impl_callback!(poss, &ServerSpecializeArgs);
+}

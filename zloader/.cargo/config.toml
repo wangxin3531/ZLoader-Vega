@@ -1,0 +1,33 @@
+# Restored from upstream Mufanc/z-loader (missing in the 2026-11-09 backup),
+# then adapted for a Windows host build.
+#
+# Upstream original:
+#   [alias]
+#   xbuild = "run --package xbuild --"
+#   [env]
+#   PATHEXT = { value = "bin", relative = true }
+#   PROJECT_ROOT = { value = ".", relative = true }
+#   EBPF_TARGET = "bpfel-unknown-none"
+#   PROFILE = "debug"
+
+[alias]
+xbuild = "run --package xbuild --"
+
+[env]
+# Upstream repurposes PATHEXT as "put <repo>/bin on PATH" (it points at the
+# aarch64-linux-android-clang sh wrappers). Those wrappers cannot execute on
+# Windows, and clobbering the real PATHEXT breaks Windows tool resolution, so
+# the key is intentionally dropped here. CC_<target> is set by the build script.
+PROJECT_ROOT = { value = ".", relative = true }
+EBPF_TARGET = "bpfel-unknown-none"
+PROFILE = "debug"  # overridden to "release" by build_windows.ps1
+
+# crates.io was unreachable / extremely slow from this host (see notes).
+[source.crates-io]
+replace-with = "rsproxy-sparse"
+
+[source.rsproxy-sparse]
+registry = "sparse+https://rsproxy.cn/index/"
+
+[net]
+retry = 3
