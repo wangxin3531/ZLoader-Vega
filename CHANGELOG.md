@@ -5,6 +5,14 @@
 
 ---
 
+## v0.1-beta10-r3（versionCode 25）· 2026-12-03
+
+取代 `v0.1-beta10-r2`（已删除 Release 与 Tag）。
+
+- **修复第三方扩白 App 的 companion 通道误拒（r3 关键热修）**：重构 `zl_companion` 匿名 broker 的 UID 校验逻辑（`broker_peer_allowed`），修复 `r2` 中未写入 `allow.list`、仅由第三方模块（如 `fuckgetpriority` / `hma_oss_zygisk` / `oh_my_keymint`）扩白加载的 App 调用 `getModuleDir()` 失败的问题。
+- 其余沿用 `r2`：SELinux 策略 0 条活跃规则、匿名 `socketpair` + `pidfd_getfd` broker、三架构 `#[naked]` 尾调用 `dlclose` 自卸载、`elf_loader` 符号复核与 `ABS` 重定位修正、临时 Root 首次镜像部署、`no_self_unload.flag` / `legacy_sock.flag` 排障开关。
+- 实测：天玑 9300+（Android 15 / GKI 6.1）、Android 16（GKI 6.6 / 临时 KSU）。
+
 # ZLoader-Vega（v0.1-beta10-r2 源码快照）
 
 > 快照时间：2026-12-03

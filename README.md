@@ -4,7 +4,7 @@
 
 **轻量级 Android eBPF + ptrace 进程级按需注入底座** —— 不进 Zygote、默认不碰非白名单 App、零系统分区挂载、0 条 SELinux 策略。
 
-> 本项目是一次「另寻蹊径」的开源探索分支，基于前辈成果做轻量实现尝试，**无意也不宣称替代** Riru、LSPosed、Zygisk 或 Zygisk Next。当前 `v0.1-beta10-r2`（versionCode 24），处于小范围多机型内测阶段。
+> 本项目是一次「另寻蹊径」的开源探索分支，基于前辈成果做轻量实现尝试，**无意也不宣称替代** Riru、LSPosed、Zygisk 或 Zygisk Next。当前 `v0.1-beta10-r3`（versionCode 25），处于小范围多机型内测阶段。
 
 ## 致谢
 

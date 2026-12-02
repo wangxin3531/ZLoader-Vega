@@ -391,16 +391,17 @@ unsafe extern "C" fn trampoline() {
         "mov rcx, [rsp]",       // 6. 取回原返回地址
         "add rsp, 16",
         "pop rbp",
-        "add rsp, 8",           // 7. 丢弃入口返回地址槽，sp 回到等效 ret 后状态
+        // v0.1-beta10-r3：入口是 ret 跳进来的，原返回槽已由 ret 弹出，
+        // 这里再 add rsp,8 会多弹 8 字节把调用者栈顶带走（beta10-r2 的回归点）。
         "test rax, rax",
         "jz 2f",
         "test rdx, rdx",
         "jz 2f",
-        "mov rdi, rax",         // 8. arg0 = handle
-        "push rcx",             // 9. 压入真实返回地址：dlclose 的 ret 直接弹回 ZLB_RETURN_ADDRESS
+        "mov rdi, rax",         // 7. arg0 = handle
+        "push rcx",             // 8. 压入真实返回地址：dlclose 的 ret 直接弹回 ZLB_RETURN_ADDRESS
         "jmp rdx",
         "2:",
-        "jmp rcx",              // 10. 常驻路径：跳回真实返回地址
+        "jmp rcx",              // 9. 常驻路径：跳回真实返回地址
         probe = sym zlb_probe_ra,
         hook = sym after_specialize,
         options(noreturn)

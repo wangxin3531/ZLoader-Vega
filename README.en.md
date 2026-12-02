@@ -4,7 +4,7 @@
 
 **A lightweight Android eBPF + ptrace process-level on-demand injection base** — no Zygote entry, no touching non-allowlisted apps by default, zero system partition mounts, 0 active SELinux policies.
 
-> An open-source "side-path" exploration built on the shoulders of prior work. It makes **no claim to replace** Riru, LSPosed, Zygisk or Zygisk Next. Current `v0.1-beta10-r2` (versionCode 24), early multi-device beta.
+> An open-source "side-path" exploration built on the shoulders of prior work. It makes **no claim to replace** Riru, LSPosed, Zygisk or Zygisk Next. Current `v0.1-beta10-r3` (versionCode 25), early multi-device beta.
 
 ## Acknowledgements
 

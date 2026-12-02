@@ -335,7 +335,7 @@ impl ApiBridge for ZygiskCompat {
         // v0.1-beta10：将第三方模块加载统一推迟到 on_specialize，
         // 确保 zloader 已将 ZLB_WANT_LSPOSED / ZLB_ENABLED_MODS_BUF / ZLB_COMPANION_FD
         // 全部写入内存后再加载模块，彻底避免 ctor 阶段访问外部清单文件。
-        trace_api("on_dlopen: begin (v0.1-beta10-r2 zero-sepolicy deferred host)");
+        trace_api("on_dlopen: begin (v0.1-beta10-r3 zero-sepolicy deferred host)");
 
         // 【v1.3.2 P1 移除】曾在这里 conceal_self() 把自身映射匿名化。
         // conceal.rs 的 anonymize_range() 会在 .text 自身执行期间先以

@@ -292,6 +292,29 @@ fn peer_allowed_by(uid: u32, wildcard: bool, uids: &[u32]) -> bool {
     uids.binary_search(&uid).is_ok()
 }
 
+// ---------------------------------------------------------------------------
+// v0.1-beta10-r3：broker 通道专用准入
+//
+// 由 zloader 经 pidfd_getfd 转交来的 ctrl_fd，其调用链在 root 侧已经过完整准入：
+// run_broker_loop() 用 SO_PEERCRED 确认接入方 uid==0（只有 zloader 自己），
+// 目标 App 由 zloader 的 allow.list + augment_with_module_targets()（第三方模块
+// 扩白）判过。这里如果再按 allow.list 复核一遍，就会误杀「只由模块 config 扩白、
+// 未在 allow.list 显式列出」的 App —— beta10-r2 的 P0 回归正是这条。
+//
+// 所以 broker 路径只守 P2-A 红线：radio(1001)/shell(2000) 以及所有 <10000 的
+// 系统公共身份一律拒绝；0/1000 与 uid>=10000 放行，交给闸门 2（module_allowed）
+// 继续校验模块级权限。
+// ---------------------------------------------------------------------------
+fn broker_peer_allowed(uid: u32) -> bool {
+    if uid == 0 || uid == 1000 {
+        return true;
+    }
+    if uid == UID_RADIO || uid == UID_SHELL || uid < UID_FIRST_APP {
+        return false;
+    }
+    true
+}
+
 /// 请求的模块是否允许。语法合法之外，还必须在启用名单内或是核心模块。
 ///
 /// 带上请求方 uid：核心模块（vector_zd）对普通 App 还要求它落在 LSPosed 作用域内。
@@ -874,7 +897,7 @@ fn serve_module_companion(client_fd: c_int, id: &str) {
 // ---------------------------------------------------------------------------
 
 fn main() {
-    log("=== zl_companion start (v0.1-beta10-r2 匿名 socketpair broker + 零 SELinux 策略) ===");
+    log("=== zl_companion start (v0.1-beta10-r3 匿名 socketpair broker + 零 SELinux 策略) ===");
     // 记下自己的域：万一 sockcreate 失败，排查 sepolicy 时需要知道 socket 实际落在哪个域
     if let Ok(ctx) = fs::read_to_string("/proc/self/context") {
         log(&format!("self context: {}", ctx.trim()));
@@ -1417,9 +1440,10 @@ fn recv_msg_with_fd(sock: c_int, buf: &mut [u8]) -> (isize, Option<c_int>) {
 /// 目标进程退出或桥接库自卸载关闭对端时立即 EOF 退出，零线程/fd 泄漏。
 fn serve_brokered_client(ctrl_fd: c_int, cred: libc::ucred, payload_entry: Option<usize>) {
     set_recv_timeout_ms(ctrl_fd, 0);
-    if !peer_allowed(&cred) {
+    // v0.1-beta10-r3：broker 路径改用专用准入，不再查不含扩白条目的 allow.list
+    if !broker_peer_allowed(cred.uid) {
         log_err(&format!(
-            "[broker] 拒绝连接: uid={} pid={} 不在白名单",
+            "[broker] 拒绝连接: uid={} pid={} 系统公共身份拒绝",
             cred.uid, cred.pid
         ));
         unsafe { libc::close(ctrl_fd) };
