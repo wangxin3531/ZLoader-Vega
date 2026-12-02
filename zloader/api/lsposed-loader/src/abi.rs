@@ -355,12 +355,33 @@ extern "C" fn api_plt_commit() -> bool {
 /// 由 `post-fs-data.sh` 在我们自己的 tmpfs 目录里创建，权限 0666。
 const COMPANION_SOCKET: &str = "/dev/zloader-lsposed/companion.sock";
 
-/// v1.4.4 companion 双命令协议（首字节区分）：
+/// v0.1-beta10：由 zloader 在注入期通过匿名 socketpair + pidfd_getfd 预建的控制通道 fd。
+/// >= 0 时全程走匿名多路复用通道，不再 connect("/dev/zloader-lsposed/companion.sock")，
+/// 彻底消除 zloader_companion_sock 相关 SELinux 规则。-1 时回退旧具名路径（legacy_sock.flag）。
+#[no_mangle]
+pub static mut ZLB_COMPANION_FD: c_int = -1;
+
+static COMPANION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 自卸载前主动关闭匿名控制通道，避免目标进程残留多余 fd。
+pub fn close_companion_fd() {
+    let _g = COMPANION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        if ZLB_COMPANION_FD >= 0 {
+            libc::close(ZLB_COMPANION_FD);
+            ZLB_COMPANION_FD = -1;
+        }
+    }
+}
+
+/// companion 命令协议（首字节区分）：
 ///   0x01 = 要一个模块目录 fd（SCM_RIGHTS 回传）
-///   0x02 = 要一个第三方模块的 companion 连接（服务端 dlopen 该模块并调 entry(fd)）
+///   0x02 = 要一个第三方模块的 companion 连接（匿名通道附带 SCM_RIGHTS(pair_fd)）
+///   0x03 = 要一个主载荷（LSPosed / Vector-ZD）的 companion 连接（匿名通道附带 SCM_RIGHTS(pair_fd)）
 const REQ_MODULE_DIR: u8 = 0x01;
 const REQ_COMPANION: u8 = 0x02;
-/// 服务端回传目录 fd 时的成功标记字节。
+const REQ_PRIMARY_COMPANION: u8 = 0x03;
+/// 服务端回传目录 fd / 确认伴随连接时的成功标记字节。
 const REPL_OK: u8 = b'K';
 
 /// 模块 ID 白名单字符集：只允许 `[A-Za-z0-9_-]`，长度 1..=63。
@@ -416,14 +437,71 @@ fn write_all(fd: c_int, mut buf: &[u8]) -> bool {
 }
 
 
-/// 发 `[cmd][u16 len][module_id]` 请求头。
-fn send_request(fd: c_int, cmd: u8, id: &str) -> bool {
+/// 拼装 `[cmd][u16 len][module_id]` 请求头。
+fn build_request(cmd: u8, id: &str) -> Vec<u8> {
     let bytes = id.as_bytes();
     let mut req = Vec::with_capacity(3 + bytes.len());
     req.push(cmd);
     req.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
     req.extend_from_slice(bytes);
+    req
+}
+
+/// 发 `[cmd][u16 len][module_id]` 请求头。
+fn send_request(fd: c_int, cmd: u8, id: &str) -> bool {
+    let req = build_request(cmd, id);
     write_all(fd, &req)
+}
+
+/// 单次 sendmsg 同时发送请求头与一个 SCM_RIGHTS fd（匿名多路复用通道用）。
+fn send_request_with_fd(ctrl_fd: c_int, cmd: u8, id: &str, pass_fd: c_int) -> bool {
+    let mut req = build_request(cmd, id);
+    let mut iov = libc::iovec {
+        iov_base: req.as_mut_ptr() as *mut c_void,
+        iov_len: req.len(),
+    };
+    let mut cmsg_buf = [0u8; 64];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr() as *mut c_void;
+    msg.msg_controllen = cmsg_buf.len() as _;
+
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        if cmsg.is_null() {
+            return false;
+        }
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<c_int>() as u32) as _;
+        *(libc::CMSG_DATA(cmsg) as *mut c_int) = pass_fd;
+        msg.msg_controllen = libc::CMSG_SPACE(std::mem::size_of::<c_int>() as u32) as _;
+        loop {
+            let n = libc::sendmsg(ctrl_fd, &msg, libc::MSG_NOSIGNAL);
+            if n == req.len() as isize {
+                return true;
+            }
+            if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return false;
+        }
+    }
+}
+
+fn read_ack_byte(fd: c_int) -> Option<u8> {
+    let mut b = [0u8; 1];
+    loop {
+        let n = unsafe { libc::read(fd, b.as_mut_ptr() as *mut c_void, 1) };
+        if n == 1 {
+            return Some(b[0]);
+        }
+        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return None;
+    }
 }
 
 /// 用 `recvmsg` 收一次带 SCM_RIGHTS 的回复。
@@ -473,6 +551,35 @@ fn recv_with_fd(fd: c_int) -> (Option<u8>, Option<c_int>) {
 /// 以 root 打开目录后，把 dirfd 经 SCM_RIGHTS 传过来 —— fd 一旦落到目标进程，
 /// 后续 `openat`/`fdopendir` 走的是 fd 而非路径，DAC 路径检查被绕过。
 fn request_dir_via_companion(id: &str) -> Option<c_int> {
+    // v0.1-beta10 优先走预建匿名 socketpair 控制通道（零 SELinux 策略）
+    {
+        let _g = COMPANION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ctrl = unsafe { ZLB_COMPANION_FD };
+        if ctrl >= 0 {
+            if send_request(ctrl, REQ_MODULE_DIR, id) {
+                let (status, dirfd) = recv_with_fd(ctrl);
+                if let (Some(REPL_OK), Some(dfd)) = (status, dirfd) {
+                    return Some(dfd);
+                }
+                if status.is_none() {
+                    // 对端已断，清空句柄以便走回退
+                    unsafe {
+                        libc::close(ctrl);
+                        ZLB_COMPANION_FD = -1;
+                    }
+                } else {
+                    return None;
+                }
+            } else {
+                unsafe {
+                    libc::close(ctrl);
+                    ZLB_COMPANION_FD = -1;
+                }
+            }
+        }
+    }
+
+    // 回退路径（仅当 legacy_sock.flag 启用时存在）
     let fd = connect_unix(COMPANION_SOCKET)?;
     if !send_request(fd, REQ_MODULE_DIR, id) {
         unsafe { libc::close(fd) };
@@ -489,12 +596,70 @@ fn request_dir_via_companion(id: &str) -> Option<c_int> {
 
 /// `connectCompanion`：连上 companion 守护，把 fd 交回模块。
 ///
-/// 主载荷（LSPosed / Vector-ZD）保持裸连接 —— 它的 `zygisk_companion_entry`
-/// 自己就是协议端。第三方模块先发 `0x02 + module_id` 握手，服务端据此 dlopen
-/// `<模块>/zygisk/arm64-v8a.so` 并把同一个 fd 交给它的 `zygisk_companion_entry`。
+/// v0.1-beta10：当 `ZLB_COMPANION_FD >= 0` 时，在本地建一对匿名 socketpair，
+/// 把对端经由控制通道以 SCM_RIGHTS 交给 `zl_companion`，全程不触碰具名路径；
+/// 仅当控制通道未配置时回退旧版具名 socket（legacy_sock.flag）。
 extern "C" fn api_connect_companion(ctx: *mut ModuleContext) -> c_int {
     let id = ctx_id(ctx);
     let primary = id.is_empty() || id == "LSPosed" || id == "Vector-ZD";
+
+    if !primary && !is_valid_module_id(&id) {
+        trace_api(&format!("API connectCompanion: 模块 ID 非法 {id:?}，拒绝"));
+        return -1;
+    }
+
+    // 优先走匿名控制通道：本地建 socketpair，把 pair[1] 经 SCM_RIGHTS 交由 zl_companion 接管
+    {
+        let _g = COMPANION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ctrl = unsafe { ZLB_COMPANION_FD };
+        if ctrl >= 0 {
+            let mut pair = [-1 as c_int; 2];
+            let rc = unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                    0,
+                    pair.as_mut_ptr(),
+                )
+            };
+            if rc == 0 {
+                let cmd = if primary { REQ_PRIMARY_COMPANION } else { REQ_COMPANION };
+                let req_id = if primary { "" } else { id.as_str() };
+                let sent = send_request_with_fd(ctrl, cmd, req_id, pair[1]);
+                unsafe { libc::close(pair[1]) };
+                if sent {
+                    match read_ack_byte(ctrl) {
+                        Some(REPL_OK) => {
+                            trace_api(&format!(
+                                "API connectCompanion({}) -> fd={} (匿名 socketpair)",
+                                if id.is_empty() { "?" } else { &id },
+                                pair[0]
+                            ));
+                            return pair[0];
+                        }
+                        Some(_) => {
+                            unsafe { libc::close(pair[0]) };
+                            trace_api(&format!("API connectCompanion({id}): 服务端拒绝"));
+                            return -1;
+                        }
+                        None => {
+                            unsafe {
+                                libc::close(pair[0]);
+                                libc::close(ctrl);
+                                ZLB_COMPANION_FD = -1;
+                            }
+                        }
+                    }
+                } else {
+                    unsafe {
+                        libc::close(pair[0]);
+                        libc::close(ctrl);
+                        ZLB_COMPANION_FD = -1;
+                    }
+                }
+            }
+        }
+    }
 
     let fd = match connect_unix(COMPANION_SOCKET) {
         Some(fd) => fd,
@@ -508,11 +673,6 @@ extern "C" fn api_connect_companion(ctx: *mut ModuleContext) -> c_int {
     };
 
     if !primary {
-        if !is_valid_module_id(&id) {
-            trace_api(&format!("API connectCompanion: 模块 ID 非法 {id:?}，断开"));
-            unsafe { libc::close(fd) };
-            return -1;
-        }
         if !send_request(fd, REQ_COMPANION, &id) {
             trace_api(&format!("API connectCompanion({id}): 发送握手失败"));
             unsafe { libc::close(fd) };
@@ -523,7 +683,7 @@ extern "C" fn api_connect_companion(ctx: *mut ModuleContext) -> c_int {
     trace_api(&format!(
         "API connectCompanion({}) -> fd={fd}{}",
         if id.is_empty() { "?" } else { &id },
-        if primary { "（主载荷，裸连接）" } else { "（第三方 0x02 握手）" }
+        if primary { "（主载荷，legacy 裸连接）" } else { "（第三方 legacy 0x02 握手）" }
     ));
     fd
 }

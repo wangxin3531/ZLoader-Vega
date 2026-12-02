@@ -497,6 +497,8 @@
   <div class="row"><span class="k" data-i18n="stSock">scope.sock</span><span class="v" id="st-sock">…</span></div>
   <div class="row"><span class="k" data-i18n="stThird">第三方模块</span><span class="v" id="st-third">…</span></div>
   <div class="row"><span class="k" data-i18n="stLog">日志占用</span><span class="v mono" id="st-log">…</span></div>
+  <div class="row"><span class="k" data-i18n="stMode">运行形态</span><span class="v" id="st-mode">…</span></div>
+  <div class="row"><span class="k" data-i18n="stLoader">加载器模式</span><span class="v" id="st-loader">…</span></div>
 </section>
 
 <section class="card anim">
@@ -582,6 +584,13 @@ var I18N = {
     stSock: "scope.sock",
     stThird: "第三方模块",
     stLog: "日志占用",
+    stMode: "运行形态",
+    stLoader: "加载器模式",
+    modePersistent: "常驻 Root",
+    modeTemp: "临时 Root",
+    modeHybrid: "热拉起模式",
+    loaderCustom: "自研 ELF 加载器（绕开系统 Linker）",
+    loaderSystem: "系统 Linker（回退）",
     running: "运行中",
     stopped: "未运行",
     disabled: "已停用",
@@ -650,6 +659,13 @@ var I18N = {
     stSock: "scope.sock",
     stThird: "第三方模組",
     stLog: "日誌佔用",
+    stMode: "運行形態",
+    stLoader: "載入器模式",
+    modePersistent: "常駐 Root",
+    modeTemp: "臨時 Root",
+    modeHybrid: "熱拉起模式",
+    loaderCustom: "自研 ELF 載入器（繞開系統 Linker）",
+    loaderSystem: "系統 Linker（回退）",
     running: "執行中",
     stopped: "未執行",
     disabled: "已停用",
@@ -899,7 +915,10 @@ function probeCmd() {
     "VE=$(grep -m1 \"^version=\" $M/module.prop 2>/dev/null | cut -d= -f2-); " +
     "LS=$(stat -c %s $V/zloader.out 2>/dev/null || echo 0); " +
     "GS=$(stat -c %s /data/adb/zloader-vector.log 2>/dev/null || echo 0); " +
-    "echo \"ZL|$P|$A|$S|$T|$I|$D|$W|$Y|$B|$VE|$LS|$GS\"; " +
+    "RM=0; if [ -f $V/standalone.active ]; then RM=1; fi; " +
+    "RMV=2; if [ -f $V/boot_stage_ok ]; then RMV=0; else if [ \"$(getprop sys.boot_completed)\" = 1 ]; then RMV=1; fi; fi; " +
+    "LM=0; if [ -f /dev/zloader-lsposed/use_system_linker.flag ] || [ \"$ZLOADER_USE_SYSTEM_LINKER\" = 1 ]; then LM=1; fi; " +
+    "echo \"ZL|$P|$A|$S|$T|$I|$D|$W|$Y|$B|$VE|$LS|$GS|$RM|$RMV|$LM\"; " +
     "for m in /data/adb/modules/*; do " +
       "[ -d \"$m\" ] || continue; " +
       "id=${m##*/}; h64=0; h32=0; " +
@@ -936,6 +955,10 @@ function renderState(zl) {
   var ver = zl[9] || "";
   var logOut = zl[10] || "0";
   var logMain = zl[11] || "0";
+  var standalone = zl[12] === "1";
+  var bootOk = zl[13] === "0";
+  var bootDone = zl[13] === "1";
+  var sysLinker = zl[14] === "1";
 
   STATE.running = running;
   STATE.disabled = dis;
@@ -976,6 +999,8 @@ function renderState(zl) {
   setText("st-scope", t("nItems", scope));
   setText("st-sock", sock ? t("ready") : t("notReady"), sock ? "ok" : "warn");
   setText("st-third", t("nEnabled", third));
+  setText("st-mode", standalone ? t("modeTemp") : (bootOk ? t("modePersistent") : (bootDone ? t("modeHybrid") : t("modePersistent"))));
+  setText("st-loader", sysLinker ? t("loaderSystem") : t("loaderCustom"));
 
   var total = (parseInt(logOut, 10) || 0) + (parseInt(logMain, 10) || 0);
   setText("st-log", fmtKB(total));

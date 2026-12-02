@@ -17,12 +17,12 @@ import re
 import subprocess
 import sys
 
-SRC = r"/workspace/build/ZLoader-Vega-Source-v0.1-beta8/zloader/api/lsposed-loader/src/bin/zl_companion.rs"
-MON = r"/workspace/build/ZLoader-Vega-Source-v0.1-beta8/zloader/loader/userspace/src/monitor.rs"
+SRC = r"D:/workbuddy-all/projects/ZLoader-Vega-Source-v0.1-beta9/zloader/api/lsposed-loader/src/bin/zl_companion.rs"
+MON = r"D:/workbuddy-all/projects/ZLoader-Vega-Source-v0.1-beta9/zloader/loader/userspace/src/monitor.rs"
 TMP = r"/workspace/build"
-TC = r"/root/.rustup/toolchains/nightly-2024-09-01-x86_64-unknown-linux-gnu"
-RUSTC = f"{TC}/bin/rustc"
-RUST_LLD = "/usr/bin/gcc"  # Linux 本机链接器
+TC = r"D:/workbuddy-all/toolchain/.rustup/toolchains/nightly-2024-09-01-x86_64-pc-windows-gnu"
+RUSTC = f"{TC}/bin/rustc.exe"
+RUST_LLD = f"{TC}/lib/rustlib/x86_64-pc-windows-gnu/bin/rust-lld.exe"  # Windows 主机：rust-lld
 
 
 def extract_item(text, decl):

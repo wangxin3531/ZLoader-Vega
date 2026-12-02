@@ -684,11 +684,21 @@ type ScopeMap = aya::maps::HashMap<aya::maps::MapData, i32, u8>;
 
 const PACKAGES_LIST: &str = "/data/system/packages.list";
 const SCOPE_SOCK: &str = "/dev/zloader-lsposed/scope.sock";
-/// v0.1-beta6 P1-C：scope.sock 与 companion.sock 拆成两个 SELinux 类型。
-/// scope.sock 是"改作用域"的唯一入口，只允许 root 域建/连；companion.sock 才需要
-/// 对 App 与 system_server 放行。两者合成一个 zloader_sock 时，写作用域的通道
-/// 等于对 isolated_app / adbd 全域开放。
-const SCOPE_SOCK_CONTEXT: &str = "u:object_r:zloader_scope_sock:s0";
+/// v0.1-beta10：内存态 LSPosed 分流 UID 集合（供 loader.rs 在注入期直接 poke 写入
+/// ZLB_WANT_LSPOSED，目标进程不再读取任何清单文件，彻底消除 system_file 规则）。
+static LSPOSED_UID_CACHE: std::sync::OnceLock<std::sync::RwLock<HashSet<i32>>> =
+    std::sync::OnceLock::new();
+
+pub fn is_lsposed_uid(uid: i32) -> bool {
+    if uid == SYSTEM_UID {
+        return true;
+    }
+    LSPOSED_UID_CACHE
+        .get()
+        .and_then(|lk| lk.read().ok())
+        .map(|set| set.contains(&uid))
+        .unwrap_or(false)
+}
 
 /// 取对端真实凭据（AF_UNIX + SO_PEERCRED，内核在 connect 时写死，对端伪造不了）。
 ///
@@ -840,6 +850,23 @@ fn write_lsposed_uids(uids: &[i32]) -> std::io::Result<()> {
 /// 宁可多加载也不能让 LSPosed 整体不工作）。
 fn refresh_lsposed_uids(entries: &[String], packages_text: &str, tag: &str) {
     let uids = lsposed_uids_from(entries, packages_text);
+    // 1) 更新内存缓存（zloader 注入期直接 poke 写入目标进程，零文件访问）
+    {
+        let lock = LSPOSED_UID_CACHE.get_or_init(|| std::sync::RwLock::new(HashSet::new()));
+        if let Ok(mut guard) = lock.write() {
+            guard.clear();
+            guard.extend(uids.iter().copied());
+        }
+    }
+    // 2) 同步一份 root-only 清单到 state_dir 供 zl_companion 校验
+    {
+        let root_copy = format!("{}/lsposed_uids.list", state_dir());
+        let mut body = String::new();
+        for u in &uids {
+            body.push_str(&format!("{u}\n"));
+        }
+        let _ = std::fs::write(&root_copy, body);
+    }
     match write_lsposed_uids(&uids) {
         Ok(()) => info!("[{tag}] lsposed_uids.list <- {} uid(s): {:?}", uids.len(), uids),
         Err(e) => {
@@ -1018,6 +1045,73 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
     }
 }
 
+/// 读 `/proc/<pid>/status` 的 real uid（第一行 `Uid:` 的第一个字段）。
+fn proc_uid(pid: i32) -> Option<u32> {
+    let txt = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in txt.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            return rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    None
+}
+
+/// 找正在运行的 system_server：cmdline 第一个参数必须**精确等于** `system_server`，
+/// 且 real uid 必须是 1000。两者缺一不可 —— 只按名字匹配会被同名 App 骗到，
+/// 只按 uid 匹配会把一堆 system 进程都算进来。
+fn find_running_system_server() -> Option<i32> {
+    for entry in std::fs::read_dir("/proc").ok()? {
+        let Ok(entry) = entry else { continue };
+        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else {
+            continue;
+        };
+        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else { continue };
+        let argv0 = cmdline.split(|b| *b == 0).next().unwrap_or(&[]);
+        if argv0 != b"system_server" {
+            continue;
+        }
+        if proc_uid(pid) == Some(1000) {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+/// 开机后热拉起场景：等 eBPF 监控循环稳定，再对 system_server 做一次重入。
+///
+/// 为什么要重试：`service.sh` 拉起 zloader 的时刻，system_server 可能还没把
+/// 目标库映射进来（或者刚 fork 完还在 exec 中）。每 2 秒试一次、最多 15 次，
+/// 命中即停；全部落空只记一条 warn，不影响主循环与常驻行为。
+async fn late_inject_system_server(bridge: String) {
+    for attempt in 1..=15 {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let Some(pid) = find_running_system_server() else {
+            if attempt == 15 {
+                crate::loader::tlog("[late-inject-ss] system_server not found after 30s");
+            }
+            continue;
+        };
+        let b = bridge.clone();
+        let res = task::spawn_blocking(move || crate::loader::reinject_pid(pid, &b)).await;
+        match res {
+            Ok(Ok(msg)) => {
+                crate::loader::tlog(format!("[late-inject-ss] pid={pid} ok: {msg}"));
+                info!("[late-inject-ss] pid={pid} ok");
+                return;
+            }
+            Ok(Err(err)) => {
+                crate::loader::tlog(format!("[late-inject-ss] pid={pid} failed: {err:#}"));
+                warn!("[late-inject-ss] pid={pid} failed: {err:#}");
+                return;
+            }
+            Err(join) => {
+                crate::loader::tlog(format!("[late-inject-ss] join error: {join}"));
+                return;
+            }
+        }
+    }
+}
+
 /// v1.4.0：Vector-ZD ↔ ZLoader-Vega 专属直连通道。
 /// 监听 /dev/zloader-lsposed/scope.sock，短连接行协议：
 ///   SYNC_SCOPE\n  然后每行 uid:<N> / 包名 / *  END\n
@@ -1040,14 +1134,10 @@ async fn spawn_scope_server(map: std::sync::Arc<std::sync::Mutex<ScopeMap>>) {
         let _ = std::fs::create_dir_all(parent);
     }
 
-    // 用 nix 手动建 socket：必须在 socket() 那一刻写 sockcreate 上下文，
-    // 才能让 socket 对象带上 zloader_scope_sock SID（connectto 校验的是对象 SID，不是路径标签）。
-    let raw_fd = {
-        let _ = std::fs::write("/proc/self/attr/sockcreate", SCOPE_SOCK_CONTEXT.as_bytes());
-        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-        let _ = std::fs::write("/proc/self/attr/sockcreate", b"\0");
-        fd
-    };
+    // v0.1-beta10：zloader 与 vectord 均运行在 su 域，直接以原生 su 上下文建 socket，
+    // 不写自定义 sockcreate，零 SELinux 策略污染；安全边界继续由 0660 root:root +
+    // SO_PEERCRED (uid==0 || (uid==1000 && gid==0)) 双重守住。
+    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
     if raw_fd < 0 {
         log("socket() failed, scope.sock server disabled".into());
         return;
@@ -1104,16 +1194,7 @@ async fn spawn_scope_server(map: std::sync::Arc<std::sync::Mutex<ScopeMap>>) {
         }
     };
 
-    // chcon 路径标签（best-effort；失败不影响 connectto，因为对象 SID 已设）
-    if let Ok(status) = std::process::Command::new("chcon")
-        .arg(SCOPE_SOCK_CONTEXT).arg(SCOPE_SOCK).output()
-    {
-        if !status.status.success() {
-            log("chcon scope.sock failed (best-effort)".into());
-        }
-    }
-
-    log("scope.sock server listening (0660 root:root zloader_scope_sock)".into());
+    log("scope.sock server listening (0660 root:root, zero-sepolicy)".into());
 
     loop {
         let (stream, _) = match listener.accept().await {
@@ -1191,7 +1272,7 @@ async fn spawn_scope_server(map: std::sync::Arc<std::sync::Mutex<ScopeMap>>) {
     }
 }
 
-pub async fn main(bridge: &str, filter: Option<&str>) -> Result<()> {
+pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> Result<()> {
     bump_rlimit();
 
     // v1.0.5：Pre-flight 体检先落盘，再碰 eBPF。
@@ -1411,6 +1492,13 @@ pub async fn main(bridge: &str, filter: Option<&str>) -> Result<()> {
         None => {
             warn!("ZYGOTE_PID map missing after uprobe load, scope backends disabled");
         }
+    }
+
+    // v0.1-beta9：临时 Root / 热拉起模式下，eBPF 已就绪，对运行中的 system_server
+    // 做一次桥接库重入（不软重启）。常驻 Root 不传该开关，走原有 zygote uprobe 路径。
+    if late_inject_ss {
+        crate::loader::tlog("[late-inject-ss] enabled: will re-enter running system_server");
+        task::spawn(late_inject_system_server(bridge.to_string()));
     }
 
     let mut tracker = BootloopTracker::new(

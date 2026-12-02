@@ -1,3 +1,5 @@
+#![feature(naked_functions)]
+
 use std::arch::asm;
 use std::env;
 
@@ -21,6 +23,15 @@ pub static mut ZLB_TRAMPOLINE: usize = 0;
 #[no_mangle]
 pub static mut ZLB_RETURN_ADDRESS: usize = 0;
 
+/// v0.1-beta10：由 zloader 写入的本桥接库 dlopen 句柄与 libdl.so!dlclose 地址。
+/// 非 system_server 且所有模块均已卸载时，trampoline 通过尾调用 dlclose(handle)
+/// 完成自身完整回收并直接返回到 ZLB_RETURN_ADDRESS（零额外可执行页、零 execmem）。
+#[no_mangle]
+pub static mut ZLB_SELF_HANDLE: usize = 0;
+
+#[no_mangle]
+pub static mut ZLB_DLCLOSE_ADDR: usize = 0;
+
 static G_BRIDGE: LateInit<Box<dyn ApiBridge>> = LateInit::new();
 
 static PID: Lazy<i32> = Lazy::new(|| unsafe { libc::getpid() });
@@ -28,7 +39,8 @@ static PID: Lazy<i32> = Lazy::new(|| unsafe { libc::getpid() });
 pub trait ApiBridge: Send + Sync {
     fn on_dlopen(&self);
     fn on_specialize(&self, args: SpecializeArgs);
-    fn after_specialize(&self);
+    /// 返回 true 表示本进程不再需要任何常驻模块，允许 trampoline 尾调用 dlclose 回收桥接库。
+    fn after_specialize(&self) -> bool;
     /// zygote 里初始化一次（Magisk Zygisk 的语义：模块在 zygote 完成初始化，
     /// 之后每个 App 作为 fork 继承）。
     fn on_zygote(&self, _env: jni_sys::JNIEnv) {}
@@ -334,64 +346,116 @@ extern "C" fn on_specialize(args: *mut u64, _args_len: usize) {
     G_BRIDGE.on_specialize(args);
 }
 
-extern "C" fn after_specialize() {
+/// 双指针结构体按 AAPCS64 (x0/x1)、AAPCS32 (r0/r1)、SysV x86_64 (rax/rdx) 返回，
+/// 避免在汇编里做 PIC/GOT 符号寻址。
+#[repr(C)]
+struct UnloadPlan {
+    handle: usize,
+    dlclose: usize,
+}
+
+extern "C" fn after_specialize() -> UnloadPlan {
     debug!("[{}] after specialize", *PID);
 
-    G_BRIDGE.after_specialize();
-    
-    // Todo: dlclose
+    let should_unload = G_BRIDGE.after_specialize();
+    if should_unload {
+        let handle = unsafe { ZLB_SELF_HANDLE };
+        let dlclose = unsafe { ZLB_DLCLOSE_ADDR };
+        if handle != 0 && dlclose != 0 {
+            return UnloadPlan { handle, dlclose };
+        }
+    }
+    UnloadPlan { handle: 0, dlclose: 0 }
+}
+
+/// 把 `ZLB_RETURN_ADDRESS` 的值取出来的辅助入口。
+///
+/// trampoline 是 naked 函数，编译器不允许在函数体内使用寄存器操作数，
+/// 因此无法直接读取该静态槽位；改为 `bl` 进这个普通函数由编译器完成寻址，
+/// 避免在汇编里手写 GOT / PC 相对重定位。
+#[no_mangle]
+pub extern "C" fn zlb_probe_ra() -> usize {
+    unsafe { ZLB_RETURN_ADDRESS }
 }
 
 #[cfg(target_arch = "x86_64")]
+#[naked]
 unsafe extern "C" fn trampoline() {
     asm!(
-        "push {ra}",    // 1. backup return address
-        "push 0",       // 2. keep stack aligned (*)
-        "call {hook}",  // 3. call hook callback
-        "pop rax",      // 4. (*) skip
-        "pop rax",      // 5. restore return address
-        "jmp rax",      // 6. jump out!
+        "push rbp",             // 1. 保 callee-saved，同时对齐栈
+        "mov rbp, rsp",
+        "sub rsp, 16",          // 2. 调用前 sp 必须 16 字节对齐
+        "call {probe}",         // 3. rax = ZLB_RETURN_ADDRESS
+        "mov [rsp], rax",       // 4. 原返回地址落栈
+        "call {hook}",          // 5. rax = handle, rdx = dlclose
+        "mov rcx, [rsp]",       // 6. 取回原返回地址
+        "add rsp, 16",
+        "pop rbp",
+        "add rsp, 8",           // 7. 丢弃入口返回地址槽，sp 回到等效 ret 后状态
+        "test rax, rax",
+        "jz 2f",
+        "test rdx, rdx",
+        "jz 2f",
+        "mov rdi, rax",         // 8. arg0 = handle
+        "push rcx",             // 9. 压入真实返回地址：dlclose 的 ret 直接弹回 ZLB_RETURN_ADDRESS
+        "jmp rdx",
+        "2:",
+        "jmp rcx",              // 10. 常驻路径：跳回真实返回地址
+        probe = sym zlb_probe_ra,
         hook = sym after_specialize,
-        ra = in(reg) ZLB_RETURN_ADDRESS,
-        options(nostack)
+        options(noreturn)
     )
 }
 
 #[cfg(target_arch = "aarch64")]
+#[naked]
 unsafe extern "C" fn trampoline() {
     asm!(
-        "stp {ra}, xzr, [sp, -0x10]!",  // 1. backup return address
-        "bl {hook}",                    // 2. call hook callback
-        "ldp x30, xzr, [sp], 0x10",     // 3. restore return address
-        "ret",                          // 4. jump out!
+        "stp x30, xzr, [sp, -0x10]!",  // 1. 占 16 字节并保持 16 字节栈对齐
+        "bl {probe}",                  // 2. x0 = ZLB_RETURN_ADDRESS
+        "str x0, [sp, #8]",            // 3. 返回地址落栈（bl 会覆盖 x0）
+        "bl {hook}",                   // 4. x0 = handle, x1 = dlclose
+        "ldr x30, [sp, #8]",           // 5. x30 = 真实返回地址（不能用 ldp 回填入口旧 LR）
+        "add sp, sp, #0x10",           // 6. 抬栈，恢复等价 ret 状态
+        "cbz x0, 2f",                  // 7. handle == 0 -> 常驻
+        "cbz x1, 2f",                  // 8. dlclose == 0 -> 常驻
+        "br x1",                       // 9. 尾调 dlclose(x0)，其 ret 弹回 x30
+        "2:",
+        "ret",                         // 10. 回到 x30（真实返回地址）
+        probe = sym zlb_probe_ra,
         hook = sym after_specialize,
-        ra = in(reg) ZLB_RETURN_ADDRESS,
-        options(nostack)
+        options(noreturn)
     )
 }
 
 /// AArch32（armeabi-v7a）版本的 trampoline。
 ///
 /// 与 aarch64 的差异：
-///   * 返回地址在 r14(lr)，必须先用 `push` 保住 —— `bl` 会立刻覆盖 lr；
+///   * 返回地址取自 `ZLB_RETURN_ADDRESS`（经 `zlb_probe_ra` 读出），不依赖 LR——
+///     hook 安装点未必用 `bl` 进入，LR 不可信；
 ///   * 跳回去用 `bx`（目标地址 bit0 带 Thumb 标志，`bx` 会自己切换指令集，
 ///     用 `mov pc, reg` 在 Thumb 下语义不同，不能替代）；
-///   * 两次 push 共 8 字节，保持 AAPCS 要求的 8 字节栈对齐。
+///   * `push {r4, lr}` 共 8 字节，保持 AAPCS 要求的 8 字节栈对齐。
 #[cfg(target_arch = "arm")]
+#[naked]
 unsafe extern "C" fn trampoline() {
-    // 不能在 `push {{ra}}` 这种寄存器列表里插值（汇编器只认真实寄存器名），
-    // 所以改成 "降栈 + str/ldr" 的显式存取，插值放在普通操作数位置上。
     asm!(
-        "push {{r4, lr}}",      // 1. 保住 lr（r4 只为凑 8 字节对齐）
-        "sub sp, sp, #4",       // 2.
-        "str {ra}, [sp]",       // 3. 返回地址落栈（bl 之后寄存器不可信）
-        "bl {hook}",            // 4. call hook callback
-        "ldr {ra}, [sp]",       // 5. 取回
-        "add sp, sp, #4",       // 6.
-        "pop {{r4, lr}}",       // 7. 恢复现场
-        "bx {ra}",              // 8. 跳回去（自动处理 Thumb 位）
+        "push {{r4, lr}}",      // 1. 保住 r4（callee-saved）并让栈 8 字节对齐
+        "bl {probe}",           // 2. r0 = ZLB_RETURN_ADDRESS
+        "mov r4, r0",           // 3. 返回地址暂存到 r4
+        "bl {hook}",            // 4. r0 = handle, r1 = dlclose
+        "mov r2, r4",           // 5. 取回原返回地址（r0/r1 要留给判定）
+        "pop {{r4, lr}}",       // 6. 恢复现场（ lr 已被 bl 覆盖，不再使用）
+        "cmp r0, #0",
+        "beq 2f",
+        "cmp r1, #0",
+        "beq 2f",
+        "mov lr, r2",           // 7. LR 设为原返回地址，尾调用 dlclose(r0)
+        "bx r1",
+        "2:",
+        "bx r2",                // 8. 跳回去（自动处理 Thumb 位）
+        probe = sym zlb_probe_ra,
         hook = sym after_specialize,
-        ra = in(reg) ZLB_RETURN_ADDRESS,
-        options(nostack)
+        options(noreturn)
     )
 }

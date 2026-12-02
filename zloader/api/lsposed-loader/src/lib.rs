@@ -22,6 +22,7 @@ mod plthook;
 mod filter;
 mod anon;
 mod memfd_load;
+mod elf_loader;
 
 /// v0.2：统一从这里拿载荷 fd。
 ///
@@ -101,6 +102,21 @@ const LSPOSED_UIDS_LISTS: [&str; 2] = [
 
 const SYSTEM_UID: i32 = 1000;
 
+/// v0.1-beta10：由 zloader 在 ptrace 注入期直接写入的配置槽位，
+/// 目标进程不再需要读取 /dev/zloader-lsposed/lsposed_uids.list 与 enabled_modules.list，
+/// 从而移除全部 system_file SELinux 规则。
+///   -1 = 未注入（兼容回退读文件）；0 = 不加载主载荷；1 = 加载主载荷
+#[no_mangle]
+pub static mut ZLB_WANT_LSPOSED: i32 = -1;
+
+#[no_mangle]
+pub static mut ZLB_ENABLED_MODS_SET: i32 = 0;
+
+pub const ZLB_ENABLED_MODS_CAP: usize = 4096;
+
+#[no_mangle]
+pub static mut ZLB_ENABLED_MODS_BUF: [u8; ZLB_ENABLED_MODS_CAP] = [0; ZLB_ENABLED_MODS_CAP];
+
 /// 读分流清单。None = 两条路径都读不到。
 fn load_lsposed_uids() -> Option<std::collections::HashSet<i32>> {
     for path in LSPOSED_UIDS_LISTS {
@@ -133,6 +149,15 @@ fn wants_lsposed(uid: i32, is_server: bool) -> bool {
     if is_server || uid == SYSTEM_UID {
         return true;
     }
+    let injected = unsafe { ZLB_WANT_LSPOSED };
+    if injected == 1 {
+        trace_api(&format!("lsposed_uids: in-memory flag=1 (uid={uid})"));
+        return true;
+    }
+    if injected == 0 {
+        trace_api(&format!("lsposed_uids: in-memory flag=0 (uid={uid})"));
+        return false;
+    }
     match load_lsposed_uids() {
         Some(set) => set.contains(&uid),
         None => {
@@ -145,7 +170,24 @@ fn wants_lsposed(uid: i32, is_server: bool) -> bool {
 }
 
 /// 读取灰度白名单。返回 None = 所有候选路径都不存在；Some(空集) = 存在但没有条目。
+/// v0.1-beta10：优先读取 zloader 写入内存的 ZLB_ENABLED_MODS_BUF，零文件访问。
 fn load_enabled_list() -> Option<std::collections::HashSet<String>> {
+    if unsafe { ZLB_ENABLED_MODS_SET } == 1 {
+        let slice = unsafe { &ZLB_ENABLED_MODS_BUF[..] };
+        let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        let text = String::from_utf8_lossy(&slice[..nul]);
+        let set: std::collections::HashSet<String> = text
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| l.to_string())
+            .collect();
+        trace_api(&format!(
+            "third-party modules: 内存配置注入生效（{} 项）",
+            set.len()
+        ));
+        return Some(set);
+    }
     let mut text: Option<String> = None;
     for path in ENABLED_LISTS {
         match std::fs::read_to_string(path) {
@@ -290,14 +332,10 @@ impl ZygiskCompat {
 
 impl ApiBridge for ZygiskCompat {
     fn on_dlopen(&self) {
-        trace_api("on_dlopen: begin (v1.0.2 split-payload host)");
-        let mut lock = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
-        // 这里**只**加载第三方模块：此刻进程刚 fork 出来、uid 还没切换，
-        // 没有依据判断该不该加载 LSPosed。主载荷推迟到 on_specialize。
-        let (ok, failed) = lock.load_modules();
-        trace_api(&format!(
-            "on_dlopen: third-party loaded={ok} failed={failed} (LSPosed 延后到 specialize)"
-        ));
+        // v0.1-beta10：将第三方模块加载统一推迟到 on_specialize，
+        // 确保 zloader 已将 ZLB_WANT_LSPOSED / ZLB_ENABLED_MODS_BUF / ZLB_COMPANION_FD
+        // 全部写入内存后再加载模块，彻底避免 ctor 阶段访问外部清单文件。
+        trace_api("on_dlopen: begin (v0.1-beta10-r2 zero-sepolicy deferred host)");
 
         // 【v1.3.2 P1 移除】曾在这里 conceal_self() 把自身映射匿名化。
         // conceal.rs 的 anonymize_range() 会在 .text 自身执行期间先以
@@ -412,12 +450,23 @@ impl ApiBridge for ZygiskCompat {
         }
     }
 
-    fn after_specialize(&self) {
+    fn after_specialize(&self) -> bool {
         trace_api("after_specialize");
         let mut lock = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
 
-        if lock.modules.is_empty() || lock.args.is_empty() {
-            return;
+        if lock.args.is_empty() {
+            return false;
+        }
+        let args_ref = SpecializeArgs::from(lock.args.as_ptr() as *mut _);
+        if lock.modules.is_empty() {
+            let can_unload = !args_ref.is_system_server()
+                && !lock.primary_loaded
+                && !std::path::Path::new("/dev/zloader-lsposed/no_self_unload.flag").exists();
+            if can_unload {
+                abi::close_companion_fd();
+                trace_api("after_specialize: no active modules -> request bridge self-unload");
+            }
+            return can_unload;
         }
         let args = &lock.args;
         let args = SpecializeArgs::from(args.as_ptr() as *mut _);
@@ -471,6 +520,20 @@ impl ApiBridge for ZygiskCompat {
         if !args.is_system_server() && anon::enabled() {
             anon::anonymize_third_party();
         }
+
+        // v0.1-beta10：若非 system_server、未加载主载荷，且所有已加载第三方模块均已
+        // 响应 DLCLOSE_MODULE_LIBRARY 卸载完毕，则回收桥接库自身（尾调用 dlclose），
+        // 彻底消除目标进程中残留的 /memfd: (deleted) r-xp 映射。
+        let all_unloaded = lock.modules.iter().all(|m| !m.is_loaded());
+        let can_unload = !args.is_system_server()
+            && !lock.primary_loaded
+            && all_unloaded
+            && !std::path::Path::new("/dev/zloader-lsposed/no_self_unload.flag").exists();
+        if can_unload {
+            abi::close_companion_fd();
+            trace_api("after_specialize: all modules unloaded -> request bridge self-unload");
+        }
+        can_unload
     }
 }
 

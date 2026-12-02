@@ -5,10 +5,17 @@ cd "$MODDIR" || exit 0
 LOG=/data/adb/zloader-vector.log
 VARDIR=/data/adb/zloader-vector
 
+# beta9: 统一环境探测。常驻路径的 VARDIR 已按原默认值设好，档位判定沿用之。
+if [ -f "$MODDIR/bin/env_detect.sh" ]; then
+    . "$MODDIR/bin/env_detect.sh"
+fi
+
 # 0. 开机先清残留锁（防止跨重启 PID 复用误判）；同时清"本次开机已热重载"标记，
 #    让 service.sh 在 boot_completed 后必定再热重载一次
 rm -rf "$VARDIR/supervisor.lock" "$VARDIR/reload.lock" "$VARDIR/scope_watch.lock"
 rm -f "$VARDIR/boot_reloaded"
+# beta9: 上一轮遗留的初始化完成标记必须先清掉，避免热拉起档位误判
+rm -f "$VARDIR/boot_stage_ok"
 mkdir -p "$VARDIR"
 
 # 0.5 开机先给日志做一次体积检查：上次关机前若刚好在阈值边缘，
@@ -351,7 +358,7 @@ setsid "$MODDIR/bin/zl_companion" </dev/null >>"$VARDIR/companion.out" 2>&1 &
 echo $! > "$VARDIR/companion.pid"
 
 i=0
-while [ ! -S "$LSPDIR/companion.sock" ] && [ "$i" -lt 25 ]; do
+while [ ! -S "$VARDIR/companion_broker.sock" ] && [ ! -S "$LSPDIR/companion.sock" ] && [ "$i" -lt 25 ]; do
     /system/bin/sleep 0.2
     i=$((i + 1))
 done
@@ -365,6 +372,8 @@ echo $! > "$VARDIR/zloader.pid"
 if [ -n "$(root_pids '[b]in/zloader')" ]; then
     echo "zloader ALIVE after 3s"
     echo "trying" > "$VARDIR/trying"
+    # beta9: 初始化成功落盘标记，供 env_detect 区分常驻与开机后热拉起
+    : > "$VARDIR/boot_stage_ok"
 else
     echo "! zloader 3 秒内退出，原因见 $VARDIR/zloader.exit"
 fi

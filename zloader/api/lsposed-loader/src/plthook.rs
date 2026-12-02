@@ -18,7 +18,7 @@
 //! 覆盖 `libart.so`、`.*libart.*`、`^/system/lib64/.*` 这类常见写法。
 //! 遇到复杂正则只会在日志里体现，不会误伤。
 
-use std::ffi::{c_void, CStr};
+use std::ffi::{c_char, c_void, CStr};
 use std::sync::Mutex;
 
 /// 运行时页大小统一由 common 提供（Android 15 起有 16 KB 页机型）。
@@ -402,7 +402,7 @@ unsafe extern "C" fn callback(
             if sym.st_name == 0 {
                 continue;
             }
-            let sym_name = CStr::from_ptr((strtab + sym.st_name as usize) as *const u8);
+            let sym_name = CStr::from_ptr((strtab + sym.st_name as usize) as *const c_char);
             let Ok(sym_name) = sym_name.to_str() else { continue };
 
             for e in regs.iter() {
@@ -554,7 +554,7 @@ unsafe extern "C" fn callback(
             if sym.st_name == 0 {
                 continue;
             }
-            let sym_name = CStr::from_ptr((strtab + sym.st_name as usize) as *const u8);
+            let sym_name = CStr::from_ptr((strtab + sym.st_name as usize) as *const c_char);
             let Ok(sym_name) = sym_name.to_str() else { continue };
 
             for e in regs.iter() {

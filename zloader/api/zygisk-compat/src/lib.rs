@@ -112,7 +112,7 @@ impl ApiBridge for ZygiskCompat {
         lock.args.extend(args.as_slice());
     }
 
-    fn after_specialize(&self) {
+    fn after_specialize(&self) -> bool {
         let lock = self.ctx.lock().unwrap();
 
         let args = &lock.args;
@@ -133,6 +133,7 @@ impl ApiBridge for ZygiskCompat {
                 module.poas(&args);
             }
         }
+        false
     }
 }
 

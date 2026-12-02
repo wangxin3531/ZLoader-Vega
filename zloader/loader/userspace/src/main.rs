@@ -18,7 +18,13 @@ struct Args {
     bridge: String,
     
     #[clap(short, long)]
-    filter: Option<String>
+    filter: Option<String>,
+
+    /// v0.1-beta9：临时 Root / 热拉起模式。eBPF 就绪后对**已在运行**的
+    /// system_server 做一次桥接库重入，不软重启即完成晚加载。
+    /// 常驻 Root 不开这个开关，行为与 beta8 完全一致。
+    #[clap(long, default_value_t = false)]
+    late_inject_ss: bool
 }
 
 fn init_logger() {
@@ -49,11 +55,20 @@ fn log_exit(code: i32, reason: &str) {
     // stderr 通常已经被脚本重定向到 zloader.out，但换机器/手工起进程时会丢；
     // 这里显式再写一份，保证"退出原因"一定能在 zloader.out 里看到。
     // zloader.exit 保留给 service.sh 的守护循环做 tail 用。
+    //
+    // v0.1-beta9：纯临时 Root 没有 /data/adb 写权限，日志目录必须可覆盖
+    // （start_standalone.sh 会传 ZLOADER_VARDIR）。默认值保持 beta8 口径不变。
+    let vardir = std::env::var("ZLOADER_VARDIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "/data/adb/zloader-vector".to_string());
     for path in [
-        "/data/adb/zloader-vector/zloader.out",
-        "/data/adb/zloader-vector/zloader.exit",
+        format!("{vardir}/zloader.out"),
+        format!("{vardir}/zloader.exit"),
+        "/data/adb/zloader-vector/zloader.out".to_string(),
+        "/data/adb/zloader-vector/zloader.exit".to_string(),
     ] {
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
             let _ = writeln!(f, "{line}");
             let _ = f.flush();
         }
@@ -80,7 +95,7 @@ async fn main() -> Result<()> {
         }
     };
 
-    let result = monitor::main(&args.bridge, args.filter.as_deref()).await;
+    let result = monitor::main(&args.bridge, args.filter.as_deref(), args.late_inject_ss).await;
 
     match &result {
         Ok(()) => log_exit(0, "monitor::main returned Ok (loader should never return)"),

@@ -7,7 +7,7 @@ set -o pipefail
 PROFILE_ARG="${1:-release}"
 # v0.1-beta6 本机路径（全部 D 盘）。$HOME/.cargo 与 Desktop/zloader_work 旧 junction 已失效。
 ROOT=/d/workbuddy-all/toolchain
-SRC=/d/workbuddy-all/projects/ZLoader-Vega-Source-v0.1-beta6/zloader
+SRC=/d/workbuddy-all/projects/ZLoader-Vega-Source-v0.1-beta9-r3/zloader
 NDK="$ROOT/zloader-tc/sdk/ndk/27.2.12479018"
 BIN="$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin"
 CARGO_HOME_LOCAL="$ROOT/cargo-home-v1.82"

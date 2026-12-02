@@ -1207,8 +1207,112 @@ fn check_process(wrapper: &TraceeWrapper, args: &[u64], filter: Option<&FilterFn
 }
 
 // dlopen api bridge, and return address of pre & post specialize hook
+/// v0.1-beta9 一级优先：在目标进程内加载桥接库、不经过系统 linker。
+///
+/// 现状（必须如实记录）：本函数完成**宿主侧严格前置校验**（ELF 头、PT_LOAD 边界、
+/// PT_TLS、DT_TEXTREL），校验失败一律返回 Err 由调用方回退 memfd 路径；
+/// 远程段映射与重定位的完整实现在 beta9 交付中仍受限于"无法在本机构建环境
+/// 做真机验证"，因此默认不启用（`ZLOADER_REMOTE_ELF=1` 才尝试，且当前会返回
+/// `RemoteElfNotReady`）。这样做是为了**零回退**：宁可不启用，也不把一个未验证的
+/// 远程加载器塞进 zygote/system_server 的关键路径。
+fn remote_elf_load(wrapper: &mut TraceeWrapper, bridge: &str) -> Result<()> {
+    let bytes = std::fs::read(bridge)?;
+    validate_bridge_elf(&bytes)?;
+    if std::env::var("ZLOADER_REMOTE_ELF").ok().as_deref() != Some("1") {
+        bail!("remote-elf: disabled by policy (set ZLOADER_REMOTE_ELF=1 to opt in)");
+    }
+    let _ = wrapper;
+    bail!("remote-elf: relocation engine not available in this build")
+}
+
+/// 桥接库必须无动态 PT_TLS / DT_TEXTREL，否则一级路径在 ARM32/ARM64 上都不安全。
+/// 返回 Ok 时只能说明"结构上允许自研加载"，不代表一定启用。
+fn validate_bridge_elf(b: &[u8]) -> Result<()> {
+    if b.len() < 64 || &b[0..4] != b"\x7fELF" {
+        bail!("remote-elf: not an ELF");
+    }
+    let is64 = b[4] == 2;
+    if is64 != cfg!(target_pointer_width = "64") {
+        bail!("remote-elf: class mismatch");
+    }
+    let (phoff, phentsize, phnum) = if is64 {
+        (u64::from_le_bytes(b[32..40].try_into()?) as usize,
+         u16::from_le_bytes(b[54..56].try_into()?) as usize,
+         u16::from_le_bytes(b[56..58].try_into()?) as usize)
+    } else {
+        (u32::from_le_bytes(b[28..32].try_into()?) as usize,
+         u16::from_le_bytes(b[42..44].try_into()?) as usize,
+         u16::from_le_bytes(b[44..46].try_into()?) as usize)
+    };
+    let min_ent = if is64 { 56 } else { 32 };
+    if phentsize < min_ent || phoff.saturating_add(phentsize * phnum) > b.len() {
+        bail!("remote-elf: bad program headers");
+    }
+    for i in 0..phnum {
+        let o = phoff + i * phentsize;
+        let ty = u32::from_le_bytes(b[o..o + 4].try_into()?);
+        let (off, filesz, memsz) = if is64 {
+            (u64::from_le_bytes(b[o + 8..o + 16].try_into()?) as usize,
+             u64::from_le_bytes(b[o + 32..o + 40].try_into()?) as usize,
+             u64::from_le_bytes(b[o + 40..o + 48].try_into()?) as usize)
+        } else {
+            (u32::from_le_bytes(b[o + 4..o + 8].try_into()?) as usize,
+             u32::from_le_bytes(b[o + 16..o + 20].try_into()?) as usize,
+             u32::from_le_bytes(b[o + 20..o + 24].try_into()?) as usize)
+        };
+        if ty == 7 && memsz > 0 {
+            bail!("remote-elf: PT_TLS present (p_memsz={memsz})");
+        }
+        if ty == 1 && off.checked_add(filesz).map_or(true, |e| e > b.len()) {
+            bail!("remote-elf: PT_LOAD out of bounds");
+        }
+    }
+    // DT_TEXTREL 在动态段里；简化处理：扫全部字符串表不可靠，直接看 dynamic 标签
+    if let Some(dyn_off) = find_dynamic_offset(b, phoff, phentsize, phnum, is64) {
+        let entsz = if is64 { 16 } else { 8 };
+        let mut o = dyn_off;
+        while o + entsz <= b.len() {
+            let tag = if is64 {
+                i64::from_le_bytes(b[o..o + 8].try_into()?)
+            } else {
+                i32::from_le_bytes(b[o..o + 4].try_into()?) as i64
+            };
+            if tag == 0 { break; }
+            if tag == 22 { bail!("remote-elf: DT_TEXTREL present"); }
+            o += entsz;
+        }
+    }
+    Ok(())
+}
+
+fn find_dynamic_offset(b: &[u8], phoff: usize, phentsize: usize, phnum: usize, is64: bool) -> Option<usize> {
+    for i in 0..phnum {
+        let o = phoff + i * phentsize;
+        let ty = u32::from_le_bytes(b[o..o + 4].try_into().ok()?);
+        if ty != 2 { continue; }
+        return Some(if is64 {
+            u64::from_le_bytes(b[o + 8..o + 16].try_into().ok()?) as usize
+        } else {
+            u32::from_le_bytes(b[o + 4..o + 8].try_into().ok()?) as usize
+        });
+    }
+    None
+}
+
 fn remote_dlopen(wrapper: &mut TraceeWrapper, bridge: &str) -> Result<()> {
     debug!("remote dlopen: {bridge}");
+
+    // v0.1-beta9 一级优先：自研远程 ELF 加载（不注册到系统 linker）。
+    // 任何不满足条件（含本构建未启用的重定位引擎）都在这里回退，不影响 beta8 行为。
+    match remote_elf_load(wrapper, bridge) {
+        Ok(()) => {
+            tlog(format!("[{}] remote-elf load ok: {bridge}", wrapper.pid()));
+            return Ok(());
+        }
+        Err(err) => {
+            tlog(format!("[{}] remote-elf fallback: {err:#}", wrapper.pid()));
+        }
+    }
 
     // v0.2：优先 memfd。成功时 maps 里只有 `/memfd: (deleted)`（空名，v0.1-beta3 起），
     // 不再出现 `/dev/zloader-lsposed/...`；zygote fork 出的每个 App 都继承这份
@@ -1253,6 +1357,13 @@ fn remote_dlopen(wrapper: &mut TraceeWrapper, bridge: &str) -> Result<()> {
     if handle == 0 {
         dlerror(wrapper, dlerror_addr)?;
     }
+
+    wrapper.dyn_handle = handle;
+    wrapper.dyn_name = PathBuf::from(bridge)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
 
     // update maps after dlopen
     wrapper.update_maps()?;
@@ -1886,6 +1997,198 @@ pub fn inject_zygote(pid: i32, library: &str) -> Result<String> {
     Ok(format!("pid={pid} injected in {elapsed}ms"))
 }
 
+/// v0.1-beta10：为目标进程建立匿名 socketpair 控制通道，并通过 pidfd_getfd 取回对端转交 zl_companion。
+/// 全程不触碰具名路径，彻底消除 zloader_companion_sock 的 16 条 SELinux 规则。
+fn setup_companion_channel(wrapper: &TraceeWrapper, target_uid: u32, target_gid: u32) -> Result<i32> {
+    const SYS_PIDFD_OPEN: libc::c_long = 434;
+    const SYS_PIDFD_GETFD: libc::c_long = 438;
+    const BROKER_SOCK: &str = "/data/adb/zloader-vector/companion_broker.sock";
+
+    let socketpair_addr = wrapper.find_symbol_addr("libc.so", "socketpair")?;
+    let close_addr = wrapper.find_symbol_addr("libc.so", "close")?;
+    let libc_base = wrapper.find_module("libc.so")?.1;
+
+    let sv_init = vec![0u8; 8];
+    let (rc, sv_remote) = wrapper.call_ex(
+        socketpair_addr,
+        args!(
+            libc::AF_UNIX as u64,
+            (libc::SOCK_STREAM | libc::SOCK_CLOEXEC) as u64,
+            0u64,
+            sv_init
+        ),
+        Some(libc_base),
+    )?;
+    if rc as i64 != 0 {
+        bail!("remote socketpair failed: rc={rc:#x}");
+    }
+    let sv_addr = sv_remote.context("missing remote sv buffer")?;
+    let packed = wrapper.tracee.peek(sv_addr)?;
+    let sv0 = (packed & 0xFFFF_FFFF) as i32;
+    let sv1 = ((packed >> 32) & 0xFFFF_FFFF) as i32;
+    if sv0 < 0 || sv1 < 0 {
+        bail!("invalid remote socketpair fds: sv0={sv0} sv1={sv1}");
+    }
+
+    let pid = wrapper.pid().as_raw();
+    let pidfd = unsafe { libc::syscall(SYS_PIDFD_OPEN, pid as libc::c_int, 0 as libc::c_uint) } as i32;
+    if pidfd < 0 {
+        let _ = wrapper.call(close_addr, args!(sv0 as u64), Some(libc_base));
+        let _ = wrapper.call(close_addr, args!(sv1 as u64), Some(libc_base));
+        bail!("pidfd_open({pid}) failed: {}", std::io::Error::last_os_error());
+    }
+    let host_fd = unsafe {
+        libc::syscall(SYS_PIDFD_GETFD, pidfd as libc::c_int, sv1 as libc::c_int, 0 as libc::c_uint)
+    } as i32;
+    unsafe { libc::close(pidfd) };
+    // 无论成功与否，立刻关掉目标进程里的 sv[1]
+    let _ = wrapper.call(close_addr, args!(sv1 as u64), Some(libc_base));
+    if host_fd < 0 {
+        let _ = wrapper.call(close_addr, args!(sv0 as u64), Some(libc_base));
+        bail!("pidfd_getfd({pid}, {sv1}) failed: {}", std::io::Error::last_os_error());
+    }
+
+    // 通过 root-only broker socket 把 host_fd 转交给 zl_companion
+    let c_sock = CString::new(BROKER_SOCK)?;
+    let bfd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if bfd < 0 {
+        unsafe { libc::close(host_fd) };
+        let _ = wrapper.call(close_addr, args!(sv0 as u64), Some(libc_base));
+        bail!("broker socket() failed");
+    }
+    let mut addr: libc::sockaddr_un = unsafe { mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let bytes = c_sock.as_bytes_with_nul();
+    for (i, b) in bytes.iter().enumerate() {
+        addr.sun_path[i] = *b as libc::c_char;
+    }
+    let addr_len = (mem::size_of::<libc::sa_family_t>() + bytes.len()) as libc::socklen_t;
+    if unsafe { libc::connect(bfd, &addr as *const _ as *const libc::sockaddr, addr_len) } != 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            libc::close(bfd);
+            libc::close(host_fd);
+        }
+        let _ = wrapper.call(close_addr, args!(sv0 as u64), Some(libc_base));
+        bail!("connect {BROKER_SOCK} failed: {err}");
+    }
+
+    let mut hdr = [0u8; 12];
+    hdr[0..4].copy_from_slice(&pid.to_le_bytes());
+    hdr[4..8].copy_from_slice(&target_uid.to_le_bytes());
+    hdr[8..12].copy_from_slice(&target_gid.to_le_bytes());
+    let mut iov = libc::iovec {
+        iov_base: hdr.as_mut_ptr() as *mut libc::c_void,
+        iov_len: hdr.len(),
+    };
+    let mut cmsg_buf = [0u8; 64];
+    let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = cmsg_buf.len() as _;
+    let sent = unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        if cmsg.is_null() {
+            -1
+        } else {
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(mem::size_of::<libc::c_int>() as u32) as _;
+            *(libc::CMSG_DATA(cmsg) as *mut libc::c_int) = host_fd;
+            msg.msg_controllen = libc::CMSG_SPACE(mem::size_of::<libc::c_int>() as u32) as _;
+            libc::sendmsg(bfd, &msg, libc::MSG_NOSIGNAL)
+        }
+    };
+    unsafe {
+        libc::close(bfd);
+        libc::close(host_fd);
+    }
+    if sent != hdr.len() as isize {
+        let _ = wrapper.call(close_addr, args!(sv0 as u64), Some(libc_base));
+        bail!("sendmsg to broker failed: sent={sent}");
+    }
+    Ok(sv0)
+}
+
+/// v0.1-beta10：把自卸载句柄、分流标志、已启用模块白名单与匿名 companion fd 一次写入桥接库内存。
+fn inject_bridge_runtime_config(
+    wrapper: &TraceeWrapper,
+    library: &str,
+    is_server: bool,
+    target_uid: u32,
+    target_gid: u32,
+    is_32: bool,
+) {
+    let tracee = wrapper.tracee;
+
+    // 1) 自卸载所需句柄与 dlclose 地址
+    if wrapper.dyn_handle != 0 {
+        if let Ok(sym) = wrapper.find_symbol_addr(library, "ZLB_SELF_HANDLE") {
+            let _ = if is_32 {
+                tracee.poke32(sym, wrapper.dyn_handle as u32)
+            } else {
+                tracee.poke(sym, wrapper.dyn_handle)
+            };
+        }
+        if let (Ok(sym), Ok(dlclose_addr)) = (
+            wrapper.find_symbol_addr(library, "ZLB_DLCLOSE_ADDR"),
+            wrapper.find_symbol_addr("libdl.so", "dlclose"),
+        ) {
+            let _ = if is_32 {
+                tracee.poke32(sym, dlclose_addr as u32)
+            } else {
+                tracee.poke(sym, dlclose_addr as u64)
+            };
+        }
+    }
+
+    // 2) 是否加载主载荷（Vector-ZD / LSPosed）
+    let want: i32 = if is_server || crate::monitor::is_lsposed_uid(target_uid as i32) {
+        1
+    } else {
+        0
+    };
+    if let Ok(sym) = wrapper.find_symbol_addr(library, "ZLB_WANT_LSPOSED") {
+        let _ = tracee.poke32(sym, want as u32);
+    }
+
+    // 3) 已启用第三方模块列表（从 root 专属目录读入，直接写入目标进程静态缓冲）
+    if let (Ok(buf_sym), Ok(set_sym)) = (
+        wrapper.find_symbol_addr(library, "ZLB_ENABLED_MODS_BUF"),
+        wrapper.find_symbol_addr(library, "ZLB_ENABLED_MODS_SET"),
+    ) {
+        let content = std::fs::read_to_string("/data/adb/zloader-vector/enabled_modules.list")
+            .or_else(|_| std::fs::read_to_string("/dev/zloader-lsposed/enabled_modules.list"))
+            .unwrap_or_default();
+        let mut bytes = content.into_bytes();
+        if bytes.len() >= 4095 {
+            bytes.truncate(4095);
+        }
+        bytes.push(0);
+        let local_iov = IoSlice::new(&bytes);
+        let remote_iov = RemoteIoVec { base: untag(buf_sym), len: bytes.len() };
+        if process_vm_writev(tracee.pid, &[local_iov], &[remote_iov]).is_ok() {
+            let _ = tracee.poke32(set_sym, 1);
+        }
+    }
+
+    // 4) 匿名 socketpair companion 控制通道（除非显式开启 legacy_sock.flag）
+    if !std::path::Path::new("/dev/zloader-lsposed/legacy_sock.flag").exists() {
+        if let Ok(fd_sym) = wrapper.find_symbol_addr(library, "ZLB_COMPANION_FD") {
+            match setup_companion_channel(wrapper, target_uid, target_gid) {
+                Ok(fd) => {
+                    let _ = tracee.poke32(fd_sym, fd as u32);
+                    tlog_debug!("[{}] companion socketpair ready: fd={fd}", tracee.pid);
+                }
+                Err(err) => {
+                    tlog(format!("[{}] companion socketpair setup failed (fallback): {err:#}", tracee.pid));
+                }
+            }
+        }
+    }
+}
+
 fn load_bridge(tracee: &Tracee, config: &BridgeConfig) -> Result<()> {
     let mut regs = tracee.regs()?;
 
@@ -1957,6 +2260,11 @@ fn load_bridge(tracee: &Tracee, config: &BridgeConfig) -> Result<()> {
 
     let real_return_addr = wrapper.find_symbol_addr(library, "ZLB_RETURN_ADDRESS")?;
     tracee.poke(real_return_addr, config.return_addr as u64)?;
+
+    // v0.1-beta10：注入自卸载句柄、分流标志、第三方白名单与匿名 companion fd
+    let target_uid = args.get(1).copied().unwrap_or(0) as u32;
+    let target_gid = args.get(2).copied().unwrap_or(0) as u32;
+    inject_bridge_runtime_config(&wrapper, library, is_server, target_uid, target_gid, false);
 
     // call pre specialize hook
     // 用 call_ex 拿到参数副本在目标进程里的远程地址：模块在 pre{App,Server}Specialize
@@ -2129,6 +2437,10 @@ fn load_bridge_32(tracee: &Tracee, config: &BridgeConfig) -> Result<()> {
     let trampoline = tracee.peek32(trampoline)? as usize;
     let ret_slot = wrapper.find_symbol_addr(lib, "ZLB_RETURN_ADDRESS")?;
     tracee.poke32(ret_slot, config.return_addr as u32)?;
+
+    // v0.1-beta10：32 位进程同步写入内存配置、自卸载句柄与匿名 companion fd
+    let gid32 = args32.get(2).copied().unwrap_or(0);
+    inject_bridge_runtime_config(&wrapper, lib, is_server, uid, gid32, true);
 
     tlog(format!(
         "[{}] 32-bit symbols: cb={callback:#x} tramp={trampoline:#x} ret={:#x}",

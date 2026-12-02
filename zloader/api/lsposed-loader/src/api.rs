@@ -42,7 +42,7 @@ impl ZygiskModule {
     pub fn new(name: &str, fd: OwnedFd) -> Result<Pin<Box<Self>>> {
         let handle = dlopen_fd(fd.as_fd(), libc::RTLD_NOW)?;
         let entry_fn: fn(*const ApiAbi, JNIEnv) = unsafe {
-            mem::transmute(dlsym(handle, "zygisk_module_entry")?)
+            mem::transmute(dlsym(&handle, "zygisk_module_entry")?)
         };
         
         Ok(Box::pin(Self {
@@ -90,6 +90,11 @@ impl ZygiskModule {
     // ========================================================================
 
     /// 模块是否调过 `setOption(DLCLOSE_MODULE_LIBRARY)`。
+    /// 模块句柄是否仍处于已加载状态（未被 dlclose 回收）。
+    pub fn is_loaded(&self) -> bool {
+        !self.handle.is_null()
+    }
+
     pub fn dlclose_requested(&self) -> bool {
         unsafe {
             let ctx = self.api().impl_ptr;
@@ -108,18 +113,17 @@ impl ZygiskModule {
         if !self.dlclose_requested() {
             return false;
         }
-        let raw = self.handle.as_ptr();
-        if raw.is_null() {
-            return false;
-        }
         unsafe {
             let ctx = self.api().impl_ptr;
             if !ctx.is_null() {
                 (*ctx).module_abi = std::ptr::null();
             }
-            libc::dlclose(raw);
         }
-        self.handle = LibraryHandle::null();
+        // v0.1-beta9：自研加载器与系统 linker 两条卸载路径在这里统一收口。
+        // 必须先把字段换走再 close：beta9 原版 `self.handle.clone().close()` 让 Arc 计数
+        // 永远 ≥ 2，`Arc::try_unwrap` 必然失败，Custom 句柄从不真正 unload。
+        let handle = std::mem::replace(&mut self.handle, LibraryHandle::null());
+        handle.close();
         true
     }
 

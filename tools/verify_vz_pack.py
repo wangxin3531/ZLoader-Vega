@@ -199,8 +199,8 @@ def main():
         # ---------- 4. 版本 ----------
         prop = text(z, "module.prop") or ""
         check("id=vector_zd" in prop, "module.prop id=vector_zd")
-        check("version=v0.1-beta8" in prop, "module.prop version=v0.1-beta8")
-        check("versionCode=1002" in prop, "module.prop versionCode=1002")
+        check("version=v0.1-beta9" in prop, "module.prop version=v0.1-beta9")
+        check("versionCode=1003" in prop, "module.prop versionCode=1002")
 
         # ---------- 5. 双目录一致性（本次事故的直接防线）----------
         if src:
@@ -248,7 +248,9 @@ def main():
         apk = os.path.join(tmpd, "manager.apk")
         sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or "/opt/android-sdk"
         aapt2 = os.path.join(sdk, "build-tools/37.0.0/aapt2")
+        if not os.path.isfile(aapt2): aapt2 = aapt2 + ".exe"
         apksigner = os.path.join(sdk, "build-tools/37.0.0/apksigner")
+        if not os.path.isfile(apksigner): apksigner = apksigner + ".bat"
         env = dict(os.environ)
         env.setdefault("JAVA_HOME", "/usr/lib/jvm/java-21-openjdk-amd64")
         env["PATH"] = os.path.join(env["JAVA_HOME"], "bin") + ":" + env.get("PATH", "")
@@ -256,8 +258,8 @@ def main():
         if os.path.isfile(aapt2):
             r = subprocess.run([aapt2, "dump", "badging", apk], capture_output=True, text=True)
             first = (r.stdout or "").splitlines()[0] if r.stdout else ""
-            check("versionCode='1002'" in first, "manager.apk versionCode=1002")
-            check("versionName='0.1-beta8'" in first, "manager.apk versionName=0.1-beta8")
+            check("versionCode='1003'" in first, "manager.apk versionCode=1003")
+            check("versionName='0.1-beta9'" in first, "manager.apk versionName=0.1-beta9")
         else:
             bad("manager.apk badging", "aapt2 缺失，未验证")
 

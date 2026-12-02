@@ -8,6 +8,13 @@ SLEEP=/system/bin/sleep
 LOCK="$VARDIR/supervisor.lock"
 mkdir -p "$VARDIR"
 
+# beta9: 统一环境探测。常驻 Root 的 VARDIR / LOCK 已在上面按原默认值设好，
+# 常驻路径的守护逻辑保持不变；仅临时档位让位给 start_standalone.sh 的 PID 文件。
+if [ -f "$MODDIR/bin/env_detect.sh" ]; then
+    . "$MODDIR/bin/env_detect.sh"
+fi
+RUNTIME_MODE=${RUNTIME_MODE:-persistent}
+
 # 单个日志文件的上限（256 KB）。超过就滚动一份 .1 再原地截断。
 LOG_MAX=262144
 
@@ -99,6 +106,8 @@ if [ "$1" = "--supervise" ]; then
 
         # 2) companion：常驻提供 getModuleDir 的 root 代理与第三方模块通道。
         #    连续 3 次拉起失败只延长退避，绝不写 skip 永久停摆。
+        # beta9: 临时档位若 standalone 已持有 companion，则本循环不再重复拉起。
+        if [ "$RUNTIME_MODE" = persistent ] || ! alive_pid "$VARDIR/standalone_companion.pid" "zl_companion"; then
         if ! alive_pid "$VARDIR/companion.pid" "zl_companion"; then
             _cp=$(root_pid_from '[z]l_companion')
             if [ -n "$_cp" ]; then
@@ -139,8 +148,11 @@ if [ "$1" = "--supervise" ]; then
                 fi
             fi
         fi
+        fi
 
         # 3) zloader：先让路给 WebUI 的显式热重载，避免双实例
+        # beta9: 临时档位若 standalone 已持有 zloader，则本循环不再拉起第二实例。
+        if [ "$RUNTIME_MODE" = persistent ] || ! alive_pid "$VARDIR/standalone_zloader.pid" "bin/zloader"; then
         if [ ! -d "$VARDIR/reload.lock" ]; then
             if alive_pid "$VARDIR/zloader.pid" "bin/zloader"; then
                 # 顺手把跑在 App cgroup 里的实例迁回根组，防被 freezer 整组冻住。
@@ -178,6 +190,7 @@ if [ "$1" = "--supervise" ]; then
                 fi
             fi
         fi
+        fi
 
         # 4) inotifyd：等 boot 完成且 Vector 配置目录就绪再起，否则它会立刻退出且不重试
         if [ -d /data/adb/lspd/config ]; then
@@ -204,6 +217,11 @@ if [ "$1" = "--supervise" ]; then
 fi
 
 [ -e "$MODDIR/disable" ] && exit 0
+
+# beta9: 临时档位下若 start_standalone.sh 已接管，避免再起一套 supervisor。
+if [ "$RUNTIME_MODE" != persistent ] && [ -f "$VARDIR/standalone.active" ]; then
+    exit 0
+fi
 
 if [ -f "$LOCK/pid" ]; then
     OLD=$(cat "$LOCK/pid" 2>/dev/null)

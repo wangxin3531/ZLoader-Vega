@@ -44,6 +44,10 @@ use std::sync::Mutex;
 static SOCKCREATE_LOCK: Mutex<()> = Mutex::new(());
 
 const SOCK_PATH: &str = "/dev/zloader-lsposed/companion.sock";
+/// v0.1-beta10：root 专属内部接管通道（su <-> su，0600 root:root，零自定义 SELinux 类型）。
+/// zloader 通过 pidfd_getfd 取回目标进程的匿名 socketpair 对端并经此通道转交给 zl_companion。
+const BROKER_SOCK_PATH: &str = "/data/adb/zloader-vector/companion_broker.sock";
+const LEGACY_SOCK_FLAG: &str = "/dev/zloader-lsposed/legacy_sock.flag";
 const PAYLOAD: &str = "/dev/zloader-lsposed/liblsposed.so";
 const LOG_FILE: &str = "/data/adb/zloader-vector/companion.log";
 const SOCKCREATE_PROC: &str = "/proc/self/attr/sockcreate";
@@ -51,6 +55,7 @@ const SOCKCREATE_PROC: &str = "/proc/self/attr/sockcreate";
 /// v1.4.4 双命令协议（与 loader 侧 abi.rs 严格对应）。
 const REQ_MODULE_DIR: u8 = 0x01;
 const REQ_COMPANION: u8 = 0x02;
+const REQ_PRIMARY_COMPANION: u8 = 0x03;
 const REPL_OK: u8 = b'K';
 const REPL_FAIL: u8 = 0xFF;
 const MAX_ID_LEN: usize = 63;
@@ -94,7 +99,8 @@ const ALLOW_LIST: &str = "/data/adb/zloader-vector/allow.list";
 /// 包名 → uid 的映射源（Android 的包数据库，纯文本）。
 const PACKAGES_LIST: &str = "/data/system/packages.list";
 /// 已启用模块名单的候选路径（tmpfs 镜像优先，/debug_ramdisk 兜底）。
-const ENABLED_LISTS: [&str; 2] = [
+const ENABLED_LISTS: [&str; 3] = [
+    "/data/adb/zloader-vector/enabled_modules.list",
     "/dev/zloader-lsposed/enabled_modules.list",
     "/debug_ramdisk/zloader-lsposed/enabled_modules.list",
 ];
@@ -290,7 +296,7 @@ fn peer_allowed_by(uid: u32, wildcard: bool, uids: &[u32]) -> bool {
 ///
 /// 带上请求方 uid：核心模块（vector_zd）对普通 App 还要求它落在 LSPosed 作用域内。
 fn module_allowed(id: &str, uid: u32) -> bool {
-    // v0.1-beta8 §3.4：只在普通 App 请求时读可选作用域文件；root/system_server 走
+    // v0.1-beta9 §3.4：只在普通 App 请求时读可选作用域文件；root/system_server 走
     // 核心/第三方分支的既有逻辑，不受该文件影响。
     let scope = if uid >= UID_FIRST_APP {
         module_scope_snapshot(id)
@@ -332,7 +338,7 @@ fn module_allowed_by(
     if !enabled.iter().any(|m| m == id) {
         return false;
     }
-    // v0.1-beta8 §3.4：可选的按模块作用域绑定（beta9 由 Vector 发布 <id>.list）。
+    // v0.1-beta9 §3.4：可选的按模块作用域绑定（beta9 由 Vector 发布 <id>.list）。
     // 文件存在（Some）时，普通 App 必须命中名单；root/system_server 不受影响
     // （uid < 10000 不进入这段）。文件不存在（None）维持「已启用即放行」的现状。
     if uid >= UID_FIRST_APP {
@@ -346,7 +352,8 @@ fn module_allowed_by(
 /// 当前 LSPosed 作用域 uid 清单（与 monitor.rs 发布的那份完全同源）。
 /// 文件很小（几十行），按 mtime+长度缓存，读失败就当空表 —— 空表的语义是
 /// "除 root/system_server 外都不给 vector_zd"，即更严格的一侧，可以安全兜底。
-const LSPOSED_UIDS_LISTS: [&str; 2] = [
+const LSPOSED_UIDS_LISTS: [&str; 3] = [
+    "/data/adb/zloader-vector/lsposed_uids.list",
     "/dev/zloader-lsposed/lsposed_uids.list",
     "/debug_ramdisk/zloader-lsposed/lsposed_uids.list",
 ];
@@ -383,7 +390,7 @@ fn lsposed_snapshot() -> Vec<u32> {
 }
 
 // ---------------------------------------------------------------------------
-// v0.1-beta8 §3.4：可选的「模块 → 目标 uid」作用域绑定（仅 ZLoader 侧读取）
+// v0.1-beta9 §3.4：可选的「模块 → 目标 uid」作用域绑定（仅 ZLoader 侧读取）
 //
 // 文件：/dev/zloader-lsposed/module_scopes/<id>.list，每行一个 uid，0644、
 // system_file 标签。**发布方是 beta9 的 Vector**，本版只做消费侧：
@@ -867,7 +874,7 @@ fn serve_module_companion(client_fd: c_int, id: &str) {
 // ---------------------------------------------------------------------------
 
 fn main() {
-    log("=== zl_companion start (v0.1-beta8 常驻 + SCM_RIGHTS 目录代理 + 对端鉴权) ===");
+    log("=== zl_companion start (v0.1-beta10-r2 匿名 socketpair broker + 零 SELinux 策略) ===");
     // 记下自己的域：万一 sockcreate 失败，排查 sepolicy 时需要知道 socket 实际落在哪个域
     if let Ok(ctx) = fs::read_to_string("/proc/self/context") {
         log(&format!("self context: {}", ctx.trim()));
@@ -909,7 +916,31 @@ fn main() {
         }
     };
 
-    // ---- 2. 建 socket（先删旧文件）----
+    // ---- 1.5 启动 root-only 匿名 socketpair broker（默认主通道，零 SELinux 策略）----
+    let broker_entry = payload_entry;
+    let _broker_thr = std::thread::Builder::new()
+        .name("zl-broker".into())
+        .spawn(move || run_broker_loop(broker_entry));
+
+    // 迁回根 cgroup：避免被 App 侧的 freezer 连带冻结（守护进程必须始终可 accept）
+    {
+        let _ = fs::write("/dev/cgroup/cgroup.procs", format!("{}\n", std::process::id()));
+        let _ = fs::write("/sys/fs/cgroup/cgroup.procs", format!("{}\n", std::process::id()));
+    }
+
+    // 默认不再创建 /dev/zloader-lsposed/companion.sock，避免触碰自定义 SELinux 类型；
+    // 仅当存在 legacy_sock.flag 时启动旧版具名 socket 兼容回退。
+    if !std::path::Path::new(LEGACY_SOCK_FLAG).exists() {
+        let _ = fs::remove_file(SOCK_PATH);
+        log("zero-sepolicy mode: companion_broker.sock active, legacy companion.sock disabled");
+        if let Ok(h) = _broker_thr {
+            let _ = h.join();
+        }
+        return;
+    }
+    log("legacy_sock.flag detected: also enabling legacy /dev/zloader-lsposed/companion.sock");
+
+    // ---- 2. 建旧版具名 socket（仅回退模式）----
     if let Some(dir) = std::path::Path::new(SOCK_PATH).parent() {
         let _ = fs::create_dir_all(dir);
     }
@@ -1237,7 +1268,7 @@ mod tests {
         assert!(!module_allowed_by("hmah2", 10086, &enabled, &[], None), "前缀不算命中");
     }
 
-    // ---- v0.1-beta8 §3.4：可选的模块作用域绑定 ----
+    // ---- v0.1-beta9 §3.4：可选的模块作用域绑定 ----
 
     #[test]
     fn module_scope_optional_binding() {
@@ -1334,5 +1365,258 @@ mod tests {
         }
         assert!(!module_allowed("some_random_module", 10086));
         assert!(module_allowed("vector_zd", 0));
+    }
+}
+
+// ============================================================================
+// v0.1-beta10：root-only 匿名 socketpair broker（零自定义 SELinux 策略）
+// ============================================================================
+
+/// 从 socket 接收消息体与最多一个伴随 SCM_RIGHTS fd。
+fn recv_msg_with_fd(sock: c_int, buf: &mut [u8]) -> (isize, Option<c_int>) {
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr() as *mut c_void,
+        iov_len: buf.len(),
+    };
+    let mut cmsg_buf = [0u8; 64];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr() as *mut c_void;
+    msg.msg_controllen = cmsg_buf.len() as _;
+
+    let n = loop {
+        let r = unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break r;
+    };
+    if n <= 0 {
+        return (n, None);
+    }
+
+    let mut got_fd: Option<c_int> = None;
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let v = *(libc::CMSG_DATA(cmsg) as *const c_int);
+                if v >= 0 {
+                    got_fd = Some(v);
+                }
+                break;
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+    (n, got_fd)
+}
+
+/// 服务一个由 zloader 经 pidfd_getfd 转交的持久化多路复用匿名控制通道。
+/// 目标进程退出或桥接库自卸载关闭对端时立即 EOF 退出，零线程/fd 泄漏。
+fn serve_brokered_client(ctrl_fd: c_int, cred: libc::ucred, payload_entry: Option<usize>) {
+    set_recv_timeout_ms(ctrl_fd, 0);
+    if !peer_allowed(&cred) {
+        log_err(&format!(
+            "[broker] 拒绝连接: uid={} pid={} 不在白名单",
+            cred.uid, cred.pid
+        ));
+        unsafe { libc::close(ctrl_fd) };
+        return;
+    }
+
+    let mut buf = [0u8; 256];
+    loop {
+        let (n, pass_fd) = recv_msg_with_fd(ctrl_fd, &mut buf);
+        if n <= 0 {
+            if let Some(fd) = pass_fd {
+                unsafe { libc::close(fd) };
+            }
+            break;
+        }
+        let n = n as usize;
+        let cmd = buf[0];
+        if n < 3 {
+            if let Some(fd) = pass_fd {
+                unsafe { libc::close(fd) };
+            }
+            let _ = write_all(ctrl_fd, &[REPL_FAIL]);
+            continue;
+        }
+        let id_len = u16::from_le_bytes([buf[1], buf[2]]) as usize;
+        if 3 + id_len > n || id_len > 63 {
+            if let Some(fd) = pass_fd {
+                unsafe { libc::close(fd) };
+            }
+            let _ = write_all(ctrl_fd, &[REPL_FAIL]);
+            continue;
+        }
+        let id = match std::str::from_utf8(&buf[3..3 + id_len]) {
+            Ok(s) => s.to_string(),
+            Err(_) => {
+                if let Some(fd) = pass_fd {
+                    unsafe { libc::close(fd) };
+                }
+                let _ = write_all(ctrl_fd, &[REPL_FAIL]);
+                continue;
+            }
+        };
+
+        match cmd {
+            REQ_MODULE_DIR => {
+                if let Some(fd) = pass_fd {
+                    unsafe { libc::close(fd) };
+                }
+                if !valid_module_id(&id) || !module_allowed(&id, cred.uid) {
+                    log_err(&format!(
+                        "[broker] REQ_MODULE_DIR 拒绝: uid={} id={id}",
+                        cred.uid
+                    ));
+                    let _ = write_all(ctrl_fd, &[REPL_FAIL]);
+                    continue;
+                }
+                let dir = format!("/data/adb/modules/{id}");
+                log(&format!("[broker] REQ_MODULE_DIR id={id} uid={}", cred.uid));
+                send_dir_fd(ctrl_fd, &dir);
+            }
+            REQ_COMPANION => {
+                let Some(pair_fd) = pass_fd else {
+                    let _ = write_all(ctrl_fd, &[REPL_FAIL]);
+                    continue;
+                };
+                if !valid_module_id(&id) || !module_allowed(&id, cred.uid) {
+                    log_err(&format!(
+                        "[broker] REQ_COMPANION 拒绝: uid={} id={id}",
+                        cred.uid
+                    ));
+                    unsafe { libc::close(pair_fd) };
+                    let _ = write_all(ctrl_fd, &[REPL_FAIL]);
+                    continue;
+                }
+                log(&format!("[broker] REQ_COMPANION id={id} uid={}", cred.uid));
+                let _ = write_all(ctrl_fd, &[REPL_OK]);
+                let spawned = std::thread::Builder::new()
+                    .name(format!("bcomp-{id}"))
+                    .spawn(move || serve_module_companion(pair_fd, &id));
+                if let Err(e) = spawned {
+                    log_err(&format!("[broker] spawn comp thread failed: {e}"));
+                    unsafe { libc::close(pair_fd) };
+                }
+            }
+            REQ_PRIMARY_COMPANION => {
+                let Some(pair_fd) = pass_fd else {
+                    let _ = write_all(ctrl_fd, &[REPL_FAIL]);
+                    continue;
+                };
+                match payload_entry {
+                    Some(addr) => {
+                        let inode = fd_socket_inode(pair_fd);
+                        set_recv_timeout_ms(pair_fd, 0);
+                        let _ = write_all(ctrl_fd, &[REPL_OK]);
+                        let spawned = std::thread::Builder::new()
+                            .name(format!("bpcomp-{pair_fd}"))
+                            .spawn(move || {
+                                let entry: unsafe extern "C" fn(c_int) =
+                                    unsafe { std::mem::transmute(addr) };
+                                unsafe { entry(pair_fd) };
+                                close_client(pair_fd, inode);
+                            });
+                        if let Err(e) = spawned {
+                            log_err(&format!("[broker] spawn primary thread failed: {e}"));
+                            close_client(pair_fd, inode);
+                        }
+                    }
+                    None => {
+                        unsafe { libc::close(pair_fd) };
+                        let _ = write_all(ctrl_fd, &[REPL_FAIL]);
+                    }
+                }
+            }
+            _ => {
+                if let Some(fd) = pass_fd {
+                    unsafe { libc::close(fd) };
+                }
+                let _ = write_all(ctrl_fd, &[REPL_FAIL]);
+            }
+        }
+    }
+    unsafe { libc::close(ctrl_fd) };
+}
+
+fn run_broker_loop(payload_entry: Option<usize>) {
+    if let Some(dir) = std::path::Path::new(BROKER_SOCK_PATH).parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let _ = fs::remove_file(BROKER_SOCK_PATH);
+    let Ok(c_sock) = CString::new(BROKER_SOCK_PATH) else { return };
+    let Some((addr, len)) = (unsafe { sockaddr_un(&c_sock) }) else { return };
+
+    // 不设置自定义 sockcreate：su <-> su 通信天然合法，零 SELinux 策略
+    let listen_fd = unsafe {
+        libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+    };
+    if listen_fd < 0 {
+        log_err(&format!("[broker] socket() failed: {}", std::io::Error::last_os_error()));
+        return;
+    }
+    if unsafe { libc::bind(listen_fd, &addr as *const _ as *const libc::sockaddr, len) } != 0 {
+        log_err(&format!("[broker] bind {BROKER_SOCK_PATH} failed: {}", std::io::Error::last_os_error()));
+        unsafe { libc::close(listen_fd) };
+        return;
+    }
+    unsafe {
+        libc::chmod(c_sock.as_ptr(), 0o600);
+        libc::chown(c_sock.as_ptr(), 0, 0);
+    }
+    if unsafe { libc::listen(listen_fd, 32) } != 0 {
+        log_err(&format!("[broker] listen failed: {}", std::io::Error::last_os_error()));
+        unsafe { libc::close(listen_fd) };
+        return;
+    }
+    log(&format!("[broker] listening on {BROKER_SOCK_PATH} (0600 root:root, zero-sepolicy)"));
+
+    loop {
+        let cfd = unsafe {
+            libc::accept4(listen_fd, std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC)
+        };
+        if cfd < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            continue;
+        }
+        set_recv_timeout_ms(cfd, REQ_TIMEOUT_MS);
+        // 严格只放行 root (uid == 0) 的 zloader 进程
+        match peer_cred(cfd) {
+            Some(c) if c.uid == 0 => {}
+            other => {
+                log_err(&format!("[broker] 拒绝非 root 连接: {:?}", other.map(|c| (c.pid, c.uid, c.gid))));
+                unsafe { libc::close(cfd) };
+                continue;
+            }
+        }
+        let mut hdr = [0u8; 12];
+        let (n, ctrl_fd) = recv_msg_with_fd(cfd, &mut hdr);
+        unsafe { libc::close(cfd) };
+        if n == 12 {
+            if let Some(fd) = ctrl_fd {
+                let cred = libc::ucred {
+                    pid: i32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]),
+                    uid: u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]),
+                    gid: u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]),
+                };
+                let spawned = std::thread::Builder::new()
+                    .name(format!("bcli-{}", cred.pid))
+                    .spawn(move || serve_brokered_client(fd, cred, payload_entry));
+                if let Err(e) = spawned {
+                    log_err(&format!("[broker] spawn client thread failed: {e}"));
+                    unsafe { libc::close(fd) };
+                }
+            }
+        } else if let Some(fd) = ctrl_fd {
+            unsafe { libc::close(fd) };
+        }
     }
 }
