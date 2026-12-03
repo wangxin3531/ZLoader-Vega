@@ -1,45 +1,41 @@
 # ZLoader-Vega
 
-**面向 Android 12–17 的进程级 Zygisk API v4/v5 注入运行时**  
-（`arm64-v8a` / `armeabi-v7a`，Linux 内核 5.10–6.x）
+面向 Android 12–17 的基于 eBPF 的 Zygote 进程注入框架（`arm64-v8a` / `armeabi-v7a`，Linux 内核 5.10–6.x）。
 
-[English](README.md) | **中文**
+[English](./README.md) | 简体中文
 
-## 特性
+## 简介
 
-- **纯 tracepoint 引擎**：通过 eBPF `tracepoint` 观察进程创建，配合栈上跳板完成接管，全程不向目标进程写入代码段断点。（需要时可用 `use_uprobe.flag` 回退到旧 `uprobe` 引擎。）
-- **进程身份精确解析**：为系统进程与 `sharedUserId` 应用（`uid < 10000`）解析准确的 `nice_name` 与 `app_data_dir`。
-- **Zygisk API v4/v5 兼容**：标准 Zygisk 模块无需修改即可加载，兼容层严格对齐上游 `ApiTable` 布局。
-- **无侵入运行时状态**：模块通过动态 `module.prop` 指示器实时展示状态（`[✅ Active | tracepoint]` / `[✅ Active | uprobe]`），不做后台轮询。
-- **WebUI 状态面板**：单文件三语面板，由 KernelSU / SukiSU 直接托管，可查看运行状态、白名单与日志。
+ZLoader-Vega 通过内核态 eBPF 监听 Zygote 子进程孵化与特化流程，在不修改 Zygote 二进制、不依赖传统全量轮询的前提下，将目标载荷注入指定应用进程。
 
-## 配套框架
+- **纯 Tracepoint 引擎（`v0.2.0`）**：通过 eBPF `tracepoint` 观测进程创建并完成无侵入接管，全程不向目标进程代码段写入断点。
+- **Uprobe 回退机制**：如遇特定内核兼容需求，可通过 `/data/adb/zloader-vector/use_uprobe.flag` 回退至 `uprobe` 模式（`v0.1.0` 基线方案）。
+- **原生载荷与模块兼容**：支持直接挂载 [Vector-ZD](https://github.com/wangxin3531/Vector-ZD) 等框架，并内置 `zygisk-compat` 兼容层以支持 Zygisk API 模块。
+- **隐蔽与安全加固**：零侵入 SELinux 策略设计、基于 `SO_PEERCRED` 的作用域准入控制、支持 `sharedUid` 真实包名解析、可选第三方 `.so` 匿名化及开机防卡死保护。
+- **内置 WebUI**：提供三语 WebUI，可直接查看运行状态、切换注入引擎模式与管理作用域。
 
-本底座专配 **[Vector-ZD](https://github.com/wangxin3531/Vector-ZD)** —— 为其维护的 Xposed 框架。在 ZLoader-Vega 之上运行 Xposed 模块时，请搭配该框架使用。
+## 环境要求
 
-## 支持环境
+- **系统版本**：Android 12 – 17（`arm64-v8a` / `armeabi-v7a`）
+- **内核版本**：Linux 5.10 – 6.x（需内核开启 eBPF / BTF 支持）
+- **Root 环境**：KernelSU / SukiSU / APatch / Magisk（建议关闭自带 Zygisk 以避免冲突）
 
-- Android 12–17（`arm64-v8a` / `armeabi-v7a`），Linux 内核 5.10–6.x
+## 快速开始
 
-## 安装
+1. 前往 [Releases](https://github.com/wangxin3531/ZLoader-Vega/releases) 下载最新版 `ZLoader-Vega-vX.Y.Z.zip`。
+2. 在 Root 管理器中刷入模块并重启设备。
+3. *（可选）* 如需 Xposed / ART Hook 能力，可配套刷入 [Vector-ZD](https://github.com/wangxin3531/Vector-ZD/releases)。
+4. 重启后可在管理器中打开 WebUI，确认当前引擎模式（`tracepoint` / `uprobe`）与注入状态。
 
-1. 在 KernelSU / SukiSU / Magisk 中刷入模块 zip。
-2. 重启。
-3. 打开模块 WebUI 管理白名单。
+## 运行配置开关
 
-成品包见 [Releases](../../releases) 页面。
+以下标志文件位于 `/data/adb/zloader-vector/`，创建或删除后重启（或重载守护进程）生效：
 
-## 构建
+| 标志文件 | 作用 |
+| --- | --- |
+| `use_uprobe.flag` | 将注入引擎从默认的 `tracepoint` 回退为 `uprobe` 模式 |
+| `anon_thirdparty.flag` | 开启第三方 `.so` 内存映射匿名化 |
 
-`zloader/` 为 Rust workspace；工具链需 `nightly`，并安装 `aarch64-linux-android` 与 `armv7-linux-androideabi` 目标，以及 `bpf-linker`。
+## 致谢
 
-```bash
-cd zloader && bash scripts/build_native.sh release   # 64 位 + eBPF
-cd zloader && bash scripts/build_armv7.sh            # 32 位载荷
-```
-
-## 致谢与协议
-
-- 作者：**wangxin3531**
-- 感谢 **Mufanc** 开创的 ZLoader 项目，本项目由其衍生而来。
-- 仅供学习与技术研究交流；如仓库内含 [LICENSE](LICENSE)，以其为准。
+- [Mufanc](https://github.com/Mufanc) — eBPF Zygote 注入方向的早期探索与启发

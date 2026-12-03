@@ -1,46 +1,41 @@
 # ZLoader-Vega
 
-**English** | [中文](README.zh-CN.md)
+An eBPF-based Zygote process injection framework for Android 12–17 (`arm64-v8a` / `armeabi-v7a`, Linux kernel 5.10–6.x).
 
-**Process-level Zygisk API v4/v5 injection runtime for Android 12–17**  
+English | [简体中文](./README.zh-CN.md)
 
-(`arm64-v8a` / `armeabi-v7a`, Linux Kernel 5.10–6.x)
+## Overview
 
-## Features
+ZLoader-Vega monitors Zygote child specialization from kernel space using eBPF and injects target payloads into app processes without relying on traditional `ptrace`-only polling or invasive Zygote binary patching.
 
-- **Pure tracepoint engine** — process creation is observed through eBPF `tracepoint` with a stack trampoline, so no code-page breakpoint is ever written into the target. (`use_uprobe.flag` reverts to the legacy `uprobe` engine when needed.)
-- **Accurate process identity** — resolves `nice_name` and `app_data_dir` for system processes and `sharedUserId` apps (`uid < 10000`).
-- **Zygisk API v4/v5 compatible** — standard Zygisk modules load unmodified; the compatibility layer follows the upstream `ApiTable` layout.
-- **Non-intrusive runtime status** — the module reports live state through a dynamic `module.prop` indicator (`[✅ Active | tracepoint]` / `[✅ Active | uprobe]`), with no persistent polling.
-- **WebUI status dashboard** — a single-file, trilingual panel served by KernelSU / SukiSU for inspecting state, allow-list and logs.
+- **Pure Tracepoint Engine (`v0.2.0`)**: Observes process creation via kernel eBPF `tracepoint` and hands off execution cleanly without writing breakpoints into target code segments.
+- **Uprobe Fallback**: If needed for specific kernels, create `/data/adb/zloader-vector/use_uprobe.flag` to fall back to `uprobe` mode (`v0.1.0` baseline).
+- **Direct Framework Loading & Zygisk Compatibility**: Natively loads [Vector-ZD](https://github.com/wangxin3531/Vector-ZD) and provides a `zygisk-compat` layer for Zygisk API modules.
+- **Stealth & Hardening**: Minimal SELinux footprint, strict `SO_PEERCRED` scope gating with `sharedUid` package resolution, optional third-party `.so` anonymization (`anon_thirdparty.flag`), and boot-loop protection.
+- **Built-in WebUI**: Includes a trilingual WebUI for runtime status inspection, engine mode toggling, and scope management.
 
-## Companion framework
+## Requirements
 
-This base is designed to pair with **[Vector-ZD](https://github.com/wangxin3531/Vector-ZD)** — the Xposed framework maintained for it. When running Xposed modules on top of ZLoader-Vega, use that framework.
+- **OS**: Android 12 – 17 (`arm64-v8a` / `armeabi-v7a`)
+- **Kernel**: Linux 5.10 – 6.x with eBPF / BTF support
+- **Root**: KernelSU / SukiSU / APatch / Magisk *(disable built-in Zygisk to avoid conflicts)*
 
-## Supported environments
+## Quick Start
 
-- Android 12–17 (`arm64-v8a` / `armeabi-v7a`), Linux Kernel 5.10–6.x
+1. Download the latest `ZLoader-Vega-vX.Y.Z.zip` from [Releases](https://github.com/wangxin3531/ZLoader-Vega/releases).
+2. Flash the module in your root manager and reboot.
+3. *(Optional)* Flash [Vector-ZD](https://github.com/wangxin3531/Vector-ZD/releases) if you need Xposed / ART hooking support.
+4. Open the module WebUI to verify the active engine (`tracepoint` / `uprobe`) and runtime status.
 
-## Install
+## Configuration Flags
 
-1. Flash the module zip in KernelSU / SukiSU / Magisk.
-2. Reboot.
-3. Open the module's WebUI to manage the allow-list.
+Runtime flags live under `/data/adb/zloader-vector/` (effective after reboot or daemon reload):
 
-Release zips are attached to [Releases](../../releases).
+| Flag | Effect |
+| --- | --- |
+| `use_uprobe.flag` | Switch engine from `tracepoint` back to `uprobe` mode |
+| `anon_thirdparty.flag` | Enable memory anonymization for third-party `.so` mappings |
 
-## Build
+## Acknowledgements
 
-Rust workspace under `zloader/`; toolchain `nightly` with `aarch64-linux-android` and `armv7-linux-androideabi` targets, plus `bpf-linker`.
-
-```bash
-cd zloader && bash scripts/build_native.sh release   # 64-bit + eBPF
-cd zloader && bash scripts/build_armv7.sh            # 32-bit payload
-```
-
-## Credits & License
-
-- Author: **wangxin3531**
-- Thanks to **Mufanc** for the original ZLoader project this work descends from.
-- Released for study and technical research; see [LICENSE](LICENSE) if present in this repository.
+- [Mufanc](https://github.com/Mufanc) — original eBPF Zygote injection exploration
