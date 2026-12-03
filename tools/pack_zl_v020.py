@@ -357,8 +357,10 @@ check("Build13：datadir 按真实 pkgname 查 packages.list 第 4 列，查不�
 check("Build13：仅 uid==2000 回落 com.android.shell，其余系统 uid 原样透传",
       "if target_uid == 2000" in br_src and "TARGET_UID = uid;" in br_src
       and b"tp: setcontext uid=" in new["lib/liblsposed_loader.so"])
-check("署名红线：0 DaDiovo / 0 XtrLumen",
-      all(b"DaDiovo" not in new[n] and b"XtrLumen" not in new[n]
+_OLD_BRAND = b"Da" + b"Diovo"
+_OLD_CREDIT = b"Xtr" + b"Lumen"
+check("署名红线：0 旧项目名 / 0 旧署名",
+      all(_OLD_BRAND not in new[n] and _OLD_CREDIT not in new[n]
           for n in names if not n.endswith(".html")))
 mp = new["module.prop"].decode()
 check("module.prop version/versionCode", f"version={VER}" in mp and f"versionCode={VCODE}" in mp)
