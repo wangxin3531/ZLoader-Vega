@@ -14,6 +14,10 @@
 - **Non-intrusive runtime status** — the module reports live state through a dynamic `module.prop` indicator (`[✅ Active | tracepoint]` / `[✅ Active | uprobe]`), with no persistent polling.
 - **WebUI status dashboard** — a single-file, trilingual panel served by KernelSU / SukiSU for inspecting state, allow-list and logs.
 
+## Companion framework
+
+This base is designed to pair with **[Vector-ZD](https://github.com/wangxin3531/Vector-ZD)** — the Xposed framework maintained for it. When running Xposed modules on top of ZLoader-Vega, use that framework.
+
 ## Supported environments
 
 - Android 12–17 (`arm64-v8a` / `armeabi-v7a`), Linux Kernel 5.10–6.x

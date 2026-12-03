@@ -13,6 +13,10 @@
 - **无侵入运行时状态**：模块通过动态 `module.prop` 指示器实时展示状态（`[✅ Active | tracepoint]` / `[✅ Active | uprobe]`），不做后台轮询。
 - **WebUI 状态面板**：单文件三语面板，由 KernelSU / SukiSU 直接托管，可查看运行状态、白名单与日志。
 
+## 配套框架
+
+本底座专配 **[Vector-ZD](https://github.com/wangxin3531/Vector-ZD)** —— 为其维护的 Xposed 框架。在 ZLoader-Vega 之上运行 Xposed 模块时，请搭配该框架使用。
+
 ## 支持环境
 
 - Android 12–17（`arm64-v8a` / `armeabi-v7a`），Linux 内核 5.10–6.x
