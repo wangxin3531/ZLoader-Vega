@@ -10,7 +10,7 @@
 
 衷心感谢以下原作者与上游项目：
 
-- **ZLoader 原作者**：[Mufanc](https://github.com/Mufanc) / **XtrLumen** —— 底座设计思想与核心实现灵感来源
+- **ZLoader 原作者**：[Mufanc](https://github.com/Mufanc) —— 底座设计思想与核心实现灵感来源
 - **Vector / LSPosed**：[JingMatrix / Vector](https://github.com/JingMatrix/Vector) 与 **LSPosed** 团队 —— `Vector-ZD` 基于 Vector 源码构建
 
 ## 配套框架与独立仓库

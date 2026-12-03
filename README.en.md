@@ -10,7 +10,7 @@
 
 Sincere thanks to the original authors and upstream projects:
 
-- **ZLoader authors**: [Mufanc](https://github.com/Mufanc) / **XtrLumen** — origin of the base's design ideas and core implementation
+- **ZLoader author**: [Mufanc](https://github.com/Mufanc) — origin of the base's design ideas and core implementation
 - **Vector / LSPosed**: [JingMatrix / Vector](https://github.com/JingMatrix/Vector) and the **LSPosed** team — `Vector-ZD` is built from the Vector sources
 
 ## Companion framework

@@ -33,7 +33,7 @@
 > **本快照的实际版本以 `module/zloader/module.prop`（24）为准**。下文「v0.1-beta7 热修索引」等章节为历史改动记录，
 > 保留以备追溯，不代表本包版本号。
 
-> **致谢**：上游框架 [JingMatrix/Vector](https://github.com/JingMatrix/Vector)（Apache-2.0）与 LSPosed；注入底座原作者 Mufanc / XtrLumen。`ZLoader-Vega` 是轻量级进程按需注入的分支探索。
+> **致谢**：上游框架 [JingMatrix/Vector](https://github.com/JingMatrix/Vector)（Apache-2.0）与 LSPosed；注入底座原作者 Mufanc。`ZLoader-Vega` 是轻量级进程按需注入的分支探索。
 
 ## v0.1-beta7 热修索引（相对 beta6 仅两处源码改动）
 
@@ -292,5 +292,5 @@ sha256sum module/zloader/service.sh
 ## 八、致谢
 
 - 上游框架：[JingMatrix/Vector](https://github.com/JingMatrix/Vector)（Apache-2.0）及上游 LSPosed
-- 注入底座原作者：Mufanc / XtrLumen
+- 注入底座原作者：Mufanc
 - Zygisk API 兼容层参考：Zygisk Next / KernelSU

@@ -363,7 +363,7 @@ check("so64 含 PAC 机器码", b"\x3f\x23\x03\xd5" in so64 and b"\x7f\x23\x03\x
 
 log("\n[13] module.prop")
 want_mp = {"id": "zloader_core", "name": "ZLoader-Vega", "version": VER,
-           "versionCode": VCODE, "author": "wangxin3531 / XtrLumen / Mufanc"}
+           "versionCode": VCODE, "author": "wangxin3531 / Mufanc"}
 ok = True
 for k, v in want_mp.items():
     if not re.search(rf"^{k}={re.escape(v)}$", mp, re.M):
@@ -401,7 +401,7 @@ log("\n[14] 品牌与隐私红线（全包）")
 check("零旧署名", not any(b"Da" b"Diovo" in v for v in new.values()), "brand")
 check("零旧标语", not any((("\u65e0\u0020".encode() + b"Zygisk") in v) or (("\u65e0".encode() + b"Zygisk") in v) for v in new.values()), "brand")
 check("WebUI 无硬编码版本", "v0.1-beta" not in wh, "brand")
-check("页脚署名", "wangxin3531 / XtrLumen / Mufanc" in wh, "brand")
+check("页脚署名", "wangxin3531 / Mufanc" in wh, "brand")
 
 log("\n[15] beta7 热修专项（getModuleDir 优先级 / scope.sock 双字段准入）")
 abi = open(f"{SRC}/api/lsposed-loader/src/abi.rs", encoding="utf-8").read()
