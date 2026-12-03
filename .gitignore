@@ -1,8 +1,0 @@
-*.bak
-*.orig
-*.rej
-.DS_Store
-build/
-.gradle/
-target/
-local.properties

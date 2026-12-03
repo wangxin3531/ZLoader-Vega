@@ -22,6 +22,15 @@ LOG_MAX=262144
 # 用 `cp` + `: >` 而不是 `mv`：mv 会换 inode，Rust 侧若还持有旧 fd，
 # 后续写入会全部落进已被改名的那份（.1），主日志看起来"停止增长"，
 # 备份却无限膨胀——恰好是这次要消灭的现象。
+set_desc() {
+    _cur=$(grep -m1 '^description=' "$MODDIR/module.prop" 2>/dev/null | cut -d= -f2-)
+    [ "$_cur" = "$1" ] && return 0
+    grep -v '^description=' "$MODDIR/module.prop" > "$MODDIR/.module.prop.tmp" 2>/dev/null || return 0
+    printf 'description=%s\n' "$1" >> "$MODDIR/.module.prop.tmp"
+    chmod 0644 "$MODDIR/.module.prop.tmp" 2>/dev/null
+    mv -f "$MODDIR/.module.prop.tmp" "$MODDIR/module.prop" 2>/dev/null
+}
+
 rotate_log() {
     [ -f "$1" ] || return 0
     _sz=$(stat -c %s "$1" 2>/dev/null || echo 0)
@@ -210,6 +219,21 @@ if [ "$1" = "--supervise" ]; then
                     echo "$(date '+%m-%d %H:%M:%S') scope-watch: inotifyd started" >> "$LOG"
                 fi
             fi
+        fi
+
+
+        # Dynamic module.prop status (Zygisk-Next style)
+        _lsp_d=/dev/zloader-lsposed
+        [ -d "$_lsp_d" ] || _lsp_d=/debug_ramdisk/zloader-lsposed
+        _mc=0
+        for _mf in "$_lsp_d"/modules/*.so; do
+            [ -f "$_mf" ] && _mc=$((_mc + 1))
+        done
+        _mode=uprobe
+        if alive_pid "$VARDIR/zloader.pid" "bin/zloader" && alive_pid "$VARDIR/companion.pid" "zl_companion"; then
+            set_desc "[✅ Active | $_mode] Zygisk API v4/v5 runtime loaded ($_mc modules). Supports Android 12–17 (ARM64/ARM32, Kernel 5.10–6.x)."
+        else
+            set_desc "[❌ Stopped] Daemon not running (retrying); runtime inactive. Supports Android 12–17 (ARM64/ARM32, Kernel 5.10–6.x)."
         fi
 
         "$SLEEP" 30

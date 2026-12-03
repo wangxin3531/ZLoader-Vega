@@ -32,11 +32,20 @@ done
 exec >>"$LOG" 2>&1
 # 版本号不再写死：从 module.prop 读，避免升级后日志还标着旧版
 VERSION=$(grep -m1 '^version=' "$MODDIR/module.prop" 2>/dev/null | cut -d= -f2-)
+set_desc() {
+    _cur=$(grep -m1 '^description=' "$MODDIR/module.prop" 2>/dev/null | cut -d= -f2-)
+    [ "$_cur" = "$1" ] && return 0
+    grep -v '^description=' "$MODDIR/module.prop" > "$MODDIR/.module.prop.tmp" 2>/dev/null || return 0
+    printf 'description=%s\n' "$1" >> "$MODDIR/.module.prop.tmp"
+    chmod 0644 "$MODDIR/.module.prop.tmp" 2>/dev/null
+    mv -f "$MODDIR/.module.prop.tmp" "$MODDIR/module.prop" 2>/dev/null
+}
 echo "===== $(date '+%m-%d %H:%M:%S') zloader_core post-fs-data (${VERSION:-unknown}) ====="
 
 # 1. 上次开机熔断检查
 if [ -e "$VARDIR/trying" ]; then
     echo "! 上次开机未完成（trying 存在），自动禁用 zloader_core"
+    set_desc "[❌ Disabled] Boot-loop protection triggered; runtime bypassed. Supports Android 12–17 (ARM64/ARM32, Kernel 5.10–6.x)."
     touch "$MODDIR/disable"
     rm -f "$VARDIR/trying"
     exit 0
@@ -46,6 +55,7 @@ fi
 for m in zygisksu rezygisk neo_zygisk nyazygisk zloader_probe; do
     if [ -d "/data/adb/modules/$m" ] && [ ! -e "/data/adb/modules/$m/disable" ]; then
         echo "conflict: $m 仍处于启用状态，跳过启动"
+        set_desc "[❌ Conflict] Another Zygisk implementation is active; runtime skipped. Supports Android 12–17 (ARM64/ARM32, Kernel 5.10–6.x)."
         exit 0
     fi
 done
@@ -77,6 +87,7 @@ done
 
 if [ -z "$PAYLOAD_SRC" ]; then
     echo "! 未发现已启用的框架载荷（请先安装并启用 Vector 2.2 模块），退出"
+    set_desc "[❌ Failed] Runtime payload missing; injection inactive. Supports Android 12–17 (ARM64/ARM32, Kernel 5.10–6.x)."
     exit 0
 fi
 echo "discovered payload: $PAYLOAD_SRC"
@@ -343,7 +354,8 @@ fi
         echo "===== $(date '+%m-%d %H:%M:%S') WATCHDOG: 180s 未完成开机，自动熔断 =====" >> "$LOG"
         for p in $(root_pids '[b]in/zloader'); do kill -9 "$p" 2>/dev/null; done
         for p in $(root_pids '[z]l_companion'); do kill -9 "$p" 2>/dev/null; done
-        touch "$MODDIR/disable"
+        set_desc "[❌ Disabled] Boot-loop protection triggered; runtime bypassed. Supports Android 12–17 (ARM64/ARM32, Kernel 5.10–6.x)."
+    touch "$MODDIR/disable"
         touch "$VARDIR/watchdog_fired"
     else
         echo "watchdog: boot completed, stood down" >> "$LOG"
@@ -376,4 +388,5 @@ if [ -n "$(root_pids '[b]in/zloader')" ]; then
     : > "$VARDIR/boot_stage_ok"
 else
     echo "! zloader 3 秒内退出，原因见 $VARDIR/zloader.exit"
+    set_desc "[❌ Failed] Daemon exited during startup; check logs. Supports Android 12–17 (ARM64/ARM32, Kernel 5.10–6.x)."
 fi
