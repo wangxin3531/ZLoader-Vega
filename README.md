@@ -1,6 +1,9 @@
 # ZLoader-Vega
 
+**English** | [中文](README.zh-CN.md)
+
 **Process-level Zygisk API v4/v5 injection runtime for Android 12–17**  
+
 (`arm64-v8a` / `armeabi-v7a`, Linux Kernel 5.10–6.x)
 
 ## Features
