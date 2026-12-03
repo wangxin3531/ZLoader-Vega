@@ -14,6 +14,21 @@
 pub const UID_KEY_TAG: i32 = 1 << 30;
 pub const ALLOW_ALL_KEY: i32 = -1;
 
+// ---------------------------------------------------------------------------
+// v0.2.0：ZYGOTE_PID 的 value 从"枚举值"改成"位标志"（任务 2.2）
+//
+// 旧实现用 1=zygote / 2=白名单 uid / 3=放行全部，靠 value 相等判断。
+// 位标志的好处是同一 uid 条目可以同时表达多件事（要注入 + 要加载主载荷），
+// eBPF 侧一次 `and` 就能前置过滤，不必再为每种组合占一个数值。
+//
+// 注意：VAL_ZYGOTE(0x01) 与 BIT_INJECT(0x02) 保留旧数值的低两位，
+// 老 map 条目即使残留也能被 `&` 正确识别，迁移期不会误杀。
+pub const VAL_ZYGOTE: u8 = 0x01;
+pub const BIT_INJECT: u8 = 0x02;
+pub const BIT_LOAD_PRIMARY: u8 = 0x04;
+pub const VAL_ALLOW_ALL: u8 = 0x08;
+
+
 #[derive(Debug)]
 #[repr(C)]
 pub enum EbpfEvent {
@@ -37,4 +52,10 @@ pub enum EbpfEvent {
     /// 让 SpecializeCommon 从头再执行一遍（prologue 重跑一遍无害）。
     RequireInject(i32, usize, usize, usize),
     RequireUmount(i32),
+    /// v0.2.0 只读探针：某个进程的 setresuid 成功返回。
+    /// 用户态据此做一次**只读**寄存器/栈采样，绝不修改目标进程。
+    TraceProbe(i32),
+    /// v0.2.0 tracepoint 正式档：命中白名单后已 SIGSTOP，等待用户态注入。
+    /// (pid, uid)
+    RequireInjectTp(i32, i32),
 }

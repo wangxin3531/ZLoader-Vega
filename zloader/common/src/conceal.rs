@@ -58,6 +58,42 @@ pub fn page_size() -> usize {
     ps
 }
 
+/// v0.2.0：按运行时页大小向上取整。
+///
+/// 4 KB 设备上等价于 `(len + 0xfff) & !0xfff`；16 KB 设备上必须按 16384 对齐，
+/// 否则 memfd 映射长度不足一页，mmap 出来的尾部会超出文件尺寸 → SIGBUS。
+/// `ps` 传入 0 或非 2 的幂时退回 4096，与 `page_size()` 的兜底口径一致。
+pub fn align_up(len: usize, ps: usize) -> usize {
+    let ps = if ps.is_power_of_two() && ps > 0 { ps } else { 4096 };
+    (len + ps - 1) & !(ps - 1)
+}
+
+#[cfg(test)]
+mod page_align_tests {
+    use super::align_up;
+
+    #[test]
+    fn align_up_4k() {
+        assert_eq!(align_up(1, 4096), 4096);
+        assert_eq!(align_up(4096, 4096), 4096);
+        assert_eq!(align_up(4097, 4096), 8192);
+    }
+
+    #[test]
+    fn align_up_16k() {
+        assert_eq!(align_up(1, 16384), 16384);
+        assert_eq!(align_up(16384, 16384), 16384);
+        assert_eq!(align_up(16385, 16384), 32768);
+        assert_eq!(align_up(20000, 16384), 32768);
+    }
+
+    #[test]
+    fn align_up_bad_ps_falls_back_4k() {
+        assert_eq!(align_up(1, 0), 4096);
+        assert_eq!(align_up(4097, 3000), 8192);
+    }
+}
+
 /// maps 的 perms 字段（如 "r-xp" / "rw-p" / "r--p"）→ mprotect 的 prot
 fn perms_to_prot(perms: &str) -> Option<libc::c_int> {
     let b = perms.as_bytes();

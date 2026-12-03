@@ -32,6 +32,301 @@ pub static mut ZLB_SELF_HANDLE: usize = 0;
 #[no_mangle]
 pub static mut ZLB_DLCLOSE_ADDR: usize = 0;
 
+/// v0.2.0：boot 期配置的**唯一真源**。
+///
+/// 为什么收敛成一个结构：过去 loader 要按符号逐个 poke（自卸载句柄、dlclose、
+/// 返回地址、主载荷开关、模块白名单、companion fd），一次注入 5~6 次
+/// process_vm_writev，且每加一个字段就要多一次远程写。
+/// 现在 zloader 只做一次 `find_symbol_addr("ZLB_BOOT_CFG")` + 一次批量写，
+/// 库内消费者改读本结构字段，不再依赖各自的裸静态量。
+///
+/// 字段全部定长（u64/i32），32 位与 64 位进程共用同一份布局，
+/// 避免 `usize` 在不同 ABI 下改变偏移。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ZlbBootCfg {
+    /// `ZLB_BOOT_CFG_MAGIC`，未写入时为 0
+    pub magic: u32,
+    /// `ZLB_BOOT_CFG_VERSION`，loader 版本演进时用于拒绝旧布局
+    pub version: u32,
+    /// SpecializeCommon 的返回地址（PAC 已剥离，纯虚拟地址）
+    pub return_addr: u64,
+    /// 本库 dlopen 句柄（自卸载用）
+    pub self_handle: u64,
+    /// libdl.so!dlclose 地址
+    pub dlclose_addr: u64,
+    /// 匿名 socketpair 控制通道 fd，-1 = 未建立
+    pub companion_fd: i32,
+    /// 1 = 需要加载主载荷（Vector-ZD / LSPosed）
+    pub want_lsposed: i32,
+    /// 1 = enabled_mods_buf 有效
+    pub enabled_mods_set: i32,
+    /// enabled_mods_buf 中有效字节数
+    pub enabled_mods_len: u32,
+    /// 已启用第三方模块清单（NUL 分隔文本）
+    pub enabled_mods_buf: [u8; ZLB_BOOT_CFG_MODS_CAP],
+}
+
+pub const ZLB_BOOT_CFG_MAGIC: u32 = 0x5A4C_4232; // "ZLB2"
+pub const ZLB_BOOT_CFG_VERSION: u32 = 1;
+pub const ZLB_BOOT_CFG_MODS_CAP: usize = 4096;
+
+/// 由 zloader 单批写入；`magic` 非 MAGIC 时所有消费者按"未配置"处理。
+#[no_mangle]
+pub static mut ZLB_BOOT_CFG: ZlbBootCfg = ZlbBootCfg {
+    magic: 0,
+    version: 0,
+    return_addr: 0,
+    self_handle: 0,
+    dlclose_addr: 0,
+    companion_fd: -1,
+    want_lsposed: 0,
+    enabled_mods_set: 0,
+    enabled_mods_len: 0,
+    enabled_mods_buf: [0; ZLB_BOOT_CFG_MODS_CAP],
+};
+
+/// 与 `ZlbBootCfg` 布局严格对应的字段偏移。loader 侧手工组装字节时使用同一组
+/// 数值（bin crate 不链接 bridge，无法直接复用常量，改为靠单测锁死）。
+pub const CFG_OFF_MAGIC: usize = 0;
+pub const CFG_OFF_VERSION: usize = 4;
+pub const CFG_OFF_RETURN_ADDR: usize = 8;
+pub const CFG_OFF_SELF_HANDLE: usize = 16;
+pub const CFG_OFF_DLCLOSE_ADDR: usize = 24;
+pub const CFG_OFF_COMPANION_FD: usize = 32;
+pub const CFG_OFF_WANT_LSPOSED: usize = 36;
+pub const CFG_OFF_MODS_SET: usize = 40;
+pub const CFG_OFF_MODS_LEN: usize = 44;
+pub const CFG_OFF_MODS_BUF: usize = 48;
+pub const CFG_SIZE: usize = 48 + ZLB_BOOT_CFG_MODS_CAP;
+
+impl ZlbBootCfg {
+    /// 小端序列化。loader 用同一布局拼字节，一次 process_vm_writev 写进目标进程。
+    pub fn to_le_bytes(&self) -> [u8; CFG_SIZE] {
+        let mut b = [0u8; CFG_SIZE];
+        b[CFG_OFF_MAGIC..CFG_OFF_MAGIC + 4].copy_from_slice(&self.magic.to_le_bytes());
+        b[CFG_OFF_VERSION..CFG_OFF_VERSION + 4].copy_from_slice(&self.version.to_le_bytes());
+        b[CFG_OFF_RETURN_ADDR..CFG_OFF_RETURN_ADDR + 8]
+            .copy_from_slice(&self.return_addr.to_le_bytes());
+        b[CFG_OFF_SELF_HANDLE..CFG_OFF_SELF_HANDLE + 8]
+            .copy_from_slice(&self.self_handle.to_le_bytes());
+        b[CFG_OFF_DLCLOSE_ADDR..CFG_OFF_DLCLOSE_ADDR + 8]
+            .copy_from_slice(&self.dlclose_addr.to_le_bytes());
+        b[CFG_OFF_COMPANION_FD..CFG_OFF_COMPANION_FD + 4]
+            .copy_from_slice(&self.companion_fd.to_le_bytes());
+        b[CFG_OFF_WANT_LSPOSED..CFG_OFF_WANT_LSPOSED + 4]
+            .copy_from_slice(&self.want_lsposed.to_le_bytes());
+        b[CFG_OFF_MODS_SET..CFG_OFF_MODS_SET + 4]
+            .copy_from_slice(&self.enabled_mods_set.to_le_bytes());
+        b[CFG_OFF_MODS_LEN..CFG_OFF_MODS_LEN + 4]
+            .copy_from_slice(&self.enabled_mods_len.to_le_bytes());
+        b[CFG_OFF_MODS_BUF..].copy_from_slice(&self.enabled_mods_buf);
+        b
+    }
+
+    /// 反序列化；magic/version 不合法时返回 None。
+    pub fn from_le_bytes(b: &[u8]) -> Option<Self> {
+        if b.len() < CFG_SIZE {
+            return None;
+        }
+        let rd_u32 = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().ok().unwrap());
+        let rd_i32 = |o: usize| i32::from_le_bytes(b[o..o + 4].try_into().ok().unwrap());
+        let rd_u64 = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().ok().unwrap());
+        let magic = rd_u32(CFG_OFF_MAGIC);
+        let version = rd_u32(CFG_OFF_VERSION);
+        if magic != ZLB_BOOT_CFG_MAGIC || version > ZLB_BOOT_CFG_VERSION {
+            return None;
+        }
+        let mut buf = [0u8; ZLB_BOOT_CFG_MODS_CAP];
+        buf.copy_from_slice(&b[CFG_OFF_MODS_BUF..CFG_OFF_MODS_BUF + ZLB_BOOT_CFG_MODS_CAP]);
+        Some(Self {
+            magic,
+            version,
+            return_addr: rd_u64(CFG_OFF_RETURN_ADDR),
+            self_handle: rd_u64(CFG_OFF_SELF_HANDLE),
+            dlclose_addr: rd_u64(CFG_OFF_DLCLOSE_ADDR),
+            companion_fd: rd_i32(CFG_OFF_COMPANION_FD),
+            want_lsposed: rd_i32(CFG_OFF_WANT_LSPOSED),
+            enabled_mods_set: rd_i32(CFG_OFF_MODS_SET),
+            enabled_mods_len: rd_u32(CFG_OFF_MODS_LEN),
+            enabled_mods_buf: buf,
+        })
+    }
+}
+
+#[inline]
+pub fn boot_cfg_ready() -> bool {
+    unsafe { ZLB_BOOT_CFG.magic == ZLB_BOOT_CFG_MAGIC && ZLB_BOOT_CFG.version <= ZLB_BOOT_CFG_VERSION }
+}
+
+/// v0.2.0 tracepoint 档专用：合成一份 SpecializeArgs 并立即执行 pre。
+///
+/// 为什么需要合成：tracepoint 停在 setresuid 的 libc wrapper 返回点，
+/// SpecializeCommon 的原始参数（x0..x7）已被 wrapper 覆盖，寄存器不可恢复；
+/// 栈上也只能找到 art 内的历史残留，定位不到真实参数表。
+///
+/// 合成口径（与 zygote 路径对齐到模块实际会读的字段）：
+///   env      = 当前线程 JNIEnv（拿不到则为空，模块按 null 保护）
+///   uid/gid  = 真实 uid（tracepoint 返回后的 cred）
+///   nice_name/datadir = 用 NewStringUTF 生成**真实 jstring**，模块可正常解引用
+///   其余数组/布尔一律指向有效零值，避免模块解引用空指针
+#[no_mangle]
+pub extern "C" fn zlb_tp_specialize(
+    uid: i32,
+    gid: i32,
+    pkg: *const std::ffi::c_char,
+    datadir: *const std::ffi::c_char,
+    is_server: i32,
+    seinfo: *const std::ffi::c_char,
+) -> i32 {
+    unsafe {
+        // Build 13：uid < 10000 的系统/共享 UID 进程（uid=1000 非 system_server、
+        // 1001 com.android.phone、1027 NFC、2000 shell 等）不再用 packages.list
+        // 首条匹配的包名硬猜 —— 同一个 uid 往往挂多个包，首条可能是
+        // com.mediatek.ims 而不是 com.android.phone。统一延迟到
+        // selinux_android_setcontext，用真实 pkgname 跑 preAppSpecialize。
+        // 普通 App（u0_a*，uid >= 10000）仍走下面的同步 pre，零额外开销。
+        if is_server == 0 && (uid < 10000 || uid == 2000) {
+            if setcontext_hook::arm(uid, gid, datadir) {
+                log::info!("[{}] tp: setcontext hook armed uid={uid} gid={gid}", *PID);
+                return 0;
+            }
+            log::error!("[{}] tp: setcontext hook 安装失败，回退同步 pre", *PID);
+        }
+
+        let env = attach_env();
+        if env.is_null() {
+            // tracepoint 命中可能早于 JNI 就绪：没有 env 就 NewStringUTF 不了，
+            // 也不能让模块拿 null env 去解引用。安全返回，由 loader 记日志并放弃本次注入。
+            let name = if pkg.is_null() {
+                "<null>".to_string()
+            } else {
+                std::ffi::CStr::from_ptr(pkg).to_string_lossy().into_owned()
+            };
+            log::error!("[{}] tp: JNIEnv 不可用，跳过注入 pkg={name}", *PID);
+            return -1;
+        }
+        let nice = new_jstring(env, pkg);
+        let data = new_jstring(env, datadir);
+        // Build 11：uprobe 档一直带 se_info / instruction_set，tracepoint 档此前漏填，
+        // 导致 hma_oss_zygisk / fuckgetpriority 在普通 App 上跳过核心分支。
+        let se = if seinfo.is_null() {
+            std::ptr::null_mut()
+        } else if std::ffi::CStr::from_ptr(seinfo).to_bytes().is_empty() {
+            std::ptr::null_mut()
+        } else {
+            new_jstring(env, seinfo)
+        };
+        #[cfg(target_pointer_width = "64")]
+        let iset = new_jstring(env, b"arm64\0".as_ptr() as *const std::ffi::c_char);
+        #[cfg(target_pointer_width = "32")]
+        let iset = new_jstring(env, b"arm\0".as_ptr() as *const std::ffi::c_char);
+
+        // 每个槽指向 8 字节零值；SpecializeArgs::from 只读这些指针指向的内容，
+        // 因此"指向有效内存但值为 0"就是最安全的空参数。
+        let mut vals: [u64; 22] = [0; 22];
+        vals[0] = env as u64;
+        vals[1] = uid as u64;
+        vals[2] = gid as u64;
+        vals[3] = new_empty_int_array(env) as u64;
+        vals[10] = se as u64;
+        vals[11] = nice as u64;
+        vals[12] = (is_server != 0) as u64;
+        vals[14] = iset as u64;
+        vals[15] = data as u64;
+
+        // Build5 P0：直接传扁平值数组首地址。
+        // 历史 bug：slots[i] 存的是 &vals[i]，SpecializeArgs 按"槽里就是值"读，
+        // 于是 env 变成栈地址（解引用即 SIGSEGV）、is_system_server 读栈地址最低字节
+        // 把普通 App 误判成 system_server，lock.args 还会缓存悬空栈指针。
+        #[cfg(target_pointer_width = "64")]
+        let args = SpecializeArgs::from(vals.as_mut_ptr());
+
+        // 32 位：AArch32 每个字段一个 4 字节槽、jlong 占两槽，
+        // 按 SLOT32_20 / SLOT32_22 铺平到 25 槽后再解析。
+        #[cfg(target_pointer_width = "32")]
+        let mut flat = [0u32; 25];
+        #[cfg(target_pointer_width = "32")]
+        {
+            let sdk = common::zygote::sdk_version();
+            let (tbl, f_nice, f_server, f_data, f_se, f_iset): (
+                &[usize], usize, usize, usize, usize, usize,
+            ) = if sdk >= 35 {
+                (&common::zygote::SLOT32_22, 11, 12, 15, 10, 14)
+            } else {
+                (&common::zygote::SLOT32_20, 10, 11, 14, 9, 13)
+            };
+            flat[tbl[0]] = env as u32;
+            flat[tbl[1]] = uid as u32;
+            flat[tbl[2]] = gid as u32;
+            flat[tbl[3]] = new_empty_int_array(env) as u32;
+            flat[tbl[f_se]] = se as u32;
+            flat[tbl[f_nice]] = nice as u32;
+            flat[tbl[f_server]] = (is_server != 0) as u32;
+            flat[tbl[f_data]] = data as u32;
+            flat[tbl[f_iset]] = iset as u32;
+        }
+        #[cfg(target_pointer_width = "32")]
+        let args = SpecializeArgs::from(flat.as_mut_ptr() as *mut u64);
+
+        G_BRIDGE.on_specialize(args);
+    }
+    0
+}
+
+/// v0.2.0 tracepoint 档：注入后立即执行 post。
+///
+/// 不做 dlclose：自卸载要求尾调（trampoline 的 `br x1`），普通栈帧里调 dlclose
+/// 会在返回时落到已卸载的指令上。tracepoint 档因此常驻，内存代价是一个载荷映像。
+#[no_mangle]
+pub extern "C" fn zlb_tp_after() -> i32 {
+    let unload = G_BRIDGE.after_specialize();
+    if unload {
+        // 1 = 允许卸载。本函数返回后，loader 会在 ptrace 外部用 dlclose(self_handle)
+        // 完成卸载；此时 PC 已不在被卸载库内，不需要 trampoline 尾调。
+        return 1;
+    }
+    // 0 = 需常驻：把匿名 companion fd 关掉，避免长期占着 socket 对端。
+    unsafe {
+        let fd = ZLB_BOOT_CFG.companion_fd;
+        if fd >= 0 {
+            libc::close(fd);
+            ZLB_BOOT_CFG.companion_fd = -1;
+            log::debug!("[{}] tp: resident, companion fd {fd} closed", *PID);
+        }
+    }
+    0
+}
+
+unsafe fn new_jstring(env: *mut jni_sys::JNIEnv, s: *const std::ffi::c_char) -> jni_sys::jstring {
+    if env.is_null() || s.is_null() {
+        return std::ptr::null_mut();
+    }
+    // env 是 JNIEnv*（二级）：先解一层拿函数表，再把**真实 env** 传给方法。
+    // 直接把 env 当函数表会让 v1_1 落在 JNIEnv 指针值上 → 调 0x0。
+    let table = *env;
+    if table.is_null() {
+        return std::ptr::null_mut();
+    }
+    // jni-sys 0.4 把函数表按版本分层：NewStringUTF 属于 v1_1
+    ((*table).v1_1.NewStringUTF)(env, s)
+}
+
+/// 空 `int[]`：给 `SpecializeArgs.gids` 这类数组字段一个非空、长度 0 的合法对象。
+///
+/// 第三方模块常直接对 `args->gids` 调 `GetArrayLength`，传 null 会让 ART 抛
+/// `java_array == null in call to GetArrayLength` 并整进程 abort。
+unsafe fn new_empty_int_array(env: *mut jni_sys::JNIEnv) -> jni_sys::jintArray {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
+    let table = *env;
+    if table.is_null() {
+        return std::ptr::null_mut();
+    }
+    ((*table).v1_1.NewIntArray)(env, 0)
+}
+
 static G_BRIDGE: LateInit<Box<dyn ApiBridge>> = LateInit::new();
 
 static PID: Lazy<i32> = Lazy::new(|| unsafe { libc::getpid() });
@@ -58,31 +353,54 @@ fn trace_zygote(msg: &str) {
 }
 
 
-/// 取当前线程可用的 JNIEnv：先拿 JavaVM，再 AttachCurrentThread。
-/// 新起的 native 线程必须先 Attach，否则拿到的 env 是无效的（JNIEnv 是线程相关的）。
-unsafe fn attach_env() -> jni_sys::JNIEnv {
+/// 从 `JavaVM*` 取当前线程的 `JNIEnv*`。
+///
+/// 全程走 `jni_sys` 的强类型虚表字段，**禁止**任何 `*vtbl.add(N)` 手算下标：
+/// JNIInvokeInterface 只有 **3 个 reserved**（`[3]` DestroyJavaVM、
+/// `[4]` AttachCurrentThread、`[5]` DetachCurrentThread、`[6]` GetEnv）。
+/// Build5 按"4 个 reserved"数到 `[5]`，在 zygote 子进程主线程上误调了
+/// DetachCurrentThread → ART LOG(FATAL) → SIGABRT @ libc。
+unsafe fn env_from_vm(vm: *mut std::ffi::c_void) -> *mut jni_sys::JNIEnv {
+    let vm = vm as *mut jni_sys::JavaVM;
+    if vm.is_null() {
+        return std::ptr::null_mut();
+    }
+    let table = *vm;
+    if table.is_null() {
+        return std::ptr::null_mut();
+    }
+
+    let mut env_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    // zygote 子进程主线程本身已附着到 ART：GetEnv 零副作用且最快。
+    // 只有真的 EDETACHED 才回退 AttachCurrentThread。
+    // jni-sys 0.4 把字段分层：v1_1 含 reserved/Destroy/Attach/Detach，v1_2 起才有 GetEnv。
+    let rc = ((*table).v1_2.GetEnv)(vm, &mut env_ptr, jni_sys::JNI_VERSION_1_6);
+    if rc == jni_sys::JNI_EDETACHED {
+        let _ = ((*table).v1_1.AttachCurrentThread)(vm, &mut env_ptr, std::ptr::null_mut());
+    }
+    if env_ptr.is_null() {
+        return std::ptr::null_mut();
+    }
+    env_ptr as *mut jni_sys::JNIEnv
+}
+
+/// 取当前线程可用的 JNIEnv：先拿 JavaVM，再按强类型虚表取 env。
+unsafe fn attach_env() -> *mut jni_sys::JNIEnv {
     type GetVMsFn = unsafe extern "system" fn(*mut *mut std::ffi::c_void, i32, *mut i32) -> i32;
-    type AttachFn = unsafe extern "system" fn(*mut std::ffi::c_void, *mut *mut std::ffi::c_void,
-                                              *mut std::ffi::c_void) -> i32;
 
     let sym = libc::dlsym(libc::RTLD_DEFAULT, b"JNI_GetCreatedJavaVMs\0".as_ptr() as *const _);
-    if sym.is_null() { return std::ptr::null() }
+    if sym.is_null() {
+        return std::ptr::null_mut();
+    }
     let get_vms: GetVMsFn = std::mem::transmute(sym);
 
     let mut vm: *mut std::ffi::c_void = std::ptr::null_mut();
     let mut n: i32 = 0;
     if get_vms(&mut vm, 1, &mut n) != 0 || vm.is_null() {
-        return std::ptr::null()
+        return std::ptr::null_mut();
     }
 
-    // JNIInvokeInterface: reserved0..3, DestroyJavaVM, AttachCurrentThread, ...
-    // → AttachCurrentThread 是第 6 个指针（索引 5，偏移 40）
-    let vtbl = vm as *const usize;
-    let attach: AttachFn = std::mem::transmute(*vtbl.add(5));
-
-    let mut penv: *mut std::ffi::c_void = std::ptr::null_mut();
-    let _ = attach(vm, &mut penv, std::ptr::null_mut());
-    penv as jni_sys::JNIEnv
+    env_from_vm(vm)
 }
 
 fn trace_defer(msg: &str) {
@@ -204,18 +522,9 @@ pub extern "C" fn ZLB_ZYGOTE_INIT() {
 
     let mut env: jni_sys::JNIEnv = std::ptr::null();
     if rc == 0 && n >= 1 && !vm.is_null() {
-        // 直接按 JNI 规范的函数表布局取 GetEnv，不依赖 jni-sys 的结构体字段名。
-        // JNIInvokeInterface: reserved0..3, DestroyJavaVM, AttachCurrentThread,
-        //                     DetachCurrentThread, GetEnv, ...
-        // → GetEnv 是第 8 个指针（索引 7，偏移 56 字节）
-        type GetEnvFn = unsafe extern "system" fn(*mut std::ffi::c_void,
-                                                  *mut *mut std::ffi::c_void,
-                                                  i32) -> i32;
-        let vtbl = vm as *const usize;
-        let get_env: GetEnvFn = unsafe { std::mem::transmute(*vtbl.add(7)) };
-        let mut penv: *mut std::ffi::c_void = std::ptr::null_mut();
-        let _ = unsafe { get_env(vm as *mut _, &mut penv, 0x0001_0006 /* JNI_VERSION_1_6 */) };
-        env = penv as jni_sys::JNIEnv;
+        // 与 attach_env 同一套强类型路径：GetEnv 优先、EDETACHED 才 Attach。
+        // 旧实现按"4 个 reserved"数到 index 7，同样会误调 DetachCurrentThread。
+        env = unsafe { env_from_vm(vm) } as jni_sys::JNIEnv;
     }
 
     {
@@ -359,8 +668,8 @@ extern "C" fn after_specialize() -> UnloadPlan {
 
     let should_unload = G_BRIDGE.after_specialize();
     if should_unload {
-        let handle = unsafe { ZLB_SELF_HANDLE };
-        let dlclose = unsafe { ZLB_DLCLOSE_ADDR };
+        let handle = unsafe { ZLB_BOOT_CFG.self_handle as usize };
+        let dlclose = unsafe { ZLB_BOOT_CFG.dlclose_addr as usize };
         if handle != 0 && dlclose != 0 {
             return UnloadPlan { handle, dlclose };
         }
@@ -375,7 +684,7 @@ extern "C" fn after_specialize() -> UnloadPlan {
 /// 避免在汇编里手写 GOT / PC 相对重定位。
 #[no_mangle]
 pub extern "C" fn zlb_probe_ra() -> usize {
-    unsafe { ZLB_RETURN_ADDRESS }
+    unsafe { ZLB_BOOT_CFG.return_addr as usize }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -391,7 +700,7 @@ unsafe extern "C" fn trampoline() {
         "mov rcx, [rsp]",       // 6. 取回原返回地址
         "add rsp, 16",
         "pop rbp",
-        // v0.1-beta10-r3：入口是 ret 跳进来的，原返回槽已由 ret 弹出，
+        // v0.2.0：入口是 ret 跳进来的，原返回槽已由 ret 弹出，
         // 这里再 add rsp,8 会多弹 8 字节把调用者栈顶带走（beta10-r2 的回归点）。
         "test rax, rax",
         "jz 2f",
@@ -459,4 +768,452 @@ unsafe extern "C" fn trampoline() {
         hook = sym after_specialize,
         options(noreturn)
     )
+}
+
+// ============================================================================
+// Build 9：uid == 2000 寄生管理器的 selinux_android_setcontext 一次性 GOT 拦截
+//
+// Vector-ZD 管理器由 app_process 以 uid 2000 起进程，Zygote 在 setresuid 停点
+// 只能按 uid 反查出 com.android.shell；真正包名（org.matrix.vector.manager）只
+// 出现在 SpecializeCommon 调 selinux_android_setcontext(uid, false, seinfo, pkgname)
+// 的参数里。直接放行会让 SELinux 按 shell 的 seinfo 去查 manager 的包名 → setcon
+// 失败 → Zygote LOG(FATAL) → 黑屏。
+//
+// 这里只改 libandroid_runtime.so 的 .got.plt 数据槽（不碰可执行代码页），且只在
+// uid == 2000 && !is_server 时安装一次；钩子进入即还原原槽，保证单次生效。
+// ============================================================================
+
+#[cfg(target_pointer_width = "64")]
+mod setcontext_hook {
+    use std::ffi::{c_char, c_void, CStr, CString};
+
+    use common::zygote::SpecializeArgs;
+    use super::{attach_env, new_empty_int_array, new_jstring, G_BRIDGE, PID};
+
+    type OrigSetcontext = unsafe extern "C" fn(u32, u8, *const c_char, *const c_char) -> i32;
+
+    #[repr(C)]
+    struct Elf64Rela {
+        r_offset: u64,
+        r_info: u64,
+        r_addend: i64,
+    }
+
+    #[repr(C)]
+    struct Elf64Sym {
+        st_name: u32,
+        st_info: u8,
+        st_other: u8,
+        st_shndx: u16,
+        st_value: u64,
+        st_size: u64,
+    }
+
+    const DT_NULL: u64 = 0;
+    const DT_PLTRELSZ: u64 = 2;
+    const DT_STRTAB: u64 = 5;
+    const DT_SYMTAB: u64 = 6;
+    const DT_RELA: u64 = 7;
+    const DT_RELASZ: u64 = 8;
+    const DT_JMPREL: u64 = 23;
+    const R_AARCH64_JUMP_SLOT: u32 = 1026;
+    const R_AARCH64_GLOB_DAT: u32 = 1025;
+
+    /// 已定位的 GOT 槽与原始函数地址。
+    static mut GOT_SLOT: usize = 0;
+    static mut ORIG_FN: usize = 0;
+    static mut ARMED: bool = false;
+    /// 传给 preAppSpecialize 的 gid 与 datadir（datadir 用泄漏的 CString，进程内只泄漏一次）。
+    static mut CTX_GID: i32 = 0;
+    static mut CTX_DATADIR: *const c_char = std::ptr::null();
+    /// 目标进程的 uid（arm 时传入）。uid==2000 才需要把 pkgname 回落成 shell。
+    static mut TARGET_UID: i32 = 0;
+
+    struct FindGot {
+        lib_substr: &'static str,
+        symbol: &'static str,
+        slot: usize,
+        orig: usize,
+    }
+
+    /// 在目标库里按符号名找第一条 JUMP_SLOT / GLOB_DAT 的 GOT 槽。
+    unsafe extern "C" fn find_got_cb(
+        info: *mut libc::dl_phdr_info,
+        _size: usize,
+        data: *mut c_void,
+    ) -> i32 {
+        if info.is_null() || data.is_null() {
+            return 0;
+        }
+        let st = &mut *(data as *mut FindGot);
+        if st.slot != 0 {
+            return 1;
+        }
+        let info = &*info;
+
+        let name = if info.dlpi_name.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(info.dlpi_name).to_string_lossy().into_owned()
+        };
+        let lib = st.lib_substr;
+        let want = st.symbol;
+        if name.is_empty() || !name.contains(lib) {
+            return 0;
+        }
+
+        let base = info.dlpi_addr as usize;
+        let mut dynamic: *const u64 = std::ptr::null();
+        for i in 0..info.dlpi_phnum as usize {
+            let ph = &*info.dlpi_phdr.add(i);
+            if ph.p_type == libc::PT_DYNAMIC {
+                dynamic = (base + ph.p_vaddr as usize) as *const u64;
+                break;
+            }
+        }
+        if dynamic.is_null() {
+            return 0;
+        }
+
+        let (mut symtab, mut strtab, mut jmprel, mut pltrelsz, mut rela, mut relasz) =
+            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        let mut d = dynamic;
+        loop {
+            let tag = *d;
+            let val = *d.add(1);
+            d = d.add(2);
+            match tag {
+                DT_NULL => break,
+                DT_SYMTAB => symtab = val as usize,
+                DT_STRTAB => strtab = val as usize,
+                DT_JMPREL => jmprel = val as usize,
+                DT_PLTRELSZ => pltrelsz = val as usize,
+                DT_RELA => rela = val as usize,
+                DT_RELASZ => relasz = val as usize,
+                _ => {}
+            }
+        }
+
+        // bionic 对部分库在 PT_DYNAMIC 里保留相对偏移，判据 `v < base` 归一化。
+        let fix = |v: usize| -> usize {
+            if v == 0 {
+                0
+            } else if v < base {
+                base.wrapping_add(v)
+            } else {
+                v
+            }
+        };
+        let symtab = fix(symtab);
+        let strtab = fix(strtab);
+        let jmprel = fix(jmprel);
+        let rela = fix(rela);
+        if symtab == 0 || strtab == 0 {
+            return 0;
+        }
+
+        let sym_size = std::mem::size_of::<Elf64Sym>();
+        for (table, size) in [(jmprel, pltrelsz), (rela, relasz)] {
+            if table == 0 || size == 0 {
+                continue;
+            }
+            let count = size / std::mem::size_of::<Elf64Rela>();
+            for i in 0..count {
+                let r = &*((table + i * std::mem::size_of::<Elf64Rela>()) as *const Elf64Rela);
+                let rtype = (r.r_info & 0xffff_ffff) as u32;
+                if rtype != R_AARCH64_JUMP_SLOT && rtype != R_AARCH64_GLOB_DAT {
+                    continue;
+                }
+                let sym_idx = (r.r_info >> 32) as usize;
+                if sym_idx == 0 {
+                    continue;
+                }
+                let sym = &*((symtab + sym_idx * sym_size) as *const Elf64Sym);
+                if sym.st_name == 0 {
+                    continue;
+                }
+                let nm = CStr::from_ptr((strtab + sym.st_name as usize) as *const c_char);
+                if nm.to_str().map(|s| s == want).unwrap_or(false) {
+                    let got = (base + r.r_offset as usize) as *mut usize;
+                    st.orig = *got;
+                    st.slot = got as usize;
+                    return 1;
+                }
+            }
+        }
+        0
+    }
+
+    /// 按 VMA 原始权限临时放开写权限，写完立刻还原。
+    unsafe fn write_ptr(slot: usize, value: usize) -> bool {
+        let text = match std::fs::read_to_string("/proc/self/maps") {
+            Ok(t) => t,
+            Err(_) => return false,
+        };
+        let mut region: Option<(usize, usize, i32)> = None;
+        for line in text.lines() {
+            let mut it = line.split_whitespace();
+            let (Some(range), Some(perms)) = (it.next(), it.next()) else {
+                continue;
+            };
+            let Some((s, e)) = range.split_once('-') else {
+                continue;
+            };
+            let (Ok(start), Ok(end)) = (
+                usize::from_str_radix(s, 16),
+                usize::from_str_radix(e, 16),
+            ) else {
+                continue;
+            };
+            if slot < start || slot >= end {
+                continue;
+            }
+            let b = perms.as_bytes();
+            let mut prot = 0;
+            if b.first() == Some(&b'r') {
+                prot |= libc::PROT_READ;
+            }
+            if b.get(1) == Some(&b'w') {
+                prot |= libc::PROT_WRITE;
+            }
+            if b.get(2) == Some(&b'x') {
+                prot |= libc::PROT_EXEC;
+            }
+            region = Some((start, end, prot));
+            break;
+        }
+        let Some((start, end, orig)) = region else {
+            return false;
+        };
+        if orig & libc::PROT_WRITE != 0 {
+            *(slot as *mut usize) = value;
+            return true;
+        }
+        let len = end - start;
+        if libc::mprotect(start as *mut c_void, len, orig | libc::PROT_WRITE) != 0 {
+            return false;
+        }
+        *(slot as *mut usize) = value;
+        let _ = libc::mprotect(start as *mut c_void, len, orig);
+        true
+    }
+
+    /// 按包名查 `/data/system/packages.list` 第 4 列 dataDir；`@null`/空回退默认目录。
+    fn datadir_for_pkg(pkg: &str) -> Option<CString> {
+        let text = std::fs::read_to_string("/data/system/packages.list").ok()?;
+        for line in text.lines() {
+            let mut it = line.split_whitespace();
+            let Some(name) = it.next() else { continue };
+            if name != pkg {
+                continue;
+            }
+            let _uid = it.next();
+            let _debuggable = it.next();
+            let data = it.next().unwrap_or("");
+            let dir = if data.starts_with('/') {
+                data.to_string()
+            } else {
+                format!("/data/user/0/{pkg}")
+            };
+            return CString::new(dir).ok();
+        }
+        None
+    }
+
+    unsafe fn jstring_to_cstring(env: *mut jni_sys::JNIEnv, s: jni_sys::jstring) -> Option<CString> {
+        if env.is_null() || s.is_null() {
+            return None;
+        }
+        let table = *env;
+        if table.is_null() {
+            return None;
+        }
+        let mut is_copy: jni_sys::jboolean = false;
+        let p = ((*table).v1_1.GetStringUTFChars)(env, s, &mut is_copy);
+        if p.is_null() {
+            return None;
+        }
+        let out = CStr::from_ptr(p).to_owned();
+        ((*table).v1_1.ReleaseStringUTFChars)(env, s, p);
+        Some(out)
+    }
+
+    /// SpecializeCommon → selinux_android_setcontext 的替身。
+    unsafe extern "C" fn hook_setcontext(
+        uid: u32,
+        is_server: u8,
+        seinfo: *const c_char,
+        pkgname: *const c_char,
+    ) -> i32 {
+        let orig = ORIG_FN;
+        let slot = GOT_SLOT;
+        if orig == 0 {
+            // 理论上不会发生（安装时已用 dlsym 兜底过）；真遇到就拒绝调用，
+            // 绝不能 transmute(0) 后跳过去。
+            return -1;
+        }
+        let f_early: OrigSetcontext = std::mem::transmute(orig);
+        if !ARMED {
+            // 已经还原过（不应再有第二次进入）：透传原函数。
+            return f_early(uid, is_server, seinfo, pkgname);
+        }
+
+        // 1) 立即还原原 GOT 项：单次生效，后续调用（含本进程内其他线程）直接走原函数。
+        let _ = write_ptr(slot, orig);
+        ARMED = false;
+
+        let f: OrigSetcontext = std::mem::transmute(orig);
+        let env = attach_env();
+        if env.is_null() {
+            log::error!("[{}] tp: uid2000 hook 里 JNIEnv 为空，透传原 setcontext", *PID);
+            return f(uid, is_server, seinfo, pkgname);
+        }
+
+        let real_pkg = if pkgname.is_null() {
+            Some("")
+        } else {
+            CStr::from_ptr(pkgname).to_str().ok()
+        };
+        let target_uid = TARGET_UID;
+
+        // Build 13：datadir 按真实 pkgname 从 packages.list 第 4 列解析，
+        // 查不到才回退 loader 给的 CTX_DATADIR。共享 uid 的进程若沿用
+        // 首条包名的 dataDir，模块拿到的 app_data_dir 会是错的。
+        let data_c = real_pkg
+            .filter(|p| !p.is_empty())
+            .and_then(datadir_for_pkg)
+            .or_else(|| {
+                if CTX_DATADIR.is_null() {
+                    None
+                } else {
+                    CString::new(CStr::from_ptr(CTX_DATADIR).to_bytes()).ok()
+                }
+            });
+
+        let nice = new_jstring(env, pkgname);
+        let se = new_jstring(env, seinfo);
+        let data = match &data_c {
+            Some(c) => new_jstring(env, c.as_ptr()),
+            None => std::ptr::null_mut(),
+        };
+
+        let mut vals: [u64; 22] = [0; 22];
+        vals[0] = env as u64;
+        vals[1] = uid as u64;
+        vals[2] = CTX_GID as u64;
+        vals[3] = new_empty_int_array(env) as u64;
+        vals[10] = se as u64;
+        vals[11] = nice as u64;
+        vals[12] = 0;
+        vals[14] = new_jstring(env, b"arm64\0".as_ptr() as *const c_char) as u64;
+        vals[15] = data as u64;
+
+        let args = SpecializeArgs::from(vals.as_mut_ptr());
+        G_BRIDGE.on_specialize(args);
+
+        // 2) 模块若改写了 managed_nice_name（比如自己换包名），用改后的字符串；
+        //    否则真实包名不是 com.android.shell 时换回 shell —— seinfo 是按 shell
+        //    查出来的，pkgname 必须与它一致，setcon 才不会 EINVAL。
+        let modified = if vals[11] != nice as u64 && vals[11] != 0 {
+            jstring_to_cstring(env, vals[11] as jni_sys::jstring)
+        } else {
+            None
+        };
+        // uid==2000：seinfo 是按 com.android.shell 查出来的，pkgname 必须回落成
+        // shell，setcon 才不会 EINVAL；其余系统 uid（1000/1001/1027...）真实
+        // pkgname 与 seinfo 本来就是配套的，原样透传，绝不能改成 shell。
+        let final_pkg: *const c_char = match &modified {
+            Some(c) => c.as_ptr(),
+            None => {
+                if target_uid == 2000
+                    && real_pkg.map_or(false, |p| !p.is_empty() && p != "com.android.shell")
+                {
+                    b"com.android.shell\0".as_ptr() as *const c_char
+                } else {
+                    pkgname
+                }
+            }
+        };
+
+        log::info!(
+            "[{}] tp: setcontext uid={target_uid} real={:?} final={:?}",
+            *PID,
+            real_pkg,
+            if final_pkg.is_null() {
+                None
+            } else {
+                CStr::from_ptr(final_pkg).to_str().ok()
+            }
+        );
+
+        f(uid, is_server, seinfo, final_pkg)
+    }
+
+    /// 安装一次性 GOT 拦截。返回 false 表示找不到槽/写不进去，调用方应回退原路径。
+    pub unsafe fn arm(uid: i32, gid: i32, datadir: *const c_char) -> bool {
+        if ARMED {
+            return true;
+        }
+        if datadir.is_null() {
+            return false;
+        }
+
+        // 保存 datadir：CString 泄漏一次，进程生命周期内有效。
+        let data = CString::new(CStr::from_ptr(datadir).to_bytes());
+        let Ok(data) = data else { return false };
+
+        let mut st = FindGot {
+            lib_substr: "libandroid_runtime.so",
+            symbol: "selinux_android_setcontext",
+            slot: 0,
+            orig: 0,
+        };
+        libc::dl_iterate_phdr(Some(find_got_cb), &mut st as *mut FindGot as *mut c_void);
+        if st.slot == 0 {
+            log::error!("[{}] tp: uid2000 找不到 selinux_android_setcontext 的 GOT 槽", *PID);
+            return false;
+        }
+
+        let mut orig = st.orig;
+        if orig == 0 {
+            // 懒绑定还没解析：直接用 dlsym 拿真实实现。
+            let p = libc::dlsym(
+                libc::RTLD_DEFAULT,
+                b"selinux_android_setcontext\0".as_ptr() as *const _,
+            );
+            if p.is_null() {
+                log::error!("[{}] tp: uid2000 dlsym(selinux_android_setcontext) 为空", *PID);
+                return false;
+            }
+            orig = p as usize;
+        }
+
+        TARGET_UID = uid;
+        CTX_GID = gid;
+        CTX_DATADIR = data.into_raw();
+        GOT_SLOT = st.slot;
+        ORIG_FN = orig;
+        if !write_ptr(st.slot, hook_setcontext as usize) {
+            log::error!("[{}] tp: uid2000 写 GOT 失败 slot={:#x}", *PID, st.slot);
+            GOT_SLOT = 0;
+            return false;
+        }
+        ARMED = true;
+        log::info!(
+            "[{}] tp: uid2000 GOT armed slot={:#x} orig={:#x}",
+            *PID,
+            st.slot,
+            orig
+        );
+        true
+    }
+}
+
+#[cfg(target_pointer_width = "32")]
+mod setcontext_hook {
+    use std::ffi::c_char;
+    /// AArch32 的 GOT 项是 4 字节、重定位表是 DT_REL，本轮不做 32 位拦截。
+    pub unsafe fn arm(_uid: i32, _gid: i32, _datadir: *const c_char) -> bool {
+        false
+    }
 }

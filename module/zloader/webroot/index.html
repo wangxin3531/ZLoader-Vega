@@ -206,6 +206,25 @@
     min-height: 44px;
   }
   .row:last-child { border-bottom: none; }
+  /* 诊断抽屉：默认折叠，摘要行与 .row 同高；展开箭头随状态翻转 */
+  details.diag { border-top: 0; }
+  details.diag summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 11px 0;
+    min-height: 44px;
+    cursor: pointer;
+    color: var(--muted);
+    font-size: 14px;
+    list-style: none;
+  }
+  details.diag summary::-webkit-details-marker { display: none; }
+  details.diag[open] summary { color: var(--text); }
+  .diag-side { display: flex; align-items: center; gap: 8px; }
+  .diag-side .chev { display: inline-block; transition: transform .2s var(--ease); }
+  details.diag[open] .diag-side .chev { transform: rotate(180deg); }
   .row .k { color: var(--muted); font-size: 14px; flex: 0 0 auto; }
   .row .v {
     font-size: 14px;
@@ -493,12 +512,19 @@
 
 <section class="card anim">
   <div class="row"><span class="k" data-i18n="stInj">注入器</span><span class="v" id="st-zloader">…</span></div>
+  <div class="row"><span class="k" data-i18n="stTrig">触发引擎</span><span class="v" id="st-trig">…</span></div>
   <div class="row"><span class="k" data-i18n="stScope">作用域条目</span><span class="v" id="st-scope">…</span></div>
-  <div class="row"><span class="k" data-i18n="stSock">scope.sock</span><span class="v" id="st-sock">…</span></div>
   <div class="row"><span class="k" data-i18n="stThird">第三方模块</span><span class="v" id="st-third">…</span></div>
-  <div class="row"><span class="k" data-i18n="stLog">日志占用</span><span class="v mono" id="st-log">…</span></div>
-  <div class="row"><span class="k" data-i18n="stMode">运行形态</span><span class="v" id="st-mode">…</span></div>
-  <div class="row"><span class="k" data-i18n="stLoader">加载器模式</span><span class="v" id="st-loader">…</span></div>
+  <details class="diag" id="diag-details">
+    <summary><span data-i18n="stDiag">诊断详情</span><span class="diag-side"><span class="chev">&#9662;</span></span></summary>
+    <div class="row"><span class="k" data-i18n="stSock">scope.sock</span><span class="v" id="st-sock">…</span></div>
+    <div class="row"><span class="k" data-i18n="stComp">companion</span><span class="v" id="st-comp">…</span></div>
+    <div class="row"><span class="k" data-i18n="stLoader">加载器模式</span><span class="v" id="st-loader">…</span></div>
+    <div class="row"><span class="k" data-i18n="stMode">运行形态</span><span class="v" id="st-mode">…</span></div>
+    <div class="row"><span class="k" data-i18n="stBg">开机看门狗</span><span class="v" id="st-bg">…</span></div>
+    <div class="row"><span class="k" data-i18n="stLog">日志占用</span><span class="v mono" id="st-log">…</span></div>
+    <div class="row"><span class="k" data-i18n="stProbe">只读探针</span><span class="v" id="st-probe">…</span></div>
+  </details>
 </section>
 
 <section class="card anim">
@@ -536,6 +562,8 @@
   <div class="grid2">
     <button class="tile" id="btn-log" data-i18n="btnLog">运行日志</button>
     <button class="tile" id="btn-avc" data-i18n="btnAvc">AVC 拒绝</button>
+    <button class="tile" id="btn-trig" data-i18n="btnTrig">切换档位</button>
+    <button class="tile" id="btn-diag" data-i18n="btnDiag">诊断摘要</button>
     <button class="tile" id="btn-clear" data-i18n="btnClear">清理熔断</button>
     <button class="tile danger" id="btn-stop" data-i18n="btnStop">紧急停止</button>
   </div>
@@ -583,9 +611,24 @@ var I18N = {
     stScope: "作用域条目",
     stSock: "scope.sock",
     stThird: "第三方模块",
+    stDiag: "诊断详情",
     stLog: "日志占用",
     stMode: "运行形态",
     stLoader: "加载器模式",
+    stTrig: "触发引擎",
+    stComp: "companion",
+    stBg: "开机看门狗",
+    trigTracepoint: "tracepoint（无脏页）",
+    trigUprobe: "uprobe（兼容档）",
+    bgOk: "正常（计数 {n}）",
+    bgTrip: "已触发保护",
+    stProbe: "只读探针",
+    probeOn: "已开启（采样中）",
+    probeOff: "关闭",
+    btnTrig: "切换档位",
+    btnDiag: "诊断摘要",
+    diagTitle: "诊断摘要",
+    needReload: "重启注入器后生效",
     modePersistent: "常驻 Root",
     modeTemp: "临时 Root",
     modeHybrid: "热拉起模式",
@@ -658,9 +701,24 @@ var I18N = {
     stScope: "作用域條目",
     stSock: "scope.sock",
     stThird: "第三方模組",
+    stDiag: "診斷詳情",
     stLog: "日誌佔用",
     stMode: "運行形態",
     stLoader: "載入器模式",
+    stTrig: "觸發引擎",
+    stComp: "companion",
+    stBg: "開機看門狗",
+    trigTracepoint: "tracepoint（無髒頁）",
+    trigUprobe: "uprobe（相容檔）",
+    bgOk: "正常（計數 {n}）",
+    bgTrip: "已觸發保護",
+    stProbe: "唯讀探針",
+    probeOn: "已開啟（取樣中）",
+    probeOff: "關閉",
+    btnTrig: "切換檔位",
+    btnDiag: "診斷摘要",
+    diagTitle: "診斷摘要",
+    needReload: "重啟注入器後生效",
     modePersistent: "常駐 Root",
     modeTemp: "臨時 Root",
     modeHybrid: "熱拉起模式",
@@ -733,7 +791,22 @@ var I18N = {
     stScope: "Scope entries",
     stSock: "scope.sock",
     stThird: "Third-party modules",
+    stDiag: "Diagnostics",
     stLog: "Log size",
+    stTrig: "Trigger engine",
+    stComp: "Companion",
+    stBg: "Boot guard",
+    trigTracepoint: "tracepoint (no dirty page)",
+    trigUprobe: "uprobe (compat)",
+    bgOk: "OK (count {n})",
+    bgTrip: "Tripped",
+    stProbe: "Read-only probe",
+    probeOn: "On (sampling)",
+    probeOff: "Off",
+    btnTrig: "Switch trigger",
+    btnDiag: "Diagnostics",
+    diagTitle: "Diagnostics",
+    needReload: "Reload injector to apply",
     running: "Running",
     stopped: "Stopped",
     disabled: "Disabled",
@@ -794,7 +867,7 @@ var I18N = {
     heroMode: "eBPF + ptrace",
     archBoth: "64-bit + 32-bit",
     arch64: "64-bit",
-    thanks: "Thanks to the original ZLoader authors, Mufanc"
+    thanks: "Thanks to the original ZLoader author, Mufanc"
   }
 };
 
@@ -918,7 +991,14 @@ function probeCmd() {
     "RM=0; if [ -f $V/standalone.active ]; then RM=1; fi; " +
     "RMV=2; if [ -f $V/boot_stage_ok ]; then RMV=0; else if [ \"$(getprop sys.boot_completed)\" = 1 ]; then RMV=1; fi; fi; " +
     "LM=0; if [ -f /dev/zloader-lsposed/use_system_linker.flag ] || [ \"$ZLOADER_USE_SYSTEM_LINKER\" = 1 ]; then LM=1; fi; " +
-    "echo \"ZL|$P|$A|$S|$T|$I|$D|$W|$Y|$B|$VE|$LS|$GS|$RM|$RMV|$LM\"; " +
+    "UP=0; if [ -f /dev/zloader-lsposed/use_uprobe.flag ]; then UP=1; fi; " +
+    "BG=0; if [ -f $V/boot_guard.cnt ]; then BG=$(cat $V/boot_guard.cnt 2>/dev/null); fi; " +
+    "case \"$BG\" in ''|*[!0-9]*) BG=0 ;; esac; " +
+    "BGT=0; if [ -e $V/boot_guard.tripped ]; then BGT=1; fi; " +
+    "CP=0; _c=$(cat $V/companion.pid 2>/dev/null); if [ \"x$_c\" != \"x\" ]; then kill -0 $_c 2>/dev/null && CP=1; fi; " +
+    "TP=0; if [ -f /dev/zloader-lsposed/probe_tp.flag ]; then TP=1; fi; " +
+    "TM=unknown; if [ -f $V/trigger_mode ]; then TM=$(cat $V/trigger_mode 2>/dev/null); fi; " +
+    "echo \"ZL|$P|$A|$S|$T|$I|$D|$W|$Y|$B|$VE|$LS|$GS|$RM|$RMV|$LM|$UP|$BG|$BGT|$CP|$TP|$TM\"; " +
     "for m in /data/adb/modules/*; do " +
       "[ -d \"$m\" ] || continue; " +
       "id=${m##*/}; h64=0; h32=0; " +
@@ -1001,6 +1081,17 @@ function renderState(zl) {
   setText("st-third", t("nEnabled", third));
   setText("st-mode", standalone ? t("modeTemp") : (bootOk ? t("modePersistent") : (bootDone ? t("modeHybrid") : t("modePersistent"))));
   setText("st-loader", sysLinker ? t("loaderSystem") : t("loaderCustom"));
+  // v0.2-beta1：触发引擎档位 / companion 存活 / boot_guard 状态
+  // v0.2.0：以 zloader 实际写出的 trigger_mode 为准；文件缺失才回退看 flag
+  var mode = String(zl[20] || "").trim();
+  var useUprobe = mode === "uprobe" ? true : (mode === "tracepoint" ? false : zl[15] === "1");
+  var bgCnt = parseInt(zl[16], 10) || 0;
+  var bgTrip = zl[17] === "1";
+  var compAlive = zl[18] === "1";
+  setText("st-trig", useUprobe ? t("trigUprobe") : t("trigTracepoint"), useUprobe ? "warn" : "ok");
+  setText("st-comp", compAlive ? t("running") : t("stopped"), compAlive ? "ok" : "warn");
+  setText("st-bg", bgTrip ? t("bgTrip") : t("bgOk", bgCnt), bgTrip ? "err" : "ok");
+  setText("st-probe", zl[19] === "1" ? t("probeOn") : t("probeOff"), zl[19] === "1" ? "ok" : "warn");
 
   var total = (parseInt(logOut, 10) || 0) + (parseInt(logMain, 10) || 0);
   setText("st-log", fmtKB(total));
@@ -1233,6 +1324,39 @@ document.getElementById("btn-log").addEventListener("click", async function () {
 document.getElementById("btn-avc").addEventListener("click", async function () {
   var r = await sh("dmesg 2>/dev/null | grep -i avc | tail -n 40");
   openSheet("avcTitle", r.stdout, "avcNone");
+});
+
+/* v0.2-beta1：触发引擎档位切换。文件存在=uprobe 兼容档，不存在=默认 tracepoint。
+   只改标志文件，不改正在运行的进程——必须重启注入器才换档。 */
+document.getElementById("btn-trig").addEventListener("click", async function () {
+  var r = await sh(
+    "F=/dev/zloader-lsposed/use_uprobe.flag; " +
+    "if [ -f $F ]; then rm -f $F; echo tp; " +
+    "else mkdir -p /dev/zloader-lsposed 2>/dev/null; : > $F; echo up; fi"
+  );
+  if (r.errno !== 0) return toast(t("writeFail") + (r.stderr || t("unknownErr")));
+  toast((String(r.stdout).trim() === "up" ? t("trigUprobe") : t("trigTracepoint")) + " \u00b7 " + t("needReload"));
+  await refresh();
+});
+
+/* 诊断摘要：只汇总版本/档位/看门狗/进程状态，刻意不含 allow.list 与日志原文，
+   避免把作用域包名这类隐私带出去。 */
+document.getElementById("btn-diag").addEventListener("click", async function () {
+  var r = await sh(
+    "V=" + VARDIR + "; M=" + MODDIR + "; " +
+    "echo '# ZLoader-Vega diagnostics (privacy-safe)'; " +
+    "date '+%Y-%m-%d %H:%M:%S'; echo; " +
+    "grep -E '^(version|versionCode|author)=' \"$M/module.prop\" 2>/dev/null; echo; " +
+    "echo \"trigger=$( [ -f /dev/zloader-lsposed/use_uprobe.flag ] && echo uprobe || echo tracepoint )\"; " +
+    "echo \"boot_guard=$(cat $V/boot_guard.cnt 2>/dev/null || echo 0) tripped=$( [ -e $V/boot_guard.tripped ] && echo yes || echo no )\"; " +
+    "echo \"watchdog=$( [ -e $V/watchdog_fired ] && echo fired || echo ok ) trying=$( [ -e $V/trying ] && echo yes || echo no )\"; " +
+    "echo \"module_disabled=$( [ -e $M/disable ] && echo yes || echo no )\"; " +
+    "echo; echo '## processes'; " +
+    "for n in zloader zl_companion zl_scope_sync; do p=$(pidof $n 2>/dev/null); echo \"$n=${p:-down}\"; done; " +
+    "echo; echo '## system'; " +
+    "echo \"android=$(getprop ro.build.version.release) sdk=$(getprop ro.build.version.sdk)\""
+  );
+  openSheet("diagTitle", r.stdout + (r.stderr ? "\n[stderr]\n" + r.stderr : ""));
 });
 
 document.getElementById("btn-clear").addEventListener("click", async function () {

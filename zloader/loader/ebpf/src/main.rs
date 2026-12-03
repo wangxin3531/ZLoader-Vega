@@ -11,7 +11,8 @@ use aya_ebpf::programs::{ProbeContext, TracePointContext};
 use aya_log_ebpf::{debug, error};
 use seq_macro::seq;
 
-use ebpf_common::{EbpfEvent, UID_KEY_TAG, ALLOW_ALL_KEY};
+use ebpf_common::{EbpfEvent, UID_KEY_TAG, ALLOW_ALL_KEY,
+                  VAL_ZYGOTE, BIT_INJECT, VAL_ALLOW_ALL};
 
 // v1.0.3：32 位 zygote 的 comm 就是 `zygote`（后跟 NUL），前缀与 zygote64 相同，
 // 所以这里必须带上结尾的 NUL 做**精确**匹配，否则会把 64 位 zygote 也吞进来。
@@ -239,7 +240,7 @@ pub fn handle_task_task_rename(ctx: TracePointContext) -> u32 {
         }
 
         unsafe {
-            if ZYGOTE_PID.insert(&pid, &1u8, BPF_ANY as _).is_err() && IS_DEBUG {
+            if ZYGOTE_PID.insert(&pid, &VAL_ZYGOTE, BPF_ANY as _).is_err() && IS_DEBUG {
                 error!(&ctx, "failed to record zygote pid");
             }
         }
@@ -270,7 +271,7 @@ pub fn handle_task_task_newtask(ctx: TracePointContext) -> u32 {
     // v1.3.2 P0：严格判断 value==1（zygote），不能再用 is_none()——
     // 白名单 uid 现在也占 ZYGOTE_PID 的 key（uid|UID_KEY_TAG），当前 pid 绝不会是那种 key，
     // 但显式写 ==Some(&1) 才能确保只有 zygote 自己 fork 才上报。
-    if unsafe { ZYGOTE_PID.get(&current_pid) } != Some(&1) {
+    if unsafe { ZYGOTE_PID.get(&current_pid) }.map_or(true, |v| v & VAL_ZYGOTE == 0) {
         return 0
     }
 
@@ -318,7 +319,7 @@ pub fn handle_sched_sched_process_exit(ctx: TracePointContext) -> u32 {
         // 当退出进程 pid 与白名单 uid 的裸 key 碰撞时会把白名单条目误删，
         // 导致运行十余分钟后白名单逐个失效。uid key 现已抬到 uid|UID_KEY_TAG，
         // 与 pid 键空间隔离，这里的严格判断是第二道保险。
-        if ZYGOTE_PID.get(&pid) == Some(&1) {
+        if ZYGOTE_PID.get(&pid).map_or(false, |v| v & VAL_ZYGOTE != 0) {
             if IS_DEBUG {
                 debug!(&ctx, "zygote crashed ({})", pid);
             }
@@ -406,6 +407,105 @@ pub fn handle_raw_syscalls_sys_exit(ctx: TracePointContext) -> u32 {
 }
 
 
+/// v0.2.0 tracepoint 正式档（Build 12 起停在 setresgid 返回点）：
+/// 做白名单判定并停住进程。
+///
+/// 为什么停在 `sys_exit(setresgid)` 而不是 `setresuid`：
+/// Android 的 `SpecializeCommon` 先 `setresgid(gid,gid,gid)` 再 `setresuid(uid,uid,uid)`，
+/// 两个调用紧邻。停在 setresgid 返回瞬间，**uid 仍是 zygote 的 0、gid 已切成目标进程 ID**
+/// （普通 App / system_server 1000 / shell 2000 都满足 gid == uid），于是
+/// `preAppSpecialize` 拿到的执行窗口与 uprobe 档（挂钩 SpecializeCommon 入口）等价，
+/// 依赖 root/zygote 初始权限的第三方模块不再跳过核心分支。
+///
+/// 白名单查表用高 32 位的 gid；`setresuid` 返回后 uid 才变，那时再查会受
+/// "进程已切换 UID + 权限已清空"影响。
+///
+/// 函数名保留 `handle_sys_exit_setresuid`，与 monitor.rs 的挂载名一致。
+#[tracepoint]
+pub fn handle_sys_exit_setresuid(ctx: TracePointContext) -> u32 {
+    let event: &SyscallExitEvent = ctx.as_event();
+
+    // setresgid: arm64 149 / arm32 210(NR_setresgid32) / x86_64 119
+    let nr: i64 = if is_32_bit() { 210 } else { arch_select!(119, 149) };
+    if event.id != nr || (event.return_value as i64) != 0 {
+        return 0;
+    }
+
+    let pid = current_pid();
+    // 只对 zygote fork 出来、还没注入过的子进程动作
+    unsafe {
+        if ZYGOTE_CHILDREN.get(&pid) != Some(&ProcessState::WaitForAttach) {
+            return 0;
+        }
+    }
+
+    // 低 32 位 = uid（此刻仍为 0），高 32 位 = gid（已切换为目标进程 ID）
+    let ug = helpers::bpf_get_current_uid_gid();
+    let cur_uid = (ug & 0xFFFF_FFFF) as i32;
+    let gid = (ug >> 32) as i32;
+    if cur_uid != 0 || gid <= 0 {
+        return 0;
+    }
+
+    // 位标志前置过滤：allow_all 或该 gid 带 BIT_INJECT 才继续
+    let allowed = unsafe {
+        let allow_all = ZYGOTE_PID
+            .get(&ALLOW_ALL_KEY)
+            .map_or(false, |v| v & VAL_ALLOW_ALL != 0);
+        allow_all
+            || ZYGOTE_PID
+                .get(&(gid | UID_KEY_TAG))
+                .map_or(false, |v| v & BIT_INJECT != 0)
+    };
+    if !allowed {
+        return 0; // 非白名单：直接放行，零停顿
+    }
+
+    unsafe {
+        let _ = ZYGOTE_CHILDREN.insert(&pid, &ProcessState::Injected, BPF_ANY as _);
+    }
+
+    stop_current();
+    if !emit(EbpfEvent::RequireInjectTp(pid, gid)) {
+        if IS_DEBUG {
+            error!(&ctx, "failed to require inject (tracepoint)");
+        }
+        resume_current();
+    }
+    0
+}
+
+
+/// v0.2.0（任务 1 只读探针）：setresuid 返回瞬间发一条采样请求。
+///
+/// 这是 tracepoint 档位的前置实验：不挂 uprobe、不改返回地址、不 SIGSTOP，
+/// 只让用户态在事件到达后做一次只读采样（GETREGS + 读栈），用于在真机上
+/// 确认"tracepoint 时刻能否拿到可用的 pc/sp/lr 与 libandroid_runtime 栈帧"。
+///
+/// 过滤策略：eBPF 只做 syscall 号 + 返回值为 0 的粗筛（setresuid 本身低频），
+/// 白名单 uid 的判定交给用户态（它才能读 /proc/<pid>/status）。
+#[tracepoint]
+pub fn handle_sys_exit_setresuid_probe(ctx: TracePointContext) -> u32 {
+    let event: &SyscallExitEvent = ctx.as_event();
+
+    // setresuid: arm64 147 / arm32 208 / x86_64-64 117 / x86_32 208
+    let nr: i64 = if is_32_bit() { 208 } else { arch_select!(117, 147) };
+    if event.id != nr {
+        return 0;
+    }
+    // 只采成功返回：失败时 SpecializeCommon 会走错误分支，参考价值低。
+    if (event.return_value as i64) != 0 {
+        return 0;
+    }
+
+    let pid = current_pid();
+    if !emit(EbpfEvent::TraceProbe(pid)) && IS_DEBUG {
+        error!(&ctx, "failed to emit trace probe");
+    }
+    0
+}
+
+
 #[uprobe]
 pub fn handle_specialize_common(ctx: ProbeContext) -> u32 {
     #[inline(always)]
@@ -425,8 +525,15 @@ pub fn handle_specialize_common(ctx: ProbeContext) -> u32 {
         //   key = ALLOW_ALL_KEY(-1), value==3 → 放行所有 App uid（见 allow.list 里的 *）
         // v1.3.2 P0：uid key 抬到 uid|UID_KEY_TAG，与 zygote pid 键空间彻底隔离。
         unsafe {
-            let allow_all = ZYGOTE_PID.get(&ALLOW_ALL_KEY) == Some(&3);
-            if !allow_all && ZYGOTE_PID.get(&((uid as i32) | UID_KEY_TAG)) != Some(&2) {
+            // v0.2.0：value 改成位标志，一次 `& BIT_INJECT` 完成前置过滤。
+            // 老条目（数值 2）低两位仍含 0x02，迁移期无需重写 map。
+            let allow_all = ZYGOTE_PID
+                .get(&ALLOW_ALL_KEY)
+                .map_or(false, |v| v & VAL_ALLOW_ALL != 0);
+            let want = ZYGOTE_PID
+                .get(&((uid as i32) | UID_KEY_TAG))
+                .map_or(false, |v| v & BIT_INJECT != 0);
+            if !allow_all && !want {
                 return None;
             }
         }

@@ -293,7 +293,7 @@ fn peer_allowed_by(uid: u32, wildcard: bool, uids: &[u32]) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// v0.1-beta10-r3：broker 通道专用准入
+// v0.2.0：broker 通道专用准入
 //
 // 由 zloader 经 pidfd_getfd 转交来的 ctrl_fd，其调用链在 root 侧已经过完整准入：
 // run_broker_loop() 用 SO_PEERCRED 确认接入方 uid==0（只有 zloader 自己），
@@ -897,7 +897,7 @@ fn serve_module_companion(client_fd: c_int, id: &str) {
 // ---------------------------------------------------------------------------
 
 fn main() {
-    log("=== zl_companion start (v0.1-beta10-r3 匿名 socketpair broker + 零 SELinux 策略) ===");
+    log("=== zl_companion start (v0.2.0 匿名 socketpair broker + 零 SELinux 策略) ===");
     // 记下自己的域：万一 sockcreate 失败，排查 sepolicy 时需要知道 socket 实际落在哪个域
     if let Ok(ctx) = fs::read_to_string("/proc/self/context") {
         log(&format!("self context: {}", ctx.trim()));
@@ -1440,7 +1440,7 @@ fn recv_msg_with_fd(sock: c_int, buf: &mut [u8]) -> (isize, Option<c_int>) {
 /// 目标进程退出或桥接库自卸载关闭对端时立即 EOF 退出，零线程/fd 泄漏。
 fn serve_brokered_client(ctrl_fd: c_int, cred: libc::ucred, payload_entry: Option<usize>) {
     set_recv_timeout_ms(ctrl_fd, 0);
-    // v0.1-beta10-r3：broker 路径改用专用准入，不再查不含扩白条目的 allow.list
+    // v0.2.0：broker 路径改用专用准入，不再查不含扩白条目的 allow.list
     if !broker_peer_allowed(cred.uid) {
         log_err(&format!(
             "[broker] 拒绝连接: uid={} pid={} 系统公共身份拒绝",

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::ffi::{c_char, CString};
 use std::io::IoSlice;
 use std::{mem, process, ptr};
@@ -23,6 +24,7 @@ use nix::unistd::Pid;
 use procfs::process::{MemoryMap, MMapPath, Process};
 use common::zygote::SpecializeArgs;
 use common::platform::PacMode;
+use common::stack::walk_spec_lr;
 use common::memfd::{MEMFD_MAPS_PREFIX, MEMFD_NAME_C, MEMFD_SONAME};
 use crate::{arch_select, symbols};
 use crate::loader::args::Arg;
@@ -1423,7 +1425,10 @@ fn remote_dlopen_memfd(wrapper: &mut TraceeWrapper, path: &str) -> Result<u64> {
     }
     let fd = fd as u64;
 
-    let len = ((data.len() + 0xfff) & !0xfff) as u64;
+    // v0.2.0：按运行时页大小对齐（4 KB / 16 KB 设备都正确）。
+    // 旧实现写死 `(data.len() + 0xfff) & !0xfff`，16 KB 页设备上 mmap 长度不足一页，
+    // 尾部超出 memfd 尺寸 → 目标进程 SIGBUS。
+    let len = common::conceal::align_up(data.len(), common::conceal::page_size()) as u64;
     let buf = wrapper.call(
         mmap_addr,
         args!(0u64, len, 3u64, 0x22u64, (-1i64) as u64, 0u64),
@@ -2111,6 +2116,136 @@ fn setup_companion_channel(wrapper: &TraceeWrapper, target_uid: u32, target_gid:
     Ok(sv0)
 }
 
+/// v0.2.0（任务 2.1）：boot 配置**单批写入**。
+///
+/// 过去每次注入要按符号逐字段 poke 5~6 次（句柄、dlclose、返回地址、want、
+/// 模块白名单、companion fd），任何一次失败都只影响一个字段、且顺序有隐含依赖。
+/// 现在载荷导出唯一的 `#[repr(C)] ZLB_BOOT_CFG`，这里按固定偏移拼一份完整字节，
+/// 一次 `process_vm_writev` 落盘；syscall 被拒时回退一次 `/proc/<pid>/mem` 顺序写。
+/// 找不到该符号（旧载荷）才退回 legacy 逐字段路径。
+const BOOT_CFG_SIZE: usize = 48 + 4096;
+const BOOT_CFG_MAGIC: u32 = 0x5A4C_4232;
+const BOOT_CFG_VERSION: u32 = 1;
+
+fn mem_write_once(pid: i32, addr: usize, data: &[u8]) -> Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(format!("/proc/{pid}/mem"))
+        .with_context(|| format!("打开 /proc/{pid}/mem 失败"))?;
+    f.seek(SeekFrom::Start(addr as u64))?;
+    f.write_all(data)?;
+    Ok(())
+}
+
+fn write_boot_cfg(
+    wrapper: &TraceeWrapper,
+    library: &str,
+    is_32: bool,
+    is_server: bool,
+    target_uid: u32,
+    target_gid: u32,
+    return_addr: usize,
+) -> Result<()> {
+    let tracee = wrapper.tracee;
+    // PAC 闭环：事件里的 x30 可能带签名位，trampoline 的 ret/br 不做认证，必须剥离。
+    let clean_return = return_addr & LOW48;
+    if clean_return != return_addr {
+        tlog(format!(
+            "[{}] PAC strip: return_addr {:#x} -> {:#x}",
+            tracee.pid, return_addr, clean_return
+        ));
+    }
+
+    let sym = match wrapper.find_symbol_addr(library, "ZLB_BOOT_CFG") {
+        Ok(v) => v,
+        Err(err) => {
+            tlog(format!(
+                "[{}] ZLB_BOOT_CFG 不可用（{err}），回退 legacy 逐字段写入",
+                tracee.pid
+            ));
+            // legacy：老载荷只导出 ZLB_RETURN_ADDRESS / ZLB_WANT_LSPOSED 等裸符号
+            if let Ok(ret_slot) = wrapper.find_symbol_addr(library, "ZLB_RETURN_ADDRESS") {
+                let _ = if is_32 {
+                    tracee.poke32(ret_slot, clean_return as u32)
+                } else {
+                    tracee.poke(ret_slot, clean_return as u64)
+                };
+            }
+            inject_bridge_runtime_config(wrapper, library, is_server, target_uid, target_gid, is_32);
+            return Ok(());
+        }
+    };
+
+    let self_handle = if wrapper.dyn_handle != 0 { wrapper.dyn_handle as u64 } else { 0 };
+    let dlclose_addr = if self_handle != 0 {
+        wrapper
+            .find_symbol_addr("libdl.so", "dlclose")
+            .map(|a| a as u64)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let want: i32 = if is_server || crate::monitor::is_lsposed_uid(target_uid as i32) { 1 } else { 0 };
+
+    let content = std::fs::read_to_string("/data/adb/zloader-vector/enabled_modules.list")
+        .or_else(|_| std::fs::read_to_string("/dev/zloader-lsposed/enabled_modules.list"))
+        .unwrap_or_default();
+    let mut mods = content.into_bytes();
+    if mods.len() > 4095 {
+        mods.truncate(4095); // 留 1 字节给结构体自带的 NUL 尾部
+    }
+    let mods_len = mods.len() as u32;
+
+    let mut companion_fd: i32 = -1;
+    if !std::path::Path::new("/dev/zloader-lsposed/legacy_sock.flag").exists() {
+        match setup_companion_channel(wrapper, target_uid, target_gid) {
+            Ok(fd) => {
+                companion_fd = fd as i32;
+                tlog_debug!("[{}] companion socketpair ready: fd={fd}", tracee.pid);
+            }
+            Err(err) => {
+                tlog(format!("[{}] companion socketpair setup failed (fallback): {err:#}", tracee.pid));
+            }
+        }
+    }
+
+    let mut bytes = [0u8; BOOT_CFG_SIZE];
+    bytes[0..4].copy_from_slice(&BOOT_CFG_MAGIC.to_le_bytes());
+    bytes[4..8].copy_from_slice(&BOOT_CFG_VERSION.to_le_bytes());
+    bytes[8..16].copy_from_slice(&(clean_return as u64).to_le_bytes());
+    bytes[16..24].copy_from_slice(&self_handle.to_le_bytes());
+    bytes[24..32].copy_from_slice(&dlclose_addr.to_le_bytes());
+    bytes[32..36].copy_from_slice(&companion_fd.to_le_bytes());
+    bytes[36..40].copy_from_slice(&want.to_le_bytes());
+    bytes[40..44].copy_from_slice(&1i32.to_le_bytes()); // enabled_mods_set
+    bytes[44..48].copy_from_slice(&mods_len.to_le_bytes());
+    bytes[48..48 + mods.len()].copy_from_slice(&mods);
+
+    let base = untag(sym);
+    let local = [IoSlice::new(&bytes)];
+    let remote = [RemoteIoVec { base, len: BOOT_CFG_SIZE }];
+    match process_vm_writev(tracee.pid, &local, &remote) {
+        Ok(n) if n >= BOOT_CFG_SIZE => {
+            tlog(format!(
+                "[{}] boot cfg written: 1 batch, {BOOT_CFG_SIZE} B @ {base:#x} (want={want} fd={companion_fd} mods={mods_len})",
+                tracee.pid
+            ));
+            Ok(())
+        }
+        other => {
+            tlog(format!(
+                "[{}] process_vm_writev 单批写失败（{other:?}），回退 /proc/<pid>/mem",
+                tracee.pid
+            ));
+            mem_write_once(tracee.pid.as_raw(), base, &bytes)?;
+            tlog(format!("[{}] boot cfg written: /proc/mem fallback @ {base:#x}", tracee.pid));
+            Ok(())
+        }
+    }
+}
+
 /// v0.1-beta10：把自卸载句柄、分流标志、已启用模块白名单与匿名 companion fd 一次写入桥接库内存。
 fn inject_bridge_runtime_config(
     wrapper: &TraceeWrapper,
@@ -2258,13 +2393,10 @@ fn load_bridge(tracee: &Tracee, config: &BridgeConfig) -> Result<()> {
     let trampoline = wrapper.find_symbol_addr(library, "ZLB_TRAMPOLINE")?;
     let trampoline = tracee.peek(trampoline)? as usize;
 
-    let real_return_addr = wrapper.find_symbol_addr(library, "ZLB_RETURN_ADDRESS")?;
-    tracee.poke(real_return_addr, config.return_addr as u64)?;
-
-    // v0.1-beta10：注入自卸载句柄、分流标志、第三方白名单与匿名 companion fd
+    // v0.2.0：boot 配置（返回地址/句柄/want/模块清单/companion fd）一次写入
     let target_uid = args.get(1).copied().unwrap_or(0) as u32;
     let target_gid = args.get(2).copied().unwrap_or(0) as u32;
-    inject_bridge_runtime_config(&wrapper, library, is_server, target_uid, target_gid, false);
+    write_boot_cfg(&wrapper, library, false, is_server, target_uid, target_gid, config.return_addr)?;
 
     // call pre specialize hook
     // 用 call_ex 拿到参数副本在目标进程里的远程地址：模块在 pre{App,Server}Specialize
@@ -2435,12 +2567,9 @@ fn load_bridge_32(tracee: &Tracee, config: &BridgeConfig) -> Result<()> {
     let callback = tracee.peek32(callback)? as usize;
     let trampoline = wrapper.find_symbol_addr(lib, "ZLB_TRAMPOLINE")?;
     let trampoline = tracee.peek32(trampoline)? as usize;
-    let ret_slot = wrapper.find_symbol_addr(lib, "ZLB_RETURN_ADDRESS")?;
-    tracee.poke32(ret_slot, config.return_addr as u32)?;
-
-    // v0.1-beta10：32 位进程同步写入内存配置、自卸载句柄与匿名 companion fd
+    // v0.2.0：32 位同样走单批写入（结构字段定长，ABI 差异不影响布局）
     let gid32 = args32.get(2).copied().unwrap_or(0);
-    inject_bridge_runtime_config(&wrapper, lib, is_server, uid, gid32, true);
+    write_boot_cfg(&wrapper, lib, true, is_server, uid as u32, gid32, config.return_addr)?;
 
     tlog(format!(
         "[{}] 32-bit symbols: cb={callback:#x} tramp={trampoline:#x} ret={:#x}",
@@ -2590,4 +2719,483 @@ pub fn handle_proc(pid: i32, config: &BridgeConfig) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// v0.2.0（任务 1 只读探针）：对目标进程做一次**纯只读**采样。
+///
+/// 用于在真机上验证 tracepoint 档位的可行性：在 setresuid 返回瞬间，
+/// PTRACE_SEIZE + INTERRUPT 停住线程，GETREGS 读 pc/sp/lr，再从 sp 起
+/// 扫 2 KB 栈找落在 `libandroid_runtime.so` 可执行段内的返回地址候选。
+///
+/// 契约（与正式注入路径严格区分）：
+///   * 不 POKE 任何寄存器或内存；
+///   * 不 SIGSTOP、不改 pc、不劫持返回地址；
+///   * 采样结束立即 DETACH，目标进程继续原样执行。
+///
+/// 说明：这里直接用 libc::ptrace 而不走 nix 的封装——当前锁定的 nix 0.28
+/// 没有导出 `seize`/`interrupt`，而 PTRACE_GETREGSET 的 iovec 布局又要与
+/// `Tracee::regs()` 完全一致，手写反而更可控。
+pub fn probe_trace_snapshot(pid: i32) -> Result<String> {
+    // android 的 libc crate 没导出这两个请求号（内核 UAPI 里是 0x4206/0x4207）
+    const PTRACE_SEIZE: libc::c_int = 0x4206;
+    const PTRACE_INTERRUPT: libc::c_int = 0x4207;
+
+    fn ptrace_req(req: libc::c_int, pid: i32, addr: usize, data: usize) -> Result<()> {
+        let rc = unsafe { libc::ptrace(req, pid, addr as *mut libc::c_void, data as *mut libc::c_void) };
+        if rc == -1 {
+            return Err(anyhow!("ptrace({req}) 失败: {}", Errno::last()));
+        }
+        Ok(())
+    }
+
+    // PTRACE_SEIZE 的 data 是 options 位掩码，0 = 只在显式 INTERRUPT 时停
+    ptrace_req(PTRACE_SEIZE, pid, 0, 0)
+        .with_context(|| format!("PTRACE_SEIZE {pid} 失败"))?;
+
+    let out = (|| -> Result<String> {
+        ptrace_req(PTRACE_INTERRUPT, pid, 0, 0)
+            .with_context(|| "PTRACE_INTERRUPT 失败")?;
+        match waitpid(Pid::from_raw(pid), None).with_context(|| "waitpid 失败")? {
+            WaitStatus::Stopped(..) | WaitStatus::PtraceEvent(..) => {}
+            other => bail!("等待停止时收到非预期状态: {other:?}"),
+        }
+
+        // GETREGSET(NT_PRSTATUS)：与 Tracee::regs() 同一套 iovec 布局
+        let mut regs: user_regs_struct = unsafe { mem::zeroed() };
+        let mut iov = libc::iovec {
+            iov_base: &mut regs as *mut _ as *mut _,
+            iov_len: mem::size_of::<user_regs_struct>(),
+        };
+        let rc = unsafe {
+            libc::ptrace(
+                libc::PTRACE_GETREGSET,
+                pid,
+                1usize as *mut libc::c_void,
+                &mut iov as *mut libc::iovec as *mut libc::c_void,
+            )
+        };
+        if rc == -1 {
+            bail!("PTRACE_GETREGSET 失败: {}", Errno::last());
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        let (pc, sp, lr) = (regs.pc as usize, regs.sp as usize, regs.regs[30] as usize);
+        #[cfg(target_arch = "arm")]
+        let (pc, sp, lr) = (
+            regs.uregs[15] as usize,
+            regs.uregs[13] as usize,
+            regs.uregs[14] as usize,
+        );
+
+        let maps = std::fs::read_to_string(format!("/proc/{pid}/maps"))?;
+        let mut art: Option<(usize, usize)> = None;
+        for line in maps.lines() {
+            if !line.contains("libandroid_runtime.so") {
+                continue;
+            }
+            let mut it = line.split_whitespace();
+            let (Some(range), Some(perms)) = (it.next(), it.next()) else { continue };
+            if !perms.contains('x') {
+                continue;
+            }
+            if let Some((s, e)) = range.split_once('-') {
+                art = Some((
+                    usize::from_str_radix(s, 16).unwrap_or(0),
+                    usize::from_str_radix(e, 16).unwrap_or(0),
+                ));
+                break;
+            }
+        }
+
+        let Some((base, end)) = art else {
+            return Ok(format!(
+                "pid={pid} pc={pc:#x} sp={sp:#x} lr={lr:#x} art=<not mapped>"
+            ));
+        };
+
+        // 一次 readv 把栈顶 2 KB 拉回来，再逐字扫描；比 256 次单字读少 255 次系统调用。
+        let len = 2048usize;
+        let mut buf = vec![0u8; len];
+        let local = libc::iovec { iov_base: buf.as_mut_ptr() as *mut _, iov_len: len };
+        let remote = libc::iovec { iov_base: sp as *mut _, iov_len: len };
+        let n = unsafe { libc::process_vm_readv(pid, &local, 1, &remote, 1, 0) };
+        let mut hits: Vec<usize> = Vec::new();
+        if n > 0 {
+            let words = n as usize / 8;
+            for i in 0..words {
+                let v = u64::from_le_bytes(buf[i * 8..i * 8 + 8].try_into().unwrap()) as usize;
+                if v >= base && v < end {
+                    hits.push(v);
+                }
+            }
+        }
+        let hits_txt = hits
+            .iter()
+            .take(16)
+            .map(|v| format!("{v:#x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        Ok(format!(
+            "pid={pid} pc={pc:#x} sp={sp:#x} lr={lr:#x} art=[{base:#x},{end:#x}) hits={} [{hits_txt}]",
+            hits.len()
+        ))
+    })();
+
+    // 只读采样结束：恢复目标进程，未修改任何寄存器
+    let _ = ptrace_req(libc::PTRACE_DETACH, pid, 0, 0);
+    out
+}
+
+/// v0.2.0 tracepoint 档注入入口。
+///
+/// 与 uprobe 档的区别：
+///   * 不读 SpecializeCommon 的参数表（tracepoint 停在 libc wrapper 返回点，
+///     寄存器已被覆盖、栈上也定位不到真实参数）；
+///   * 用 uid 反查包名，构造 pkg / datadir 字符串，交给载荷的 `zlb_tp_specialize`
+///     合成 SpecializeArgs 并执行 pre；
+///   * pre 返回后立即调 `zlb_tp_after` 执行 post（不再等 SpecializeCommon 返回），
+///     且不 dlclose（tracepoint 档常驻，避免普通栈帧里自卸载崩溃）。
+pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig) -> Result<()> {
+    let (pkg, datadir, seinfo, is_server) = resolve_tp_target(pid, uid);
+    let pkg_c = CString::new(pkg.as_str()).map_err(|_| anyhow!("包名含 NUL"))?;
+    let data_c = CString::new(datadir.as_str()).map_err(|_| anyhow!("数据目录含 NUL"))?;
+    let seinfo_c = CString::new(seinfo.as_str()).map_err(|_| anyhow!("seinfo 含 NUL"))?;
+
+    let tracee = Tracee::new(pid);
+    tracee.attach()?;
+    let backup = tracee.regs()?;
+
+    let res = (|| -> Result<()> {
+        // Build7：只读定位 SpecializeCommon 的运行区间，再沿 x29 链找它保存 LR 的栈槽。
+        // 不挂 uprobe、不写 libandroid_runtime.so，进程里不会多出可执行页。
+        let spec = spec_range(pid);
+        let mut decided: Option<(usize, usize)> = None; // (lr_slot, orig_lr)
+        if let Some((lo, hi)) = spec {
+            let fp0 = backup.regs.regs[29] as usize;
+            match walk_spec_lr(|a| tracee.peek(a).ok(), backup.sp(), fp0, backup.lr(), lo, hi) {
+                Some((slot, orig)) if is_exec_addr(pid, orig) => {
+                    tlog(format!(
+                        "[{pid}] tp: spec frame fp={:#x} lr_slot={:#x} orig_lr={:#x} range=[{lo:#x},{hi:#x})",
+                        slot.wrapping_sub(8),
+                        slot,
+                        orig
+                    ));
+                    decided = Some((slot, orig));
+                }
+                Some((_, orig)) => tlog(format!(
+                    "[{pid}] tp: orig_lr={orig:#x} 不在可执行映射，退回同步 post"
+                )),
+                None => tlog(format!(
+                    "[{pid}] tp: x29 链未命中 SpecializeCommon（区间 [{lo:#x},{hi:#x})），退回同步 post"
+                )),
+            }
+        } else {
+            tlog(format!("[{pid}] tp: 读不到 SpecializeCommon 符号/基址，退回同步 post"));
+        }
+
+        let mut wrapper = TraceeWrapper::new(&tracee)?;
+        remote_dlopen(&mut wrapper, &config.library)?;
+        let library = PathBuf::from(&config.library);
+        let library = library.file_name().unwrap().to_str().unwrap().to_string();
+
+        // 真实返回地址一次写进 ZLB_BOOT_CFG.return_addr：trampoline 执行完 after 后跳回它。
+        write_boot_cfg(
+            &wrapper,
+            &library,
+            false,
+            is_server,
+            uid,
+            uid,
+            decided.map(|(_, o)| o).unwrap_or(0),
+        )?;
+        tlog(format!(
+            "[{pid}] tp: boot cfg done (uid={uid} pkg={pkg} server={is_server} ret={:#x})",
+            decided.map(|(_, o)| o).unwrap_or(0)
+        ));
+
+        let mut regs = tracee.regs()?;
+        let pkg_addr = tracee.alloc(&mut regs, pkg_c.as_bytes_with_nul())?;
+        let data_addr = tracee.alloc(&mut regs, data_c.as_bytes_with_nul())?;
+        let seinfo_addr = tracee.alloc(&mut regs, seinfo_c.as_bytes_with_nul())?;
+        tracee.set_regs(&regs)?;
+        tlog(format!(
+            "[{pid}] tp: identity pkg={pkg} seinfo={:?} server={is_server}",
+            seinfo
+        ));
+
+        let spec_fn = wrapper.find_symbol_addr(&library, "zlb_tp_specialize")?;
+        let rc = wrapper.call(
+            spec_fn,
+            args!(
+                uid as u64,
+                uid as u64,
+                pkg_addr as u64,
+                data_addr as u64,
+                is_server as u64,
+                seinfo_addr as u64
+            ),
+            None,
+        )?;
+        if rc as i32 != 0 {
+            bail!("zlb_tp_specialize 返回 {rc:#x}（JNIEnv 不可用），放弃本次注入");
+        }
+        tlog_debug!("[{pid}] tp: pre done");
+
+        let pac = if config.pac != PacMode::None {
+            config.pac
+        } else {
+            spec.map(|(lo, _)| detect_pac_at(&tracee, lo)).unwrap_or(PacMode::None)
+        };
+
+        let mut armed = false;
+        if let Some((slot, _)) = decided {
+            armed = arm_trampoline(&wrapper, &tracee, &library, slot, pac)?;
+        }
+
+        if !armed {
+            // 兜底：FP 链没找到 LR 槽时退回同步 post（不再有"无回退"）。
+            let after = wrapper.find_symbol_addr(&library, "zlb_tp_after")?;
+            let unload = wrapper.call(after, args!(), None)?;
+            if unload as i32 == 1
+                && !std::path::Path::new("/dev/zloader-lsposed/no_self_unload.flag").exists()
+            {
+                let handle = wrapper.dyn_handle as u64;
+                if handle != 0 {
+                    if let Ok(dlclose) = wrapper.find_symbol_addr("libdl.so", "dlclose") {
+                        wrapper.call(dlclose, args!(handle), None)?;
+                        tlog(format!("[{pid}] tp: self-unload done (fallback)"));
+                    }
+                }
+            } else {
+                tlog(format!("[{pid}] tp: resident (after={unload}, fallback)"));
+            }
+        }
+        Ok(())
+    })();
+
+    let _ = tracee.set_regs(&backup);
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Build 7：只读定位 SpecializeCommon，post 交给栈上 LR → ZLB_TRAMPOLINE
+// ---------------------------------------------------------------------------
+
+/// `/proc/<pid>/maps` 里模块首段（offset=0）的起始地址 == 该 ELF 的加载基址。
+fn module_base(pid: i32, needle: &str) -> Option<usize> {
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
+    for line in maps.lines() {
+        if !line.contains(needle) {
+            continue;
+        }
+        let mut it = line.split_whitespace();
+        let range = it.next()?;
+        let _perm = it.next()?;
+        let off = it.next()?;
+        if off != "00000000" {
+            continue;
+        }
+        let start = range.split('-').next()?;
+        return usize::from_str_radix(start, 16).ok();
+    }
+    None
+}
+
+/// SpecializeCommon 的运行时区间 `[start, end)`。符号缺失时返回 `None`（走兜底）。
+///
+/// 符号解析只做一次并缓存：`.gnu_debugdata` 是 XZ 压缩的迷你符号表，每次
+/// App 启动都读盘解压代价太大。首个调用者失败时缓存 `None`，后续直接兜底。
+fn spec_range(pid: i32) -> Option<(usize, usize)> {
+    const LIB: &str = "/system/lib64/libandroid_runtime.so";
+    // Itanium C++ ABI 名字修饰：_ZN12_GLOBAL__N_116SpecializeCommonE
+    const MANGLED: &str = "_ZN12_GLOBAL__N_116SpecializeCommonE";
+    const PLAIN: &str = "SpecializeCommon";
+
+    static SPEC: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+    let resolved = *SPEC.get_or_init(|| {
+        for prefix in [MANGLED, PLAIN] {
+            match symbols::resolve_vaddr_and_size(LIB, prefix) {
+                Ok((addr, size)) if addr != 0 => {
+                    tlog(format!(
+                        "[{pid}] tp: SpecializeCommon 符号命中 `{prefix}` vaddr={addr:#x} size={size:#x}"
+                    ));
+                    return Some((addr, size));
+                }
+                Ok((addr, size)) => tlog(format!(
+                    "[{pid}] tp: `{prefix}` 解析到 addr={addr:#x} size={size:#x}，地址为 0 跳过"
+                )),
+                Err(err) => tlog_debug!("[{pid}] tp: `{prefix}` 未命中（{err}）"),
+            }
+        }
+        tlog(format!("[{pid}] tp: 读不到 SpecializeCommon 符号（含 .gnu_debugdata），退回同步 post"));
+        None
+    });
+
+    let (val, size) = resolved?;
+    let base = module_base(pid, "libandroid_runtime.so")?;
+    let lo = base.wrapping_add(val);
+    // st_size==0 的库按 0x2000 兜底：SpecializeCommon 函数体较大，0x800 可能截断。
+    let size = if size == 0 { 0x2000 } else { size };
+    Some((lo, lo.wrapping_add(size)))
+}
+
+fn is_exec_addr(pid: i32, addr: usize) -> bool {
+    let Ok(maps) = std::fs::read_to_string(format!("/proc/{pid}/maps")) else {
+        return false;
+    };
+    let a = addr & LOW48;
+    for line in maps.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(range), Some(perm)) = (it.next(), it.next()) else { continue };
+        if !perm.contains('x') {
+            continue;
+        }
+        let Some((s, e)) = range.split_once('-') else { continue };
+        let (Ok(s), Ok(e)) = (
+            usize::from_str_radix(s, 16),
+            usize::from_str_radix(e, 16),
+        ) else {
+            continue;
+        };
+        if a >= s && a < e {
+            return true;
+        }
+    }
+    false
+}
+
+/// 读 SpecializeCommon 首指令判断 PAC 形态（`paciasp` / `pacibsp`）。
+fn detect_pac_at(tracee: &Tracee, start: usize) -> PacMode {
+    let Some(w) = tracee.peek(start).ok() else {
+        return PacMode::None;
+    };
+    match (w & 0xFFFF_FFFF) as u32 {
+        0xD503_233F => PacMode::KeyA,
+        0xD503_237F => PacMode::KeyB,
+        _ => PacMode::None,
+    }
+}
+
+/// 把 ZLB_TRAMPOLINE 写进 SpecializeCommon 的 LR 槽（PAC 时先在目标进程里签名）。
+fn arm_trampoline(
+    wrapper: &TraceeWrapper,
+    tracee: &Tracee,
+    library: &str,
+    lr_slot: usize,
+    pac: PacMode,
+) -> Result<bool> {
+    let sym = match wrapper.find_symbol_addr(library, "ZLB_TRAMPOLINE") {
+        Ok(v) => v,
+        Err(err) => {
+            tlog(format!("[{}] tp: 找不到 ZLB_TRAMPOLINE（{err}）", tracee.pid));
+            return Ok(false);
+        }
+    };
+    let tramp = tracee.peek(sym)? as usize;
+    if tramp == 0 {
+        tlog(format!("[{}] tp: ZLB_TRAMPOLINE 未初始化", tracee.pid));
+        return Ok(false);
+    }
+    let fp_spec = lr_slot.wrapping_sub(8);
+    let target = match sign_lr(wrapper, library, tramp, pac, fp_spec) {
+        Some(t) => t,
+        None => return Ok(false),
+    };
+    tracee.poke(lr_slot, target as u64)?;
+    tlog(format!(
+        "[{}] tp: trampoline armed fp={fp_spec:#x} lr_slot={lr_slot:#x} -> {target:#x} (pac={})",
+        tracee.pid,
+        pac.label()
+    ));
+    Ok(true)
+}
+
+/// tracepoint 档的目标身份解析。
+///
+/// uid==1000 必须按进程上下文区分：system_server 由 zygote 直接 fork，
+/// comm/cmdline 是 `system_server`；系统 App（如 Settings）虽然也是 uid 1000，
+/// 但不能被当成 system_server 覆写 nice_name，否则模块分流会全走 server 分支。
+fn resolve_tp_target(pid: i32, uid: u32) -> (String, String, String, bool) {
+    if uid == 1000 {
+        let comm = proc_text(&format!("/proc/{pid}/comm"));
+        let cmdline = proc_text(&format!("/proc/{pid}/cmdline")).replace('\0', " ");
+        // system_server 在 setresuid(1000) 之后、RuntimeInit 之前还没 prctl 改名，
+        // 只看自己 comm/cmdline 会漏判（真机实测被误判成 com.oplus.healthservice）。
+        // 补一条：此刻若没有任何**其他**存活 system_server，则本进程就是它。
+        if comm == "system_server"
+            || cmdline.contains("system_server")
+            || !other_system_server_alive(pid)
+        {
+            return ("system_server".to_string(), String::new(), String::new(), true);
+        }
+    }
+    match package_of_uid(uid) {
+        // packages.list 给了 dataDir / seInfo 就用真实值，模块（hma/fuckgetpriority）
+        // 在 tracepoint 档才能像 uprobe 档一样走到核心分支。
+        Some((pkg, datadir, seinfo)) => (pkg, datadir, seinfo, false),
+        // 反查不到（isolated uid / 未安装完成）：不构造假路径，datadir/seinfo 留空。
+        None => (format!("uid{uid}"), String::new(), String::new(), false),
+    }
+}
+
+/// /proc 里是否已有**别的**存活进程叫 system_server（已改名的那种）。
+/// 注入停点在 setresuid 刚返回时，当前进程还没改名，所以要排除自己。
+fn other_system_server_alive(self_pid: i32) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return true; // 读不到就按"已存在"处理，宁可走 packages.list，不误判 system_server
+    };
+    for e in entries.flatten() {
+        let Ok(p) = e.file_name().to_string_lossy().parse::<i32>() else { continue };
+        if p == self_pid {
+            continue;
+        }
+        let comm = proc_text(&format!("/proc/{p}/comm"));
+        if comm == "system_server" {
+            return true;
+        }
+        let cmd = proc_text(&format!("/proc/{p}/cmdline")).replace('\0', " ");
+        if cmd.contains("system_server") {
+            return true;
+        }
+    }
+    false
+}
+
+fn proc_text(path: &str) -> String {
+    std::fs::read(path)
+        .map(|b| {
+            let end = b.iter().position(|c| *c == 0).unwrap_or(b.len());
+            String::from_utf8_lossy(&b[..end]).trim().to_string()
+        })
+        .unwrap_or_default()
+}
+
+/// 读 /data/system/packages.list 反查 uid：返回 `(pkg, datadir, seinfo)`。
+///
+/// 列序：`pkg uid debuggable dataDir seInfo`（Android 11+）。`dataDir` 为
+/// `@null`/空时回退 `/data/user/0/{pkg}`；`seInfo` 缺失或 `@null` 时给空串。
+fn package_of_uid(uid: u32) -> Option<(String, String, String)> {
+    let text = std::fs::read_to_string("/data/system/packages.list").ok()?;
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(pkg), Some(u)) = (it.next(), it.next()) else { continue };
+        if u.parse::<u32>().ok() != Some(uid) {
+            continue;
+        }
+        let _debuggable = it.next();
+        let data = it.next().unwrap_or("");
+        let se = it.next().unwrap_or("");
+        let datadir = if data.starts_with('/') {
+            data.to_string()
+        } else {
+            format!("/data/user/0/{pkg}")
+        };
+        let seinfo = if se.is_empty() || se.starts_with('@') {
+            String::new()
+        } else {
+            se.to_string()
+        };
+        return Some((pkg.to_string(), datadir, seinfo));
+    }
+    None
 }

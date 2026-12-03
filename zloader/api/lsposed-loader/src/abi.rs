@@ -355,11 +355,17 @@ extern "C" fn api_plt_commit() -> bool {
 /// 由 `post-fs-data.sh` 在我们自己的 tmpfs 目录里创建，权限 0666。
 const COMPANION_SOCKET: &str = "/dev/zloader-lsposed/companion.sock";
 
-/// v0.1-beta10：由 zloader 在注入期通过匿名 socketpair + pidfd_getfd 预建的控制通道 fd。
-/// >= 0 时全程走匿名多路复用通道，不再 connect("/dev/zloader-lsposed/companion.sock")，
-/// 彻底消除 zloader_companion_sock 相关 SELinux 规则。-1 时回退旧具名路径（legacy_sock.flag）。
-#[no_mangle]
-pub static mut ZLB_COMPANION_FD: c_int = -1;
+/// v0.2.0：控制通道 fd 收进 `bridge::ZLB_BOOT_CFG.companion_fd`，与其余 boot 配置
+/// 同一次批量写入。>= 0 走匿名多路复用通道，-1 回退旧具名路径（legacy_sock.flag）。
+#[inline]
+fn companion_fd() -> c_int {
+    unsafe { bridge::ZLB_BOOT_CFG.companion_fd }
+}
+
+#[inline]
+fn set_companion_fd(v: c_int) {
+    unsafe { bridge::ZLB_BOOT_CFG.companion_fd = v; }
+}
 
 static COMPANION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -367,9 +373,9 @@ static COMPANION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub fn close_companion_fd() {
     let _g = COMPANION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
-        if ZLB_COMPANION_FD >= 0 {
-            libc::close(ZLB_COMPANION_FD);
-            ZLB_COMPANION_FD = -1;
+        if companion_fd() >= 0 {
+            libc::close(companion_fd());
+            set_companion_fd(-1);
         }
     }
 }
@@ -554,7 +560,7 @@ fn request_dir_via_companion(id: &str) -> Option<c_int> {
     // v0.1-beta10 优先走预建匿名 socketpair 控制通道（零 SELinux 策略）
     {
         let _g = COMPANION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let ctrl = unsafe { ZLB_COMPANION_FD };
+        let ctrl = unsafe { companion_fd() };
         if ctrl >= 0 {
             if send_request(ctrl, REQ_MODULE_DIR, id) {
                 let (status, dirfd) = recv_with_fd(ctrl);
@@ -565,7 +571,7 @@ fn request_dir_via_companion(id: &str) -> Option<c_int> {
                     // 对端已断，清空句柄以便走回退
                     unsafe {
                         libc::close(ctrl);
-                        ZLB_COMPANION_FD = -1;
+                        set_companion_fd(-1);
                     }
                 } else {
                     return None;
@@ -573,7 +579,7 @@ fn request_dir_via_companion(id: &str) -> Option<c_int> {
             } else {
                 unsafe {
                     libc::close(ctrl);
-                    ZLB_COMPANION_FD = -1;
+                    set_companion_fd(-1);
                 }
             }
         }
@@ -596,7 +602,7 @@ fn request_dir_via_companion(id: &str) -> Option<c_int> {
 
 /// `connectCompanion`：连上 companion 守护，把 fd 交回模块。
 ///
-/// v0.1-beta10：当 `ZLB_COMPANION_FD >= 0` 时，在本地建一对匿名 socketpair，
+/// v0.1-beta10：当 `ZLB_BOOT_CFG.companion_fd >= 0` 时，在本地建一对匿名 socketpair，
 /// 把对端经由控制通道以 SCM_RIGHTS 交给 `zl_companion`，全程不触碰具名路径；
 /// 仅当控制通道未配置时回退旧版具名 socket（legacy_sock.flag）。
 extern "C" fn api_connect_companion(ctx: *mut ModuleContext) -> c_int {
@@ -611,7 +617,7 @@ extern "C" fn api_connect_companion(ctx: *mut ModuleContext) -> c_int {
     // 优先走匿名控制通道：本地建 socketpair，把 pair[1] 经 SCM_RIGHTS 交由 zl_companion 接管
     {
         let _g = COMPANION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let ctrl = unsafe { ZLB_COMPANION_FD };
+        let ctrl = unsafe { companion_fd() };
         if ctrl >= 0 {
             let mut pair = [-1 as c_int; 2];
             let rc = unsafe {
@@ -646,7 +652,7 @@ extern "C" fn api_connect_companion(ctx: *mut ModuleContext) -> c_int {
                             unsafe {
                                 libc::close(pair[0]);
                                 libc::close(ctrl);
-                                ZLB_COMPANION_FD = -1;
+                                set_companion_fd(-1);
                             }
                         }
                     }
@@ -654,7 +660,7 @@ extern "C" fn api_connect_companion(ctx: *mut ModuleContext) -> c_int {
                     unsafe {
                         libc::close(pair[0]);
                         libc::close(ctrl);
-                        ZLB_COMPANION_FD = -1;
+                        set_companion_fd(-1);
                     }
                 }
             }

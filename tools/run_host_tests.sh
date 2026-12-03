@@ -23,3 +23,5 @@ cd "$SRC"
 export RUSTFLAGS="-C link-arg=$STUB/liblogstub.so"
 [ -n "$ELF" ] && export ZL_TEST_ELF64="$ELF"
 cargo test --offline -p lsposed-loader --lib
+# Build5：扁平布局回归（from_with_sdk 契约）
+cargo test --offline -p common --lib

@@ -102,20 +102,25 @@ const LSPOSED_UIDS_LISTS: [&str; 2] = [
 
 const SYSTEM_UID: i32 = 1000;
 
-/// v0.1-beta10：由 zloader 在 ptrace 注入期直接写入的配置槽位，
-/// 目标进程不再需要读取 /dev/zloader-lsposed/lsposed_uids.list 与 enabled_modules.list，
-/// 从而移除全部 system_file SELinux 规则。
-///   -1 = 未注入（兼容回退读文件）；0 = 不加载主载荷；1 = 加载主载荷
-#[no_mangle]
-pub static mut ZLB_WANT_LSPOSED: i32 = -1;
+/// v0.2.0：配置槽位统一收敛到 `bridge::ZLB_BOOT_CFG`（一次批量写入）。
+/// 这里不再保留独立的裸静态量，避免"结构里一份、静态量里一份"的双真源。
+/// 未写入（magic 不匹配）时按"未注入"处理，兼容回退读文件。
+const _: () = ();
 
-#[no_mangle]
-pub static mut ZLB_ENABLED_MODS_SET: i32 = 0;
+#[inline]
+fn want_lsposed() -> i32 {
+    let cfg = unsafe { &*core::ptr::addr_of!(bridge::ZLB_BOOT_CFG) };
+    if cfg.magic != bridge::ZLB_BOOT_CFG_MAGIC {
+        return -1;
+    }
+    if cfg.want_lsposed != 0 { 1 } else { 0 }
+}
 
-pub const ZLB_ENABLED_MODS_CAP: usize = 4096;
-
-#[no_mangle]
-pub static mut ZLB_ENABLED_MODS_BUF: [u8; ZLB_ENABLED_MODS_CAP] = [0; ZLB_ENABLED_MODS_CAP];
+#[inline]
+fn mods_buf_ready() -> bool {
+    let cfg = unsafe { &*core::ptr::addr_of!(bridge::ZLB_BOOT_CFG) };
+    cfg.magic == bridge::ZLB_BOOT_CFG_MAGIC && cfg.enabled_mods_set == 1
+}
 
 /// 读分流清单。None = 两条路径都读不到。
 fn load_lsposed_uids() -> Option<std::collections::HashSet<i32>> {
@@ -149,7 +154,7 @@ fn wants_lsposed(uid: i32, is_server: bool) -> bool {
     if is_server || uid == SYSTEM_UID {
         return true;
     }
-    let injected = unsafe { ZLB_WANT_LSPOSED };
+    let injected = want_lsposed();
     if injected == 1 {
         trace_api(&format!("lsposed_uids: in-memory flag=1 (uid={uid})"));
         return true;
@@ -172,8 +177,8 @@ fn wants_lsposed(uid: i32, is_server: bool) -> bool {
 /// 读取灰度白名单。返回 None = 所有候选路径都不存在；Some(空集) = 存在但没有条目。
 /// v0.1-beta10：优先读取 zloader 写入内存的 ZLB_ENABLED_MODS_BUF，零文件访问。
 fn load_enabled_list() -> Option<std::collections::HashSet<String>> {
-    if unsafe { ZLB_ENABLED_MODS_SET } == 1 {
-        let slice = unsafe { &ZLB_ENABLED_MODS_BUF[..] };
+    if mods_buf_ready() {
+        let slice = unsafe { &bridge::ZLB_BOOT_CFG.enabled_mods_buf[..] };
         let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
         let text = String::from_utf8_lossy(&slice[..nul]);
         let set: std::collections::HashSet<String> = text
@@ -335,7 +340,7 @@ impl ApiBridge for ZygiskCompat {
         // v0.1-beta10：将第三方模块加载统一推迟到 on_specialize，
         // 确保 zloader 已将 ZLB_WANT_LSPOSED / ZLB_ENABLED_MODS_BUF / ZLB_COMPANION_FD
         // 全部写入内存后再加载模块，彻底避免 ctor 阶段访问外部清单文件。
-        trace_api("on_dlopen: begin (v0.1-beta10-r3 zero-sepolicy deferred host)");
+        trace_api("on_dlopen: begin (v0.2.0 zero-sepolicy deferred host)");
 
         // 【v1.3.2 P1 移除】曾在这里 conceal_self() 把自身映射匿名化。
         // conceal.rs 的 anonymize_range() 会在 .text 自身执行期间先以
@@ -550,4 +555,78 @@ static KEEP_ZYGOTE_INIT: extern "C" fn() = bridge::ZLB_ZYGOTE_INIT;
 #[no_mangle]
 pub fn bridge_main() {
     bridge::register(ZygiskCompat::new());
+}
+
+/// v0.2.0（任务 2.1）：`ZLB_BOOT_CFG` 的结构布局与序列化回归。
+///
+/// 这组测试锁死两件事：
+///   1. `#[repr(C)]` 的实际偏移必须与 `bridge::CFG_OFF_*` 一组常量一致——
+///      loader 是按这些常量手工拼字节的；
+///   2. `to_le_bytes` / `from_le_bytes` 必须无损往返——写入端一次批量写，
+///      读端直接按结构解释，任何一端偏移错了都只会在真机表现为"配置全空"。
+#[cfg(test)]
+mod boot_cfg_tests {
+    use super::*;
+
+    #[test]
+    fn boot_cfg_layout_matches_offsets() {
+        use core::mem::{offset_of, size_of};
+        assert_eq!(size_of::<bridge::ZlbBootCfg>(), bridge::CFG_SIZE);
+        assert_eq!(bridge::CFG_SIZE, 48 + 4096);
+        assert_eq!(offset_of!(bridge::ZlbBootCfg, magic), bridge::CFG_OFF_MAGIC);
+        assert_eq!(offset_of!(bridge::ZlbBootCfg, version), bridge::CFG_OFF_VERSION);
+        assert_eq!(offset_of!(bridge::ZlbBootCfg, return_addr), bridge::CFG_OFF_RETURN_ADDR);
+        assert_eq!(offset_of!(bridge::ZlbBootCfg, self_handle), bridge::CFG_OFF_SELF_HANDLE);
+        assert_eq!(offset_of!(bridge::ZlbBootCfg, dlclose_addr), bridge::CFG_OFF_DLCLOSE_ADDR);
+        assert_eq!(offset_of!(bridge::ZlbBootCfg, companion_fd), bridge::CFG_OFF_COMPANION_FD);
+        assert_eq!(offset_of!(bridge::ZlbBootCfg, want_lsposed), bridge::CFG_OFF_WANT_LSPOSED);
+        assert_eq!(offset_of!(bridge::ZlbBootCfg, enabled_mods_set), bridge::CFG_OFF_MODS_SET);
+        assert_eq!(offset_of!(bridge::ZlbBootCfg, enabled_mods_len), bridge::CFG_OFF_MODS_LEN);
+        assert_eq!(offset_of!(bridge::ZlbBootCfg, enabled_mods_buf), bridge::CFG_OFF_MODS_BUF);
+    }
+
+    #[test]
+    fn boot_cfg_roundtrip_is_lossless() {
+        let mut cfg = bridge::ZlbBootCfg {
+            magic: bridge::ZLB_BOOT_CFG_MAGIC,
+            version: bridge::ZLB_BOOT_CFG_VERSION,
+            return_addr: 0x0000_7f12_3456_789a,
+            self_handle: 0x7f00_0000_1000,
+            dlclose_addr: 0x7f00_0000_2000,
+            companion_fd: 42,
+            want_lsposed: 1,
+            enabled_mods_set: 1,
+            enabled_mods_len: 3,
+            enabled_mods_buf: [0u8; 4096],
+        };
+        cfg.enabled_mods_buf[..3].copy_from_slice(b"a\nb");
+
+        let bytes = cfg.to_le_bytes();
+        assert_eq!(bytes.len(), bridge::CFG_SIZE);
+        assert_eq!(&bytes[0..4], &0x5A4C_4232u32.to_le_bytes());
+
+        let back = bridge::ZlbBootCfg::from_le_bytes(&bytes).expect("roundtrip 必须成功");
+        assert_eq!(back.magic, cfg.magic);
+        assert_eq!(back.version, cfg.version);
+        assert_eq!(back.return_addr, cfg.return_addr);
+        assert_eq!(back.self_handle, cfg.self_handle);
+        assert_eq!(back.dlclose_addr, cfg.dlclose_addr);
+        assert_eq!(back.companion_fd, cfg.companion_fd);
+        assert_eq!(back.want_lsposed, cfg.want_lsposed);
+        assert_eq!(back.enabled_mods_set, cfg.enabled_mods_set);
+        assert_eq!(back.enabled_mods_len, cfg.enabled_mods_len);
+        assert_eq!(&back.enabled_mods_buf[..3], b"a\nb");
+        assert_eq!(back.enabled_mods_buf[3], 0, "buf 尾部必须保持 NUL");
+    }
+
+    #[test]
+    fn boot_cfg_rejects_unwritten_or_future_layout() {
+        let zero = [0u8; bridge::CFG_SIZE];
+        assert!(bridge::ZlbBootCfg::from_le_bytes(&zero).is_none(), "全零 = 未写入");
+
+        let mut future = zero;
+        future[0..4].copy_from_slice(&bridge::ZLB_BOOT_CFG_MAGIC.to_le_bytes());
+        future[4..8].copy_from_slice(&(bridge::ZLB_BOOT_CFG_VERSION + 1).to_le_bytes());
+        assert!(bridge::ZlbBootCfg::from_le_bytes(&future).is_none(), "更高版本必须拒绝");
+    }
 }

@@ -107,6 +107,9 @@ if [ "$1" = "--supervise" ]; then
         if [ ! -e "$VARDIR/boot_reloaded" ]; then
             rm -f "$VARDIR/trying"
             touch "$VARDIR/boot_reloaded"
+            # v0.2.0 boot_guard：开机确认完成，清零连续失败计数并撤销告警标记
+            echo 0 > "$VARDIR/boot_guard.cnt"
+            rm -f "$VARDIR/boot_guard.tripped"
             echo "$(date '+%m-%d %H:%M:%S') boot completed; auto-syncing scope (hot-reload, no restart)" >> "$LOG"
             "$SLEEP" 3
             # 只需 zl_scope_sync 重写 allow.list，zloader 内置热更新会自行检测变更
@@ -229,7 +232,8 @@ if [ "$1" = "--supervise" ]; then
         for _mf in "$_lsp_d"/modules/*.so; do
             [ -f "$_mf" ] && _mc=$((_mc + 1))
         done
-        _mode=uprobe
+        _mode=tracepoint
+        [ -f "$VARDIR/use_uprobe.flag" ] && _mode=uprobe
         if alive_pid "$VARDIR/zloader.pid" "bin/zloader" && alive_pid "$VARDIR/companion.pid" "zl_companion"; then
             set_desc "[✅ Active | $_mode] Zygisk API v4/v5 runtime loaded ($_mc modules). Supports Android 12–17 (ARM64/ARM32, Kernel 5.10–6.x)."
         else

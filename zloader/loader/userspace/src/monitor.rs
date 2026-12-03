@@ -27,7 +27,8 @@ use rustix::thread;
 use tokio::io::unix::AsyncFd;
 use tokio::task;
 
-use ebpf_common::{EbpfEvent, UID_KEY_TAG, ALLOW_ALL_KEY};
+use ebpf_common::{EbpfEvent, UID_KEY_TAG, ALLOW_ALL_KEY,
+                  VAL_ZYGOTE, BIT_INJECT, VAL_ALLOW_ALL};
 
 use crate::{loader, symbols};
 use crate::loader::BridgeConfig;
@@ -151,6 +152,18 @@ fn report_fatal(msg: &str) {
             break;
         }
     }
+}
+
+
+/// v0.2.0：从 /proc/<pid>/status 读实时 Uid（只读，用于探针白名单判定）。
+fn read_proc_uid(pid: i32) -> Option<i32> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            return rest.split_whitespace().next()?.parse::<i32>().ok();
+        }
+    }
+    None
 }
 
 fn attach_tracepoint(bpf: &mut Ebpf, category: &str, name: &str) -> Result<TracePointLinkId> {
@@ -557,7 +570,7 @@ fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<()> {
         if argv0.starts_with(b"zygote") {
             // v1.3.2 P2：只做 map seeding，不再在此 spawn catch-up 注入实验线程。
             // 真正的注入由 ZygoteStarted 事件 + uprobe 全局钩子负责，避免开机期重复 ptrace。
-            zygotes.insert(pid, 1u8, 0)?;
+            zygotes.insert(pid, VAL_ZYGOTE, 0)?;
             seeded += 1;
         }
     }
@@ -615,7 +628,7 @@ fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<()> {
                 if let Some(num) = entry.strip_prefix("uid:") {
                     if let Ok(u) = num.trim().parse::<i32>() {
                         // v1.3.2 P0：uid key 抬到 u|UID_KEY_TAG，与 zygote pid 键空间隔离。
-                        zygotes.insert(u | UID_KEY_TAG, 2u8, 0)?;
+                        zygotes.insert(u | UID_KEY_TAG, BIT_INJECT, 0)?;
                         info!("allow uid(by number): {u}");
                         report.push_str(&format!("allow uid: {u}\n"));
                         hits += 1;
@@ -627,7 +640,7 @@ fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<()> {
             // allow.list 里写一个 * 表示"放行所有 App uid"（key=ALLOW_ALL_KEY, value=3）。
             // 阶段 2 注入框架时用；默认不开，避免又退回"停所有进程"。
             if wanted.iter().any(|w| w == "*") {
-                zygotes.insert(ALLOW_ALL_KEY, 3u8, 0)?;
+                zygotes.insert(ALLOW_ALL_KEY, VAL_ALLOW_ALL, 0)?;
                 info!("allow.list 含 *：放行所有 App uid");
                 report.push_str("allow all app uids\n");
                 wanted.retain(|w| w != "*");
@@ -639,7 +652,7 @@ fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<()> {
                 };
                 if let Some(pos) = wanted.iter().position(|w| w == name) {
                     // v1.3.2 P0：uid key 抬到 uid|UID_KEY_TAG，与 eBPF 侧判断严格对应。
-                    zygotes.insert(uid | UID_KEY_TAG, 2u8, 0)?;
+                    zygotes.insert(uid | UID_KEY_TAG, BIT_INJECT, 0)?;
                     info!("allow uid: {name} -> {uid}");
                     report.push_str(&format!("allow uid: {name} -> {uid}\n"));
                     wanted.swap_remove(pos);
@@ -681,6 +694,12 @@ fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<()> {
 /// `map` 由 main 在 uprobe.load()/attach() 之后 take_map 得到（此时 map fd 已固化进
 /// eBPF 指令，take 只移走 Rust 侧句柄，不影响已加载程序），MapData 内含 OwnedFd 可 Send。
 type ScopeMap = aya::maps::HashMap<aya::maps::MapData, i32, u8>;
+
+/// v0.2.0：热更新与事件侧共享同一份已解析白名单。
+/// 事件侧不要再自己读 allow.list 文本——那里可能写的是包名，解析口径必须与
+/// `seed`/hotreload 完全一致，否则包名条目会被漏判。
+static SCOPE_MAP: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<ScopeMap>>> =
+    std::sync::OnceLock::new();
 
 const PACKAGES_LIST: &str = "/data/system/packages.list";
 const SCOPE_SOCK: &str = "/dev/zloader-lsposed/scope.sock";
@@ -946,27 +965,33 @@ fn apply_scope_map(
 
     for key in existing {
         let value = map.get(&key, 0).unwrap_or(0);
-        if value == 1 {
-            continue; // 绝不动 zygote pid
+        // v0.2.0：位标志判定。zygote pid 不带 BIT_INJECT，所以"有 BIT_INJECT
+        // 才是白名单条目"这一条同时把 zygote 天然排除在外。
+        if value & BIT_INJECT == 0 && value & VAL_ALLOW_ALL == 0 {
+            continue; // 不是白名单条目（zygote pid 或历史脏值），绝不动
         }
-        let keep = (value == 2 && wanted_keys.contains(&key))
-            || (value == 3 && key == ALLOW_ALL_KEY && want_allow_all);
+        let keep = (wanted_keys.contains(&key) && value & BIT_INJECT != 0)
+            || (key == ALLOW_ALL_KEY && want_allow_all && value & VAL_ALLOW_ALL != 0);
         if !keep && map.remove(&key).is_ok() {
             removed += 1;
         }
     }
 
     for key in wanted_keys {
-        if map.get(key, 0).ok() != Some(2) && map.insert(key, &2u8, 0).is_ok() {
+        let cur = map.get(key, 0).ok().unwrap_or(0);
+        if cur & BIT_INJECT == 0 && map.insert(key, &BIT_INJECT, 0).is_ok() {
             added += 1;
         }
     }
-    if want_allow_all && map.get(&ALLOW_ALL_KEY, 0).ok() != Some(3) {
-        let _ = map.insert(&ALLOW_ALL_KEY, &3u8, 0);
+    if want_allow_all && map.get(&ALLOW_ALL_KEY, 0).ok().unwrap_or(0) & VAL_ALLOW_ALL == 0 {
+        let _ = map.insert(&ALLOW_ALL_KEY, &VAL_ALLOW_ALL, 0);
     }
 
     let total = map.keys().filter_map(|k| k.ok())
-        .filter(|k| map.get(k, 0).ok() != Some(1))
+        .filter(|k| {
+            let v = map.get(k, 0).ok().unwrap_or(0);
+            v & BIT_INJECT != 0 || v & VAL_ALLOW_ALL != 0
+        })
         .count();
     (added, removed, total)
 }
@@ -1384,6 +1409,30 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
     // 所以这里用 map_mut 借用，map 留在集合里。
     seed_existing_zygotes(&mut ebpf)?;
 
+    // ---- v0.2.0：tracepoint 只读探针（默认关闭，probe_tp.flag 显式开启） ----
+    //
+    // 这是 tracepoint 档位的**真机取数**前置：只挂 raw_syscalls:sys_exit，
+    // 事件到达后由用户态做一次纯只读采样，不参与任何注入决策。
+    // 与 uprobe 并存是刻意的——探针本身不改变稳态注入，出问题只需删 flag。
+    let probe_tp_flag = "/dev/zloader-lsposed/probe_tp.flag";
+    if std::path::Path::new(probe_tp_flag).exists() {
+        let program: &mut TracePoint = ebpf
+            .program_mut("handle_sys_exit_setresuid_probe")
+            .context("probe_tp: 程序不存在")?
+            .try_into()?;
+        program.load().context("probe_tp: load 失败")?;
+        match program.attach("raw_syscalls", "sys_exit") {
+            Ok(id) => {
+                info!("probe_tp attached: {id:?}");
+                crate::loader::tlog("probe_tp: raw_syscalls/sys_exit 已挂载（只读采样）".to_string());
+            }
+            Err(err) => {
+                // 探针失败不能影响主链：只记录，不返回错误
+                error!("probe_tp attach failed: {err:#}");
+            }
+        }
+    }
+
     let uprobe: &mut UProbe = ebpf.program_mut("handle_specialize_common").unwrap().try_into()?;
     uprobe.load()?;
 
@@ -1392,9 +1441,21 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
     // 也就没有"停了没放"的泄漏面。非白名单进程只是多跑一次极短的 BPF 程序。
     crate::loader::tlog(format!("uprobe: {func_name} @ {func_addr:#x} in {uprobe_lib}"));
 
-    let global_link = uprobe.attach(None, func_addr, uprobe_lib, None)?;
-    info!("global uprobe attached: {global_link:?}");
-    crate::loader::tlog(format!("uprobe attached: {global_link:?}"));
+    // v0.2.0：默认 tracepoint 档 —— 不挂 uprobe，彻底不产生 libandroid_runtime.so
+    // 上的 4 KB 匿名可执行页。use_uprobe.flag 存在时回退旧档（全局 uprobe）。
+    // 两个位置都认：/data/adb 重启不丢（持久回退），/dev 是本次开机临时开关。
+    let use_uprobe = std::path::Path::new("/data/adb/zloader-vector/use_uprobe.flag").exists()
+        || std::path::Path::new("/dev/zloader-lsposed/use_uprobe.flag").exists();
+    let global_link = if use_uprobe {
+        let link = uprobe.attach(None, func_addr, uprobe_lib, None)?;
+        info!("global uprobe attached: {link:?}");
+        crate::loader::tlog(format!("uprobe attached: {link:?}"));
+        Some(link)
+    } else {
+        crate::loader::tlog("tracepoint 档：跳过 uprobe attach（杜绝 4 KB 可执行脏页）".to_string());
+        None
+    };
+    let _ = &global_link;
 
     // ---- v1.0.3：32 位（armeabi-v7a）链路 ----
     //
@@ -1439,6 +1500,7 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                          in {uprobe_lib_32} (params={params} slots={args_count_32})"
                     ));
 
+                    let attach_32 = if use_uprobe {
                     match uprobe.attach(None, uprobe_offset_32, uprobe_lib_32, None) {
                         Ok(link) => {
                             info!("32-bit uprobe attached: {link:?}");
@@ -1457,6 +1519,10 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                             crate::loader::tlog(format!("uprobe32 attach failed (忽略): {err}"));
                         }
                     }
+                    } else {
+                        crate::loader::tlog("tracepoint 档：跳过 32 位 uprobe".to_string());
+                    };
+                    let _ = attach_32;
                 }
             }
             Err(err) => {
@@ -1468,6 +1534,29 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
     }
     let _ = &link_32; // 活到主循环结束，避免 LinkId 提前 drop
 
+    // ---- v0.2.0：tracepoint 正式注入引擎 ----
+    let _tp_link = if !use_uprobe {
+        let program: &mut TracePoint = ebpf
+            .program_mut("handle_sys_exit_setresuid")
+            .context("tracepoint 程序缺失")?
+            .try_into()?;
+        program.load().context("tracepoint 程序 load 失败")?;
+        let id = program
+            .attach("raw_syscalls", "sys_exit")
+            .context("tracepoint attach 失败")?;
+        info!("tracepoint inject engine attached: {id:?}");
+        crate::loader::tlog("tracepoint 注入引擎已挂载（默认档）".to_string());
+        Some(id)
+    } else {
+        None
+    };
+    let _ = &_tp_link;
+
+    let mode = if use_uprobe { "uprobe" } else { "tracepoint" };
+    let mode_path = format!("{}/trigger_mode", state_dir());
+    let _ = std::fs::write(&mode_path, format!("{mode}\n"));
+    crate::loader::tlog(format!("trigger mode = {mode} ({mode_path})"));
+
     // v1.4.0：uprobe 已 load + attach，eBPF 指令里的 ZYGOTE_PID fd 引用已固化；
     // 此时 take_map 只移走 Rust 侧的 map 句柄，不影响已加载程序。
     // 该句柄由两个后端共享：① allow.list 轮询热更新（冷启动/手工编辑兜底）
@@ -1478,6 +1567,7 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
             match aya::maps::HashMap::<aya::maps::MapData, i32, u8>::try_from(raw_map) {
                 Ok(scope_map) => {
                     let shared = std::sync::Arc::new(std::sync::Mutex::new(scope_map));
+                    let _ = SCOPE_MAP.set(shared.clone());
                     // ① 轮询后端（冷启动 + WebUI 手工编辑兼容回退）
                     task::spawn(spawn_allowlist_hotreload(shared.clone()));
                     // ② scope.sock 直连服务端（Vector-ZD 推送，毫秒级生效）
@@ -1614,6 +1704,73 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                             error!("failed to inject {pid}: {err}");
                         }
                     });
+                }
+                EbpfEvent::RequireInjectTp(pid, uid) => {
+                    // v0.2.0 tracepoint 档：eBPF 已 SIGSTOP，这里立即注入（不再等返回）
+                    debug!("[{pid}] tracepoint inject required (uid={uid})");
+                    let config = BridgeConfig {
+                        library: bridge.into(),
+                        library32: String::new(),
+                        filter_fn: None,
+                        args_count: 22,
+                        args_count_32: 0,
+                        return_addr: 0,
+                        entry_sp: 0,
+                        entry_pc: 0,
+                        pac,
+                    };
+                    task::spawn(async move {
+                        if let Err(err) = loader::handle_proc_tp(pid, uid as u32, &config) {
+                            error!("tracepoint inject {pid} failed: {err:#}");
+                        }
+                    });
+                }
+                EbpfEvent::TraceProbe(pid) => {
+                    // v0.2.0 只读探针：判断白名单后再采样，采样过程不改目标进程任何状态。
+                    // 注意这里是 try block 内部，不能用 continue 跳出，统一用嵌套 if。
+                    if std::path::Path::new("/dev/zloader-lsposed/probe_tp.flag").exists() {
+                        let uid = read_proc_uid(pid).unwrap_or(-1);
+                        // v0.2.0 修复：复用热更新的已解析白名单（UID 位标志），
+                        // 不再按 allow.list 文本匹配数字/uid:xxx —— 包名条目会漏。
+                        let allowed = SCOPE_MAP
+                            .get()
+                            .map(|m| {
+                                let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+                                let all = g
+                                    .get(&ALLOW_ALL_KEY, 0)
+                                    .ok()
+                                    .map_or(false, |v| v & VAL_ALLOW_ALL != 0);
+                                let want = g
+                                    .get(&(uid | UID_KEY_TAG), 0)
+                                    .ok()
+                                    .map_or(false, |v| v & BIT_INJECT != 0);
+                                all || want
+                            })
+                            .unwrap_or(false);
+                        if allowed {
+                            task::spawn_blocking(move || {
+                                match crate::loader::probe_trace_snapshot(pid) {
+                                    Ok(line) => {
+                                        let ts = std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_secs())
+                                            .unwrap_or(0);
+                                        let msg = format!("{ts} uid={uid} {line}\n");
+                                        use std::io::Write;
+                                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                                            .create(true)
+                                            .append(true)
+                                            .open("/data/adb/zloader-vector/tp_probe.log")
+                                        {
+                                            let _ = f.write_all(msg.as_bytes());
+                                        }
+                                        info!("probe_tp: {line}");
+                                    }
+                                    Err(err) => warn!("probe_tp: pid={pid} 采样失败: {err:#}"),
+                                }
+                            });
+                        }
+                    }
                 }
                 EbpfEvent::RequireUmount(pid) => {
                     // 阶段 1 故意不卸载。

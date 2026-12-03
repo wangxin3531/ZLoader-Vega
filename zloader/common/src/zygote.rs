@@ -71,7 +71,7 @@ const SLOT64_22: [usize; 22] = [
 /// 32 位（AArch32，20 参 / 2 个 jlong）：
 /// perm 6-7、eff 8-9，之后 mount 10、se 11、nice 12、server 13、child 14、
 /// iset 15、datadir 16、top 17、pkg 18、allow 19、mdata 20、mstorage 21。
-const SLOT32_20: [usize; 20] = [
+pub const SLOT32_20: [usize; 20] = [
     0, 1, 2, 3, 4, 5, 6, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
 ];
 
@@ -79,7 +79,7 @@ const SLOT32_20: [usize; 20] = [
 /// perm 6-7、eff 8-9、bound 10-11，之后 mount 12、se 13、nice 14、server 15、
 /// child 16、iset 17、datadir 18、top 19、pkg 20、allow 21、mdata 22、
 /// mstorage 23、msysprop 24。
-const SLOT32_22: [usize; 22] = [
+pub const SLOT32_22: [usize; 22] = [
     0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
 ];
 
@@ -104,6 +104,9 @@ fn slot_table(sdk: i32, is_32: bool) -> Option<&'static [usize]> {
 #[derive(Debug, Clone)]
 pub struct SpecializeArgs {
     ptr: *const u64,
+    /// 构造时的 SDK。`as_slice()` / `argc()` 用它，而不是每次重读属性 ——
+    /// 单测和离线解析才能拿到稳定视图。
+    sdk: i32,
     pub env: *mut JNIEnv,
     pub uid: *mut jint,
     pub gid: *mut jint,
@@ -138,10 +141,22 @@ impl Default for SpecializeArgs {
 impl From<*mut u64> for SpecializeArgs {
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     fn from(value: *mut u64) -> Self {
+        Self::from_with_sdk(value, sdk_version())
+    }
+}
+
+impl SpecializeArgs {
+    /// 按指定 SDK 从**扁平值数组**解析。
+    ///
+    /// `value` 必须直接是参数值数组的首地址（AArch64 一个参数一个 8 字节槽；
+    /// AArch32 一个 4 字节槽、jlong 占两槽）。**绝不能**传"指向每个字段槽的
+    /// 指针数组" —— 那样 env 会变成槽地址，解引用直接 SIGSEGV。
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn from_with_sdk(value: *mut u64, sdk: i32) -> Self {
         let mut out = Self::default();
         out.ptr = value;
+        out.sdk = sdk;
 
-        let sdk = sdk_version();
         // 未知 SDK / 空指针：保持全空。调用方读到 null 会安全退化（不注入 system_server
         // 特判、env 为 null），但**绝不会崩** —— 这就是任务书要的"去 panic 加固"。
         let Some(table) = slot_table(sdk, mem::size_of::<usize>() == 4) else {
@@ -192,7 +207,7 @@ impl SpecializeArgs {
     /// 当前位宽 / SDK 下的参数**槽数**（不是"参数个数"：32 位 jlong 占 2 槽）。
     /// 未知 SDK 返回 0。
     pub fn argc(&self) -> usize {
-        slots_for(sdk_version(), mem::size_of::<usize>() == 4).unwrap_or(0)
+        slots_for(self.sdk, mem::size_of::<usize>() == 4).unwrap_or(0)
     }
 
     /// 参数的原始槽视图。
@@ -206,7 +221,7 @@ impl SpecializeArgs {
         if mem::size_of::<usize>() == 4 || self.ptr.is_null() {
             return &[];
         }
-        let Some(n) = argc_for(sdk_version()) else {
+        let Some(n) = argc_for(self.sdk) else {
             return &[];
         };
         unsafe { slice::from_raw_parts(self.ptr, n) }
@@ -454,6 +469,66 @@ pub fn inject_slots(sdk: i32, actual_argc: usize, is_32: bool) -> Option<usize> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build6 回归：JNIInvokeInterface 只有 3 个 reserved，手算 `[5]` 会误调
+    /// DetachCurrentThread（zygote 子进程主线程上直接 SIGABRT @ libc）。
+    #[test]
+    fn jni_invoke_interface_offsets_lock_strong_typed() {
+        use core::mem::{offset_of, size_of};
+        type T = jni_sys::JNIInvokeInterface_;
+        let p = size_of::<usize>();
+        // jni-sys 0.4 的字段分层：v1_1 有 reserved0..2/Destroy/Attach/Detach，
+        // v1_2 才追加 GetEnv（union 变体自身 offset 为 0，字段相对起点不变）。
+        assert_eq!(offset_of!(T, v1_1.DestroyJavaVM), 3 * p);
+        assert_eq!(offset_of!(T, v1_1.AttachCurrentThread), 4 * p);
+        assert_eq!(offset_of!(T, v1_1.DetachCurrentThread), 5 * p);
+        assert_eq!(offset_of!(T, v1_2.GetEnv), 6 * p);
+        assert_ne!(
+            offset_of!(T, v1_1.AttachCurrentThread),
+            offset_of!(T, v1_1.DetachCurrentThread)
+        );
+    }
+
+    /// Build5 回归：`zlb_tp_specialize` 曾把 `slots[i] = &vals[i]` 传进来，
+    /// 所有字段被当成"栈地址"读 —— env 直接 SIGSEGV、is_system_server 读栈地址
+    /// 最低字节误判。这里锁死"扁平值数组"契约，含 as_slice 拷贝后的二次解析。
+    #[test]
+    fn specialize_args_flat_layout_roundtrip() {
+        const ENV: usize = 0x1122_3344_5566_7788;
+        const NICE: usize = 0x2233_4455_6677_88AA;
+        const DATA: usize = 0x3344_5566_7788_99BB;
+        let uid: u32 = 10_323;
+        let gid: u32 = 10_323;
+
+        let mut vals = [0u64; 22];
+        vals[0] = ENV as u64;
+        vals[1] = uid as u64;
+        vals[2] = gid as u64;
+        vals[11] = NICE as u64;
+        vals[12] = 1;
+        vals[15] = DATA as u64;
+
+        let args = SpecializeArgs::from_with_sdk(vals.as_mut_ptr(), 35);
+        assert_eq!(args.env() as usize, ENV, "env 必须是真实值而不是槽地址");
+        assert_eq!(unsafe { *args.uid }, uid as jint);
+        assert_eq!(unsafe { *args.gid }, gid as jint);
+        assert!(args.is_system_server());
+        assert_eq!(unsafe { *args.managed_nice_name } as usize, NICE);
+        assert_eq!(unsafe { *args.managed_app_data_dir } as usize, DATA);
+        assert_eq!(args.as_slice(), &vals[..22]);
+
+        // 二次构造：模拟消息层 `lock.args.extend(args.as_slice())` 之后再解析，
+        // 确认拷贝仍是扁平值、字段逐比特一致。
+        let copy = args.as_slice().to_vec();
+        let again = SpecializeArgs::from_with_sdk(copy.as_ptr() as *mut u64, 35);
+        assert_eq!(again.env() as usize, ENV);
+        assert_eq!(unsafe { *again.uid }, uid as jint);
+        assert_eq!(unsafe { *again.gid }, gid as jint);
+        assert!(again.is_system_server());
+        assert_eq!(unsafe { *again.managed_nice_name } as usize, NICE);
+        assert_eq!(unsafe { *again.managed_app_data_dir } as usize, DATA);
+        assert_eq!(again.as_slice(), &copy[..]);
+    }
 
     fn types(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
@@ -706,5 +781,35 @@ mod tests {
     fn inject_slots_unknown_sdk_is_none() {
         assert_eq!(inject_slots(30, 20, false), None);
         assert_eq!(inject_slots(38, 22, false), None);
+    }
+}
+
+#[cfg(test)]
+mod build11_slot_tests {
+    use super::*;
+
+    /// Build 11：`managed_se_info` / `managed_instruction_set` 的槽位必须与
+    /// `zlb_tp_specialize` 填的 `vals[10] / vals[14]`（32 位对应 tbl 下标）一致。
+    #[test]
+    fn se_info_and_instruction_set_offsets_are_stable() {
+        // 64 位扁平槽：槽号 == 字段下标。
+        let mut vals = [0u64; 22];
+        vals[0] = 1;
+        vals[10] = 0xAAAA_0000_0010;
+        vals[11] = 0xBBBB_0000_0011;
+        vals[14] = 0xEEEE_0000_0014;
+        let args = SpecializeArgs::from_with_sdk(vals.as_mut_ptr(), 35);
+        let base = vals.as_ptr() as usize;
+        assert_eq!(args.managed_se_info as usize, base + 10 * 8);
+        assert_eq!(args.managed_nice_name as usize, base + 11 * 8);
+        assert_eq!(args.managed_instruction_set as usize, base + 14 * 8);
+
+        // 32 位槽表：SDK>=35 用 SLOT32_22，老布局用 SLOT32_20。
+        // se_info：field10 → [13]（SDK35）/ field9 → [11]（老）。
+        assert_eq!(SLOT32_22[10], 13);
+        assert_eq!(SLOT32_20[9], 11);
+        // instruction_set：field14 → [17]（SDK35）/ field13 → [15]（老）。
+        assert_eq!(SLOT32_22[14], 17);
+        assert_eq!(SLOT32_20[13], 15);
     }
 }

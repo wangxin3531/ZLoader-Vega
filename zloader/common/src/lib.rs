@@ -7,6 +7,7 @@ pub mod utils;
 pub mod lazy;
 pub mod conceal;
 pub mod logcfg;
+pub mod stack;
 
 #[cfg(feature = "demangle")]
 pub mod signature;

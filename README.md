@@ -5,11 +5,15 @@
 
 ## Features
 
-- **eBPF-driven activation** — the kernel side watches process creation through eBPF and only brings up the loader when a whitelisted package appears.
+- **Pure tracepoint engine** — process creation is observed through eBPF `tracepoint` with a stack trampoline, so no code-page breakpoint is ever written into the target. (`use_uprobe.flag` reverts to the legacy `uprobe` engine when needed.)
+- **Accurate process identity** — resolves `nice_name` and `app_data_dir` for system processes and `sharedUserId` apps (`uid < 10000`).
 - **Zygisk API v4/v5 compatible** — standard Zygisk modules load unmodified; the compatibility layer follows the upstream `ApiTable` layout.
-- **Non-intrusive runtime status** — the module reports live state via a dynamic `module.prop` indicator (`✅` / `❌`), with no persistent background polling.
+- **Non-intrusive runtime status** — the module reports live state through a dynamic `module.prop` indicator (`[✅ Active | tracepoint]` / `[✅ Active | uprobe]`), with no persistent polling.
 - **WebUI status dashboard** — a single-file, trilingual panel served by KernelSU / SukiSU for inspecting state, allow-list and logs.
-- **Brick-safe by design** — multi-stage guards, ownership-verified daemon liveness checks, and a 256 KB in-place log rotation.
+
+## Supported environments
+
+- Android 12–17 (`arm64-v8a` / `armeabi-v7a`), Linux Kernel 5.10–6.x
 
 ## Install
 
@@ -17,7 +21,7 @@
 2. Reboot.
 3. Open the module's WebUI to manage the allow-list.
 
-Build outputs and release zips are attached to [Releases](../../releases).
+Release zips are attached to [Releases](../../releases).
 
 ## Build
 

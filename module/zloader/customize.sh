@@ -125,3 +125,11 @@ else
         fi
     fi
 fi
+
+# Build9：刷入新包时重置上一次版本遗留的开机保护状态。
+# 旧测试包若把 boot_guard 计数推到熔断或留下 trying 标记，post-fs-data 会直接
+# 跳过拉起 zloader 或自动 disable 模块，导致新版本"刷了也不生效"。
+# 这三个文件只影响本模块自身，删掉即回到干净状态。
+VAR_DIR=/data/adb/zloader-vector
+rm -f "$VAR_DIR/boot_guard.cnt" "$VAR_DIR/boot_guard.tripped" "$VAR_DIR/trying" 2>/dev/null
+ui_print "- boot guard state reset"

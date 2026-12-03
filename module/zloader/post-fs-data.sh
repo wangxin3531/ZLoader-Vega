@@ -51,6 +51,26 @@ if [ -e "$VARDIR/trying" ]; then
     exit 0
 fi
 
+# 1.5 v0.2.0 防卡开机看门狗（boot guard）
+#     计数在每次 post-fs-data 起始 +1，service.sh 在 sys.boot_completed=1 后清零。
+#     连续 2 次没走完开机流程 → 说明上次拉起让设备卡在开机阶段，本次跳过拉起，
+#     留 tripped 标记供 WebUI 与日志排查。纯 mksh：只用 cat / case / test / echo。
+BG_CNT="$VARDIR/boot_guard.cnt"
+BG_TRIP="$VARDIR/boot_guard.tripped"
+BG_N=0
+[ -f "$BG_CNT" ] && BG_N=$(cat "$BG_CNT" 2>/dev/null)
+case "$BG_N" in
+    ''|*[!0-9]*) BG_N=0 ;;
+esac
+BG_N=$((BG_N + 1))
+echo "$BG_N" > "$BG_CNT"
+if [ "$BG_N" -ge 2 ]; then
+    echo "! boot_guard: 连续 ${BG_N} 次未完成开机，本次跳过拉起 zloader（$BG_TRIP）"
+    : > "$BG_TRIP"
+    set_desc "[❌ Disabled] Boot-loop protection triggered; runtime bypassed. Supports Android 12–17 (ARM64/ARM32, Kernel 5.10–6.x)."
+    exit 0
+fi
+
 # 2. 冲突 Zygisk 注入器检测（不排斥已解耦的 zygisk_vector / zygisk_lsposed）
 for m in zygisksu rezygisk neo_zygisk nyazygisk zloader_probe; do
     if [ -d "/data/adb/modules/$m" ] && [ ! -e "/data/adb/modules/$m/disable" ]; then
