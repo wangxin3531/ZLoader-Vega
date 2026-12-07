@@ -28,11 +28,16 @@ Linux 内核 5.10–6.x）。本版相比 `v0.2.0` 在注入链路、eBPF 稳定
 
 ## 安装
 
+**前置：必须先安装 [Vector-ZD](https://github.com/wangxin3531/Vector-ZD)**
+
+当前版本尚未脱离 Vector-ZD，单独刷入 ZLoader-Vega 不会进入可用状态。
+
 **常规 Root（KernelSU / SukiSU / Magisk）**
 
-1. 刷入 `ZLoader-Vega-v0.3.0.zip`
-2. 重启
-3. 打开模块 WebUI，在「作用域」页添加目标应用
+1. 先刷入并启用 Vector-ZD
+2. 再刷入 `ZLoader-Vega-v0.3.0.zip`
+3. 重启
+4. 打开模块 WebUI，在「作用域」页添加目标应用
 
 ## 成品包校验
 
@@ -46,6 +51,7 @@ Linux 内核 5.10–6.x）。本版相比 `v0.2.0` 在注入链路、eBPF 稳定
 - **Android**：理论支持 Android 12–17；**Android 15（天玑 9300+ / GKI 6.1.128 / 4KB 页）已完成真机全绿验证**
 - **内核**：GKI 5.10–6.x，需开启 BTF 与 eBPF。同平台 GKI 6.1 机型大多可适配，视具体内核是否开启 `CONFIG_UPROBES` / eBPF 而定
 - **Root**：KernelSU / SukiSU / Magisk（需常驻 Root）
+- **配套框架**：当前版本未脱离 Vector-ZD，启用前需先装该框架
 - **临时 Root**：本版与以往版本均不支持，包内 `start_standalone.sh` 为早期实验遗留
 - 默认 `tracepoint` 档不挂载 uprobe，可与其他 tracepoint / kprobe 类 eBPF 模块并行；仅在回退到 `uprobe_fallback` 档时建议避免与其他 uprobe 类模块混挂
 

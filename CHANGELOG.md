@@ -49,7 +49,13 @@
 - **作用域弹窗双字段搜索**：中文应用名与包名同时匹配。
 - **日志自动轮转**（`log_policy.conf`）与一键脱敏诊断包导出。
 
-### 六、安全与门禁
+### 六、配套框架依赖
+
+- **本版尚未脱离 Vector-ZD**：启用 ZLoader-Vega 前必须先安装并启用
+  [Vector-ZD](https://github.com/wangxin3531/Vector-ZD)，单独刷入本模块不会进入可用状态。
+  与框架解耦的计划排在后续版本。
+
+### 七、安全与门禁
 
 - `sepolicy.rule` **0 条有效规则**。
 - `bin/zloader` 0 处 `/ns/mnt`；`bin/zl_companion` 0 处 `/attr/current`。

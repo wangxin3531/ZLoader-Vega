@@ -38,7 +38,9 @@ ZLoader-Vega 是一套基于 **eBPF 的 Zygote 进程注入与兼容框架**。�
 - **临时 Root**：**当前版本及以往版本均不支持临时 Root 模式**。模块依赖常驻守护进程完成
   开机部署与存活巡检，临时提权环境无法满足该前提；包内 `start_standalone.sh` 为早期实验遗留，
   请勿在临时 Root 环境下使用。
-- **不支持**：未提供 Zygisk API；不依赖任何特定 Xposed 框架作为运行前提。
+- **配套框架（必需）**：**当前版本尚未脱离 [Vector-ZD](https://github.com/wangxin3531/Vector-ZD)**，
+  启用本模块前必须先安装并启用 Vector-ZD；单独刷入 ZLoader-Vega 无法工作。
+- **不支持**：本模块自身不提供 Zygisk API。
 
 ## 目录结构
 
@@ -64,6 +66,8 @@ ZLoader-Vega/
 
 ## 安装与使用
 
+0. **前置**：先安装并启用 [Vector-ZD](https://github.com/wangxin3531/Vector-ZD)。当前版本未与
+   该框架解耦，缺少它时本模块不会进入可用状态。
 1. 将成品模块包刷入 Root 管理器并启用，重启后由 `post-fs-data.sh` 部署载荷、`service.sh`
    拉起常驻守护。
 2. **作用域管理**：在「作用域」页查看生效作用域，点「+ 选择应用」勾选目标应用或系统 uid，
