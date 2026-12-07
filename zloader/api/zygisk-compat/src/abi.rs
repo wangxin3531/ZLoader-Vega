@@ -177,7 +177,10 @@ impl ModuleAbi {
             return false
         }
         
-        self.pras as usize & self.poas as usize & self.prss as usize & self.poss as usize != 0
+        (self.pras as usize) != 0
+            && (self.poas as usize) != 0
+            && (self.prss as usize) != 0
+            && (self.poss as usize) != 0
     }
 }
 
@@ -190,8 +193,6 @@ pub struct ApiAbi {
 }
 
 impl ApiAbi {
-    #[allow(clippy::transmute_null_to_fn)]
-    #[allow(invalid_value)]
     pub fn new() -> Self {
         Self {
             module_abi: ptr::null(),
@@ -221,5 +222,110 @@ impl ApiAbi {
         debug!("register module: 0x{:x} api_version={}", module_abi as usize, module.version);
         
         true
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::size_of;
+
+    fn app_pre(_imp: *const ModuleImpl, _args: *const AppSpecializeArgs) {}
+    fn app_post(_imp: *const ModuleImpl, _args: *const AppSpecializeArgs) {}
+    fn server_pre(_imp: *const ModuleImpl, _args: *const ServerSpecializeArgs) {}
+    fn server_post(_imp: *const ModuleImpl, _args: *const ServerSpecializeArgs) {}
+
+    fn valid_module(version: libc::c_long) -> ModuleAbi {
+        ModuleAbi {
+            version,
+            imp: 0x1000usize as *const ModuleImpl,
+            pras: app_pre,
+            poas: app_post,
+            prss: server_pre,
+            poss: server_post,
+        }
+    }
+
+    #[test]
+    fn abi_struct_sizes_match_c_layout() {
+        assert_eq!(size_of::<AppSpecializeArgsV1>(), 15 * size_of::<usize>());
+        assert_eq!(size_of::<AppSpecializeArgsV3>(), 17 * size_of::<usize>());
+        assert_eq!(size_of::<ServerSpecializeArgsV1>(), 6 * size_of::<usize>());
+        assert_eq!(size_of::<ModuleAbi>(), size_of::<libc::c_long>() + 5 * size_of::<usize>());
+    }
+
+    #[test]
+    fn app_specialize_args_dispatches_v1_v2_and_v3_v4() {
+        let mut args = SpecializeArgs::default();
+        args.uid = 0x1001usize as *mut jint;
+        args.gid = 0x1002usize as *mut jint;
+        args.runtime_flags = 0x1003usize as *mut jint;
+        args.rlimits = 0x1004usize as *mut jobjectArray;
+        for api in [1, 2] {
+            let out = AppSpecializeArgs::new(&args, api);
+            let v1 = unsafe { out.v1 };
+            assert_eq!(v1.uid, args.uid, "api={api} 必须走 v1");
+            assert_eq!(v1.gid, args.gid);
+            assert_eq!(v1.runtime_flags, args.runtime_flags);
+        }
+        for api in [3, 4] {
+            let out = AppSpecializeArgs::new(&args, api);
+            let v3 = unsafe { out.v3 };
+            assert_eq!(v3.uid, args.uid, "api={api} 必须走 v3");
+            assert_eq!(v3.gid, args.gid);
+            assert_eq!(v3.runtime_flags, args.runtime_flags);
+            assert_eq!(v3.rlimits, args.rlimits);
+            assert!(v3.fds_to_ignore.is_null(), "v3 的 fds_to_ignore 默认必须为空");
+        }
+    }
+
+    #[test]
+    fn server_specialize_args_dispatches_v1_to_v4() {
+        let mut args = SpecializeArgs::default();
+        args.uid = 0x2001usize as *mut jint;
+        args.gid = 0x2002usize as *mut jint;
+        args.runtime_flags = 0x2003usize as *mut jint;
+        args.permitted_capabilities = 0x2004usize as *mut jlong;
+        args.effective_capabilities = 0x2005usize as *mut jlong;
+        for api in 1..=4 {
+            let out = ServerSpecializeArgs::new(&args, api);
+            let v1 = unsafe { out.v1 };
+            assert_eq!(v1.uid, args.uid);
+            assert_eq!(v1.gid, args.gid);
+            assert_eq!(v1.runtime_flags, args.runtime_flags);
+            assert_eq!(v1.permitted_capabilities, args.permitted_capabilities);
+            assert_eq!(v1.effective_capabilities, args.effective_capabilities);
+        }
+    }
+
+    #[test]
+    fn module_abi_is_valid_uses_logical_nonzero_not_bitwise_and() {
+        for version in 1..=4 {
+            let module = valid_module(version);
+            assert!(module.is_valid(), "version={version} 的合法模块必须通过");
+        }
+        let mut bad_version = valid_module(1);
+        bad_version.version = 0;
+        assert!(!bad_version.is_valid());
+        bad_version.version = 5;
+        assert!(!bad_version.is_valid());
+        let mut null_imp = valid_module(2);
+        null_imp.imp = ptr::null();
+        assert!(!null_imp.is_valid());
+    }
+
+    #[test]
+    fn api_abi_register_rejects_null_and_accepts_valid_module() {
+        let mut api = ApiAbi::new();
+        let module = valid_module(3);
+        assert!(!ApiAbi::register(ptr::null_mut(), &module));
+        assert!(!ApiAbi::register(&mut api, ptr::null()));
+        let mut bad = valid_module(99);
+        assert!(!ApiAbi::register(&mut api, &bad));
+        assert!(ApiAbi::register(&mut api, &module));
+        assert_eq!(api.module_abi, &module as *const ModuleAbi);
+        // 畸形版本再次注册必须被拒绝，不能覆盖已验证句柄。
+        bad.version = 4;
+        bad.imp = ptr::null();
+        assert!(!ApiAbi::register(&mut api, &bad));
     }
 }

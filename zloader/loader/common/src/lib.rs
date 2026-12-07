@@ -28,6 +28,85 @@ pub const BIT_INJECT: u8 = 0x02;
 pub const BIT_LOAD_PRIMARY: u8 = 0x04;
 pub const VAL_ALLOW_ALL: u8 = 0x08;
 
+/// Android 多用户 UID 的 app_id：按 100000 进制取模，屏蔽多用户前缀。
+/// 隔离进程：isolated_app 99000..99999，app_zygote/webview_zygote 90000..98999。
+#[inline(always)]
+pub const fn app_id(uid: u32) -> u32 {
+    uid % 100_000
+}
+
+/// eBPF 侧嵌套 Zygote 判定。与 `zloader/common/src/zygote.rs` 保持同一规则：
+/// 按 NUL 截断并剥离尾部 CR/LF，精确识别 app_zygote / webview_zygote 及其 32/64 位变体，
+/// 并追加 `*_zygote` 后缀规则（覆盖被 15 字节 comm 截断的 child zygote）；
+/// 主 `zygote` / `zygote64` / `system_server` / 裸 `_zygote` 必须放行。
+#[inline(always)]
+pub fn is_nested_zygote_comm(comm: &[u8]) -> bool {
+    let mut end = 0usize;
+    while end < comm.len() && comm[end] != 0 {
+        end += 1;
+    }
+    let mut c = &comm[..end];
+    while let [rest @ .., last] = c {
+        if *last == b'\n' || *last == b'\r' {
+            c = rest;
+        } else {
+            break;
+        }
+    }
+    c == b"app_zygote" || c == b"app_zygote32" || c == b"app_zygote64"
+        || c == b"app_zygote_32" || c == b"app_zygote_64"
+        || c == b"webview_zygote" || c == b"webview_zygote32" || c == b"webview_zygote64"
+        || c == b"webview_zygote_32" || c == b"webview_zygote_64"
+        || (c.len() > b"_zygote".len() && c.ends_with(b"_zygote"))
+}
+
+#[inline(always)]
+pub const fn is_isolated_app(uid: u32) -> bool {
+    app_id(uid) >= 90_000
+}
+
+#[cfg(test)]
+mod isolated_app_tests {
+    use super::*;
+
+    #[test]
+    fn isolated_app_boundaries() {
+        assert!(!is_isolated_app(10_360));
+        assert!(!is_isolated_app(89_999));
+        assert!(is_isolated_app(90_000));
+        assert!(is_isolated_app(99_001));
+        assert!(is_isolated_app(99_999));
+        assert!(!is_isolated_app(100_000));
+        assert!(is_isolated_app(1_090_000));
+        assert!(is_isolated_app(1_099_001));
+    }
+
+    #[test]
+    fn nested_zygote_comm_handles_newline_and_suffix() {
+        for comm in [
+            b"app_zygote".as_slice(),
+            b"app_zygote\n",
+            b"webview_zygote64\0",
+            b"detector_zygote",
+            b"detector_zygote\n",
+            b"ivecheck_zygote",
+        ] {
+            assert!(is_nested_zygote_comm(comm), "必须识别 child zygote: {comm:?}");
+        }
+        for comm in [
+            b"zygote".as_slice(),
+            b"zygote64",
+            b"zygote32",
+            b"main",
+            b"system_server",
+            b"_zygote",
+            b"app_zygote_extra",
+        ] {
+            assert!(!is_nested_zygote_comm(comm), "不能误判: {comm:?}");
+        }
+    }
+}
+
 
 #[derive(Debug)]
 #[repr(C)]

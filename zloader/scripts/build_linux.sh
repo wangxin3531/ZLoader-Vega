@@ -8,21 +8,22 @@ STEP="${1:-all}"
 PROFILE_ARG="${2:-release}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$(cd "$HERE/.." && pwd)"
-NDK="/opt/android-env/sdk/ndk/27.2.12479018"
+NDK="${ZL_NDK:-/home/user/toolchains/android-sdk/ndk/29.0.14206865}"
+CARGO_BIN="${ZL_CARGO_BIN:-/home/user/toolchains/cargo/bin}"
 PREBUILT="$(echo "$NDK"/toolchains/llvm/prebuilt/*/bin)"
 CLANG="$PREBUILT/aarch64-linux-android26-clang"
 AR="$PREBUILT/llvm-ar"
 TOOLCHAIN="nightly-2024-09-01-x86_64-unknown-linux-gnu"
-BPF_LINKER="/root/.cargo/bin/bpf-linker"
+BPF_LINKER="$CARGO_BIN/bpf-linker"
 
 echo "[*] SRC      = $SRC"
 echo "[*] NDK      = $NDK"
 echo "[*] CLANG    = $CLANG"
 echo "[*] TOOLCHAIN= $TOOLCHAIN"
-echo "[*] bpf-link = $([ -x "$BPF_LINKER" ] && $BPF_LINKER --version || echo MISSING)"
+echo "[*] bpf-link = $([ -x "$BPF_LINKER" ] && echo present || echo MISSING)"
 
 export RUSTUP_TOOLCHAIN="$TOOLCHAIN"
-export PATH="/root/.cargo/bin:$PREBUILT:$(dirname "$BPF_LINKER"):$PATH"
+export PATH="$CARGO_BIN:$PREBUILT:$(dirname "$BPF_LINKER"):$PATH"
 export PROFILE="$PROFILE_ARG"
 export PROJECT_ROOT="$SRC"
 export EBPF_TARGET="bpfel-unknown-none"
@@ -32,14 +33,29 @@ EXTRA=()
 [ "$PROFILE_ARG" = "release" ] && EXTRA+=(--release)
 
 build_ebpf() {
-    echo "[*] === eBPF ($PROFILE_ARG) ==="
+    echo "[*] === eBPF ($PROFILE_ARG: ringbuf + perf) ==="
     export CARGO_CFG_BPF_TARGET_ARCH=aarch64
     export RUSTFLAGS='--cfg ebpf_target_arch="aarch64"'
     [ "$PROFILE_ARG" = "release" ] && export RUSTFLAGS="$RUSTFLAGS --cfg is_debug"
-    ( cd "$SRC/loader/ebpf" && cargo build --target bpfel-unknown-none -Z build-std=core "${EXTRA[@]}" ) || { echo "!! eBPF compile failed"; return 1; }
-    EBPF_OUT="$SRC/target/bpfel-unknown-none/$PROFILE_ARG/zloader-ebpf"
-    [ -f "$EBPF_OUT" ] || { echo "!! eBPF output missing: $EBPF_OUT"; return 1; }
-    echo "[*] eBPF ok: $(stat -c %s "$EBPF_OUT") B  $(sha256sum "$EBPF_OUT" | cut -c1-16)"
+    EBPF_DIR="$SRC/target/bpfel-unknown-none/$PROFILE_ARG"
+    mkdir -p "$EBPF_DIR" || return 1
+
+    # v0.2.1：默认 RingBuf 与 perf-channel 备选各产一份，供加载期探测切换。
+    _build_variant() {
+        _feat="$1"; _name="$2"
+        if [ -n "$_feat" ]; then
+            _extra=(--features "$_feat")
+        else
+            _extra=()
+        fi
+        ( cd "$SRC/loader/ebpf" && cargo build --target bpfel-unknown-none -Z build-std=core "${EXTRA[@]}" "${_extra[@]}" ) || { echo "!! eBPF compile failed ($_name)"; return 1; }
+        [ -f "$EBPF_DIR/zloader-ebpf" ] || { echo "!! eBPF output missing: $EBPF_DIR/zloader-ebpf"; return 1; }
+        cp -f "$EBPF_DIR/zloader-ebpf" "$EBPF_DIR/$_name" || return 1
+        printf '    %-28s %10d B  %s\n' "$_name" "$(stat -c %s "$EBPF_DIR/$_name")" "$(sha256sum "$EBPF_DIR/$_name" | cut -c1-16)"
+    }
+    _build_variant "" zloader-ebpf-ringbuf || return 1
+    _build_variant perf-channel zloader-ebpf-perf || return 1
+    echo "[*] eBPF ok (both variants)"
 }
 
 build_userspace() {
@@ -47,7 +63,7 @@ build_userspace() {
     unset RUSTFLAGS
     export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CLANG"
     export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$AR"
-    export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS='-C link-arg=--target=aarch64-linux-android26'
+    export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS='-C link-arg=--target=aarch64-linux-android26 -C link-arg=-Wl,--rosegment'
     export CC_aarch64_linux_android="$CLANG"
     export CFLAGS_aarch64_linux_android='--target=aarch64-linux-android26'
     export AR_aarch64_linux_android="$AR"

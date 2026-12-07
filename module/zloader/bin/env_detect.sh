@@ -61,10 +61,12 @@ fi
 if [ "$RUNTIME_MODE" = persistent ]; then
     MODULES_DIR=${MODULES_DIR:-/data/adb/modules}
 else
+    # v0.2.1：调用方显式 VARDIR 优先，其次 ZLOADER_VARDIR，最后模块内 var。
+    # 避免独立目录模式里外部环境变量反过来覆盖调用方已经定好的目录。
     if [ -z "$_zd_caller_var" ]; then
         VARDIR="${ZLOADER_VARDIR:-$MODDIR/var}"
     else
-        VARDIR="${ZLOADER_VARDIR:-$_zd_caller_var}"
+        VARDIR="$_zd_caller_var"
     fi
     MODULES_DIR="${ZLOADER_MODULES_DIR:-$MODDIR/modules}"
 fi

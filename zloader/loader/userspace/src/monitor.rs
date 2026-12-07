@@ -1,76 +1,183 @@
 use std::{env, mem, process};
-use std::collections::{HashMap, HashSet, VecDeque};
+
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, CString};
-use std::fs::File;
 use std::mem::size_of;
-use std::os::fd::{AsFd, OwnedFd};
-use std::path::PathBuf;
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use aya::{Ebpf, include_bytes_aligned};
-use aya::maps::RingBuf;
+
+use aya::maps::{AsyncPerfEventArray, RingBuf};
+use aya::maps::MapData;
+use bytes::BytesMut;
 use aya::programs::{TracePoint, UProbe};
 use aya::programs::trace_point::TracePointLinkId;
 use aya_log::EbpfLogger;
 use libloading::{Library, Symbol};
 use log::{debug, error, info, warn};
-use nix::errno::Errno;
+
 use nix::libc;
 use nix::libc::RLIM_INFINITY;
 use nix::sys::resource::{Resource, setrlimit};
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
-use procfs::process::{MountInfo, Process};
-use rustix::path::Arg;
-use rustix::thread;
+
 use tokio::io::unix::AsyncFd;
 use tokio::task;
 
 use ebpf_common::{EbpfEvent, UID_KEY_TAG, ALLOW_ALL_KEY,
                   VAL_ZYGOTE, BIT_INJECT, VAL_ALLOW_ALL};
 
+use common::circuit::CircuitBreaker;
 use crate::{loader, symbols};
 use crate::loader::BridgeConfig;
 use crate::symbols::ArgCounter;
 
 const BOOTLOOP_DETECT_DURATION: Duration = Duration::from_mins(5);
 const BOOTLOOP_DETECT_THRESHOLD: usize = 3;
+const RUNTIME_VERSION: &str = "v0.3.0";
 
-struct BootloopTracker {
-    duration: Duration,
-    threshold: usize,
-    queue: VecDeque<Instant>
+// v0.2.2 三端统一状态源（runtime_state，key=value）。
+static RUNTIME_MODE: OnceLock<String> = OnceLock::new();
+static CIRCUIT_OPEN: AtomicBool = AtomicBool::new(false);
+static CRASH_COUNT: AtomicUsize = AtomicUsize::new(0);
+static SCOPE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static SCOPE_COUNT_READY: AtomicBool = AtomicBool::new(false);
+/// v0.2.8：lifecycle 状态机。只允许任务书定义的 6 个取值。
+static LIFECYCLE: OnceLock<std::sync::Mutex<String>> = OnceLock::new();
+static RELOAD_COUNT: AtomicUsize = AtomicUsize::new(0);
+static NESTED_ZYGOTE_SKIPPED: AtomicUsize = AtomicUsize::new(0);
+
+/// 用户态 tracepoint 兜底路径命中的嵌套 Zygote 也计入 runtime_state，
+/// 与 seed 阶段共用同一计数器，便于真机验收观察跳过是否发生。
+pub(crate) fn note_nested_zygote_skip() {
+    NESTED_ZYGOTE_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    // v0.3.0：计数器变化必须立即反映到 runtime_state；否则 WebUI 只能等下一次
+    // 周期性发布，真机验收看不到「刚刚跳过了哪个嵌套 Zygote」。
+    publish_runtime_state();
 }
 
-impl BootloopTracker {
-    fn new(duration: Duration, threshold: usize) -> Self {
-        Self {
-            duration,
-            threshold,
-            queue: VecDeque::new()
+const LIFECYCLE_POST_FS: &str = "post_fs_data";
+const LIFECYCLE_BOOT_WAIT: &str = "boot_wait";
+const LIFECYCLE_ACTIVE: &str = "active";
+const LIFECYCLE_LATE_LOAD: &str = "late_load";
+const LIFECYCLE_RELOADING: &str = "reloading";
+const LIFECYCLE_CIRCUIT_OPEN: &str = "circuit_open";
+
+fn lifecycle_slot() -> &'static std::sync::Mutex<String> {
+    LIFECYCLE.get_or_init(|| std::sync::Mutex::new(LIFECYCLE_BOOT_WAIT.to_string()))
+}
+
+fn lifecycle_value() -> String {
+    lifecycle_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// 设置 lifecycle；非法值不落盘，保持上一状态，避免 WebUI 出现未定义字段。
+fn set_lifecycle(value: &str) {
+    if !matches!(value,
+        LIFECYCLE_POST_FS | LIFECYCLE_BOOT_WAIT | LIFECYCLE_ACTIVE
+        | LIFECYCLE_LATE_LOAD | LIFECYCLE_RELOADING | LIFECYCLE_CIRCUIT_OPEN) {
+        return;
+    }
+    *lifecycle_slot().lock().unwrap_or_else(|e| e.into_inner()) = value.to_string();
+}
+
+/// 启动时按脚本传入的阶段选择 lifecycle；late-load 必须显式标记，
+/// 普通开机默认 boot_wait，seed 完成后切 active。
+fn init_lifecycle() {
+    let explicit = std::env::var("ZLB_LIFECYCLE").unwrap_or_default();
+    let value = if matches!(explicit.as_str(),
+        LIFECYCLE_POST_FS | LIFECYCLE_BOOT_WAIT | LIFECYCLE_ACTIVE
+        | LIFECYCLE_LATE_LOAD | LIFECYCLE_RELOADING | LIFECYCLE_CIRCUIT_OPEN) {
+        explicit
+    } else if std::env::var("ZLB_LATE_LOAD").ok().as_deref() == Some("1")
+        || std::path::Path::new("/dev/zloader-lsposed/late_load.flag").exists()
+        || std::path::Path::new("/debug_ramdisk/zloader-lsposed/late_load.flag").exists() {
+        LIFECYCLE_LATE_LOAD.to_string()
+    } else if std::path::Path::new("/dev/zloader-lsposed/boot_stage_ok").exists()
+        || std::path::Path::new("/debug_ramdisk/zloader-lsposed/boot_stage_ok").exists() {
+        LIFECYCLE_BOOT_WAIT.to_string()
+    } else {
+        LIFECYCLE_POST_FS.to_string()
+    };
+    set_lifecycle(&value);
+}
+
+fn unix_epoch() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn write_atomic(path: &str, body: &str) {
+    if let Some(dir) = std::path::Path::new(path).parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = format!("{path}.tmp");
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+fn current_scope_count() -> usize {
+    if SCOPE_COUNT_READY.load(Ordering::Relaxed) {
+        return SCOPE_COUNT.load(Ordering::Relaxed);
+    }
+    if let Some(lock) = LSPOSED_UID_CACHE.get() {
+        if let Ok(guard) = lock.read() {
+            return guard.len();
         }
     }
+    std::fs::read_to_string(format!("{}/allow.list", state_dir()))
+        .map(|text| text.lines().filter(|l| {
+            let s = l.split('#').next().unwrap_or("").trim();
+            !s.is_empty()
+        }).count())
+        .unwrap_or(0)
+}
 
-    /// 记一次 zygote 退出，返回**当前窗口内**的累计次数。
-    ///
-    /// 【重要】返回值只用于日志与告警，**绝不能再拿它当退出条件**：
-    /// 之前 `ZyGoteCrashed` 分支用它 `break` 出主循环 → monitor::main 返回 Ok(())
-    /// → 进程 code=0 静默退出（实机开机 1~2 分钟后复现），重拉空档期内新建进程漏注。
-    fn zygote_crashed(&mut self) -> usize {
-        let now = Instant::now();
+/// 原子更新 runtime_state：临时文件写入 + rename，不做破坏性清理。
+fn runtime_state_body(
+    mode: &str, loader_mode: &str, circuit: bool, crash_count: usize,
+    scope_count: usize, lifecycle: &str, nested_zygote_skipped: usize,
+    reload_count: usize,
+) -> String {
+    format!(
+        "version={RUNTIME_VERSION}\nmode={mode}\nloader_mode={loader_mode}\ncircuit_open={}\nscope_count={scope_count}\ncrash_count={crash_count}\nlifecycle={lifecycle}\nnested_zygote_skipped={nested_zygote_skipped}\nreload_count={reload_count}\nupdated_at={}\n",
+        if circuit { 1 } else { 0 }, unix_epoch()
+    )
+}
 
-        while let Some(time) = self.queue.front() {
-            if *time + self.duration <= now {
-                self.queue.pop_front();
-            } else {
-                break;
-            }
-        }
+/// 原子更新 runtime_state：临时文件写入 + rename，不做破坏性清理。
+pub(crate) fn publish_runtime_state() {
+    let mode = RUNTIME_MODE.get().map(String::as_str).unwrap_or("unknown");
+    let loader_mode = if loader::use_elf_loader_enabled() { "elf_loader" } else { "default" };
+    let circuit = CIRCUIT_OPEN.load(Ordering::Relaxed);
+    let crash_count = CRASH_COUNT.load(Ordering::Relaxed);
+    let body = runtime_state_body(
+        mode, loader_mode, circuit, crash_count, current_scope_count(),
+        &lifecycle_value(), NESTED_ZYGOTE_SKIPPED.load(Ordering::Relaxed),
+        RELOAD_COUNT.load(Ordering::Relaxed),
+    );
+    write_atomic(&format!("{}/runtime_state", state_dir()), &body);
+}
 
-        self.queue.push_back(now);
-        self.queue.len()
-    }
+fn write_circuit_state(crash_count: usize) {
+    let body = format!(
+        "timestamp={}\ncrash_count={crash_count}\nwindow_secs={}\n",
+        unix_epoch(),
+        BOOTLOOP_DETECT_DURATION.as_secs()
+    );
+    write_atomic(&format!("{}/circuit_open.state", state_dir()), &body);
+    CIRCUIT_OPEN.store(true, Ordering::Relaxed);
+    CRASH_COUNT.store(crash_count, Ordering::Relaxed);
+    publish_runtime_state();
 }
 
 fn bump_rlimit() {
@@ -79,19 +186,61 @@ fn bump_rlimit() {
     }
 }
 
-fn load_ebpf() -> Result<Ebpf> {
-    let program_data = include_bytes_aligned!(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EventBackend {
+    RingBuf,
+    PerfEventArray,
+}
+
+/// v0.2.1：先载默认 RingBuf 字节码；内核不支持 RingBuf（EINVAL / ENOSYS /
+/// EOPNOTSUPP 等）时自动改载 perf-channel 字节码，避免 5.10 裁剪内核上直接退出。
+fn load_ebpf() -> Result<(Ebpf, EventBackend)> {
+    let ring_data = include_bytes_aligned!(
         concat!(
-            env!("PROJECT_ROOT"), 
-            "/target/", 
+            env!("PROJECT_ROOT"),
+            "/target/",
             env!("EBPF_TARGET"),
-            "/", 
-            env!("PROFILE"), 
-            "/zloader-ebpf"
+            "/",
+            env!("PROFILE"),
+            "/zloader-ebpf-ringbuf"
         )
     );
-    
-    Ok(Ebpf::load(program_data)?)
+
+    match Ebpf::load(ring_data) {
+        Ok(b) => Ok((b, EventBackend::RingBuf)),
+        Err(err) => {
+            let raw = format!("{err:#}");
+            let low = raw.to_lowercase();
+            let unsupported = low.contains("einval")
+                || low.contains("invalid argument")
+                || low.contains("enosys")
+                || low.contains("eopnotsupp")
+                || low.contains("not supported")
+                || low.contains("unsupported");
+            if !unsupported {
+                return Err(err.into());
+            }
+
+            warn!("RingBuf 字节码加载失败（{raw}），尝试 PerfEventArray 备选字节码");
+            crate::loader::tlog(format!(
+                "ebpf: RingBuf 不受支持，切换 PerfEventArray 字节码（{raw}）"
+            ));
+
+            let perf_data = include_bytes_aligned!(
+                concat!(
+                    env!("PROJECT_ROOT"),
+                    "/target/",
+                    env!("EBPF_TARGET"),
+                    "/",
+                    env!("PROFILE"),
+                    "/zloader-ebpf-perf"
+                )
+            );
+            let b = Ebpf::load(perf_data)
+                .context("PerfEventArray 备选字节码也加载失败")?;
+            Ok((b, EventBackend::PerfEventArray))
+        }
+    }
 }
 
 /// eBPF 加载失败的**中文可读诊断**。
@@ -142,9 +291,12 @@ fn report_fatal(msg: &str) {
     use std::io::Write;
     eprintln!("{msg}");
     let _ = std::io::stderr().flush();
+    let dir = state_dir();
     for path in [
-        "/data/adb/zloader-vector/zloader.out",
-        "/data/adb/zloader-vector/zloader.exit",
+        format!("{dir}/zloader.out"),
+        format!("{dir}/zloader.exit"),
+        "/data/adb/zloader-vector/zloader.out".to_string(),
+        "/data/adb/zloader-vector/zloader.exit".to_string(),
     ] {
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(f, "{msg}");
@@ -176,115 +328,9 @@ fn attach_tracepoint(bpf: &mut Ebpf, category: &str, name: &str) -> Result<Trace
         .context(format!("failed to attach tracepoint: {category}/{name}"))
 }
 
-fn fork_daemon(func: impl Fn()) {
-    unsafe {
-        let p = libc::fork();
-        if p < 0 {
-            error!("fork 1")
-        } else if p == 0 {
-            let p = libc::fork();
-            if p < 0 {
-                error!("fork 2");
-            } else if p > 0 {
-                func()
-            } else {
-                libc::exit(0);
-            }
-        } else {
-            let mut s: i32 = 0;
-            libc::waitpid(p, &mut s as *mut _, libc::__WALL);
-        }
-    }
-}
 
-fn umount_module_files(pid: i32) {
-    fn filter_mounts_kernelsu(mounts: Vec<MountInfo>) -> Vec<PathBuf> {
-        let module_dir = PathBuf::from("/data/adb/modules");
-        
-        let mut mp = Vec::new();
-        let mut loop_dev = None;
 
-        for info in &mounts {
-            if info.mount_point == module_dir {
-                if let Some(source) = &info.mount_source {
-                    loop_dev.replace(source.to_owned());
-                    debug!("found KernelSU loop device: {}", source);
-                    continue
-                }
-            }
 
-            if info.mount_point.starts_with("/data/adb") {
-                mp.push(info.mount_point.clone());
-                continue
-            }
-
-            if info.mount_source == Some("KSU".into()) && (info.fs_type == "overlay" || info.fs_type == "tmpfs") {
-                mp.push(info.mount_point.clone());
-                continue
-            }
-        }
-
-        for info in mounts {
-            if info.mount_source == loop_dev && info.mount_point != module_dir {
-                mp.push(info.mount_point);
-            }
-        }
-
-        mp
-    }
-
-    fn filter_mounts_magisk(mounts: Vec<MountInfo>) -> Vec<PathBuf> {
-        let mut mp = Vec::new();
-
-        for info in mounts {
-            if let Some(source) = &info.mount_source {
-                if source == "magisk" || source == "worker" {
-                    mp.push(info.mount_point);
-                    continue
-                }
-            }
-
-            if info.root.starts_with("/adb/modules") {
-                mp.push(info.mount_point);
-                continue
-            }
-        }
-
-        mp
-    }
-
-    let res: Result<()> = try {
-        let link: OwnedFd = File::open(format!("/proc/{}/ns/mnt", pid))?.into();
-        debug!("switching into mount namespace: {pid}");
-        thread::move_into_link_name_space(link.as_fd(), None)?;
-
-        let proc = Process::myself()?;
-
-        let mounts: Vec<MountInfo> = proc.mountinfo()?.into_iter().collect();
-        let mounts = if env::var("KSU").is_ok() {
-            filter_mounts_kernelsu(mounts)
-        } else {
-            filter_mounts_magisk(mounts)
-        };
-        
-        debug!("[{pid}] found {} files to umount", mounts.len());
-
-        for mount in mounts.into_iter().rev() {
-            let mp = CString::new(mount.to_string_lossy().to_string())?;
-            debug!("[{pid}] umount: {}", mp.as_str()?);
-
-            unsafe {
-                libc::umount2(mp.as_ptr(), libc::MNT_DETACH);
-            }
-        }
-    };
-
-    if let Err(err) = res {
-        error!("failed to umount module files: {err}");
-    }
-
-    let _ = kill(Pid::from_raw(pid), Signal::SIGCONT);
-}
 
 /// 把"启动时已经在跑"的 zygote 直接写进 eBPF 的 ZYGOTE_PID 集合。
 ///
@@ -300,13 +346,24 @@ fn umount_module_files(pid: i32) {
 /// 之前把 allow.list / seed.log 路径写死成 zloader-probe，
 /// 导致阶段 2 的白名单根本没被读到（uid 集合空 → 一个进程都不注入）。
 pub(crate) fn state_dir() -> &'static str {
-    const CANDIDATES: [&str; 2] = ["/data/adb/zloader-vector", "/data/adb/zloader-probe"];
-    for d in CANDIDATES {
-        if std::path::Path::new(d).exists() {
-            return d;
+    // v0.2.1：优先 ZLOADER_VARDIR（临时 Root / 独立目录），未设置时再按老路径探测。
+    static DIR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        if let Ok(v) = env::var("ZLOADER_VARDIR") {
+            let t = v.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
         }
-    }
-    CANDIDATES[1]
+        const CANDIDATES: [&str; 2] = ["/data/adb/zloader-vector", "/data/adb/zloader-probe"];
+        for d in CANDIDATES {
+            if std::path::Path::new(d).exists() {
+                return d.to_string();
+            }
+        }
+        CANDIDATES[1].to_string()
+    })
+    .as_str()
 }
 
 // ============================================================================
@@ -321,16 +378,27 @@ pub(crate) fn state_dir() -> &'static str {
 // 不应被我们污染）。
 // ============================================================================
 
-const MODULE_ENABLED_LISTS: [&str; 2] = [
-    "/data/adb/zloader-vector/enabled_modules.list",
-    "/dev/zloader-lsposed/enabled_modules.list",
-];
+/// v0.2.1 审计尾项：候选路径动态拼接，优先当前 state_dir()（跟随 ZLOADER_VARDIR），
+/// 再回退历史 /data/adb 与两个 tmpfs 镜像位置。
+fn enabled_module_list_candidates() -> Vec<String> {
+    let mut out = vec![format!("{}/enabled_modules.list", state_dir())];
+    for p in [
+        "/data/adb/zloader-vector/enabled_modules.list",
+        "/dev/zloader-lsposed/enabled_modules.list",
+        "/debug_ramdisk/zloader-lsposed/enabled_modules.list",
+    ] {
+        if !out.iter().any(|x| x == p) {
+            out.push(p.to_string());
+        }
+    }
+    out
+}
 
 /// 读已启用的 Zygisk 模块 ID（去重、忽略注释与空行）。
 fn enabled_module_ids() -> Vec<String> {
     let mut text: Option<String> = None;
-    for p in MODULE_ENABLED_LISTS {
-        if let Ok(t) = std::fs::read_to_string(p) {
+    for p in enabled_module_list_candidates() {
+        if let Ok(t) = std::fs::read_to_string(&p) {
             text = Some(t);
             break;
         }
@@ -484,67 +552,287 @@ const KEYMINT_IDS: [&str; 3] = ["oh_my_keymint", "oh-my-keymint", "keymint"];
 const HMA_IDS: [&str; 4] = ["hmah", "hmah_oss", "hma_oss", "hma_oss_zygisk"];
 const FUCKGETPRIORITY_IDS: [&str; 3] = ["fuckgetpriority", "fuckgetpriority_zygisk", "fuck_get_priority"];
 
-fn extra_scope_entries(modules: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let ids: std::collections::BTreeSet<String> =
-        modules.iter().map(|m| m.trim().to_ascii_lowercase()).collect();
-    let has = |table: &[&str]| table.iter().any(|k| ids.contains(*k));
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopeOrigin {
+    System,
+    External,
+    ModuleScope,
+}
 
-    // Zygisk - FuseHide：挂 MediaProvider 的 FUSE worker
-    if has(&FUSEHIDE_IDS) {
+impl ScopeOrigin {
+    fn label(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::External => "external",
+            Self::ModuleScope => "module",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ScopeExtra {
+    entry: String,
+    origin: ScopeOrigin,
+    modules: Vec<String>,
+}
+
+fn push_extra(out: &mut Vec<ScopeExtra>, entry: String, origin: ScopeOrigin, module_ids: &[String]) {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return;
+    }
+    if let Some(existing) = out.iter_mut().find(|e| e.entry == entry) {
+        // 同一个目标被多个模块扩白时保留全部来源；系统必需上下文优先。
+        if origin == ScopeOrigin::System {
+            existing.origin = ScopeOrigin::System;
+        }
+        for id in module_ids {
+            if !existing.modules.iter().any(|x| x == id) {
+                existing.modules.push(id.clone());
+            }
+        }
+        return;
+    }
+    out.push(ScopeExtra {
+        entry: entry.to_string(),
+        origin,
+        modules: module_ids.to_vec(),
+    });
+}
+
+/// 在已启用模块列表里按完整的 ID 别名表匹配，返回真实目录名。
+fn matching_module_ids(modules: &[String], table: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for id in modules {
+        let lower = id.trim().to_ascii_lowercase();
+        if table.iter().any(|k| *k == lower) && !out.iter().any(|x| x == id) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
+/// 模块 ID 只用于拼 `scopes/<id>.list`，必须挡住路径分隔符与 `..`。
+fn safe_module_scope_id(id: &str) -> bool {
+    let id = id.trim();
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+}
+
+/// 合法 `uid:N`（只接受正整数，拒绝 uid:0 / 非数字）。
+fn valid_scope_uid_entry(entry: &str) -> bool {
+    entry
+        .strip_prefix("uid:")
+        .and_then(|rest| rest.trim().parse::<u32>().ok())
+        .map(|uid| uid > 0)
+        .unwrap_or(false)
+}
+
+/// 直接读取已启用模块的独立作用域文件，生成 eBPF 扩白项。
+///
+/// 这些项只允许进入 `ScopePlan::merged`，绝不能回填 `base_entries` ——
+/// `base_entries` 是 Vector-ZD 的 LSPosed 分流依据，第三方模块目标一旦混进去
+/// 就会让未勾选的 App 被强制加载 `liblsposed.so`。
+fn module_scope_extras(modules: &[String], scopes_dir: &std::path::Path) -> Vec<ScopeExtra> {
+    let mut out: Vec<ScopeExtra> = Vec::new();
+    for id in modules {
+        let id = id.trim();
+        if !safe_module_scope_id(id) || common::scope::is_framework_module(id) {
+            continue;
+        }
+        let path = scopes_dir.join(format!("{id}.list"));
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        for raw in text.lines() {
+            let entry = raw.split('#').next().unwrap_or("").trim();
+            if entry.is_empty() || entry == "*" || entry == "@none" {
+                continue;
+            }
+            let mapped = if entry == "system_server" || entry == "uid:1000" {
+                "uid:1000".to_string()
+            } else if valid_scope_uid_entry(entry) {
+                entry.to_string()
+            } else if plausible_package(entry) && !entry.contains("..") {
+                entry.to_string()
+            } else {
+                continue;
+            };
+            push_extra(&mut out, mapped, ScopeOrigin::ModuleScope, &[id.to_string()]);
+        }
+    }
+    out
+}
+
+/// 按已启用模块返回需要额外放行的目标，并标注来源与关联模块。
+///
+/// 系统必需上下文（MediaProvider / uid:1000）默认保留；外部普通 App
+/// 只在 `expand_external` 或兼容的 `omk_expand_scoop.flag` 显式开启时展开。
+fn extra_scope_entries(modules: &[String], expand_external: bool) -> Vec<ScopeExtra> {
+    let mut out: Vec<ScopeExtra> = Vec::new();
+
+    // 第三方模块独立作用域：只做 eBPF 白名单扩白，不参与 LSPosed 分流。
+    // 必须放在系统别名之前，以便同名目标（如 FuseHide 的 MediaProvider）被
+    // push_extra 升级为 system 来源，但条目本身始终留在 extras。
+    let scopes_dir = std::path::PathBuf::from(format!("{}/scopes", state_dir()));
+    out.extend(module_scope_extras(modules, &scopes_dir));
+
+    // Zygisk - FuseHide：挂 MediaProvider 的 FUSE worker（系统必需上下文）
+    let fusehide = matching_module_ids(modules, &FUSEHIDE_IDS);
+    if !fusehide.is_empty() {
         for p in [
             "com.android.providers.media.module",
             "com.google.android.providers.media.module",
         ] {
-            out.push(p.to_string());
+            push_extra(&mut out, p.to_string(), ScopeOrigin::System, &fusehide);
         }
     }
 
-    // Oh My Keymint：默认只放行系统侧上下文，不再把 injector.toml 的 scoop 全量并入。
-    //
-    // v0.1-beta 根因修复：`scoop` 是 OMK 服务端过滤调用方用的名单，不是「要注入的
-    // 进程」。旧实现把它整段并进白名单，于是 com.luna.music 这类普通 App 进程里也挂上
-    // 了 liblsposed_loader.so，触发「当前版本不安全，请在正规应用市场下载」风控。
-    // 现在默认只给 uid:1000（system_server / keystore 系统侧），只有显式开关文件
-    // omk_expand_scoop.flag 存在时才展开 —— 人在环，默认关。
-    if has(&KEYMINT_IDS) {
-        let expand = common::scope::expand_flag_present(common::scope::OMK_EXPAND_FLAG);
+    // Oh My Keymint：默认只放行系统侧上下文；injector.toml 目标必须由
+    // expand_external 或历史 omk_expand_scoop.flag 显式打开。
+    let keymint = matching_module_ids(modules, &KEYMINT_IDS);
+    if !keymint.is_empty() {
+        let omk_expand = common::scope::expand_flag_present(common::scope::OMK_EXPAND_FLAG);
+        let expand = expand_external || omk_expand;
         let targets = if expand {
             packages_from_injector_toml(common::scope::OMK_INJECTOR_TOML)
         } else {
             Vec::new()
         };
         for e in common::scope::keymint_scope(expand, &targets) {
-            out.push(e);
+            let origin = if e == common::scope::SYSTEM_SERVER_ENTRY {
+                ScopeOrigin::System
+            } else {
+                ScopeOrigin::External
+            };
+            push_extra(&mut out, e, origin, &keymint);
         }
     }
 
     // HMA-OSS：必须在 system_server（uid 1000）里完成 dex 加载
-    if has(&HMA_IDS) {
-        out.push("uid:1000".to_string());
+    let hma = matching_module_ids(modules, &HMA_IDS);
+    if !hma.is_empty() {
+        push_extra(&mut out, "uid:1000".to_string(), ScopeOrigin::System, &hma);
     }
 
-    // FuckGetPriority：目标由它自己的 config 逐行列出
-    if has(&FUCKGETPRIORITY_IDS) {
-        for p in packages_from_fuckgetpriority() {
-            out.push(p);
+    // FuckGetPriority：外部配置里的普通 App 名单，统一受 expand_external 总闸控制。
+    let fgp = matching_module_ids(modules, &FUCKGETPRIORITY_IDS);
+    if !fgp.is_empty() {
+        for p in common::scope::external_app_scope(
+            expand_external,
+            &packages_from_fuckgetpriority(),
+        ) {
+            push_extra(&mut out, p, ScopeOrigin::External, &fgp);
         }
     }
 
     out
 }
 
-/// 把附加条目并入一份 allow 条目列表（去重、保持顺序）。
-fn augment_with_module_targets(items: &mut Vec<String>) {
+/// 一次 seed / 热更新 / scope.sock 的完整作用域计划。
+struct ScopePlan {
+    /// 原始 allow.list 条目（已去注释/空行/重复），用于 LSPosed 分流。
+    base_entries: Vec<String>,
+    /// allow.list + 已启用的系统/外部扩白条目，已按 deny.list 过滤。
+    merged: Vec<String>,
+    /// 实际保留的扩白条目（含来源标签）。
+    extras: Vec<ScopeExtra>,
+    /// 被 deny.list 命中的条目。
+    denied: Vec<String>,
+    expand_external: bool,
+}
+
+fn read_deny_entries() -> Vec<String> {
+    let path = format!("{}/{}", state_dir(), common::scope::DENY_LIST_NAME);
+    std::fs::read_to_string(path)
+        .map(|text| common::scope::parse_scope_entries(&text))
+        .unwrap_or_default()
+}
+
+fn scope_plan(allow_text: &str, expand_external: bool) -> ScopePlan {
+    let deny_entries = read_deny_entries();
     let modules = enabled_module_ids();
-    if modules.is_empty() {
-        return;
-    }
-    for e in extra_scope_entries(&modules) {
-        if !items.iter().any(|x| x == &e) {
-            items.push(e);
+    let extras_all = extra_scope_entries(&modules, expand_external);
+    scope_plan_with_extras(allow_text, &deny_entries, extras_all, expand_external)
+}
+
+/// 纯函数核心：`base_entries` 只从 allow.list 来；`extras` 只并入 `merged`。
+fn scope_plan_with_extras(
+    allow_text: &str,
+    deny_entries: &[String],
+    extras_all: Vec<ScopeExtra>,
+    expand_external: bool,
+) -> ScopePlan {
+    let base_entries = common::scope::parse_scope_entries(allow_text);
+    let (base_kept, base_denied) = common::scope::apply_deny_list(&base_entries, deny_entries);
+    let extra_text: Vec<String> = extras_all.iter().map(|e| e.entry.clone()).collect();
+    let (extra_kept, extra_denied) = common::scope::apply_deny_list(&extra_text, &deny_entries);
+    let extras: Vec<ScopeExtra> = extras_all
+        .into_iter()
+        .filter(|e| extra_kept.iter().any(|x| x == &e.entry))
+        .collect();
+
+    let mut merged = base_kept.clone();
+    for e in &extras {
+        if !merged.iter().any(|x| x == &e.entry) {
+            merged.push(e.entry.clone());
         }
     }
+
+    let mut denied = base_denied;
+    for d in extra_denied {
+        if !denied.iter().any(|x| x == &d) {
+            denied.push(d);
+        }
+    }
+
+    ScopePlan { base_entries: base_kept, merged, extras, denied, expand_external }
+}
+
+/// v0.2.6：把当前生效的作用域写成 WebUI 可直接读取的明细。
+/// 格式固定为 `pkg|uid|origin|modules`；每一行都只来自 root 侧的 policy 计算，
+/// 不在目标 App 里读 packages.list，也不把 allow.list 原文暴露给 WebView。
+fn write_scope_detail(plan: &ScopePlan, packages_text: &str) {
+    let mut packages: HashMap<&str, i32> = HashMap::new();
+    for line in packages_text.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(name), Some(uid)) = (it.next(), it.next().and_then(|v| v.parse::<i32>().ok()))
+        else {
+            continue;
+        };
+        packages.entry(name).or_insert(uid);
+    }
+
+    let mut body = String::new();
+    for entry in &plan.merged {
+        if entry == "*" {
+            body.push_str("*|*|lsposed|vector_zd\n");
+            continue;
+        }
+        let mut origin = "lsposed";
+        let mut modules: Vec<String> = vec!["vector_zd".to_string()];
+        if let Some(extra) = plan.extras.iter().find(|e| &e.entry == entry) {
+            origin = extra.origin.label();
+            for id in &extra.modules {
+                if !modules.iter().any(|x| x == id) {
+                    modules.push(id.clone());
+                }
+            }
+        }
+        let (pkg, uid) = if let Some(num) = entry.strip_prefix("uid:") {
+            (format!("uid:{num}"), num.to_string())
+        } else {
+            let uid = packages.get(entry.as_str())
+                .map(|u| u.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            (entry.clone(), uid)
+        };
+        let mods = if modules.is_empty() { "-".to_string() } else { modules.join(",") };
+        body.push_str(&format!("{pkg}|{uid}|{origin}|{mods}\n"));
+    }
+    write_atomic(&format!("{}/scope_detail.state", state_dir()), &body);
 }
 
 fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<()> {
@@ -565,18 +853,49 @@ fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<()> {
             continue;
         };
 
+        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+            .map(|s| s.trim_end_matches('\n').to_string())
+            .unwrap_or_default();
+        let comm_bytes = comm.as_bytes();
+
+        // v0.2.8：嵌套 Zygote 只跳过、只计数，绝不写 ZYGOTE_PID。
+        // 先于任何 argv0 判断，避免 app_zygote 被前缀 `zygote` 吞掉。
+        if common::zygote::is_nested_zygote_comm(comm_bytes) {
+            NESTED_ZYGOTE_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            debug!("skip nested zygote pid={pid} comm={comm:?}");
+            continue;
+        }
+
+        // 严格核验：stat 属主 uid==0；comm 精确匹配主 zygote64/zygote。
+        // 部分 ART 版本把 comm 改成 `main`，此时才用 cmdline argv0 精确回退，
+        // 且仍要求 uid==0，绝不接受 `zygote_something` 前缀。
+        let uid_ok = std::fs::metadata(format!("/proc/{pid}"))
+            .map(|m| m.uid() == 0)
+            .unwrap_or(false);
+        if !uid_ok {
+            continue;
+        }
         let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else { continue };
         let argv0 = cmdline.split(|b| *b == 0).next().unwrap_or(&[]);
-        if argv0.starts_with(b"zygote") {
+        let comm_is_main = comm == "zygote64" || comm == "zygote"
+            || (comm == "main" && (argv0 == b"zygote64" || argv0 == b"zygote"));
+        if comm_is_main {
             // v1.3.2 P2：只做 map seeding，不再在此 spawn catch-up 注入实验线程。
             // 真正的注入由 ZygoteStarted 事件 + uprobe 全局钩子负责，避免开机期重复 ptrace。
             zygotes.insert(pid, VAL_ZYGOTE, 0)?;
             seeded += 1;
+        } else if argv0.starts_with(b"zygote") {
+            // 历史 prefix 判定只作为诊断，不再写 map；避免 `zygote64_foo` 误入。
+            debug!("ignore zygote-like comm pid={pid} comm={comm:?} argv0={argv0:?}");
         }
     }
 
     if seeded > 0 {
         info!("seeded {seeded} running zygote(s) into ZYGOTE_PID");
+    }
+    let nested = NESTED_ZYGOTE_SKIPPED.load(Ordering::Relaxed);
+    if nested > 0 {
+        info!("skipped {nested} nested zygote(s) during seed");
     }
 
     // v1.3.2 P2：移除了三个废弃实验线程——
@@ -586,7 +905,10 @@ fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<()> {
     // 注入统一由 ZygoteStarted 事件 + 全局 uprobe 负责，减少开机期后台线程与 I/O 开销。
 
     // 结果同时落盘：手机拔线之后没有 logcat，只能靠文件看注入器到底认了谁。
-    let mut report = format!("seeded zygotes = {seeded}\n");
+    let expand_external = common::scope::expand_flag_present(
+        common::scope::AUTO_EXPAND_EXTERNAL_FLAG,
+    );
+    let mut report = String::new();
 
     // 白名单 uid 也写进同一个 map（value=2），同一个 map 只能 take_map 一次，
     // 所以必须并在这里做，不能单独开一个函数。
@@ -606,19 +928,26 @@ fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<()> {
     match allow_text {
         Ok(text) => {
             let packages = std::fs::read_to_string(PACKAGES).unwrap_or_default();
-            let mut wanted: Vec<String> = text
-                .lines()
-                .map(|l| l.split('#').next().unwrap_or("").trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect();
+            let plan = scope_plan(&text, expand_external);
 
-            // v1.0.2：先用「未扩白」的原始条目算出 LSPosed 分流清单，
-            // 之后才把第三方模块的目标并进注入白名单——顺序反了就等于没分流。
-            refresh_lsposed_uids(&wanted, &packages, "seed");
+            report.push_str(&format!(
+                "scope policy: expand_external={}, deny_count={}\n",
+                plan.expand_external, plan.denied.len()
+            ));
+            report.push_str(&format!("seeded zygotes = {seeded}\n"));
+            for e in &plan.extras {
+                report.push_str(&format!("extra({}): {}\n", e.origin.label(), e.entry));
+            }
+            for d in &plan.denied {
+                report.push_str(&format!("denied: {d}\n"));
+            }
 
-            // v1.4.4：模块自带的目标进程一并纳入（FuseHide -> MediaProvider 等）
-            augment_with_module_targets(&mut wanted);
+            // v1.0.2：LSPosed 分流只看原始 allow.list（已过 deny.list），
+            // 不包含第三方模块的扩白目标；扩白只影响 eBPF 白名单。
+            refresh_lsposed_uids(&plan.base_entries, &packages, "seed");
+            write_scope_detail(&plan, &packages);
 
+            let mut wanted = plan.merged;
             let mut hits = 0;
 
             // allow.list 支持 uid:<N> 直接按 uid 放行（system_server 不是包，只能这样写）。
@@ -671,6 +1000,9 @@ fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<()> {
         }
         Err(err) => {
             info!("读不到 {allow_list}: {err}，不会注入任何进程");
+            report.push_str(&format!(
+                "scope policy: expand_external={expand_external}, deny_count=0\nseeded zygotes = {seeded}\n"
+            ));
             report.push_str(&format!("read allow.list failed: {err}\n"));
         }
     }
@@ -793,8 +1125,8 @@ fn set_selinux_context(path: &str, ctx: &str) -> bool {
 
 /// 从**未经扩白**的 allow.list 条目里算出"该加载 LSPosed"的 uid 集合。
 ///
-/// 入参必须是 Vector-ZD 推下来的原始条目：`augment_with_module_targets` 之后
-/// 第三方模块的目标也在里面了，那样等于没分流。
+/// 入参用 `ScopePlan::base_entries`：只含 Vector-ZD 推下来的 allow.list 条目，
+/// 且已过 deny.list；第三方模块的扩白目标不在里面，扩白只影响 eBPF 白名单。
 ///
 /// `*`（放行全部）时无法枚举"任意未来 uid"，退化为 packages.list 里现有的全部
 /// uid —— 保持"全放行即全加载"的语义，同时守住纯数字格式。
@@ -886,6 +1218,7 @@ fn refresh_lsposed_uids(entries: &[String], packages_text: &str, tag: &str) {
         }
         let _ = std::fs::write(&root_copy, body);
     }
+    publish_runtime_state();
     match write_lsposed_uids(&uids) {
         Ok(()) => info!("[{tag}] lsposed_uids.list <- {} uid(s): {:?}", uids.len(), uids),
         Err(e) => {
@@ -904,23 +1237,16 @@ fn refresh_lsposed_uids(entries: &[String], packages_text: &str, tag: &str) {
     }
 }
 
-/// 把一批 allow 条目（uid:N / 包名 / *）解析成目标白名单 key 集合。
+/// 把一批已过 deny.list 的 allow/扩白条目（uid:N / 包名 / *）解析成 eBPF key。
 /// 包名通过 packages.list 映射到 uid；映射不到的包名忽略（不阻塞其余条目）。
-fn parse_scope_entries(
+fn parse_scope_keys(
     entries: &[String],
     packages_text: &str,
 ) -> (HashSet<i32>, bool) {
     let mut wanted_keys: HashSet<i32> = HashSet::new();
     let mut want_allow_all = false;
 
-    let mut items: Vec<String> = entries
-        .iter()
-        .map(|l| l.split('#').next().unwrap_or("").trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
-
-    // v1.4.4：已启用模块的必需目标进程（MediaProvider / system_server / Keymint 目标 App）
-    augment_with_module_targets(&mut items);
+    let mut items: Vec<String> = common::scope::parse_scope_entries(&entries.join("\n"));
 
     for entry in &items {
         if let Some(num) = entry.strip_prefix("uid:") {
@@ -993,6 +1319,9 @@ fn apply_scope_map(
             v & BIT_INJECT != 0 || v & VAL_ALLOW_ALL != 0
         })
         .count();
+    SCOPE_COUNT.store(total, Ordering::Relaxed);
+    SCOPE_COUNT_READY.store(true, Ordering::Relaxed);
+    publish_runtime_state();
     (added, removed, total)
 }
 
@@ -1013,11 +1342,171 @@ fn atomic_write_allow(allow_path: &str, entries: &[String]) -> std::io::Result<(
     std::fs::rename(&tmp, allow_path)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+}
+
+fn file_stamp(path: &str) -> Option<FileStamp> {
+    let md = std::fs::metadata(path).ok()?;
+    Some(FileStamp { len: md.len(), mtime: md.modified().ok() })
+}
+
+/// v0.2.6：1.5s 轮询的轻量元数据防抖。
+/// 首次循环必须读盘；之后只有 `(len, mtime)` 变化才允许 `read_to_string`。
+struct HotreloadWatch {
+    paths: Vec<String>,
+    last: Vec<Option<FileStamp>>,
+    initialized: bool,
+}
+
+impl HotreloadWatch {
+    fn new(paths: Vec<String>) -> Self {
+        let last = vec![None; paths.len()];
+        Self { paths, last, initialized: false }
+    }
+
+    /// 已启用模块变化时重建监听集合；路径集合不变则只做常规比对。
+    fn replace_paths(&mut self, paths: Vec<String>) {
+        if self.paths != paths {
+            self.paths = paths;
+            self.last = vec![None; self.paths.len()];
+            self.initialized = false;
+        }
+    }
+
+    fn changed(&mut self) -> bool {
+        let mut changed = !self.initialized;
+        self.initialized = true;
+        for (i, path) in self.paths.iter().enumerate() {
+            let cur = file_stamp(path);
+            if cur != self.last[i] {
+                self.last[i] = cur;
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+/// `scopes/` 目录、分类状态与每个已启用模块的独立作用域文件。
+/// 目录 mtime 覆盖文件创建/删除，单文件 mtime 覆盖 WebUI 原地改写。
+fn module_scope_watch_paths(modules: &[String]) -> Vec<String> {
+    let scopes_dir = format!("{}/scopes", state_dir());
+    let mut out = vec![
+        scopes_dir.clone(),
+        format!("{}/module_categories.state", state_dir()),
+    ];
+    for id in modules {
+        let id = id.trim();
+        if safe_module_scope_id(id) && !common::scope::is_framework_module(id) {
+            out.push(format!("{scopes_dir}/{id}.list"));
+        }
+    }
+    out
+}
+
+
+/// v0.2.8：SIGUSR1 零中断热重载。复用 hotreload 的同一套解析/写盘/写 map 函数，
+/// 不杀 zloader、不重启 companion、不重新 attach eBPF，仅刷新作用域与状态文件。
+fn refresh_scope_from_disk(reason: &str) -> Result<(usize, usize, usize)> {
+    let map = SCOPE_MAP.get().context("SCOPE_MAP not initialized")?;
+    let state = state_dir().to_string();
+    let allow_path = format!("{state}/allow.list");
+    let deny_path = format!("{state}/{}", common::scope::DENY_LIST_NAME);
+    let expand_path = format!("{state}/expand_external_scope.flag");
+    let allow_all_path = format!("{state}/allow_all.flag");
+
+    let allow_text = std::fs::read_to_string(&allow_path).unwrap_or_default();
+    let packages_text = std::fs::read_to_string(PACKAGES_LIST).unwrap_or_default();
+    let deny_text = std::fs::read_to_string(&deny_path).unwrap_or_default();
+    let _ = deny_text; // deny 由 scope_plan 内部读同一路径，保持规则单一来源
+    let expand_external = std::path::Path::new(&expand_path).exists()
+        || common::scope::expand_flag_present(common::scope::AUTO_EXPAND_EXTERNAL_FLAG);
+    let allow_all_flag = std::path::Path::new(&allow_all_path).exists();
+
+    let plan = scope_plan(&allow_text, expand_external);
+    refresh_lsposed_uids(&plan.base_entries, &packages_text, reason);
+    write_scope_detail(&plan, &packages_text);
+    let (wanted_keys, mut want_allow_all) = parse_scope_keys(&plan.merged, &packages_text);
+    want_allow_all |= allow_all_flag;
+    let (added, removed, total) = {
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        apply_scope_map(&mut guard, &wanted_keys, want_allow_all)
+    };
+
+    let log_path = format!("{state}/seed.log");
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+        let _ = writeln!(f, "[{reason}] applied: added={added} removed={removed} total={total} allow_all={want_allow_all} uids={} denied={} expand_external={}",
+            wanted_keys.len(), plan.denied.len(), plan.expand_external);
+    }
+    info!("[{reason}] applied added={added} removed={removed} total={total} allow_all={want_allow_all} denied={}", plan.denied.len());
+    Ok((added, removed, total))
+}
+
+fn bump_reload_count() -> usize {
+    let n = RELOAD_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    let path = format!("{}/reload_count", state_dir());
+    let _ = std::fs::write(path, format!("{n}\n"));
+    n
+}
+
+fn init_reload_count() {
+    if let Ok(text) = std::fs::read_to_string(format!("{}/reload_count", state_dir())) {
+        if let Ok(n) = text.trim().parse::<usize>() {
+            RELOAD_COUNT.store(n, Ordering::Relaxed);
+        }
+    }
+}
+
+fn handle_soft_reload() {
+    let n = bump_reload_count();
+    set_lifecycle(LIFECYCLE_RELOADING);
+    publish_runtime_state();
+    crate::loader::tlog(format!("[sigusr1] soft reload #{n}: refresh scope without restart"));
+    match refresh_scope_from_disk("sigusr1") {
+        Ok((added, removed, total)) => {
+            set_lifecycle(if CIRCUIT_OPEN.load(Ordering::Relaxed) {
+                LIFECYCLE_CIRCUIT_OPEN
+            } else {
+                LIFECYCLE_ACTIVE
+            });
+            publish_runtime_state();
+            crate::loader::tlog(format!(
+                "[sigusr1] reload #{n} done: added={added} removed={removed} total={total}"
+            ));
+        }
+        Err(err) => {
+            set_lifecycle(if CIRCUIT_OPEN.load(Ordering::Relaxed) {
+                LIFECYCLE_CIRCUIT_OPEN
+            } else {
+                LIFECYCLE_ACTIVE
+            });
+            publish_runtime_state();
+            crate::loader::tlog(format!("[sigusr1] reload #{n} failed: {err:#}"));
+        }
+    }
+}
+
+fn handle_sigterm() {
+    set_lifecycle(LIFECYCLE_RELOADING);
+    publish_runtime_state();
+    crate::loader::tlog("[sigterm] graceful shutdown requested; state persisted".to_string());
+    std::thread::sleep(Duration::from_millis(150));
+}
+
 async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap>>) {
     const INTERVAL: Duration = Duration::from_millis(1500); // 防抖 1~2 秒
 
     let state = state_dir().to_string();
     let allow_path = format!("{state}/allow.list");
+    let deny_path = format!("{state}/{}", common::scope::DENY_LIST_NAME);
+    let sys_flag_path = format!("{state}/use_system_linker.flag");
+    let expand_path = format!("{state}/expand_external_scope.flag");
+    let allow_all_path = format!("{state}/allow_all.flag");
+    let enabled_path = format!("{state}/enabled_modules.list");
     let log_path = format!("{state}/seed.log");
 
     let log = |line: String| {
@@ -1027,34 +1516,78 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
         }
     };
 
-    // 记录上一次已经应用的 (allow.list 内容, packages.list 内容, 已启用模块) 组合。
-    // 用内容而非 mtime：WebUI 原子替换文件时 mtime 可能不变，且内容哈希能防抖去重。
-    // v1.4.4：把 enabled_modules.list 也纳入签名 —— 用户开关模块会改变目标进程集合，
-    // 不监控它就会出现"开了 FuseHide 但 MediaProvider 始终不进白名单"。
-    let mut last_sig: Option<(String, String, String)> = None;
+    // 只在这些文件元数据变化时才读盘：packages.list 在真机上 200KB+，
+    // 每 1.5s 无条件重读会白烧 I/O 与堆分配。
+    let mut watch_paths = vec![
+        allow_path.clone(),
+        deny_path.clone(),
+        PACKAGES_LIST.to_string(),
+        sys_flag_path.clone(),
+        expand_path.clone(),
+        allow_all_path.clone(),
+        enabled_path.clone(),
+    ];
+    let initial_modules = enabled_module_ids();
+    watch_paths.extend(module_scope_watch_paths(&initial_modules));
+    let mut watch = HotreloadWatch::new(watch_paths.clone());
+
+    // 记录上一次已经应用的 (allow, packages, enabled, deny, expand_external, omk_expand, allow_all_flag)。
+    // 内容签名仍保留：WebUI 原子替换文件时 mtime 可能不变，签名能防抖去重。
+    let mut last_sig: Option<(String, String, String, String, bool, bool, bool)> = None;
+    // WebUI 的「装载路径」也要跟开关文件联动，不能只在启动时 publish 一次。
+    let mut last_loader_mode = loader::use_elf_loader_enabled();
 
     loop {
         tokio::time::sleep(INTERVAL).await;
 
-        let allow_text = std::fs::read_to_string(&allow_path).unwrap_or_default();
-        let packages_text = std::fs::read_to_string(PACKAGES_LIST).unwrap_or_default();
-        // 签名里放"算出来的扩白结果"而不只是模块名：OMK 的 injector.toml、
-        // FuckGetPriority 的 config 都是用户随时会改的文件，只盯模块名的话
-        // 改完这些配置要等重启才生效。
+        // enabled_modules.list 变化会带来新的 scopes/<id>.list；每轮重建路径
+        // 集合的成本只是若干次 metadata，远低于漏掉一次作用域变更。
         let modules = enabled_module_ids();
-        let extra = extra_scope_entries(&modules).join("\n");
-        let enabled_text = format!("{}\n--\n{}", modules.join("\n"), extra);
-        let sig = (allow_text.clone(), packages_text.clone(), enabled_text);
+        let mut paths = watch_paths.clone();
+        paths.extend(module_scope_watch_paths(&modules));
+        watch.replace_paths(paths);
 
-        if last_sig.as_ref() == Some(&sig) {
-            continue; // 无变化，不写 map、不写日志
+        if !watch.changed() {
+            continue; // 元数据没变，连 read_to_string 都不做
         }
 
-        let entries: Vec<String> = allow_text.lines().map(|s| s.to_string()).collect();
-        // 分流清单跟着 allow.list 一起刷新：Vector-ZD 勾/取消作用域后，
-        // 目标 App 下一次 spawn 就该按新清单决定是否加载 LSPosed，无需重启。
-        refresh_lsposed_uids(&entries, &packages_text, "hotreload");
-        let (wanted_keys, want_allow_all) = parse_scope_entries(&entries, &packages_text);
+        let loader_mode = loader::use_elf_loader_enabled();
+        if loader_mode != last_loader_mode {
+            publish_runtime_state();
+            log(format!("loader_mode changed: {} -> {}", if last_loader_mode { "elf_loader" } else { "default" }, if loader_mode { "elf_loader" } else { "default" }));
+            last_loader_mode = loader_mode;
+        }
+
+        let allow_text = std::fs::read_to_string(&allow_path).unwrap_or_default();
+        let packages_text = std::fs::read_to_string(PACKAGES_LIST).unwrap_or_default();
+        let deny_text = std::fs::read_to_string(&deny_path).unwrap_or_default();
+        let expand_external = std::path::Path::new(&expand_path).exists()
+            || common::scope::expand_flag_present(common::scope::AUTO_EXPAND_EXTERNAL_FLAG);
+        let omk_expand = common::scope::expand_flag_present(common::scope::OMK_EXPAND_FLAG);
+        let allow_all_flag = std::path::Path::new(&allow_all_path).exists();
+
+        // 签名里放"算出来的扩白结果"而不只是模块名：OMK 的 injector.toml、
+        // FuckGetPriority 的 config 与 scopes/*.list 都是用户随时会改的文件，
+        // 只盯模块名的话改完这些配置要等重启才生效。
+        let extra = extra_scope_entries(&modules, expand_external)
+            .into_iter().map(|e| e.entry).collect::<Vec<_>>().join("\n");
+        let categories_text = std::fs::read_to_string(
+            format!("{state}/module_categories.state"),
+        ).unwrap_or_default();
+        let enabled_text = format!("{}\n--\n{}\n--\n{}", modules.join("\n"), extra, categories_text);
+        let sig = (allow_text.clone(), packages_text.clone(), enabled_text,
+                   deny_text, expand_external, omk_expand, allow_all_flag);
+
+        if last_sig.as_ref() == Some(&sig) {
+            continue; // 内容没变，不写 map、不写日志
+        }
+
+        let plan = scope_plan(&allow_text, expand_external);
+        // 分流清单只跟原始 allow.list（已过 deny）走，扩白目标不加载 LSPosed。
+        refresh_lsposed_uids(&plan.base_entries, &packages_text, "hotreload");
+        write_scope_detail(&plan, &packages_text);
+        let (wanted_keys, mut want_allow_all) = parse_scope_keys(&plan.merged, &packages_text);
+        want_allow_all |= allow_all_flag;
         // 锁内只做同步 map 操作，不跨 await
         let (added, removed, total) = {
             let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
@@ -1063,10 +1596,13 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
 
         last_sig = Some(sig);
         log(format!(
-            "applied: added={added} removed={removed} total={total} allow_all={want_allow_all} uids={} (poll backend)",
-            wanted_keys.len()
+            "applied: added={added} removed={removed} total={total} allow_all={want_allow_all} uids={} denied={} expand_external={} (poll backend)",
+            wanted_keys.len(), plan.denied.len(), plan.expand_external
         ));
-        info!("[hotreload] applied added={added} removed={removed} total={total} allow_all={want_allow_all}");
+        for d in &plan.denied {
+            log(format!("denied: {d}"));
+        }
+        info!("[hotreload] applied added={added} removed={removed} total={total} allow_all={want_allow_all} denied={}", plan.denied.len());
     }
 }
 
@@ -1276,20 +1812,28 @@ async fn spawn_scope_server(map: std::sync::Arc<std::sync::Mutex<ScopeMap>>) {
         }
 
         let packages_text = std::fs::read_to_string(PACKAGES_LIST).unwrap_or_default();
-        let (wanted_keys, want_allow_all) = parse_scope_entries(&entries, &packages_text);
+        let expand_external = common::scope::expand_flag_present(
+            common::scope::AUTO_EXPAND_EXTERNAL_FLAG,
+        );
+        let plan = scope_plan(&entries.join("\n"), expand_external);
+        let (wanted_keys, want_allow_all) = parse_scope_keys(&plan.merged, &packages_text);
         let (added, removed, total) = {
             let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
             apply_scope_map(&mut guard, &wanted_keys, want_allow_all)
         };
         let _ = atomic_write_allow(&allow_path, &entries);
-        // scope.sock 是 Vector-ZD 推作用域的主通道，分流清单必须同步落盘
-        refresh_lsposed_uids(&entries, &packages_text, "scope.sock");
+        // scope.sock 是 Vector-ZD 推作用域的主通道，分流清单只跟原始条目走。
+        refresh_lsposed_uids(&plan.base_entries, &packages_text, "scope.sock");
+        write_scope_detail(&plan, &packages_text);
 
         log(format!(
-            "SYNC_SCOPE: added={added} removed={removed} total={total} entries={} allow_all={want_allow_all}",
-            entries.len()
+            "SYNC_SCOPE: added={added} removed={removed} total={total} entries={} allow_all={want_allow_all} denied={} expand_external={}",
+            entries.len(), plan.denied.len(), plan.expand_external
         ));
-        info!("[scope.sock] SYNC_SCOPE added={added} removed={removed} total={total}");
+        for d in &plan.denied {
+            log(format!("denied: {d}"));
+        }
+        info!("[scope.sock] SYNC_SCOPE added={added} removed={removed} total={total} denied={}", plan.denied.len());
 
         let reply = format!("OK added={added} removed={removed} total={total}\n");
         let _ = reader.write_all(reply.as_bytes()).await;
@@ -1297,15 +1841,169 @@ async fn spawn_scope_server(map: std::sync::Arc<std::sync::Mutex<ScopeMap>>) {
     }
 }
 
+
+// ============================================================================
+// v0.2.1：事件通道抽象（RingBuf / PerfEventArray 双轨）
+// ============================================================================
+
+enum EventSource {
+    Ring(AsyncFd<RingBuf<MapData>>),
+    Perf(tokio::sync::mpsc::UnboundedReceiver<EbpfEvent>),
+}
+
+impl EventSource {
+    async fn next_event(&mut self) -> Result<EbpfEvent> {
+        match self {
+            EventSource::Ring(fd) => loop {
+                let mut lock = fd.readable_mut().await.with_context(|| {
+                    format!(
+                        "ring buffer 读取失败（不可恢复）：pid={}",
+                        process::id()
+                    )
+                })?;
+                if let Some(entry) = lock.get_inner_mut().next() {
+                    let buffer: [u8; size_of::<EbpfEvent>()] = (*entry)
+                        .try_into()
+                        .context("ring buffer 事件长度与 EbpfEvent 不符")?;
+                    let event: EbpfEvent = unsafe { mem::transmute(buffer) };
+                    return Ok(event);
+                }
+                lock.clear_ready();
+            },
+            EventSource::Perf(rx) => rx.recv().await.context("perf 事件通道已关闭"),
+        }
+    }
+}
+
+/// `/sys/devices/system/cpu/online` 形如 `0-7` 或 `0,2-3`。
+fn online_cpu_ids() -> Vec<u32> {
+    let mut out = Vec::new();
+    if let Ok(txt) = std::fs::read_to_string("/sys/devices/system/cpu/online") {
+        for part in txt.trim().split(',') {
+            if let Some((a, b)) = part.split_once('-') {
+                if let (Ok(a), Ok(b)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
+                    for c in a..=b {
+                        out.push(c);
+                    }
+                }
+            } else if let Ok(v) = part.trim().parse::<u32>() {
+                out.push(v);
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(0);
+    }
+    out
+}
+
+/// 每个在线 CPU 开一个 perf buffer、各起一个 tokio 任务，事件汇入 mpsc。
+/// 事件体由 aya 去掉 perf header 后只剩 EbpfEvent 本体，不再有 4 字节长度前缀。
+fn spawn_perf_consumers(
+    mut map: AsyncPerfEventArray<MapData>,
+) -> Result<tokio::sync::mpsc::UnboundedReceiver<EbpfEvent>> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    for cpu in online_cpu_ids() {
+        let mut buf = match map.open(cpu, None) {
+            Ok(b) => b,
+            Err(err) => {
+                warn!("perf buffer cpu {cpu} open 失败（跳过）: {err}");
+                continue;
+            }
+        };
+        let tx = tx.clone();
+        task::spawn(async move {
+            let mut buffers: Vec<BytesMut> = (0..8)
+                .map(|_| BytesMut::with_capacity(size_of::<EbpfEvent>()))
+                .collect();
+            loop {
+                match buf.read_events(&mut buffers).await {
+                    Ok(events) => {
+                        for b in buffers.iter().take(events.read) {
+                            if b.len() < size_of::<EbpfEvent>() {
+                                continue;
+                            }
+                            let event: EbpfEvent =
+                                unsafe { std::ptr::read_unaligned(b.as_ptr() as *const EbpfEvent) };
+                            if tx.send(event).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        error!("perf 事件读取失败（不可恢复）: {err}");
+                        return;
+                    }
+                }
+            }
+        });
+    }
+    drop(tx);
+    Ok(rx)
+}
+
+// ============================================================================
+// v0.2.1：按需 load/attach 的 uprobe 与 tracepoint 启动
+// ============================================================================
+
+fn load_uprobe(bpf: &mut Ebpf) -> Result<()> {
+    let program: &mut UProbe = bpf
+        .program_mut("handle_specialize_common")
+        .context("uprobe 程序缺失")?
+        .try_into()?;
+    program.load().context("uprobe 程序 load 失败")
+}
+
+fn attach_uprobe64(
+    bpf: &mut Ebpf,
+    addr: u64,
+    lib: &str,
+) -> Result<aya::programs::uprobe::UProbeLinkId> {
+    let program: &mut UProbe = bpf
+        .program_mut("handle_specialize_common")
+        .context("uprobe 程序缺失")?
+        .try_into()?;
+    program
+        .attach(None, addr, lib, None)
+        .context("uprobe attach 失败")
+}
+
+fn attach_uprobe32(
+    bpf: &mut Ebpf,
+    offset: u64,
+    lib: &str,
+) -> Result<aya::programs::uprobe::UProbeLinkId> {
+    let program: &mut UProbe = bpf
+        .program_mut("handle_specialize_common")
+        .context("uprobe 程序缺失")?
+        .try_into()?;
+    program
+        .attach(None, offset, lib, None)
+        .context("uprobe32 attach 失败")
+}
+
+fn start_tracepoint_engine(bpf: &mut Ebpf) -> Result<TracePointLinkId> {
+    let program: &mut TracePoint = bpf
+        .program_mut("handle_sys_exit_setresuid")
+        .context("tracepoint 程序缺失")?
+        .try_into()?;
+    program.load().context("tracepoint 程序 load 失败")?;
+    program
+        .attach("raw_syscalls", "sys_exit")
+        .context("tracepoint attach 失败")
+}
+
 pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> Result<()> {
     bump_rlimit();
+    init_lifecycle();
+    init_reload_count();
 
     // v1.0.5：Pre-flight 体检先落盘，再碰 eBPF。
     // 后面任何一步失败（内核缺 CONFIG、符号对不上、SDK 不支持），
     // 用户都能在 compat_check.log 里看到完整上下文，而不是只有一句英文报错。
     crate::compat::begin();
 
-    let mut ebpf = match load_ebpf() {
+    let (mut ebpf, backend) = match load_ebpf() {
         Ok(b) => b,
         Err(e) => {
             // 分类诊断 → 中文写盘 → 优雅退出（交给 service.sh 30s 退避 + trying 熔断）
@@ -1321,13 +2019,42 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
     }
 
     let channel = ebpf.take_map("EVENT_CHANNEL").expect("failed to take event channel");
-    let channel = RingBuf::try_from(channel).unwrap();
+    let mut events = match backend {
+        EventBackend::RingBuf => EventSource::Ring(
+            AsyncFd::new(RingBuf::try_from(channel).context("EVENT_CHANNEL 不是 RingBuf")?)?,
+        ),
+        EventBackend::PerfEventArray => {
+            let map = AsyncPerfEventArray::try_from(channel)
+                .context("EVENT_CHANNEL 不是 PerfEventArray")?;
+            EventSource::Perf(spawn_perf_consumers(map)?)
+        }
+    };
+    crate::loader::tlog(format!("event channel backend = {backend:?}"));
 
-    attach_tracepoint(&mut ebpf, "task", "task_rename")?;
-    attach_tracepoint(&mut ebpf, "task", "task_newtask")?;
-    attach_tracepoint(&mut ebpf, "sched", "sched_process_exit")?;
-    attach_tracepoint(&mut ebpf, "raw_syscalls", "sys_enter")?;
-    attach_tracepoint(&mut ebpf, "raw_syscalls", "sys_exit")?;
+    // v0.2.1 审计尾项：前置 tracepoint 挂载不再用 `?` 直接退出。
+    // 任一挂载失败都记录到 pre_tp_errors，稍后与 start_tracepoint_engine 统一归因：
+    // 只要前置链路不完整，就强制走 uprobe 回退并落盘 trigger_mode / fallback_reason，
+    // 避免"内核不支持 raw_syscalls/sys_exit 时进程在回退分支前就退出"。
+    let mut pre_tp_errors: Vec<String> = Vec::new();
+    for (category, name) in [
+        ("task", "task_rename"),
+        ("task", "task_newtask"),
+        ("sched", "sched_process_exit"),
+        ("raw_syscalls", "sys_enter"),
+        ("raw_syscalls", "sys_exit"),
+    ] {
+        match attach_tracepoint(&mut ebpf, category, name) {
+            Ok(id) => {
+                crate::loader::tlog(format!("tp: {category}/{name} attached ({id:?})"));
+            }
+            Err(err) => {
+                let reason = format!("{category}/{name}: {err:#}");
+                warn!("前置 tracepoint 挂载失败（继续，稍后归因）：{reason}");
+                crate::loader::tlog(format!("tp: {category}/{name} attach 失败（继续）：{reason}"));
+                pre_tp_errors.push(reason);
+            }
+        }
+    }
 
 
 
@@ -1433,38 +2160,32 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
         }
     }
 
-    let uprobe: &mut UProbe = ebpf.program_mut("handle_specialize_common").unwrap().try_into()?;
-    uprobe.load()?;
-
     // 全局挂一次（pid=None），不按进程逐个 attach。
     // 这样不需要"先停住所有 fork、再挂 uprobe、再放行"那一套，
     // 也就没有"停了没放"的泄漏面。非白名单进程只是多跑一次极短的 BPF 程序。
     crate::loader::tlog(format!("uprobe: {func_name} @ {func_addr:#x} in {uprobe_lib}"));
 
     // v0.2.0：默认 tracepoint 档 —— 不挂 uprobe，彻底不产生 libandroid_runtime.so
-    // 上的 4 KB 匿名可执行页。use_uprobe.flag 存在时回退旧档（全局 uprobe）。
-    // 两个位置都认：/data/adb 重启不丢（持久回退），/dev 是本次开机临时开关。
-    let use_uprobe = std::path::Path::new("/data/adb/zloader-vector/use_uprobe.flag").exists()
+    // 上的 4 KB 匿名可执行页。use_uprobe.flag 存在时走旧档（全局 uprobe）。
+    // v0.2.1：uprobe 延迟加载 —— 只有手动档或 tracepoint 启动失败回退时才 load，
+    // 避免内核裁剪了 uprobe 时反过来误杀 tracepoint 主链路。
+    let use_uprobe = std::path::Path::new(&format!("{}/use_uprobe.flag", state_dir())).exists()
         || std::path::Path::new("/dev/zloader-lsposed/use_uprobe.flag").exists();
-    let global_link = if use_uprobe {
-        let link = uprobe.attach(None, func_addr, uprobe_lib, None)?;
-        info!("global uprobe attached: {link:?}");
-        crate::loader::tlog(format!("uprobe attached: {link:?}"));
-        Some(link)
-    } else {
-        crate::loader::tlog("tracepoint 档：跳过 uprobe attach（杜绝 4 KB 可执行脏页）".to_string());
-        None
-    };
-    let _ = &global_link;
 
     // ---- v1.0.3：32 位（armeabi-v7a）链路 ----
     //
     // 纯 64 位系统上 /system/lib/libandroid_runtime.so 不存在（或没有 32 位 zygote），
     // 这里必须**静默跳过**：不打 error、不 return Err，64 位主链路完全不受影响。
+    // v0.2.1：本段只做符号解析与参数校验，attach 延迟到 64 位链路真正走 uprobe 时。
     let uprobe_lib_32 = "/system/lib/libandroid_runtime.so";
+    let bridge_32_path = if bridge.ends_with("liblsposed_loader.so") {
+        bridge.replace("liblsposed_loader.so", "liblsposed_loader32.so")
+    } else {
+        "/dev/zloader-lsposed/liblsposed_loader32.so".to_string()
+    };
     let mut bridge_32 = String::new();
     let mut args_count_32 = 0usize;
-    let mut link_32: Option<aya::programs::uprobe::UProbeLinkId> = None;
+    let mut uprobe32_plan: Option<(u64, usize)> = None;
 
     if std::path::Path::new(uprobe_lib_32).exists() {
         match symbols::resolve_for_uprobe(uprobe_lib_32, specialize_prefix) {
@@ -1499,30 +2220,7 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                         "uprobe32: {func_name_32} @ {func_addr_32:#x} (attach {uprobe_offset_32:#x}) \
                          in {uprobe_lib_32} (params={params} slots={args_count_32})"
                     ));
-
-                    let attach_32 = if use_uprobe {
-                    match uprobe.attach(None, uprobe_offset_32, uprobe_lib_32, None) {
-                        Ok(link) => {
-                            info!("32-bit uprobe attached: {link:?}");
-                            crate::loader::tlog("uprobe32 attached");
-                            // 从 64 位载荷路径推导 32 位路径：post-fs-data 可能把
-                            // tmpfs 建在 /dev 或 /debug_ramdisk，写死 /dev 会在后者上落空。
-                            bridge_32 = if bridge.ends_with("liblsposed_loader.so") {
-                                bridge.replace("liblsposed_loader.so", "liblsposed_loader32.so")
-                            } else {
-                                "/dev/zloader-lsposed/liblsposed_loader32.so".to_string()
-                            };
-                            link_32 = Some(link);
-                        }
-                        Err(err) => {
-                            // 挂不上就放弃 32 位，不影响 64 位
-                            crate::loader::tlog(format!("uprobe32 attach failed (忽略): {err}"));
-                        }
-                    }
-                    } else {
-                        crate::loader::tlog("tracepoint 档：跳过 32 位 uprobe".to_string());
-                    };
-                    let _ = attach_32;
+                    uprobe32_plan = Some((uprobe_offset_32, args_count_32));
                 }
             }
             Err(err) => {
@@ -1532,30 +2230,125 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
     } else {
         crate::loader::tlog("uprobe32: 无 /system/lib/libandroid_runtime.so，32 位链路跳过");
     }
-    let _ = &link_32; // 活到主循环结束，避免 LinkId 提前 drop
 
-    // ---- v0.2.0：tracepoint 正式注入引擎 ----
-    let _tp_link = if !use_uprobe {
-        let program: &mut TracePoint = ebpf
-            .program_mut("handle_sys_exit_setresuid")
-            .context("tracepoint 程序缺失")?
-            .try_into()?;
-        program.load().context("tracepoint 程序 load 失败")?;
-        let id = program
-            .attach("raw_syscalls", "sys_exit")
-            .context("tracepoint attach 失败")?;
-        info!("tracepoint inject engine attached: {id:?}");
-        crate::loader::tlog("tracepoint 注入引擎已挂载（默认档）".to_string());
-        Some(id)
+    let mut uprobe_loaded = false;
+    let mut global_link: Option<aya::programs::uprobe::UProbeLinkId> = None;
+    let mut link_32: Option<aya::programs::uprobe::UProbeLinkId> = None;
+
+    if use_uprobe {
+        load_uprobe(&mut ebpf)?;
+        uprobe_loaded = true;
+        let link = attach_uprobe64(&mut ebpf, func_addr, uprobe_lib)?;
+        info!("global uprobe attached: {link:?}");
+        crate::loader::tlog(format!("uprobe attached: {link:?}"));
+        global_link = Some(link);
+
+        if let Some((offset, slots)) = uprobe32_plan {
+            match attach_uprobe32(&mut ebpf, offset, uprobe_lib_32) {
+                Ok(link) => {
+                    info!("32-bit uprobe attached: {link:?}");
+                    crate::loader::tlog("uprobe32 attached");
+                    bridge_32 = bridge_32_path.clone();
+                    args_count_32 = slots;
+                    link_32 = Some(link);
+                }
+                Err(err) => {
+                    // 挂不上就放弃 32 位，不影响 64 位
+                    crate::loader::tlog(format!("uprobe32 attach failed (忽略): {err}"));
+                }
+            }
+        }
     } else {
-        None
-    };
-    let _ = &_tp_link;
+        crate::loader::tlog("tracepoint 档：跳过 uprobe load/attach（杜绝 4 KB 可执行脏页）".to_string());
+    }
 
-    let mode = if use_uprobe { "uprobe" } else { "tracepoint" };
+    // ---- v0.2.0 tracepoint 正式注入引擎 / v0.2.1 自动回退 ----
+    let mut fallback_reason: Option<String> = None;
+    let mut _tp_link: Option<TracePointLinkId> = None;
+    if !use_uprobe {
+        let tp_result = if pre_tp_errors.is_empty() {
+            start_tracepoint_engine(&mut ebpf)
+        } else {
+            Err(anyhow::anyhow!(
+                "前置 tracepoint 挂载不完整：{}",
+                pre_tp_errors.join("; ")
+            ))
+        };
+        match tp_result {
+            Ok(id) => {
+                info!("tracepoint inject engine attached: {id:?}");
+                crate::loader::tlog("tracepoint 注入引擎已挂载（默认档）".to_string());
+                _tp_link = Some(id);
+            }
+            Err(err) => {
+                let reason = format!("{err:#}");
+                error!("tracepoint 启动失败，自动回退 uprobe：{reason}");
+                crate::loader::tlog(format!("tracepoint 启动失败，自动回退 uprobe：{reason}"));
+                fallback_reason = Some(reason);
+
+                if !uprobe_loaded {
+                    load_uprobe(&mut ebpf).context("回退 uprobe 加载失败")?;
+                }
+                let link = attach_uprobe64(&mut ebpf, func_addr, uprobe_lib)
+                    .context("回退 uprobe attach 失败")?;
+                info!("fallback uprobe attached: {link:?}");
+                crate::loader::tlog(format!("fallback uprobe attached: {link:?}"));
+                global_link = Some(link);
+
+                if let Some((offset, slots)) = uprobe32_plan {
+                    match attach_uprobe32(&mut ebpf, offset, uprobe_lib_32) {
+                        Ok(link) => {
+                            info!("32-bit fallback uprobe attached: {link:?}");
+                            crate::loader::tlog("uprobe32 attached (fallback)");
+                            bridge_32 = bridge_32_path.clone();
+                            args_count_32 = slots;
+                            link_32 = Some(link);
+                        }
+                        Err(err) => {
+                            crate::loader::tlog(format!("uprobe32 attach failed (fallback, 忽略): {err}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mode = if use_uprobe {
+        "uprobe"
+    } else if fallback_reason.is_some() {
+        "uprobe_fallback"
+    } else {
+        "tracepoint"
+    };
     let mode_path = format!("{}/trigger_mode", state_dir());
     let _ = std::fs::write(&mode_path, format!("{mode}\n"));
+    let reason_path = format!("{}/fallback_reason", state_dir());
+    match &fallback_reason {
+        Some(reason) => {
+            let _ = std::fs::write(&reason_path, format!("{reason}\n"));
+            crate::loader::tlog(format!("fallback reason ({reason_path}): {reason}"));
+        }
+        None => {
+            let _ = std::fs::remove_file(&reason_path);
+        }
+    }
     crate::loader::tlog(format!("trigger mode = {mode} ({mode_path})"));
+    let runtime_mode = if mode == "uprobe" { "uprobe_fallback" } else { mode };
+    let _ = RUNTIME_MODE.set(runtime_mode.to_string());
+    if lifecycle_value() == LIFECYCLE_LATE_LOAD {
+        // late-load 状态保留到首轮发布后再切 active，便于 WebUI/诊断确认热拉起路径。
+        task::spawn(async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            if lifecycle_value() == LIFECYCLE_LATE_LOAD {
+                set_lifecycle(LIFECYCLE_ACTIVE);
+                publish_runtime_state();
+            }
+        });
+    } else {
+        set_lifecycle(LIFECYCLE_ACTIVE);
+    }
+    publish_runtime_state();
+    let _ = (&global_link, &link_32, &_tp_link);
 
     // v1.4.0：uprobe 已 load + attach，eBPF 指令里的 ZYGOTE_PID fd 引用已固化；
     // 此时 take_map 只移走 Rust 侧的 map 句柄，不影响已加载程序。
@@ -1591,10 +2384,19 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
         task::spawn(late_inject_system_server(bridge.to_string()));
     }
 
-    let mut tracker = BootloopTracker::new(
+    let mut circuit = CircuitBreaker::new(
         BOOTLOOP_DETECT_DURATION,
         BOOTLOOP_DETECT_THRESHOLD
     );
+    let circuit_state_path = format!("{}/circuit_open.state", state_dir());
+    if std::path::Path::new(&circuit_state_path).exists() {
+        // “重启恢复”：进程重新拉起时清掉上一次的熔断标记，默认回到可注入状态。
+        // 文件只用于同一守护进程生命周期内的 WebUI/Action 展示与手动清理。
+        let _ = std::fs::remove_file(&circuit_state_path);
+        crate::loader::tlog(format!(
+            "[circuit] 重启清空上次熔断状态：{circuit_state_path}"
+        ));
+    }
     
     let check_process = if let Some(filter) = filter {
         unsafe {
@@ -1607,32 +2409,58 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
         None
     };
 
-    let mut async_channel = AsyncFd::new(channel)?;
     let started = Instant::now();
+    let mut sigusr1 = tokio::signal::unix::signal(
+        tokio::signal::unix::SignalKind::user_defined1()
+    ).context("SIGUSR1 handler")?;
+    let mut sigterm = tokio::signal::unix::signal(
+        tokio::signal::unix::SignalKind::terminate()
+    ).context("SIGTERM handler")?;
 
     loop {
-        // 这里是唯一"真正不可恢复"的面：ring buffer 的 fd 已经不可用（eBPF 程序被卸载、
-        // fd 被关、或内核返回硬错误）。瞬时 EINTR / EWOULDBLOCK 由 AsyncFd 内部消化，
-        // 走不到这里；真走到这里就把上下文塞进 anyhow，main 会连同上行写进 zloader.out。
-        let mut lock = async_channel.readable_mut().await.with_context(|| {
-            format!(
-                "ring buffer 读取失败（不可恢复）：pid={} uptime={:?}",
-                process::id(),
-                started.elapsed()
-            )
-        })?;
-        let entry = lock.get_inner_mut().next();
-
-        if entry.is_none() {
-            drop(entry);
-            lock.clear_ready();
-            continue
+        // WebUI / Action 删除 circuit_open.state 后无需重启守护进程：下一轮自动恢复注入。
+        if circuit.is_open() && !std::path::Path::new(&circuit_state_path).exists() {
+            circuit.reset();
+            CIRCUIT_OPEN.store(false, Ordering::Relaxed);
+            CRASH_COUNT.store(0, Ordering::Relaxed);
+            set_lifecycle(LIFECYCLE_ACTIVE);
+            publish_runtime_state();
+            crate::loader::tlog("[circuit] 状态文件已删除，熔断解除，恢复注入".to_string());
         }
 
-        let res: Result<()> = try {
-            let buffer: [u8; size_of::<EbpfEvent>()] = (*entry.unwrap()).try_into()?;
-            let event: EbpfEvent = unsafe { mem::transmute(buffer) };
+        // v0.2.1：RingBuf / PerfEventArray 统一由 EventSource 读取。
+        // 这里仍是唯一"真正不可恢复"的面：事件 fd 已不可用（程序被卸载、fd 被关、
+        // 或内核返回硬错误）；瞬时 EINTR / EWOULDBLOCK 由 AsyncFd 内部消化。
+        // 2s 超时只为让“删除 circuit_open.state 后恢复”不必等下一次内核事件；
+        // 超时不是错误，回到循环顶部重新检查状态并继续等待。
+        let event = tokio::select! {
+            _ = sigterm.recv() => {
+                handle_sigterm();
+                // 主动释放内核探针 link（uprobe64/uprobe32/tracepoint），
+                // 再走正常栈展开；不留 eBPF 监听真空。
+                global_link.take();
+                link_32.take();
+                _tp_link.take();
+                return Ok(());
+            }
+            _ = sigusr1.recv() => {
+                handle_soft_reload();
+                continue;
+            }
+            res = tokio::time::timeout(Duration::from_secs(2), events.next_event()) => {
+                match res {
+                    Ok(Ok(e)) => e,
+                    Ok(Err(err)) => {
+                        return Err(err).with_context(|| {
+                            format!("事件通道读取失败：pid={} uptime={:?}", process::id(), started.elapsed())
+                        });
+                    }
+                    Err(_) => continue,
+                }
+            }
+        };
 
+        let res: Result<()> = try {
             match event {
                 EbpfEvent::ZygoteStarted(pid) => {
                     // v1.3.2 P2：移除了历史上的 zygote 探针/自检/注入实验线程
@@ -1646,35 +2474,34 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                     debug!("zygote forked: {pid}");
                 }
                 EbpfEvent::ZygoteCrashed(pid) => {
-                    let crashes = tracker.zygote_crashed();
+                    let was_open = circuit.is_open();
+                    let crashes = circuit.observe_crash();
 
                     // 【不要在这里退出】zygote 崩溃由 init 负责重启，而 uprobe 是
-                    // 全局挂在库文件上的（attach(None, ...)），新一代 zygote 起来照样命中，
-                    // 这里没有任何必须重置的状态。
-                    //
-                    // 历史：这一支原来是
-                    //     if tracker.zygote_crashed() { error!(...); break }
-                    // break 出主循环 → monitor::main 返回 Ok(()) → main 打
-                    // "monitor::main returned Ok (loader should never return)" 后 exit 0。
-                    // 实测开机 1~2 分钟后复现，重拉空档期内新建的 Vector 管理器/App 全部漏注。
+                    // 全局挂在库文件上的（attach(None, ...)），新一代 zygote 起来照样命中。
+                    // 但窗口内达到阈值后必须熔断：停止一切注入，避免继续把 zygote 弄崩。
                     crate::loader::tlog(format!(
-                        "[zygote-event] CRASHED pid={pid} count={crashes}/{} window={}s（继续监听，不退出）",
-                        tracker.threshold,
-                        BOOTLOOP_DETECT_DURATION.as_secs()
+                        "[zygote-event] CRASHED pid={pid} count={crashes}/{} window={}s（守护继续监听）",
+                        circuit.threshold(),
+                        circuit.window_secs()
                     ));
 
-                    if crashes >= tracker.threshold {
-                        // 只在刚跨过阈值时打一次 error，避免刷屏；仍然不退出。
-                        if crashes == tracker.threshold {
+                    if circuit.is_open() {
+                        if !was_open {
                             error!(
-                                "zygote 在 {}s 内退出 {crashes} 次（阈值 {}）：继续监听，不退出。\
-                                 若持续发生，检查 config/zygote_inject 门控下的注入是否把 zygote 弄崩。",
-                                BOOTLOOP_DETECT_DURATION.as_secs(),
-                                tracker.threshold
+                                "zygote 在 {}s 内退出 {crashes} 次（阈值 {}）：熔断开启，停止注入并 SIGCONT 放行暂停进程",
+                                circuit.window_secs(),
+                                circuit.threshold()
                             );
+                        } else {
+                            warn!("zygote crashed: {pid}（{crashes}/{} 次，熔断已开启）",
+                                  circuit.threshold());
                         }
+                        write_circuit_state(crashes);
+                        set_lifecycle(LIFECYCLE_CIRCUIT_OPEN);
+                        publish_runtime_state();
                     } else {
-                        warn!("zygote crashed: {pid}（{crashes}/{} 次）", tracker.threshold);
+                        warn!("zygote crashed: {pid}（{crashes}/{} 次）", circuit.threshold());
                     }
                 }
                 EbpfEvent::RequireUprobeAttach(pid) => {
@@ -1699,11 +2526,22 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                         pac,
                     };
 
-                    task::spawn(async move {
-                        if let Err(err) = loader::handle_proc(pid, &config) {
-                            error!("failed to inject {pid}: {err}");
+                    if circuit.is_open() {
+                        // 熔断期间 eBPF 可能已经 SIGSTOP 了目标；必须立即放行，
+                        // 否则会留下永久暂停的子进程（ANR / 僵尸）。
+                        if let Err(err) = kill(Pid::from_raw(pid), Signal::SIGCONT) {
+                            warn!("[{pid}] circuit open: SIGCONT failed: {err}");
                         }
-                    });
+                        crate::loader::tlog(format!(
+                            "[{pid}] circuit open: skip RequireInject and SIGCONT"
+                        ));
+                    } else {
+                        task::spawn(async move {
+                            if let Err(err) = loader::handle_proc(pid, &config) {
+                                error!("failed to inject {pid}: {err}");
+                            }
+                        });
+                    }
                 }
                 EbpfEvent::RequireInjectTp(pid, uid) => {
                     // v0.2.0 tracepoint 档：eBPF 已 SIGSTOP，这里立即注入（不再等返回）
@@ -1719,11 +2557,20 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                         entry_pc: 0,
                         pac,
                     };
-                    task::spawn(async move {
-                        if let Err(err) = loader::handle_proc_tp(pid, uid as u32, &config) {
-                            error!("tracepoint inject {pid} failed: {err:#}");
+                    if circuit.is_open() {
+                        if let Err(err) = kill(Pid::from_raw(pid), Signal::SIGCONT) {
+                            warn!("[{pid}] circuit open: SIGCONT failed: {err}");
                         }
-                    });
+                        crate::loader::tlog(format!(
+                            "[{pid}] circuit open: skip RequireInjectTp and SIGCONT (uid={uid})"
+                        ));
+                    } else {
+                        task::spawn(async move {
+                            if let Err(err) = loader::handle_proc_tp(pid, uid as u32, &config) {
+                                error!("tracepoint inject {pid} failed: {err:#}");
+                            }
+                        });
+                    }
                 }
                 EbpfEvent::TraceProbe(pid) => {
                     // v0.2.0 只读探针：判断白名单后再采样，采样过程不改目标进程任何状态。
@@ -1735,7 +2582,7 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                         let allowed = SCOPE_MAP
                             .get()
                             .map(|m| {
-                                let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+                                let g = m.lock().unwrap_or_else(|e| e.into_inner());
                                 let all = g
                                     .get(&ALLOW_ALL_KEY, 0)
                                     .ok()
@@ -1802,6 +2649,127 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
         }
 
     }
+}
 
-    Ok(())
+
+#[cfg(test)]
+mod scope_plan_tests {
+    use super::*;
+
+    fn temp_scope_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "zl_monitor_scope_{tag}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).expect("temp scope dir");
+        dir
+    }
+
+    #[test]
+    fn module_scope_extras_only_accept_valid_entries() {
+        let dir = temp_scope_dir("parse");
+        std::fs::write(
+            dir.join("seccomp_mod.list"),
+            "# comment
+
+com.maple.detect
+com.chunqiunativecheck
+uid:10456
+system_server
+*\n@none\nuid:0\nbad-token!\n../escape
+",
+        )
+        .expect("scope");
+        std::fs::write(dir.join("vector_zd.list"), "com.framework.only\n").expect("framework");
+        let modules = vec!["seccomp_mod".to_string(), "vector_zd".to_string(), "../escape".to_string()];
+        let extras = module_scope_extras(&modules, &dir);
+        let entries: Vec<&str> = extras.iter().map(|e| e.entry.as_str()).collect();
+        assert!(entries.contains(&"com.maple.detect"));
+        assert!(entries.contains(&"com.chunqiunativecheck"));
+        assert!(entries.contains(&"uid:10456"));
+        assert!(entries.contains(&"uid:1000"));
+        assert!(!entries.contains(&"*"));
+        assert!(!entries.contains(&"@none"));
+        assert!(!entries.contains(&"uid:0"));
+        assert!(!entries.contains(&"bad-token!"));
+        assert!(!entries.contains(&"com.framework.only"));
+        assert!(extras.iter().all(|e| e.origin == ScopeOrigin::ModuleScope));
+        assert!(extras.iter().all(|e| e.modules == vec!["seccomp_mod".to_string()]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn module_scope_never_enters_base_entries_or_lsposed_uids() {
+        let allow = "com.vector.app\nuid:10456\n";
+        let extras = vec![ScopeExtra {
+            entry: "com.module.app".to_string(),
+            origin: ScopeOrigin::ModuleScope,
+            modules: vec!["seccomp_mod".to_string()],
+        }];
+        let deny = vec!["com.module.denied".to_string()];
+        let plan = scope_plan_with_extras(allow, &deny, extras, false);
+        assert_eq!(plan.base_entries, vec!["com.vector.app".to_string(), "uid:10456".to_string()]);
+        assert!(plan.merged.iter().any(|e| e == "com.module.app"));
+        assert!(!plan.base_entries.iter().any(|e| e == "com.module.app"));
+        assert!(plan.extras.iter().any(|e| e.entry == "com.module.app"));
+
+        let packages = "com.vector.app 10456\ncom.module.app 10500\n";
+        let uids = lsposed_uids_from(&plan.base_entries, packages);
+        assert!(uids.contains(&1000));
+        assert!(uids.contains(&10456));
+        assert!(!uids.contains(&10500), "第三方 scope 目标不得进入 want_lsposed");
+    }
+
+    #[test]
+    fn hotreload_watch_catches_scope_file_content_and_new_paths() {
+        let dir = temp_scope_dir("watch");
+        let first = dir.join("mod.list");
+        std::fs::write(&first, "com.example.a\n").expect("first");
+        let mut watch = HotreloadWatch::new(vec![dir.to_string_lossy().to_string(), first.to_string_lossy().to_string()]);
+        assert!(watch.changed(), "first pass must read");
+        assert!(!watch.changed(), "unchanged metadata must be debounced");
+
+        // 长度变化必然改变 FileStamp，不依赖 mtime 精度。
+        std::fs::write(&first, "com.example.a\ncom.example.b\n").expect("second");
+        assert!(watch.changed(), "content change must trigger");
+
+        let second = dir.join("new.list");
+        std::fs::write(&second, "com.example.c\n").expect("new");
+        let mut paths = vec![dir.to_string_lossy().to_string(), first.to_string_lossy().to_string()];
+        watch.replace_paths(paths.clone());
+        paths.push(second.to_string_lossy().to_string());
+        watch.replace_paths(paths);
+        assert!(watch.changed(), "new enabled module scope path must trigger");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod runtime_state_tests {
+    use super::*;
+
+    #[test]
+    fn runtime_state_formats_lifecycle_and_reload_counters() {
+        let body = runtime_state_body(
+            "tracepoint", "elf_loader", false, 2, 7, LIFECYCLE_LATE_LOAD, 3, 4,
+        );
+        for line in [
+            "version=v0.3.0", "mode=tracepoint", "loader_mode=elf_loader",
+            "circuit_open=0", "scope_count=7", "crash_count=2",
+            "lifecycle=late_load", "nested_zygote_skipped=3", "reload_count=4",
+        ] {
+            assert!(body.lines().any(|l| l == line), "missing {line}: {body}");
+        }
+        assert!(body.lines().any(|l| l.starts_with("updated_at=")));
+        let open = runtime_state_body(
+            "uprobe_fallback", "default", true, 9, 0, LIFECYCLE_CIRCUIT_OPEN, 0, 1,
+        );
+        assert!(open.contains("circuit_open=1"));
+        assert!(open.contains("lifecycle=circuit_open"));
+    }
 }

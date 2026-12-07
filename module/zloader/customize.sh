@@ -133,3 +133,12 @@ fi
 VAR_DIR=/data/adb/zloader-vector
 rm -f "$VAR_DIR/boot_guard.cnt" "$VAR_DIR/boot_guard.tripped" "$VAR_DIR/trying" 2>/dev/null
 ui_print "- boot guard state reset"
+
+# p10 收口：管理器解压后的 action.sh 可能丢失可执行位（RMX5060/SukiSU Nova 实测），
+# 这里显式补 0755；与打包脚本写入 zip 的外部权限属性形成双保险。
+if [ -f "$MODPATH/action.sh" ]; then
+    set_perm "$MODPATH/action.sh" 0 0 0755
+fi
+if [ -f "$MODPATH/bin/export_diag.sh" ]; then
+    set_perm "$MODPATH/bin/export_diag.sh" 0 0 0755
+fi

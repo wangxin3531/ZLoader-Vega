@@ -16,7 +16,9 @@ import hashlib
 import os
 import re
 import struct
+import subprocess
 import sys
+import tempfile
 import zipfile
 
 SRC_ROOT = sys.argv[1].rstrip("/")
@@ -26,8 +28,8 @@ MOD = os.path.join(SRC_ROOT, "module/zloader")
 RUST = os.path.join(SRC_ROOT, "zloader")
 A64 = os.path.join(RUST, "target/aarch64-linux-android/release")
 ARM32 = os.path.join(RUST, "target/armv7-linux-androideabi/release")
-VER = "v0.2.0"
-VCODE = "200"
+VER = "v0.3.0"
+VCODE = "300"
 
 BINS = {
     "bin/zloader": f"{A64}/zloader",
@@ -40,18 +42,22 @@ TEXT = {
     "bin/on_scope_change.sh": f"{MOD}/bin/on_scope_change.sh",
     "bin/reload_zloader.sh": f"{MOD}/bin/reload_zloader.sh",
     "bin/env_detect.sh": f"{MOD}/bin/env_detect.sh",
+    "bin/export_diag.sh": f"{MOD}/bin/export_diag.sh",
     "start_standalone.sh": f"{MOD}/start_standalone.sh",
     "customize.sh": f"{MOD}/customize.sh",
     "post-fs-data.sh": f"{MOD}/post-fs-data.sh",
     "service.sh": f"{MOD}/service.sh",
+    "action.sh": f"{MOD}/action.sh",
     "sepolicy.rule": f"{MOD}/sepolicy.rule",
     "uninstall.sh": f"{MOD}/uninstall.sh",
     "module.prop": f"{MOD}/module.prop",
     "webroot/index.html": f"{MOD}/webroot/index.html",
+    "config/zygiskd.compat": f"{MOD}/config/zygiskd.compat",
+    "config/allow.list": f"{MOD}/config/allow.list",
 }
 EXEC = ("bin/zloader", "bin/zl_companion", "bin/zl_scope_sync", "bin/on_scope_change.sh",
-        "bin/reload_zloader.sh", "bin/env_detect.sh", "start_standalone.sh", "customize.sh",
-        "post-fs-data.sh", "service.sh", "uninstall.sh")
+        "bin/reload_zloader.sh", "bin/env_detect.sh", "bin/export_diag.sh", "start_standalone.sh", "customize.sh",
+        "post-fs-data.sh", "service.sh", "action.sh", "uninstall.sh")
 FORBIDDEN = [r"(^|[|;&][ \t]*)awk[ \t(]", r"(^|[|;&][ \t]*)nohup[ \t]",
              r"(^|[|;&][ \t]*)od[ \t]", r"sed\s+-i", r"\[:space:\]",
              r"read\s+-t\s+0", r"(^|[|;&][ \t]*)unshare[ \t]"]
@@ -129,7 +135,7 @@ for n, p in TEXT.items():
 os.makedirs(os.path.dirname(OUT) or ".", exist_ok=True)
 with zipfile.ZipFile(OUT, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
     for n in sorted(new):
-        zi = zipfile.ZipInfo(n, date_time=(2026, 12, 3, 0, 0, 0))
+        zi = zipfile.ZipInfo(n, date_time=(2026, 12, 4, 0, 0, 0))
         zi.compress_type = zipfile.ZIP_DEFLATED
         zi.create_system = 3  # unix
         zi.external_attr = (0o100755 if n in EXEC else 0o100644) << 16
@@ -142,7 +148,7 @@ z = zipfile.ZipFile(OUT)
 names = z.namelist()
 print("[*] assertions")
 
-check("包内条目数 = 原包条目数", len(names) == len(new), f"{len(names)}")
+check("v0.3.0 成品包条目数 = 20", len(names) == 20, f"{len(names)}")
 
 # 1. 可执行位真实落盘
 bad_mode = [i.filename for i in z.infolist()
@@ -171,7 +177,8 @@ check("elf_loader 保留全部 memsz>0 的 PT_LOAD（不再按 X/W/offset 过滤
 check("elf_loader 含 offset≡vaddr 页对齐校验", "MisalignedSegment" in el)
 check("elf_loader 含 r_offset / 动态表范围校验", "RelocOutOfBounds" in el)
 check("elf_loader RELRO 不再被末尾 mprotect 撤销", "relro_range" in el)
-check("elf_loader sysv_lookup 比对符号名", 'cstr_at(strtab + s.name_off as usize) == name' in el)
+check("elf_loader sysv_lookup 比对符号名（bounded_cstr）",
+      'bounded_cstr(strtab, strtab_size, s.name_off as usize) == Some(name)' in el)
 # beta9-r2 工单：非可执行段拷贝落点 + arm64 cacheflush
 check("elf_loader 非可执行段拷到 bias+vaddr（fill_segment）",
       "fn fill_segment(" in el and "let dst = map.add((bias + s.vaddr) - map_vaddr);" in el)
@@ -204,7 +211,10 @@ zcb = new["bin/zl_companion"]
 check("Pre-flight 标头 v0.2.0", f"{VER} · Pre-flight".encode() in zl)
 check("companion 标头 v0.2.0", f"zl_companion start ({VER}".encode() in zcb)
 check("zloader 含 --late-inject-ss", b"late-inject-ss" in zl)
-check("liblsposed_loader 含 elf-loader 回退日志", b"[elf-loader] fallback to system linker" in new["lib/liblsposed_loader.so"])
+check("liblsposed_loader 含默认私有/强制系统回退日志",
+      b"custom ELF load ok (bypass system linker)" in new["lib/liblsposed_loader.so"]
+      and b"force system linker via anonymous memfd" in new["lib/liblsposed_loader.so"]
+      and b"private load failed, fallback to system linker" in new["lib/liblsposed_loader.so"])
 check("liblsposed_loader 含 MisalignedSegment 错误变体", b"MisalignedSegment" in new["lib/liblsposed_loader.so"])
 
 check("v0.1-beta10-r3 版本串 0 残留", b"v0.1-beta10-r3" not in zl and b"v0.1-beta10-r3" not in new["lib/liblsposed_loader.so"])
@@ -224,7 +234,7 @@ check("tracepoint 默认档 + use_uprobe.flag 回退开关", b"use_uprobe.flag" 
 check("reload_zloader.sh 优先 pidfile 判活（zloader_pid 函数 + RUNNING 输出）",
       b"zloader_pid" in new["bin/reload_zloader.sh"] and b"RUNNING" in new["bin/reload_zloader.sh"]
       and b'''pgrep -af '[b]in/zloader' || echo "NOT_RUNNING"''' not in new["bin/reload_zloader.sh"])
-check("WebUI 读 trigger_mode 显示档位", b"trigger_mode" in new["webroot/index.html"] and b"$TM" in new["webroot/index.html"])
+check("WebUI 读 runtime_state 的 mode 显示档位", b"runtime_state" in new["webroot/index.html"] and b"TM" in new["webroot/index.html"])
 check("tracepoint 档复用 companion 通道 + boot cfg 单批（同一套 broker 逻辑）",
       b"boot cfg done" in zl and b"companion socketpair ready" in zl)
 check("tracepoint 档外部 dlclose 自卸载 + 保留 no_self_unload.flag 开关",
@@ -240,7 +250,8 @@ check("attach_env 走 env_from_vm 强类型虚表（GetEnv 优先，EDETACHED �
       and "v1_1.AttachCurrentThread" in br_src)
 check("new_jstring 用真实 JNIEnv* 调函数表（table = *env）", "let table = *env;" in br_src)
 check("uid==1000 扫描 /proc 补判 system_server", "other_system_server_alive" in lr_src)
-check("use_uprobe.flag 支持 /data/adb 持久路径", b"/data/adb/zloader-vector/use_uprobe.flag" in zl)
+check("use_uprobe.flag 支持 ZLOADER_VARDIR 持久路径 + /dev 临时路径",
+      b"use_uprobe.flag" in zl and b"/dev/zloader-lsposed/use_uprobe.flag" in zl and b"ZLOADER_VARDIR" in zl)
 zy_src = open(os.path.join(RUST, "common/src/zygote.rs"), encoding="utf-8").read()
 check("tp_specialize 传扁平值数组（无 slots 二级指针）",
       "SpecializeArgs::from(vals.as_mut_ptr());" in br_src
@@ -276,8 +287,8 @@ check("Build7：FP 链定位抽到 common/stack.rs 且有 3 类场景单测",
       and "nested_one_frame_walks_to_parent" in st_src
       and "rejects_unaligned_out_of_range_and_cycle" in st_src
       and "rejects_orig_lr_still_inside_spec" in st_src)
-check("Build7：loader 复用 common walk_spec_lr（不再手写帧链）",
-      "use common::stack::walk_spec_lr;" in lr_src and "if !armed {" in lr_src)
+check("Build7：loader 复用 common 帧链逻辑（bounded walk，不再手写帧链）",
+      "use common::stack::" in lr_src and "walk_spec_lr_bounded" in lr_src and "if !armed {" in lr_src)
 check("Build7：post 走 SpecializeCommon 栈 LR → ZLB_TRAMPOLINE（仅兜底同步 post）",
       "fn arm_trampoline" in lr_src and "tracee.poke(lr_slot, target as u64)" in lr_src
       and "ZLB_TRAMPOLINE" in lr_src and "sign_lr(wrapper, library, tramp, pac, fp_spec)" in lr_src)
@@ -327,17 +338,13 @@ check("Build11：se_info/instruction_set 槽位偏移单测存在",
       "se_info_and_instruction_set_offsets_are_stable" in zy_tests)
 
 web = new["webroot/index.html"].decode()
-diag_block = web.split('<details class="diag"', 1)[1].split("</details>", 1)[0]
-check("Build11：WebUI 首页只留 4 行核心状态，其余 7 行进默认折叠抽屉",
-      all(f'id="{i}"' in diag_block for i in
-          ("st-sock", "st-comp", "st-loader", "st-mode", "st-bg", "st-log", "st-probe"))
-      and all(f'id="{i}"' not in diag_block for i in
-              ("st-zloader", "st-trig", "st-scope", "st-third"))
-      and "stDiag" in diag_block)
-check("Build11：诊断抽屉标题三语齐备，纯 LF 无 CDN",
-      'stDiag: "诊断详情"' in web and 'stDiag: "診斷詳情"' in web
-      and 'stDiag: "Diagnostics"' in web and "\r" not in web
-      and "cdn" not in web.lower())
+check("v0.2.6 D：WebUI 三区底栏（概览/模块/设置）",
+      all(f'id="view-{i}"' in web for i in ("home", "modules", "settings"))
+      and all(f'data-tab="{i}"' in web for i in ("home", "modules", "settings"))
+      and 'data-tab="scope"' not in web and "tabbar" in web)
+check("v0.2.6 D：WebUI 四语言词典齐备，纯 LF 无外链 CDN",
+      all(f'"{k}"' in web for k in ("zh-CN", "zh-TW", "en", "ja"))
+      and 'I18N' in web and "cdn" not in web.lower() and "\r" not in web)
 # ---------------- Build 12 ----------------
 ebpf_src = open(os.path.join(RUST, "loader/ebpf/src/main.rs"), encoding="utf-8").read()
 formal = ebpf_src.split("pub fn handle_sys_exit_setresuid(ctx: TracePointContext)", 1)[1].split("/// v0.2.0（任务 1 只读探针）", 1)[0]
@@ -347,6 +354,43 @@ check("Build12：正式档改停 setresgid（arm64 149 / arm32 210 / x86_64 119�
 check("Build12：高 32 位取 gid、低 32 位校验 uid==0，查表/上报都用 gid",
       "(ug >> 32) as i32" in formal and "cur_uid != 0 || gid <= 0" in formal
       and "gid | UID_KEY_TAG" in formal and "RequireInjectTp(pid, gid)" in formal)
+
+lsp_src = open(os.path.join(RUST, "api/lsposed-loader/src/lib.rs"), encoding="utf-8").read()
+stack_src = open(os.path.join(RUST, "common/src/stack.rs"), encoding="utf-8").read()
+check("p14-fd：lsposed post 两条路径仍无条件关 fd，child_zygote 强卸载分支已移除",
+      lsp_src.count("abi::close_companion_fd();") >= 2
+      and lsp_src.index("abi::close_companion_fd();") < lsp_src.index("if can_unload")
+      and "if child_zygote" not in lsp_src
+      and "is_child_zygote_selinux" not in lsp_src
+      and "force_dlclose" not in lsp_src)
+check("p10-fd：bridge trampoline 兜底关 fd",
+      "companion fd {} closed (trampoline)" in br_src)
+check("p10-fd：addr_in_range 覆盖 PAC/TBI 掩码与边界单测",
+      "pub fn addr_in_range" in stack_src
+      and "addr_in_range_handles_pac_tbi_and_edges" in stack_src)
+
+dlfcn_src = open(os.path.join(RUST, "api/lsposed-loader/src/dlfcn.rs"), encoding="utf-8").read()
+api_src = open(os.path.join(RUST, "api/lsposed-loader/src/api.rs"), encoding="utf-8").read()
+check("p12-fd：dlfcn 成功路径立即 drop memfd，0 处 std::mem::forget",
+      "std::mem::forget(memfd)" not in dlfcn_src
+      and "drop(memfd);" in dlfcn_src
+      and "memfd_is_closed_immediately_after_drop" in dlfcn_src)
+force_hits = []
+lsp_src_dir = os.path.join(RUST, "api/lsposed-loader/src")
+for dp, _, fs in os.walk(lsp_src_dir):
+    for name in fs:
+        path = os.path.join(dp, name)
+        try:
+            text = open(path, encoding="utf-8").read()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if "force_dlclose" in text:
+            force_hits.append(os.path.relpath(path, RUST))
+check("p14-fd：lsposed-loader/src 0 处 force_dlclose",
+      not force_hits)
+check("p14-fd：成品二进制 0 处 force_dlclose",
+      all(b"force_dlclose" not in new[n] for n in
+          ("bin/zloader", "lib/liblsposed_loader.so", "lib/liblsposed_loader32.so")))
 # ---------------- Build 13 ----------------
 check("Build13：uid<10000 系统/共享 UID 延迟到 setcontext 取真实包名（普通 App 仍同步 pre）",
       "is_server == 0 && (uid < 10000 || uid == 2000)" in br_src
@@ -357,13 +401,333 @@ check("Build13：datadir 按真实 pkgname 查 packages.list 第 4 列，查不�
 check("Build13：仅 uid==2000 回落 com.android.shell，其余系统 uid 原样透传",
       "if target_uid == 2000" in br_src and "TARGET_UID = uid;" in br_src
       and b"tp: setcontext uid=" in new["lib/liblsposed_loader.so"])
-_OLD_BRAND = b"Da" + b"Diovo"
-_OLD_CREDIT = b"Xtr" + b"Lumen"
-check("署名红线：0 旧项目名 / 0 旧署名",
-      all(_OLD_BRAND not in new[n] and _OLD_CREDIT not in new[n]
+# ---------------- Build 14 ----------------
+mon = open(os.path.join(RUST, "loader/userspace/src/monitor.rs"), encoding="utf-8").read()
+sa = new["start_standalone.sh"].decode()
+zc = open(os.path.join(RUST, "api/lsposed-loader/src/bin/zl_companion.rs"), encoding="utf-8").read()
+build_py = open(os.path.join(RUST, "xbuild/src/build.rs"), encoding="utf-8").read()
+build_sh = open(os.path.join(RUST, "scripts/build_linux.sh"), encoding="utf-8").read()
+check("Build14：tracepoint 启动失败自动回退 uprobe（load/attach 失败均捕获）",
+      "fn start_tracepoint_engine" in mon and "fallback_reason = Some(reason)" in mon
+      and "回退 uprobe 加载失败" in mon and "回退 uprobe attach 失败" in mon
+      and b"uprobe_fallback" in zl and "自动回退 uprobe".encode() in zl)
+check("Build14：uprobe 延迟加载（仅手动档或回退时 load）",
+      "tracepoint 档：跳过 uprobe load/attach" in mon and "fn load_uprobe" in mon
+      and "if use_uprobe {\n        load_uprobe" in mon
+      and "if !uprobe_loaded {" in mon)
+check("Build14：trigger_mode 写 uprobe / uprobe_fallback / tracepoint，并落盘 fallback_reason",
+      '"uprobe_fallback"' in mon and "fallback_reason" in mon and b"/fallback_reason" in zl)
+check("Build14：RingBuf→PerfEventArray 双字节码（xbuild/build_linux 均产两份）",
+      "perf-channel" in build_py and "zloader-ebpf-perf" in build_py
+      and "perf-channel" in build_sh and "zloader-ebpf-perf" in build_sh
+      and b"PerfEventArray" in zl and b"event channel backend" in zl)
+check("Build14：PerfEventArray 消费不再 unwrap（AsyncPerfEventArray + mpsc 汇总）",
+      "spawn_perf_consumers" in mon and "read_events" in mon and "AsyncPerfEventArray" in mon
+      and "RingBuf::try_from(channel).unwrap()" not in mon)
+check("Build14：APatch apd 探测与热策略（ksud → apd → magiskpolicy → supolicy）",
+      "for _kind in ksud apd magiskpolicy supolicy" in sa and "apd)" in sa
+      and "/data/adb/ap/bin/apd" in sa and '"$2" policy apply' in sa)
+check("Build14：ZLOADER_VARDIR 全链路（standalone 导出 + companion 读环境）",
+      'export ZLOADER_VARDIR="$VARDIR"' in sa and "fn vardir()" in zc
+      and "broker_sock_path()" in zc and "allow_list_path()" in zc)
+check("Build14：镜像目录不可写回退 $VARDIR/mirror",
+      'MIRROR_DIR="$VARDIR/mirror"' in sa and "tmpfs mirror unavailable" in sa)
+check("Build14：临时 Root 自适应 VECTOR_VARDIR",
+      'VECTOR_VARDIR="$VARDIR/vector_zd"' in sa and "_ZD_VV_EXPLICIT" in sa)
+check("Build14：清理 LD_LIBRARY_PATH / LD_PRELOAD + 重置 PATH",
+      "unset LD_LIBRARY_PATH LD_PRELOAD" in sa)
+check("Build14：module.prop 定位为 eBPF Zygote 注入框架（0 Zygisk API v4/v5 文案）",
+      "eBPF-based Zygote process injection framework" in new["module.prop"].decode()
+      and "Zygisk API v4/v5 injection runtime" not in new["module.prop"].decode()
+      and "Zygisk API v4/v5 runtime" not in new["service.sh"].decode())
+# ---------------- Build 14 审计尾项 ----------------
+zs = open(os.path.join(RUST, "api/lsposed-loader/src/bin/zl_scope_sync.rs"), encoding="utf-8").read()
+check("Build14尾项：enabled_module_ids 候选以 state_dir() 打头",
+      "fn enabled_module_list_candidates" in mon
+      and 'format!("{}/enabled_modules.list", state_dir())' in mon
+      and "/debug_ramdisk/zloader-lsposed/enabled_modules.list" in mon)
+check("Build14尾项：前置 tracepoint 挂载失败不中断（pre_tp_errors 统一归因）",
+      "pre_tp_errors" in mon and "前置 tracepoint 挂载不完整" in mon
+      and "attach_tracepoint(&mut ebpf, category, name)?" not in mon)
+check("Build14尾项：zl_scope_sync 运行白名单跟随 ZLOADER_VARDIR",
+      "fn vardir()" in zs and "fn runtime_list()" in zs
+      and "format!(\"{}/allow.list\", vardir())" in zs
+      and b"ZLOADER_VARDIR" in new["bin/zl_scope_sync"])
+check("v0.3.0 终版：zl_scope_sync 映射 com.android.shell -> uid:2000",
+      '"com.android.shell" => "uid:2000".to_string()' in zs
+      and "com_android_shell_maps_to_uid2000" in zs)
+check("v0.3.0 decouple：zl_scope_sync 自动区块只收 raw 且 deny 仍生效",
+      "fn compose_synced(raw: &[String], deny: &[String])" in zs
+      and "vector_sync_only_contains_raw_scopes_and_deny_filters_them" in zs
+      and "read_deny_entries" in zs
+      and "common::scope::apply_deny_list" in zs
+      and "external_scope_targets" not in zs
+      and "manual_set.contains(\"uid:2000\")" not in zs)
+check("Build14尾项：cmd_status 输出 ENGINE_MODE / FALLBACK_REASON + mirror 标记探测",
+      "ENGINE_MODE:" in sa and "FALLBACK_REASON:" in sa
+      and '"$VARDIR/mirror/use_system_linker.flag"' in sa
+      and "/debug_ramdisk/zloader-lsposed/use_system_linker.flag" in sa)
+check("Build14：env_detect 调用方 VARDIR 优先于外部 ZLOADER_VARDIR",
+      'VARDIR="$_zd_caller_var"' in new["bin/env_detect.sh"].decode())
+check("Build14：service.sh 动态描述读取 trigger_mode（含 uprobe_fallback）",
+      "trigger_mode" in new["service.sh"].decode() and "uprobe_fallback" in new["service.sh"].decode())
+
+# ---------------- v0.2.2 去 memfd / 私有 Linker ----------------
+elf_src = open(os.path.join(RUST, "api/lsposed-loader/src/elf_loader.rs"), encoding="utf-8").read()
+elf_prod = elf_src.split("#[cfg(test)]")[0]
+versioned_block = elf_prod.split("unsafe fn versioned_dlsym(", 1)[1].split("// 加载句柄", 1)[0]
+ldr_src = open(os.path.join(RUST, "loader/userspace/src/loader.rs"), encoding="utf-8").read()
+lib_src = open(os.path.join(RUST, "api/lsposed-loader/src/lib.rs"), encoding="utf-8").read()
+dlfcn_src = open(os.path.join(RUST, "api/lsposed-loader/src/dlfcn.rs"), encoding="utf-8").read()
+abi_src = open(os.path.join(RUST, "api/lsposed-loader/src/abi.rs"), encoding="utf-8").read()
+check("v0.2.2：elf_loader 补 DT_RELR / DT_ANDROID_REL[A] / SLEB128",
+      "DT_RELR: i64 = 36" in elf_src and "DT_ANDROID_RELA" in elf_src
+      and "fn decode_sleb128" in elf_src and "APS2" in elf_src)
+check("v0.2.2：PT_TLS 不再拒绝（静态/动态 TLS + TLSDESC + DTPMOD/DTPREL/TPREL）",
+      "return Err(ElfLoadError::UnsupportedTls" not in elf_prod and "out.tls = Some(seg)" in elf_src
+      and "TLS_DESC" in elf_src and "tlsdesc_resolver" in elf_src
+      and "private_tls_get_addr" in elf_src)
+check("v0.2.2：私有模块表 + dl_iterate_phdr / __cxa_atexit 隔离",
+      "static PRIVATE_MODULES" in elf_src and "fn private_dl_iterate_phdr" in elf_src
+      and "fn private_cxa_atexit" in elf_src and "fn finalize_module_range" in elf_src
+      and "fn system_dl_iterate_phdr" in elf_src)
+check("v0.2.2 阶段二：独立 PF_X 段用密封空名 memfd 文件背书，非匿名可执行",
+      "fn can_file_back_exec_segment" in elf_prod
+      and "fn create_sealed_exec_memfd" in elf_prod
+      and "::common::memfd::MEMFD_NAME_C" in elf_prod
+      and "libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING" in elf_prod
+      and "libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK" in elf_prod
+      and "drop(exec_memfd);" in elf_prod
+      and "forget(exec_memfd)" not in elf_prod
+      and "file_backed_exec_starts.contains(&start)" in elf_prod)
+check("v0.2.6：私有 ELF 装载为默认，use_system_linker.flag 明确回退",
+      "fn remote_elf_load" in ldr_src and "use_elf_loader_enabled" in ldr_src
+      and "default loader path: private ELF loader" in ldr_src
+      and "use_system_linker.flag enabled, using standard linker" in ldr_src
+      and "ZLOADER_USE_ELF_LOADER" in ldr_src
+      and ldr_src.index("use_elf_loader_enabled()") < ldr_src.index("remote_dlopen_memfd(wrapper, bridge)")
+      and "fallback to standard linker" in ldr_src)
+check("v0.2.2：远程装载全程 mmap 匿名 + 私有重定位 + 权限收口",
+      "libc::MAP_PRIVATE | libc::MAP_ANONYMOUS" in ldr_src
+      and ("1027" in ldr_src and "23 /* R_ARM_RELATIVE */" in ldr_src)
+      and "process_vm_writev" in ldr_src and "mprotect" in ldr_src)
+check("v0.2.2：maps 自检改为私有模块表 + 回调握手（0 MEMFD_MAPS_PREFIX 计数）",
+      "MEMFD_MAPS_PREFIX" not in ldr_src and "private_state" in ldr_src
+      and "handshake" in ldr_src and "ZLB_TRAMPOLINE" in ldr_src)
+check("v0.2.2：bridge 自身 cxa/phdr 导入指向自身私有实现（导出符号存在）",
+      "zlb_private_cxa_atexit" in elf_src and "zlb_private_dl_iterate_phdr" in elf_src
+      and "zlb_register_bootstrap_module" in elf_src
+      and b"zlb_private_cxa_atexit" in new["lib/liblsposed_loader.so"]
+      and b"zlb_register_bootstrap_module" in new["lib/liblsposed_loader.so"])
+check("v0.2.2：open_payload 不再走 memfd",
+      "open_as_memfd" not in lib_src and "memfd_load::open_as_memfd" not in lib_src)
+check("v0.2.2 审计尾项：APS2 标准分组头（总数/组大小/四个标志位）",
+      "APS2_GROUPED_BY_INFO" in elf_src and "APS2_GROUPED_BY_OFFSET_DELTA" in elf_src
+      and "APS2_GROUPED_BY_ADDEND" in elf_src and "APS2_GROUP_HAS_ADDEND" in elf_src
+      and "num_relocs - done" in elf_src and "let count = decode_sleb128" not in elf_src)
+check("v0.2.2 审计尾项：TLSDESC 汇编垫片保存通用/向量寄存器并直接调用",
+      "zlb_tlsdesc_resolver_trampoline" in elf_src and "stp     q0, q1" in elf_src
+      and "stp     x1, x2" in elf_src and "bl      zlb_tlsdesc_resolver_body" in elf_src)
+check("v0.2.2 审计尾项：调试开关探测对齐 state_dir / zloader_core",
+      "crate::monitor::state_dir()" in ldr_src
+      and "/debug_ramdisk/zloader-lsposed/use_system_linker.flag" in ldr_src
+      and "/data/adb/modules/zloader_core/use_system_linker.flag" in ldr_src
+      and "/data/adb/modules/zloader/use_system_linker.flag" not in ldr_src)
+check("v0.2.2 紧急修复：maps 纯函数解析，offset 取 fields[1]",
+      "fn parse_maps_libs" in elf_src and "fields[1] != \"00000000\"" in elf_src
+      and "fields[4..].join(\" \")" in elf_src)
+check("v0.2.2 紧急修复：dl_iterate_phdr 增加 RTLD_DEFAULT 兜底",
+      "RTLD_DEFAULT" in elf_src and "dl_iterate_phdr\\0" in elf_src)
+check("v0.2.2 收口：dlfcn 默认私有 ELF 加载，失败安全回退匿名 memfd + drop(memfd)",
+      "force system linker via anonymous memfd" in dlfcn_src
+      and "private load failed, fallback to system linker" in dlfcn_src
+      and "select_dlopen_strategy" in dlfcn_src and "copy_to_memfd" in dlfcn_src
+      and "SYS_memfd_create" in dlfcn_src and "drop(memfd)" in dlfcn_src
+      and dlfcn_src.count("drop(memfd);") == 2
+      and "forget(memfd)" not in dlfcn_src
+      and "trace_api_err" in dlfcn_src
+      and "pub(crate) fn trace_api_err" in abi_src)
+check("v0.2.2 软重启：导出符号复用已加 bias 的 sym_count，不再解引用相对 gnu_hash",
+      "for i in 0..sym_count" in elf_prod
+      and "if symbols.is_empty()" not in elf_prod
+      and "if let Some(h) = parsed.gnu_hash" not in elf_prod)
+check("v0.2.2 软重启：maps 只收可读且以 .so 结尾的映射",
+      "!fields[0].starts_with('r')" in elf_prod and "!path.ends_with(\".so\")" in elf_prod)
+check("v0.2.2 软重启：STT_GNU_IFUNC 走 dlsym / resolver，external 用 min_load_vaddr 算 bias",
+      "sym_type: info & 0x0f" in elf_prod and "s.sym_type == 10" in elf_prod
+      and "fn min_load_vaddr" in elf_prod and "fn ifunc_addr" in elf_prod
+      and "libc::AT_HWCAP" in elf_prod)
+sym_addr_block = elf_prod.split("unsafe fn sym_addr(", 1)[1].split("// --- 私有模块表登记", 1)[0]
+check("v0.2.2 软重启：sym_addr 私有符号后先版本 soname，再 dlsym(RTLD_DEFAULT)，最后磁盘 ELF 扫描",
+      "private_symbol(&name)" in sym_addr_block
+      and "versioned_dlsym(soname, &name, required_ver, libs)" in sym_addr_block
+      and "libc::dlsym(libc::RTLD_DEFAULT" in sym_addr_block
+      and sym_addr_block.index("private_symbol(&name)") < sym_addr_block.index("versioned_dlsym(soname, &name, required_ver, libs)")
+      and sym_addr_block.index("versioned_dlsym(soname, &name, required_ver, libs)") < sym_addr_block.index("libc::dlsym(libc::RTLD_DEFAULT")
+      and sym_addr_block.index("libc::dlsym(libc::RTLD_DEFAULT") < sym_addr_block.index("external_symbol(libs, &name, required, required_ver)"))
+check("v0.2.2 软重启：mprotect 返回值检查，失败按加载失败清理",
+      "if rc != 0" in elf_prod and "mprotect(start, end, libc::PROT_READ)?" in elf_prod)
+check("v0.2.2 软重启：gnu_symbol_count 空 bucket 不读 chains.add(0)",
+      "let mut last = 0usize" in elf_prod and "if last < symoffset || last == 0" in elf_prod)
+check("v0.2.2 软重启：补真实 load() → find_symbol() → unload() 端到端回归",
+      "fn load_minimal_elf_with_gnu_hash_end_to_end" in elf_src
+      and "handle.find_symbol(\"foo\")" in elf_src)
+# ---------------- v0.2.2 深度清雷（本轮 6 项） ----------------
+check("清雷1：整块 PROT_NONE 预留 + 共享页 mprotect(RW)；MAP_FIXED 仅文件背书 PF_X 一次",
+      "libc::PROT_NONE" in elf_prod
+      and "libc::PROT_READ | libc::PROT_WRITE" in elf_prod
+      and "load_shared_page_pt_loads_keep_first_segment" in elf_src
+      and elf_prod.count("libc::MAP_FIXED") == 1)
+check("清雷1：共享页 PT_LOAD 端到端单测存在",
+      "load_shared_page_pt_loads_keep_first_segment" in elf_src)
+check("清雷1：deferred_ifuncs 收集 IRELATIVE / 已定义 IFUNC",
+      "struct DeferredIfunc" in elf_prod and "deferred_ifuncs.push" in elf_prod
+      and "s.shndx != 0 && s.sym_type == 10" in elf_prod)
+check("清雷1：IRELATIVE 分支只入队，不直接调用 resolver",
+      "deferred_ifuncs.push" in elf_prod.split("reloc::IRELATIVE", 1)[1].split("other =>", 1)[0]
+      and "call_ifunc_resolver" not in elf_prod.split("reloc::IRELATIVE", 1)[1].split("other =>", 1)[0])
+check("清雷1：PF_X 先 RX + clear_cache，再统一执行 deferred IFUNC",
+      "for &(start, end) in &exec_ranges" in elf_prod
+      and "apply_deferred_ifuncs(" in elf_prod
+      and "unsafe { clear_cache(start, end); }" in elf_prod)
+check("清雷1：AArch64 IFUNC 双参数 ABI（hwcap | 1<<62 + IfuncArg）",
+      "AT_HWCAP2" in elf_prod and "1u64 << 62" in elf_prod
+      and "struct IfuncArg" in elf_prod)
+check("清雷1：已定义 IFUNC 漏 defer 时 sym_addr 直接 MissingSymbol",
+      "如果被直接调用说明调用方漏了 defer" in elf_prod and "return Err(ElfLoadError::MissingSymbol(name.to_string()).into());" in elf_prod)
+check("清雷1：deferred 顺序/addend 单测存在",
+      "deferred_ifuncs_apply_in_order" in elf_src)
+check("清雷2：DT_NEEDED 动态项收集 + 纯文件名 dlopen(RTLD_NOW|RTLD_GLOBAL) + 刷新 libs",
+      "let needed_offsets" in elf_prod and "DT_NEEDED" in elf_prod
+      and "libc::dlopen(c_name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL)" in elf_prod
+      and "libs = loaded_libraries()" in elf_prod)
+check("清雷2：跳过含 /、非 .so、自身 loader/bridge 的依赖",
+      'name.contains(\'/\')' in elf_prod and 'name.ends_with(".so")' in elf_prod
+      and 'name == "liblsposed.so"' in elf_prod and 'name == "liblsposed_loader.so"' in elf_prod)
+check("清雷3：relro_bounds 尾页冲突回退 align_down",
+      "fn relro_bounds" in elf_prod and "align_down(raw_end, ps)" in elf_prod
+      and "writable_in_tail" in elf_prod and "relro_bounds_keeps_writable_data_page_writable" in elf_src)
+check("清雷4：private_dl_iterate_phdr 快照持有 CString 克隆",
+      "fn private_modules_snapshot" in elf_prod and "m.name.clone()" in elf_prod
+      and "let name_ptr = name.as_ptr();" in elf_prod
+      and "private_module_snapshot_keeps_cstring_alive" in elf_src)
+check("清雷5：TlsNode 保存 raw mmap 地址，析构 munmap(raw)",
+      "raw: usize" in elf_prod and "(*new_node).raw = raw as usize;" in elf_prod
+      and "libc::munmap((*node).raw as *mut c_void, (*node).size)" in elf_prod
+      and "tls_node_keeps_original_mmap_address" in elf_src)
+check("清雷6：已定义 IFUNC 导出值也在 RX 后解析",
+      "已定义 IFUNC 的导出值也要在 .text RX 之后解析" in elf_prod)
+
+# ---------------- v0.2.2 external_symbol 精准修复 ----------------
+ext_block = elf_prod.split("unsafe fn external_symbol", 1)[1].split("// ---------------------------------------------------------------------------\n// 加载句柄", 1)[0]
+sys_block = elf_prod.split("fn system_dl_iterate_phdr", 1)[1].split("/// 快照必须", 1)[0]
+slice_block = elf_prod.split("fn slice_cstr", 1)[1].split("fn read_sym_bytes", 1)[0]
+check("external_symbol 新增纯 bytes 切片解析链路",
+      "fn vaddr_to_file_offset" in elf_prod and "fn slice_cstr" in elf_prod
+      and "fn read_sym_bytes" in elf_prod and "fn gnu_lookup_bytes" in elf_prod
+      and "fn sysv_lookup_bytes" in elf_prod and "fn find_symbol_in_elf_bytes" in elf_prod)
+check("external_symbol 不再对进程内存做 bias+parsed.* / cstr_at 解引用",
+      "fn scan_library_symbol" in elf_prod
+      and "find_symbol_in_elf_bytes(bytes, parsed, name, want_ver)" in elf_prod
+      and "gnu_lookup(bias +" not in ext_block and "cstr_at(strtab +" not in ext_block
+      and "gnu_lookup(" not in ext_block and "sysv_lookup(" not in ext_block)
+check("slice_cstr 全程零 unsafe / 零 CStr::from_ptr",
+      "unsafe" not in slice_block and "CStr::from_ptr" not in slice_block
+      and "std::str::from_utf8" in slice_block)
+check("system_dl_iterate_phdr 先 dlsym(RTLD_DEFAULT)，再 external_symbol 兜底",
+      "libc::dlsym(libc::RTLD_DEFAULT" in sys_block
+      and sys_block.index("libc::dlsym(libc::RTLD_DEFAULT") < sys_block.index("external_symbol(&libs")
+      and "private_dl_iterate_phdr as usize" in sys_block
+      and "zlb_private_dl_iterate_phdr as usize" in sys_block)
+check("system_dl_iterate_phdr 兜底只扫 libc.so / libdl.so",
+      'l.soname == "libc.so" || l.soname == "libdl.so"' in sys_block)
+check("external_symbol 两项纯切片安全单测存在",
+      "find_symbol_in_elf_bytes_resolves_without_live_memory" in elf_src
+      and "find_symbol_in_elf_bytes_rejects_corrupt_name_offset" in elf_src)
+
+# ---------------- v0.2.2 DT_ANDROID_RELR / APS2 / init guard ----------------
+check("DT_ANDROID_RELR 三常量已定义并在 parse_elf 中处理",
+      "0x6fff_e000" in elf_prod and "DT_ANDROID_RELRSZ" in elf_prod
+      and "DT_ANDROID_RELRENT" in elf_prod
+      and "DT_ANDROID_RELR => out.android_relr" in elf_prod
+      and "DT_ANDROID_RELRSZ => out.android_relr_sz" in elf_prod
+      and "DT_ANDROID_RELRENT => out.android_relr_ent" in elf_prod)
+check("android_relr 范围校验 + RELR helper checked_add",
+      'check_range!("android_relr"' in elf_prod
+      and "fn apply_relr_table" in elf_prod
+      and "checked_mul(ptr_sz)" in elf_prod)
+check("DT_RELR / DT_ANDROID_RELR 同址去重",
+      "let duplicate = parsed.relr.map_or" in elf_prod
+      and "old == r && parsed.relr_sz == parsed.android_relr_sz" in elf_prod)
+check("APS2 addend 跨组持久差分 + RELA 允许省略 HAS_ADDEND",
+      "let mut addend: i128 = 0;" in elf_prod
+      and "addend = addend.checked_add" in elf_prod
+      and "let has_addend = is_rela && flags & APS2_GROUP_HAS_ADDEND != 0;" in elf_prod
+      and "DT_ANDROID_RELA 必须声明组内带 addend" not in elf_prod)
+check("DT_INIT / DT_INIT_ARRAY / DT_FINI / DT_FINI_ARRAY 落点守卫",
+      "let guard_entry = |f: usize" in elf_prod
+      and 'guard_entry(f, "DT_INIT"' in elf_prod
+      and 'guard_entry(f, "DT_INIT_ARRAY", Some(i))' in elf_prod
+      and 'guard_entry(f, "DT_FINI_ARRAY", Some(i))' in elf_prod
+      and 'guard_entry(f, "DT_FINI"' in elf_prod
+      and "0xb9350" in elf_src)
+check("DT_ANDROID_RELR / APS2 / 未重定位 init 四项单测存在",
+      "load_applies_dt_android_relr_to_init_array" in elf_src
+      and "load_deduplicates_identical_dt_relr_and_dt_android_relr" in elf_src
+      and "decode_android_relocs_aps2_delta_addend_and_zero_addend_group" in elf_src
+      and "load_rejects_unrelocated_init_array_entry" in elf_src)
+
+# ---------------- v0.2.2 全仓 ELF 字符串裸读清零 / 崩溃栈增强 ----------------
+check("elf_loader：生产代码零 cstr_at / 零裸 C 字符串解引用",
+      "cstr_at" not in elf_prod and "CStr::from_ptr" not in elf_prod
+      and "libc::strlen" not in elf_prod)
+check("elf_loader：bounded_cstr 边界检查与无 NUL 测试",
+      "fn bounded_cstr" in elf_prod
+      and "if strtab == 0 || off >= strtab_size" in elf_prod
+      and "bytes.iter().position(|&b| b == 0)" in elf_prod
+      and "bounded_cstr_rejects_out_of_bounds_and_unterminated" in elf_src)
+check("elf_loader：gnu/sysv 查询带 strtab_size 与 sym_count",
+      "strtab_size: usize" in elf_prod and "sym_count: usize" in elf_prod
+      and "if idx >= sym_count" in elf_prod
+      and "bounded_cstr(strtab, strtab_size, s.name_off as usize)" in elf_prod)
+pl_src = open(os.path.join(RUST, "api/lsposed-loader/src/plthook.rs"), encoding="utf-8").read()
+check("plthook：零 strtab 裸 C 字符串解引用",
+      "CStr::from_ptr((strtab +" not in pl_src)
+check("plthook：可读 PT_LOAD + DT_STRSZ + bounded_strtab",
+      "const PF_R: u32 = 4;" in pl_src and "const DT_STRSZ" in pl_src
+      and "let in_loaded_seg = |addr: usize, len: usize|" in pl_src
+      and "fn bounded_strtab" in pl_src
+      and "if strsz != 0 { strsz.min(str_remain) } else { str_remain.min(4096) }" in pl_src)
+check("bridge：零 strtab 裸 C 字符串解引用 + 可读段/STRSZ 校验",
+      "CStr::from_ptr((strtab +" not in br_src
+      and "const DT_STRSZ" in br_src and "const PF_R: u32 = 4;" in br_src
+      and "let in_loaded_seg = |addr: usize, len: usize|" in br_src
+      and "fn bounded_strtab" in br_src)
+check("zloader：CRASH 后打印 6 层 AArch64 FP 回溯",
+      "CRASH bt:" in ldr_src
+      and "regs.regs.regs[29]" in ldr_src
+      and "for _ in 0..6" in ldr_src
+      and "next - fp > 0x100000" in ldr_src
+      and "module_bounds(pid, loader)" in ldr_src)
+
+check("署名红线：0 DaDiovo / 0 XtrLumen",
+      all(b"DaDiovo" not in new[n] and b"XtrLumen" not in new[n]
           for n in names if not n.endswith(".html")))
 mp = new["module.prop"].decode()
 check("module.prop version/versionCode", f"version={VER}" in mp and f"versionCode={VCODE}" in mp)
+
+# v0.3.0：脚本 sh -n 与 WebUI node --check
+for n, src in TEXT.items():
+    if n.endswith(".sh"):
+        r = subprocess.run(["sh", "-n", src], capture_output=True, text=True)
+        check(f"v0.3.0：{n} sh -n", r.returncode == 0, (r.stderr or "")[:120])
+_js_parts = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", web, re.S)
+_js_tmp = tempfile.NamedTemporaryFile(suffix=".js", delete=False)
+_js_tmp.write(("\n".join(_js_parts)).encode())
+_js_tmp.close()
+_r = subprocess.run(["node", "--check", _js_tmp.name], capture_output=True, text=True)
+check("v0.3.0：WebUI node --check", _r.returncode == 0, (_r.stderr or "")[:160])
+os.unlink(_js_tmp.name)
 
 # 脚本红线
 for n in names:
@@ -380,11 +744,116 @@ check("customize.sh 无 exit 字面量（只用 abort）", not re.search(r"(^|[^
 check("sepolicy 无 execmem（忽略注释行）",
       "execmem" not in "\n".join(l for l in new["sepolicy.rule"].decode().splitlines()
                                  if not l.lstrip().startswith("#")))
+active_sepolicy = [l for l in new["sepolicy.rule"].decode().splitlines()
+                   if l.strip() and not l.lstrip().startswith("#")]
+check("sepolicy 活跃规则 0 条（仅允许注释）", not active_sepolicy)
 check("sepolicy 保留 companion/scope socket 类型", b"zloader_companion_sock" in new["sepolicy.rule"]
       and b"zloader_scope_sock" in new["sepolicy.rule"])
 check("jit-cache 字符串 0 命中", b"jit-cache" not in new["lib/liblsposed_loader.so"]
       and b"jit-cache" not in new["lib/liblsposed_loader32.so"])
 check("无 /data/local/tmp 后门路径", not any(b"/data/local/tmp/daemon.apk" in new[n] for n in names))
+
+# v0.2.2 稳定性熔断 / 兼容性加固硬项
+mon_src = open(os.path.join(RUST, "loader/userspace/src/monitor.rs"), encoding="utf-8").read()
+circuit_src = open(os.path.join(RUST, "common/src/circuit.rs"), encoding="utf-8").read()
+check("common 实现 CircuitBreaker（窗口阈值 + 强制打开 + 显式复位）",
+      "pub struct CircuitBreaker" in circuit_src and "observe_crash_at" in circuit_src and "pub fn reset(&mut self)" in circuit_src)
+check("monitor 300s/3 次熔断并写 circuit_open.state",
+      "circuit_open.state" in mon_src and "write_circuit_state" in mon_src and "BOOTLOOP_DETECT_THRESHOLD: usize = 3" in mon_src)
+check("monitor 熔断期间跳过两类注入并 SIGCONT 放行",
+      "skip RequireInject" in mon_src and "skip RequireInjectTp" in mon_src and "Signal::SIGCONT" in mon_src
+      and "if circuit.is_open()" in mon_src)
+check("monitor runtime_state 原子发布（临时文件 + rename）",
+      "runtime_state" in mon_src and "write_atomic" in mon_src and "std::fs::rename(&tmp, path)" in mon_src)
+check("monitor 删除 circuit_open.state 后自动恢复注入",
+      "状态文件已删除，熔断解除" in mon_src and "circuit.reset()" in mon_src)
+check("common 含宿主熔断单测（2 次不熔断/第 3 次熔断/窗口重置）",
+      "circuit_breaker_trips_on_third_crash_in_window" in circuit_src
+      and "circuit_breaker_window_expires_and_resets_count" in circuit_src)
+
+check("loader 默认私有 ELF 装载，保留标准 linker 回退",
+      "use_elf_loader_enabled()" in lr_src and "match remote_elf_load" in lr_src
+      and "default loader path: private ELF loader" in lr_src)
+check("loader 支持 use_system_linker.flag 与 ZLOADER_USE_ELF_LOADER=0 回退",
+      "use_system_linker.flag" in lr_src and "ZLOADER_USE_ELF_LOADER" in lr_src
+      and "ZLOADER_USE_SYSTEM_LINKER" in lr_src)
+check("loader 私有装载失败安全回退标准路径（不中断启动）",
+      "fallback to standard linker" in lr_src and "private ELF load failed" in lr_src)
+check("loader 写回远程 pc 前清 PSTATE.BTYPE",
+      "clear_btype" in lr_src and "raw.pstate = clear_btype(raw.pstate)" in lr_src)
+check("loader 读取 maps 中 sp 所在 rw 栈区间并调用 bounded walk",
+      "rw_stack_range" in lr_src and "walk_spec_lr_bounded" in lr_src and "可读写栈区间" in lr_src)
+
+stack_src = open(os.path.join(RUST, "common/src/stack.rs"), encoding="utf-8").read()
+check("stack 提供 clear_btype + 帧边界校验",
+      "pub const fn clear_btype" in stack_src and "walk_spec_lr_bounded" in stack_src
+      and "stack_lo" in stack_src and "stack_hi" in stack_src)
+check("stack 单测覆盖正常链/越界/非对齐/循环",
+      "bounded_normal_chain" in stack_src and "bounded_rejects_fp_outside_stack" in stack_src
+      and "bounded_rejects_unaligned_without_peek" in stack_src and "bounded_rejects_cycle" in stack_src)
+check("stack 单测覆盖 clear_btype 位掩码", "clear_btype_only_clears_bits_10_11" in stack_src)
+
+abi_src = open(os.path.join(RUST, "api/lsposed-loader/src/abi.rs"), encoding="utf-8").read()
+check("abi hookJniNativeMethods 校验 env/class/methods/num",
+      "fn api_hook_jni" in abi_src and "num <= 0" in abi_src and "MAX_JNI_METHODS" in abi_src)
+check("abi 用安全只读复制校验 JNI 方法表/字符串",
+      "process_vm_readv" in abi_src and "read_self_cstr" in abi_src and "RawNativeMethod" in abi_src)
+check("abi 通过 RegisterNatives 回写，失败不破坏原表",
+      "RegisterNatives" in abi_src and "原表未改" in abi_src)
+check("abi 含 JNI 空参数/非法 num/结构布局单测",
+      "hook_jni_rejects_null_and_bad_num" in abi_src and "jni_native_method_layout_matches_standard" in abi_src)
+
+check("包内含 action.sh 且为 0755", "action.sh" in names and "action.sh" in EXEC)
+action_info = next((i for i in z.infolist() if i.filename == "action.sh"), None)
+check("p10：customize.sh 补 action.sh 0755，zip 条目外部属性 0755",
+      'set_perm "$MODPATH/action.sh" 0 0 0755' in cz
+      and action_info is not None
+      and ((action_info.external_attr >> 16) & 0o777) == 0o755)
+check("action.sh 读同一 runtime_state 并支持 clear",
+      b"/dev/zloader-lsposed" in new["action.sh"]
+      and b"/debug_ramdisk/zloader-lsposed" in new["action.sh"]
+      and b"runtime_state" in new["action.sh"] and b"circuit_open.state" in new["action.sh"])
+check("service.sh 的 module.prop 描述读 runtime_state",
+      b"runtime_state" in new["service.sh"] and b"loader_mode" in new["service.sh"]
+      and b"Circuit Open" in new["service.sh"])
+check("v0.2.6 D：WebUI 概览读取 runtime_state 的装载/熔断/作用域/崩溃字段",
+      b"runtime_state" in new["webroot/index.html"] and b"circuit_open" in new["webroot/index.html"]
+      and b"loader_mode" in new["webroot/index.html"] and b"home-loader" in new["webroot/index.html"])
+check("runtime_state 字段完整（version/mode/loader_mode/circuit_open/scope_count/crash_count）",
+      all(x in mon_src for x in ("version={RUNTIME_VERSION}", "mode={mode}", "loader_mode=", "circuit_open=", "scope_count=", "crash_count=")))
+check("ZlbBootCfg 定长字段偏移已随 v0.3.0 自卸载字段后移到 72",
+      "pub const CFG_OFF_MODS_BUF: usize = 72;" in br_src
+      and "pub enabled_mods_buf: [u8; ZLB_BOOT_CFG_MODS_CAP]" in br_src)
+check("p14：dlfcn 强制系统 linker 应急开关与 loader 路径对齐（VARDIR/vector/probe/三处 flag）",
+      "ZLOADER_USE_SYSTEM_LINKER" in dlfcn_src
+      and "/dev/zloader-lsposed/use_system_linker.flag" in dlfcn_src
+      and "/debug_ramdisk/zloader-lsposed/use_system_linker.flag" in dlfcn_src
+      and "/data/adb/modules/zloader_core/use_system_linker.flag" in dlfcn_src
+      and "/data/adb/zloader-vector/use_system_linker.flag" in dlfcn_src
+      and "/data/adb/zloader-probe/use_system_linker.flag" in dlfcn_src
+      and "ZLOADER_VARDIR" in dlfcn_src)
+check("p14：dlfcn 策略单测覆盖默认私有/强制系统，且保留 memfd 关闭单测",
+      "default_uses_private_elf_loader" in dlfcn_src
+      and "force_system_overrides_default" in dlfcn_src
+      and "memfd_is_closed_immediately_after_drop" in dlfcn_src)
+check("p10：abi 短读分块与 JNI 异常/局部引用清理",
+      "read_self_mem_partial" in abi_src and "buf[..n]" in abi_src
+      and "(table.ExceptionClear)(env_ptr)" in abi_src and "(table.DeleteLocalRef)(env_ptr, class)" in abi_src)
+check("p10：abi 新增短读与 JNI 清理单测",
+      "cstr_accepts_short_read_at_page_boundary" in abi_src
+      and "hook_jni_find_class_null_clears_exception" in abi_src
+      and "DELETE_CALLS" in abi_src)
+check("v0.2.6 D：WebUI 冲突/熔断横幅与装载路径单一状态源",
+      "banner-conflict" in web and "banner-boot" in web
+      and "conflict.state" in web and "boot_guard.tripped" in web
+      and 'id="home-loader"' in web)
+check("v0.2.6 D：WebUI 触发模式优先 runtime_state mode，兼容 uprobe",
+      "runtime_state" in web and "loader_mode" in web
+      and "uprobe" in web and "trigger" in web)
+check("p10：源码开关路径没有 /data/adb/zloader 旧笔误",
+      "/data/adb/zloader/use_elf_loader.flag" not in dlfcn_src
+      and "/data/adb/zloader/use_elf_loader.flag" not in ldr_src)
+check("版本推进至 v0.3.0 / 300", f"version={VER}".encode() in new["module.prop"] and f"versionCode={VCODE}".encode() in new["module.prop"])
 
 # 产物清单
 print("[*] artifacts")
@@ -392,9 +861,810 @@ for n in BINS:
     print(f"    {n:28s} {len(new[n]):>10d} B  {sha256(new[n])[:16]}")
 
 print()
+# ---------------- v0.2.2 阶段二：PF_X 文件背书 / GNU 版本表 / TLS 收口 ----------------
+check("阶段二 A：can_file_back_exec_segment 仅独立 RX 段可文件背书",
+      "fn can_file_back_exec_segment(seg: &Segment, loads: &[Segment], ps: usize) -> bool" in elf_prod
+      and "seg.flags & PF_X == 0 || seg.flags & PF_W != 0" in elf_prod
+      and "seg.memsz == 0 || seg.memsz > seg.filesz" in elf_prod
+      and "start < other_end && other_start < end" in elf_prod)
+check("阶段二 A：密封空名 memfd 写完整 bytes + ftruncate 整页 + F_SEAL_*",
+      "fn create_sealed_exec_memfd(bytes: &[u8], ps: usize) -> Result<OwnedFd>" in elf_prod
+      and "libc::SYS_memfd_create" in elf_prod
+      and "libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING" in elf_prod
+      and "libc::ftruncate(fd.as_raw_fd(), page_len as libc::off_t)" in elf_prod
+      and "libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK" in elf_prod)
+check("阶段二 A：load 仅对文件背书段 MAP_FIXED，并在重定位前 drop exec_memfd",
+      "libc::MAP_PRIVATE | libc::MAP_FIXED" in elf_prod
+      and "p as usize != start" in elf_prod
+      and "drop(exec_memfd);" in elf_prod
+      and "file_backed_exec_starts.contains(&start)" in elf_prod
+      and "unsafe { clear_cache(start, end); }" in elf_prod)
+check("阶段二 A：4 项 PF_X 文件背书面单测存在",
+      "can_file_back_exec_segment_allows_isolated_rx_and_rejects_overlap_or_rwx" in elf_src
+      and "create_sealed_exec_memfd_closes_immediately_on_drop" in elf_src
+      and "load_minimal_elf_with_file_backed_pf_x_is_not_anonymous_exec" in elf_src
+      and "load_shared_page_pt_loads_keep_first_segment" in elf_src)
+check("阶段二 B：DT_VERSYM / DT_VERNEED / DT_VERNEEDNUM 三常量与 Parsed 字段",
+      "DT_VERSYM: i64 = 0x6fff_fff0" in elf_prod
+      and "DT_VERNEED: i64 = 0x6fff_fffe" in elf_prod
+      and "DT_VERNEEDNUM: i64 = 0x6fff_ffff" in elf_prod
+      and "versym_vaddr: Option<usize>" in elf_prod
+      and "verneed_num: usize" in elf_prod
+      and "DT_VERSYM => out.versym_vaddr" in elf_prod
+      and "DT_VERNEED => out.verneed_vaddr" in elf_prod
+      and "DT_VERNEEDNUM => out.verneed_num" in elf_prod)
+check("阶段二 B：parse_symbol_versions 边界/防环/版本映射",
+      "fn parse_symbol_versions(" in elf_prod
+      and "checked_mul(2)" in elf_prod
+      and "verneed_num > 256" in elf_prod
+      and "vn_cnt > 256" in elf_prod
+      and "next_aux <= aux" in elf_prod
+      and "next_need <= cur" in elf_prod
+      and "other & VERSYM_VERSION_MASK" in elf_prod
+      and "verdef_num > 256" in elf_prod
+      and "fn parse_verdef_table(" in elf_prod
+      and "required_soname" in elf_prod)
+check("阶段二 B：sym_addr 先定向 soname，再 RTLD_DEFAULT，再 external 匹配 libs",
+      "fn versioned_dlsym(" in elf_prod and "libs: &[LoadedLib]" in elf_prod
+      and "libc::dlopen(c_soname.as_ptr(), RTLD_NOLOAD | libc::RTLD_LAZY)" in elf_prod
+      and "libc::dlclose(h);" in elf_prod
+      and "version_soname_is_safe" in elf_prod
+      and "preferred_soname: Option<&str>" in elf_prod
+      and "for lib in libs.iter().filter(|l| l.soname == preferred)" in elf_prod
+      and "external_symbol(libs, &name, required, required_ver)" in elf_prod)
+check("阶段二 B：TLS_KEY 为 OnceLock<Option<key>>，创建失败不写 0",
+      "static TLS_KEY: std::sync::OnceLock<Option<libc::pthread_key_t>>" in elf_prod
+      and "fn tls_key() -> Option<libc::pthread_key_t>" in elf_prod
+      and "if rc == 0 { Some(key) } else { None }" in elf_prod)
+check("阶段二 B：PT_TLS 对齐归一 + total 溢出检查 + setspecific 失败回滚",
+      "fn normalize_tls_align(align: usize) -> usize" in elf_prod
+      and "let total = size.max(1).checked_add(align)?" in elf_prod
+      and "libc::pthread_setspecific(key, new_node as *const c_void) != 0" in elf_prod
+      and "libc::munmap(raw, total);" in elf_prod
+      and "libc::free(new_node as *mut c_void);" in elf_prod)
+check("阶段二 B：4 项版本表/TLS 单测存在",
+      "parse_symbol_versions_maps_versym_to_soname_and_version" in elf_src
+      and "parse_symbol_versions_rejects_out_of_bounds_and_cycle" in elf_src
+      and "normalize_tls_align_handles_zero_and_non_power_of_two" in elf_src
+      and "verdef_matches_exact_version_and_skips_hidden_by_default" in elf_src
+      and "tls_multithread_alloc_and_reclaim_zero_leak" in elf_src
+      and "tls_destructor_safe_after_module_unload" in elf_src
+      and "dl_iterate_phdr_exposes_valid_eh_frame_and_tracks_adds_subs" in elf_src)
+
+# ---------------- v0.2.3：底层内核与工程质量收口 ----------------
+zygisk_src = open(os.path.join(RUST, "api/zygisk-compat/src/abi.rs"), encoding="utf-8").read()
+check("v0.2.3：required_soname 只跳过 idx==0，保留 idx==1 合法导入",
+      "if idx == 0" in elf_prod and "if idx <= 1" not in elf_prod
+      and "VERSYM_HIDDEN: u16 = 0x8000" in elf_prod
+      and "fn is_hidden_export(&self, idx: usize) -> bool" in elf_prod)
+check("v0.2.3：ElfLoadError::kind_tag 与 dlfcn 结构化回退日志",
+      "fn kind_tag(&self) -> &'static str" in elf_prod
+      and "TextReloc" in elf_prod and "MissingSymbol" in elf_prod
+      and "[kind={kind}]" in dlfcn_src
+      and "downcast_ref::<elf_loader::ElfLoadError>()" in dlfcn_src)
+check("v0.2.3：zygisk ModuleAbi 逻辑非空修复 + 5 项宿主单测",
+      "self.pras as usize & self.poas as usize" not in zygisk_src
+      and "(self.pras as usize) != 0" in zygisk_src
+      and "abi_struct_sizes_match_c_layout" in zygisk_src
+      and "app_specialize_args_dispatches_v1_v2_and_v3_v4" in zygisk_src
+      and "server_specialize_args_dispatches_v1_to_v4" in zygisk_src
+      and "module_abi_is_valid_uses_logical_nonzero_not_bitwise_and" in zygisk_src
+      and "api_abi_register_rejects_null_and_accepts_valid_module" in zygisk_src)
+scope_src = open(os.path.join(RUST, "common/src/scope.rs"), encoding="utf-8").read()
+monitor_src = open(os.path.join(RUST, "loader/userspace/src/monitor.rs"), encoding="utf-8").read()
+
+check("v0.2.3 E：扩白策略常量 / 三个纯函数 / 4 项单测",
+      "AUTO_EXPAND_EXTERNAL_FLAG: &str" in scope_src
+      and "/data/adb/zloader-vector/expand_external_scope.flag" in scope_src
+      and 'DENY_LIST_NAME: &str = "deny.list"' in scope_src
+      and "pub fn parse_scope_entries(text: &str) -> Vec<String>" in scope_src
+      and "pub fn external_app_scope(expand: bool, targets: &[String]) -> Vec<String>" in scope_src
+      and "pub fn apply_deny_list(" in scope_src
+      and "external_app_scope_defaults_to_empty_when_flag_absent" in scope_src
+      and "external_app_scope_expands_and_dedups_when_enabled" in scope_src
+      and "apply_deny_list_removes_denied_packages_and_uids" in scope_src
+      and "parse_scope_entries_ignores_comments_and_blanks" in scope_src)
+check("v0.2.3 E：monitor 统一扩白入口 / deny.list 高优先级过滤",
+      "fn extra_scope_entries(modules: &[String], expand_external: bool) -> Vec<ScopeExtra>" in monitor_src
+      and "common::scope::apply_deny_list(" in monitor_src
+      and "common::scope::AUTO_EXPAND_EXTERNAL_FLAG" in monitor_src
+      and "expand_external || omk_expand" in monitor_src
+      and 'format!("{state}/{}", common::scope::DENY_LIST_NAME)' in monitor_src
+      and "scope_plan(&allow_text, expand_external)" in monitor_src
+      and "scope_plan(&entries.join(\"\\n\"), expand_external)" in monitor_src
+      and "parse_scope_entries(&entries, &packages_text)" not in monitor_src)
+check("v0.2.3 E：seed.log 首行 scope policy 与三类来源标注",
+      'scope policy: expand_external=' in monitor_src
+      and 'deny_count=' in monitor_src
+      and 'extra({}): {}' in monitor_src
+      and "e.origin.label()" in monitor_src
+      and "ScopeOrigin::System" in monitor_src
+      and "ScopeOrigin::External" in monitor_src
+      and 'denied:' in monitor_src)
+check("v0.2.3 E：热重载签名纳入 deny.list 与两个扩白开关（v0.2.6 增加 allow_all）",
+      "let sig = (allow_text.clone(), packages_text.clone(), enabled_text," in monitor_src
+      and "deny_text, expand_external, omk_expand, allow_all_flag" in monitor_src
+      and "let mut last_sig: Option<(String, String, String, String, bool, bool, bool)>" in monitor_src)
+
+# ---------------- v0.2.4：ELF 装载器健壮性修复与 dladdr 支持 ----------------
+ldr_remote = ldr_src.split("fn remote_elf_load", 1)[-1].split("/// bridge 自己的 cxa", 1)[0]
+check("v0.2.4 A：ELF32 p_flags 从 +24、ELF64 从 +4，且 PT_LOAD 页对齐检查",
+      "let flags = if is64 { le32(b, o + 4)? } else { le32(b, o + 24)? };" in ldr_src
+      and "offset % ps != vaddr % ps" in ldr_src
+      and "remote_image_reads_arm32_p_flags_at_offset_24" in ldr_src)
+check("v0.2.4 A：符号数优先 GNU/SysV hash，越界 r_sym 安全拒绝，RELR 解码与单测",
+      "fn gnu_hash_symbol_count" in ldr_src
+      and "img.syms.get(r.sym)" in ldr_src
+      and "fn parse_relr_entries" in ldr_src
+      and "0x6fff_ff00 => relr = val" in ldr_src
+      and "remote_image_rejects_out_of_bounds_reloc_sym_index" in ldr_src
+      and "remote_image_decodes_relr_entries" in ldr_src)
+check("v0.2.4 B：本地缓冲重定位 + process_vm_writev 批量写，无逐条 poke",
+      "let mut local = vec![0u8; total];" in ldr_remote
+      and "process_vm_writev" in ldr_remote
+      and "tracee.poke" not in ldr_remote)
+check("v0.2.4 B：PF_X 独立段 memfd 文件背书 + 立即 close + 全部 mprotect 返回值检查",
+      "fn remote_file_back_page" in ldr_src
+      and "fn remote_memfd_create" in ldr_src
+      and "libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK" in ldr_src
+      and "wrapper.call(close_addr" in ldr_src
+      and "mprotect RW 返回" in ldr_remote
+      and "mprotect 收口返回" in ldr_remote
+      and "RELRO mprotect 返回" in ldr_remote)
+check("v0.2.4 C：私有模块 size/exports、private_dladdr、v2 注册与 dladdr 覆盖",
+      "size: usize," in elf_prod
+      and "exports: Vec<(usize, std::ffi::CString)>" in elf_prod
+      and "fn private_dladdr" in elf_prod
+      and "zlb_private_dladdr" in elf_prod
+      and "fn zlb_register_bootstrap_module_v2" in elf_prod
+      and '"dladdr" => Some(private_dladdr as usize)' in elf_prod
+      and '"dladdr" => Some("zlb_private_dladdr")' in ldr_src
+      and "private_dladdr_resolves_registered_module_and_nearest_symbol" in elf_src)
+check("v0.2.6 A：默认私有 ELF 装载，use_system_linker.flag 一键回退",
+      "default loader path: private ELF loader" in ldr_src
+      and "use_system_linker.flag enabled, using standard linker" in ldr_src
+      and "private ELF load failed (private ELF loader enabled), fallback to standard linker" in ldr_src)
+
+# ---------------- v0.2.5：第一层 ELF 装载性能优化与收口 ----------------
+ldr_fb = ldr_src.split("fn remote_file_back_page", 1)[-1].split("fn remote_elf_load", 1)[0]
+check("v0.2.5 A：coalesce_page_prots 合并连续同权限页，文件背书空洞自动拆分",
+      "fn coalesce_page_prots(pages: &[(usize, u64)], ps: usize) -> Vec<(usize, usize, u64)>" in ldr_src
+      and "coalesce_page_prots(&page_prots, ps)" in ldr_remote
+      and "coalesce_page_prots_merges_adjacent_ranges_and_splits_gaps" in ldr_src)
+check("v0.2.5 A：init_array 槽位从重定位后的 local 缓冲读取",
+      "local_read_u64(&local, local_off)" in ldr_remote
+      and "local_read_u32(&local, local_off)" in ldr_remote
+      and "tracee.peek(bias + *slot)" not in ldr_remote)
+check("v0.2.5 B：PF_X 段整段 process_vm_writev + 目标侧 write 短写推进，无 16K 栈分块",
+      "process_vm_writev" in ldr_fb
+      and "PF_X 段 process_vm_writev" in ldr_fb
+      and "while written < page_len" in ldr_fb
+      and "untag(start).wrapping_add(written)" in ldr_fb
+      and "const CHUNK: usize = 16 * 1024;" not in ldr_src)
+check("v0.2.5 B：ARM32 只使用 libc ftruncate，A64 才允许 ftruncate64 回退",
+      "let ftruncate_addr = if img.is64" in ldr_remote
+      and 'wrapper.find_symbol_addr("libc.so", "ftruncate")' in ldr_remote
+      and 'wrapper.find_symbol_addr("libc.so", "ftruncate64")' in ldr_remote
+      and "32 位目标只使用 libc 导出的 ftruncate" in ldr_src)
+check("v0.2.5 C：DT_NEEDED 本地符号优先，远程 dlsym 只做兜底",
+      "let mut probe_libs = img.needed.clone();" in ldr_remote
+      and "for lib in &probe_libs" in ldr_remote
+      and "wrapper.find_symbol_addr(lib, name)" in ldr_remote
+      and "let addr = wrapper.call(dlsym_addr" in ldr_remote)
+check("v0.2.5 C：CachedBridge 按路径/长度/mtime 缓存文件与 RemoteImage",
+      "struct CachedBridge" in ldr_src
+      and "static BRIDGE_CACHE: OnceLock<Mutex<HashMap<String, CachedBridge>>>" in ldr_src
+      and "fn cached_bridge(path: &str)" in ldr_src
+      and "entry.len == len && entry.modified == modified" in ldr_src
+      and "remote_image_records_dt_needed_libraries" in ldr_src)
+check("v0.2.5 C：装载成功日志包含 elapsed=...ms",
+      "elapsed={}ms private_bridge=true" in ldr_src)
+check("v0.2.5 C：符号缓存跳过 undefined/0 地址条目，IFUNC 回退远程 dlsym",
+      "sym.is_undefined()" in sy_src
+      and "sym.address() == 0" in sy_src
+      and "map.entry(sym_name.to_string()).or_insert(" in sy_src
+      and "Some((_, 10)) => bail!" in sy_src
+      and "resolve_skips_undefined_and_zero_addr_symbols" in sy_src)
+check("v0.2.5 C：private_dladdr 未命中走 system_dladdr，生产代码无 libc::dladdr 调用",
+      "fn system_dladdr" in elf_prod
+      and "libc::dladdr(" not in elf_prod
+      and "match system_dladdr()" in elf_prod)
+check("v0.2.5 D：monitor hotreload 在 loader 开关变化时刷新 runtime_state",
+      "let loader_mode = loader::use_elf_loader_enabled();" in monitor_src
+      and "if loader_mode != last_loader_mode" in monitor_src
+      and "publish_runtime_state();" in monitor_src
+      and "last_loader_mode = loader_mode;" in monitor_src)
+check("v0.2.6 A：默认私有 ELF 装载 + use_system_linker.flag 回退",
+      "default loader path: private ELF loader" in ldr_src
+      and "use_system_linker.flag enabled, using standard linker" in ldr_src
+      and "ZLOADER_USE_ELF_LOADER" in ldr_src
+      and "private ELF load failed (private ELF loader enabled), fallback to standard linker" in ldr_src)
+check("v0.2.6 A：宿主单测覆盖默认私有与回退",
+      "use_elf_loader_defaults_true_and_respects_system_linker_flag" in ldr_src)
+
+# ---------------- v0.2.6：默认切档、WebUI 三区、防冲突与状态透明 ----------------
+pfs = new["post-fs-data.sh"].decode()
+check("v0.2.6 B：单次开机失败自动 disable + tripped + 复位计数",
+      'touch "$MODDIR/disable"' in pfs
+      and "reason=boot_failed_once" in pfs
+      and 'echo 0 > "$BG_CNT"' in pfs
+      and "boot_guard.tripped" in pfs
+      and "triggered after 1 failed boot" in pfs)
+check("v0.2.6 B：多 Xposed 框架冲突拦截与 conflict.state",
+      all(x in pfs for x in ("vector_zd", "zygisk_lsposed", "lsposed", "jingmatrix_lsposed"))
+      and "conflict.state" in pfs and "type=xp_framework" in pfs and "modules=%s" in pfs
+      and "Multiple Xposed frameworks active" in pfs)
+check("v0.3.0 B：成品包含 0644 的 zygiskd.compat 且 20 条目",
+      "config/zygiskd.compat" in names
+      and ((z.getinfo("config/zygiskd.compat").external_attr >> 16) & 0o777) == 0o644
+      and new["config/zygiskd.compat"] == b"# ZLoader-Vega zygisk-compat installer marker\n"
+      and len(names) == 20)
+check("v0.2.6 C：monitor 元数据防抖（len,mtime）且不再每轮读 packages",
+      "struct FileStamp" in monitor_src and "struct HotreloadWatch" in monitor_src
+      and "md.len()" in monitor_src and "md.modified()" in monitor_src
+      and "if !watch.changed()" in monitor_src
+      and "PACKAGES_LIST.to_string()" in monitor_src)
+check("v0.2.6 C：monitor 产出 scope_detail.state 且字段 pkg|uid|origin|modules",
+      "scope_detail.state" in monitor_src and "pkg|uid|origin|modules" in monitor_src
+      and "write_scope_detail(&plan, &packages" in monitor_src)
+check("v0.2.6 C：loader 产出 module_status.state（ok/fail 两态）",
+      "module_status.state" in ldr_src and "update_module_status" in ldr_src
+      and "dlopen FAILED" in ldr_src and "|ok|" in ldr_src and "|fail|" in ldr_src)
+check("v0.2.6 C：service.sh 轮转 companion.log / seed.log，原地截断",
+      b"companion.log" in new["service.sh"] and b"seed.log" in new["service.sh"]
+      and b": >" in new["service.sh"] and b"cp -f" in new["service.sh"])
+check("v0.2.6 C：post-fs-data 开机检查覆盖 companion.log / seed.log",
+      b"companion.log" in new["post-fs-data.sh"] and b"seed.log" in new["post-fs-data.sh"])
+check("v0.2.6 D：WebUI 三区底栏 + 四语言 + 换挡 + 安全清日志 + GitHub",
+      all(f'data-tab="{i}"' in web for i in ("home", "modules", "settings"))
+      and all(x in web for x in ("zh-CN", "zh-TW", "en", "ja"))
+      and "use_system_linker.flag" in web
+      and ": >" in web
+      and "https://github.com/wangxin3531/ZLoader-Vega" in web
+      and "https://github.com/wangxin3531/Vector-ZD" in web)
+check("v0.2.6 D：WebUI 只当前 Tab 按需加载",
+      "switchTab" in web and "loadHome()" in web and "loadModules()" in web
+      and "loadSettings()" in web
+      and "STATE.tab" in web)
+omk_hits = len(re.findall(r"omk", web, re.I))
+check("v0.2.7 WebUI 去 OMK：全文不区分大小写 0 命中", omk_hits == 0, f"{omk_hits}")
+check("v0.2.7 WebUI 保留 MIUIX · Monet 品牌层", "MIUIX · Monet" in web)
+m3_hits = web.count('html[data-ui="m3"]')
+check("v0.2.7 WebUI M3 选择器 36 处", m3_hits == 36, f"{m3_hits}")
+backdrop_hits = web.count("backdrop-filter:none")
+check("v0.2.7 WebUI M3 关闭毛玻璃 4 处", backdrop_hits == 4, f"{backdrop_hits}")
+check("v0.2.7 WebUI M3 全宽底栏规则",
+      "left:0;right:0;bottom:0;transform:none;width:100%;max-width:none;" in web
+      and 'html[data-ui="m3"] .tabbar{' in web)
+check("v0.2.7 符号版本：DT_VERDEF/VERDEFNUM 常量与 ElfVerdef/ElfVerdaux 结构",
+      "DT_VERDEF: i64 = 0x6fff_fffc" in elf_prod
+      and "DT_VERDEFNUM: i64 = 0x6fff_fffd" in elf_prod
+      and "struct ElfVerdef" in elf_prod and "struct ElfVerdaux" in elf_prod
+      and "fn parse_verdef_table(" in elf_prod
+      and "verdef_num > 256" in elf_prod)
+check("v0.2.7 符号版本：want_ver 贯通字节查找与磁盘库扫描",
+      "fn find_symbol_in_elf_bytes(" in elf_prod
+      and "want_ver: Option<&str>" in elf_prod
+      and "unsafe fn scan_library_symbol(" in elf_prod
+      and "fn versioned_dlsym(" in elf_prod and "libs: &[LoadedLib]" in elf_prod
+      and "dlvsym" in elf_prod and "RTLD_NOLOAD" in elf_prod
+      and "version_soname_is_safe" in elf_prod)
+check("v0.2.7-R2：versioned_dlsym 复用现成 libs，版本段判断在 scan 之后",
+      "versioned_dlsym(soname, &name, required_ver, libs)" in elf_prod
+      and "let libs = loaded_libraries();" not in versioned_block
+      and versioned_block.index("scan_library_symbol(lib, name, want_ver)")
+          < versioned_block.index("parsed_has_version")
+      and "saw_version_section |= parsed_has_version" in versioned_block)
+check("v0.2.7 私有导出记录默认/隐藏版本",
+      "export_versions: Vec<Option<String>>" in elf_prod
+      and "export_hidden: Vec<bool>" in elf_prod
+      and "symbol_versions: HashMap<String, Option<String>>" in elf_prod
+      and "symbol_hidden: HashMap<String, bool>" in elf_prod)
+check("v0.2.7 PT_TLS：TPREL 可诊断错误、tbss 与 modid 防回绕",
+      "TlsRelocUnsupported" in elf_prod
+      and "TLS_TPREL offset" in elf_prod
+      and "normalize_tls_align" in elf_prod
+      and "alloc_tls_modid" in elf_prod
+      and "TLS_ALLOC_COUNT" in elf_prod and "TLS_FREE_COUNT" in elf_prod)
+check("v0.2.7 异常展开：EH_FRAME/EXIDX、phdr 堆副本与 ARM32 查找",
+      "PT_GNU_EH_FRAME: u32 = 0x6474_e550" in elf_prod
+      and "PT_ARM_EXIDX: u32 = 0x7000_0001" in elf_prod
+      and "phdr_copy: Option<std::sync::Arc<Vec<ElfPhdr>>>" in elf_prod
+      and "fn copy_phdr_table(" in elf_prod
+      and "PRIVATE_DLPI_ADDS" in elf_prod and "PRIVATE_DLPI_SUBS" in elf_prod
+      and "zlb_private_unwind_find_exidx" in elf_src
+      and "__gnu_Unwind_Find_exidx" in elf_src)
+check("v0.2.6 热修：WebUI 应用名与图标（getPackagesInfo JSON + appLabel + ksu://icon）",
+      "ksu.getPackagesInfo(JSON.stringify(request)" in web
+      and "p.appLabel || p.label || p.appName" in web
+      and 'class="app-icon"' in web and 'ksu://icon/' in web
+      and 'loading="lazy"' in web and "onerror=" in web
+      and "enabled_modules.list" in web and 'data-module-toggle' in web)
+check("v0.2.6 热修：loader late-trace 传入私有符号地址，module_status 覆盖非 system_server",
+      "fn dump_trace_later(pid: i32, library: &str, trace_buf_addr: Option<usize>, trace_len_addr: Option<usize>)" in ldr_src
+      and "fn schedule_late_trace_once" in ldr_src
+      and "enabled_modules_configured()" in ldr_src
+      and "trace_buf_addr: Option<usize>" in ldr_src
+      and "Some(addr) => addr" in ldr_src
+      and 'id == "LSPosed" { "vector_zd" }' in ldr_src)
+check("v0.2.6 热修：monitor 监控 enabled_modules.list",
+      "enabled_modules.list" in monitor_src and "enabled_path.clone()" in monitor_src)
+check("v0.3.0 E：版本统一 v0.3.0 / 300",
+      f"version={VER}".encode() in new["module.prop"] and f"versionCode={VCODE}".encode() in new["module.prop"]
+      and f'"{VER}"' in monitor_src
+      and VER in open(os.path.join(RUST, "loader/userspace/src/compat.rs"), encoding="utf-8").read()
+      and VER in open(os.path.join(RUST, "api/lsposed-loader/src/bin/zl_companion.rs"), encoding="utf-8").read())
+
+# ---------------- v0.2.8：嵌套 Zygote / mount ns / late-load / SIGUSR1 ----------------
+zyg_src = open(os.path.join(RUST, "common/src/zygote.rs"), encoding="utf-8").read()
+ebpf_common_src = open(os.path.join(RUST, "loader/common/src/lib.rs"), encoding="utf-8").read()
+ebpf_src = open(os.path.join(RUST, "loader/ebpf/src/main.rs"), encoding="utf-8").read()
+reload_sh = new["bin/reload_zloader.sh"].decode()
+service_sh = new["service.sh"].decode()
+
+check("v0.2.8 A：common 提供嵌套 Zygote 精确判定与隔离 UID 判定",
+      "pub fn is_nested_zygote_comm" in zyg_src
+      and all(x in zyg_src for x in ("app_zygote32", "app_zygote64", "webview_zygote32", "webview_zygote64"))
+      and "pub fn is_isolated_app(uid: u32)" in zyg_src
+      and "nested_zygote_comm_matches_app_and_webview_zygote_only" in zyg_src)
+check("v0.2.8 A：eBPF 侧同一判定且主 zygote 仍精确放行",
+      "pub fn is_nested_zygote_comm" in ebpf_common_src
+      and "is_nested_zygote_comm" in ebpf_src
+      and "is_nested_zygote_comm(&new_comm)" in ebpf_src
+      and "is_nested_zygote_comm(&child_comm)" in ebpf_src
+      and "ZYGOTE_NAME: &[u8] = b\"zygote64\"" in ebpf_src
+      and "ZYGOTE_NAME_32: &[u8] = b\"zygote\\0\"" in ebpf_src)
+check("v0.2.8 B：monitor seed 先跳过嵌套 Zygote，再 uid==0 + comm 精确 seed",
+      "NESTED_ZYGOTE_SKIPPED" in mon_src
+      and "common::zygote::is_nested_zygote_comm(comm_bytes)" in mon_src
+      and "m.uid() == 0" in mon_src
+      and 'comm == "zygote64" || comm == "zygote"' in mon_src
+      and "argv0 == b\"zygote64\" || argv0 == b\"zygote\"" in mon_src)
+check("v0.2.8 B：loader tracepoint 在 attach 前安全放行并 SIGCONT",
+      "common::zygote::is_nested_zygote_comm(&comm)" in ldr_src
+      and "common::zygote::is_nested_zygote_comm(&parent_comm)" in ldr_src
+      and "common::zygote::is_isolated_app(uid)" in ldr_src
+      and "Signal::SIGCONT" in ldr_src
+      and ldr_src.index("skip nested/isolated", ldr_src.index("pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig)")) < ldr_src.index("let tracee = Tracee::new(pid);", ldr_src.index("pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig)")))
+check("v0.3.0 热修：loader 严禁读取目标进程 /proc/<pid>/ns/*（防 proc_ns_instantiate 预实例化）",
+      "/ns/mnt" not in ldr_src
+      and "/proc/{pid}/ns/" not in ldr_src
+      and "observe_mount_namespace" not in ldr_src
+      and "setns(" not in ldr_src and "unshare(" not in ldr_src)
+check("v0.3.0 热修：companion 严禁读取目标进程 /proc/<pid>/attr/current（防 attr inode 预实例化）",
+      "/attr/current" not in zc and "peer_scontext" not in zc)
+check("v0.2.8 C：载荷 fd 显式 O_CLOEXEC + FD 净增探针 + 单测",
+      "custom_flags(libc::O_CLOEXEC)" in lib_src
+      and "FdLeakProbe::new(\"after_specialize\")" in lib_src
+      and "pub fn open_fd_count" in abi_src
+      and "pub struct FdLeakProbe" in abi_src
+      and "after_specialize_leaves_zero_leaked_fds" in lib_src)
+check("v0.2.8 C：私有 ELF 装载后立即 drop memfd，磁盘库 FD 不驻留",
+      "drop(exec_memfd)" in elf_prod
+      and "memfd 只作为映射背书" in elf_prod)
+check("v0.2.8 D：runtime_state 新字段 lifecycle/nested_zygote_skipped/reload_count 且值受限",
+      all(x in mon_src for x in ("lifecycle={lifecycle}", "nested_zygote_skipped={nested_zygote_skipped}", "reload_count={reload_count}"))
+      and all(x in mon_src for x in ('LIFECYCLE_POST_FS', 'LIFECYCLE_BOOT_WAIT', 'LIFECYCLE_ACTIVE',
+                                     'LIFECYCLE_LATE_LOAD', 'LIFECYCLE_RELOADING', 'LIFECYCLE_CIRCUIT_OPEN'))
+      and "runtime_state_formats_lifecycle_and_reload_counters" in mon_src)
+check("v0.2.8 E：SIGUSR1 同进程刷新，SIGTERM 落盘后优雅退出",
+      "SignalKind::user_defined1()" in mon_src
+      and "SignalKind::terminate()" in mon_src
+      and "handle_soft_reload" in mon_src and "handle_sigterm" in mon_src
+      and "refresh_scope_from_disk" in mon_src
+      and "tokio::select!" in mon_src)
+check("v0.2.8 F：reload 支持 --soft，仅 USR1 不杀进程",
+      "--soft" in reload_sh and "kill -USR1" in reload_sh
+      and "SOFT_RELOAD" in reload_sh and "SOFT_RELOAD_FAILED" in reload_sh
+      and "kill -9" in reload_sh and "kill -TERM" in reload_sh)
+check("v0.2.8 F：reload 先 TERM 等 ≤2s 再 KILL，健康等待 ≤8s",
+      "kill -TERM" in reload_sh and "kill -9" in reload_sh
+      and "-lt 10" in reload_sh and "/system/bin/sleep 0.2" in reload_sh
+      and "-lt 20" in reload_sh and "/system/bin/sleep 0.4" in reload_sh)
+check("v0.2.8 G：late-load staging 幂等重建 loader/payload/list，不整体 rm -rf",
+      "ensure_staging" in reload_sh and "late staging rebuilt" in reload_sh
+      and "liblsposed_loader.so" in reload_sh and "liblsposed.so" in reload_sh
+      and "enabled_modules.list" in reload_sh
+      and "staging_ready" in reload_sh and "late_stage_last" in service_sh
+      and "late_conflict_check" in reload_sh and "CONFLICT_ABORT" in reload_sh
+      and "late_stage_ok" in reload_sh and "late_stage_ok" in service_sh
+      and "boot_guard.cnt" in reload_sh
+      and "ZLB_LATE_LOAD=1" in service_sh and "reload_zloader.sh" in service_sh)
+check("v0.2.8 G：service 在 boot_completed 且 staging 缺失时自动拉起",
+      "sys.boot_completed" in service_sh and "late-load: staging missing" in service_sh
+      and "ZLB_LATE_LOAD=1" in service_sh)
+check("v0.3.0 H：WebUI 版本串、零中断热刷按钮与 lifecycle/reload/nested 透出",
+      web.count(VER) >= 5
+      and "btn-soft" in web and "softReload" in web and "--soft" in web
+      and "lifecycle" in web and "reload_count" in web and "nested_zygote_skipped" in web
+      and "reload=" in web and "nested=" in web)
+check("v0.3.0 H：module.prop 版本/作者/license 不变且保留 updateJson",
+      f"version={VER}" in mp and f"versionCode={VCODE}" in mp
+      and "author=wangxin3531 / Mufanc" in mp
+      and "updateJson=https://raw.githubusercontent.com/wangxin3531/ZLoader-Vega/main/update.json" in mp
+      and "LICENSE" not in mp)
+
+check("v0.3.0 hotfix AppZygote：tracepoint 在 attach 前按 Groups 空指纹识别 child zygote",
+      "pub(crate) fn is_child_zygote_status(status: &str, uid: u32) -> bool" in ldr_src
+      and 'line.strip_prefix("Groups:")' in ldr_src
+      and "rest.trim().is_empty()" in ldr_src
+      and "is_child_zygote_status(&status, uid)" in ldr_src
+      and "uid % 100_000 == 1053" in ldr_src
+      and "skip child_zygote: empty Groups" in ldr_src
+      and "empty_groups_marks_child_zygote_only_for_normal_app_uid" in ldr_src)
+check("v0.3.0 hotfix AppZygote：uprobe 路径读取 SpecializeArgs.is_child_zygote 并跳过",
+      "pub fn is_child_zygote(&self) -> bool" in open(os.path.join(RUST, "common/src/zygote.rs"), encoding="utf-8").read()
+      and "specialize.is_child_zygote()" in ldr_src
+      and "is_child_zygote_32" in ldr_src
+      and "note_nested_zygote_skip()" in ldr_src)
+check("v0.3.0 hotfix AppZygote：comm 去 CR/LF + *_zygote 后缀规则（common 与 ebpf-common 同步）",
+      'c.ends_with(b"_zygote")' in open(os.path.join(RUST, "common/src/zygote.rs"), encoding="utf-8").read()
+      and 'c.ends_with(b"_zygote")' in open(os.path.join(RUST, "loader/common/src/lib.rs"), encoding="utf-8").read()
+      and "detector_zygote" in open(os.path.join(RUST, "common/src/zygote.rs"), encoding="utf-8").read()
+      and "nested_zygote_comm_handles_newline_and_suffix" in open(os.path.join(RUST, "loader/common/src/lib.rs"), encoding="utf-8").read())
+check("v0.3.0 hotfix AppZygote：eBPF 放行 AID_WEBVIEW_ZYGOTE=1053（setresgid / specialize 两路）",
+      "AID_WEBVIEW_ZYGOTE" in ebpf_src
+      and "(gid as u32) % 100_000 == AID_WEBVIEW_ZYGOTE" in ebpf_src
+      and "(uid as u32) % 100_000 == AID_WEBVIEW_ZYGOTE" in ebpf_src)
+check("v0.3.0 hotfix AppZygote：0 新增 ns / attr 探测，提前 return 仍发 SIGCONT",
+      "/ns/mnt" not in ldr_src and "/proc/{pid}/attr/current" not in ldr_src
+      and "skip child_zygote" in ldr_src
+      and "Signal::SIGCONT" in ldr_src)
+# ---------------- v0.3.0：WebUI 作用域点选 / 脱敏诊断包 / 日志策略 ----------------
+diag_sh = new["bin/export_diag.sh"].decode()
+check("v0.3.0 A：export_diag.sh 纳入成品包且 0755",
+      "bin/export_diag.sh" in names
+      and ((z.getinfo("bin/export_diag.sh").external_attr >> 16) & 0o777) == 0o755)
+check("v0.3.0 A：诊断脚本只采集约定字段并输出 DIAG_OK",
+      all(x in diag_sh for x in ("/sdcard/Download", "ZLoader-Vega-diag-", "DIAG_OK|", "uname -r",
+                                 "ro.build.version.release", "ro.build.version.sdk", "ro.product.model",
+                                 "ro.product.cpu.abi", "runtime_state", "module_status.state",
+                                 "boot_guard.cnt", "boot_guard.tripped", "conflict.state",
+                                 "allow.list", "deny.list", "enabled_modules.list", "scope_detail.state",
+                                 "inject.log", "seed.log", "companion.log", "zloader-vector.log", "zloader.out",
+                                 "expand_external_scope"))
+      and "ro.serialno" not in diag_sh and "IMEI" not in diag_sh
+      and "MAC" not in diag_sh and "SSID" not in diag_sh)
+check("v0.3.0 终版：WebUI 三区底栏 + 只读作用域弹窗",
+      all(f'data-tab="{i}"' in web for i in ("home", "modules", "settings"))
+      and all(f'id="view-{i}"' in web for i in ("home", "modules", "settings"))
+      and 'data-tab="scope"' not in web and 'id="view-scope"' not in web
+      and "openAppPicker" not in web and "renderPicker" not in web
+      and "saveScopeEntries" not in web and "removeScopeEntry" not in web
+      and "SCOPE_BEGIN" not in web and "SCOPE_END" not in web
+      and "scope_detail.state" in web and "scope-sheet-search" in web
+      and "scopeReadonlyHint" in web and "metric-scope" in web
+      and "ksu.getPackagesInfo" in web and "window.$packageManager" in web
+      and "STATE.pkgMap" in web)
+check("v0.3.0 终版：概览一键同步 + 设置外部作用域开关",
+      "btn-sync" in web and "syncAndReload" in web and "zl_scope_sync" in web
+      and "reload_zloader.sh --soft" in web
+      and "expand_external_scope.flag" in web and "sw-expand-external" in web
+      and "setExpandExternal" in web and "EXPAND_OK" in web
+      and "scopeSyncTitle" in web and "expandExternal" in web)
+check("v0.3.0 终版：export_diag.sh 透出 expand_external_scope 布尔字段",
+      "expand_external_scope" in diag_sh
+      and "expand_external_scope=$EXPAND_EXTERNAL" in diag_sh
+      and "expand_external_scope=0|1" not in diag_sh)
+check("v0.3.0 C：WebUI 导出诊断包入口与 DIAG_OK 解析",
+      "btn-export-diag" in web and "export_diag.sh" in web
+      and "DIAG_OK|" in web and "diagExported" in web and "diagExportFail" in web)
+check("v0.3.0 D：版本统一 v0.3.0 / 300",
+      f"version={VER}".encode() in new["module.prop"]
+      and f"versionCode={VCODE}".encode() in new["module.prop"]
+      and f'"{VER}"' in monitor_src
+      and VER in open(os.path.join(RUST, "loader/userspace/src/compat.rs"), encoding="utf-8").read()
+      and VER in open(os.path.join(RUST, "api/lsposed-loader/src/bin/zl_companion.rs"), encoding="utf-8").read())
+check("v0.3.0 D：WebUI 版本串与四语言终版文案",
+      web.count(VER) >= 5
+      and all(x in web for x in ("scopeReadonlyHint", "scopeSyncTitle", "expandExternal",
+                                 "syncScope", "diagExport", "scopeUid"))
+      and web.count("zh-CN") >= 1 and web.count("zh-TW") >= 1 and web.count('"en"') >= 1 and web.count('"ja"') >= 1)
+
+# ---------------- v0.3.0 公开发布版收口 ----------------
+allow_src = open(os.path.join(MOD, "config/allow.list"), encoding="utf-8").read()
+check("v0.3.0：默认白名单净化（无测试包残留，仅保留系统 uid 与 manager）",
+      "com.coloros.calculator" not in allow_src
+      and all(x in allow_src for x in ("uid:1000", "uid:1001", "uid:2000", "org.matrix.vector.manager")))
+
+svc_src = open(os.path.join(MOD, "service.sh"), encoding="utf-8").read()
+pfd_src = open(os.path.join(MOD, "post-fs-data.sh"), encoding="utf-8").read()
+diag_src = open(os.path.join(MOD, "bin/export_diag.sh"), encoding="utf-8").read()
+uninst_src = open(os.path.join(MOD, "uninstall.sh"), encoding="utf-8").read()
+
+check("v0.3.0：service.sh 读取 log_policy.conf 并按策略轮转（保 inode 原地截断）",
+      "log_policy.conf" in svc_src and "load_log_policy" in svc_src
+      and "tail -n 120" in svc_src and ".trim" in svc_src
+      and "max_kb" in svc_src and "keep_backup" in svc_src)
+check("v0.3.0：service.sh 只能有一份 rotate_log 定义（防止旧定义再次覆盖新策略）",
+      svc_src.count("rotate_log() {") == 1)
+check("v0.3.0：post-fs-data.sh 含 clean_on_boot 开机清理分支",
+      "clean_on_boot" in pfd_src and "log_policy.conf" in pfd_src)
+check("v0.3.0：export_diag.sh 按 diag_keep 裁剪诊断包并透出日志策略字段",
+      "diag_keep" in diag_src and "log_max_kb" in diag_src
+      and "log_keep_backup" in diag_src and "log_clean_on_boot" in diag_src
+      and "expand_external_scope" in diag_src)
+check("v0.3.0：uninstall.sh 先 SIGTERM 优雅退出守护再清残留",
+      "kill -TERM" in uninst_src and "zloader.pid" in uninst_src and "companion.pid" in uninst_src)
+
+ebpf_v030 = open(os.path.join(RUST, "loader/ebpf/src/main.rs"), encoding="utf-8").read()
+zl_sync_src = open(os.path.join(RUST, "api/lsposed-loader/src/bin/zl_scope_sync.rs"), encoding="utf-8").read()
+check("v0.3.0：eBPF is_32_bit 不再 .unwrap()（读线程信息失败安全回退 false）",
+      "bpf_probe_read_kernel(&(*task).thread_info).unwrap()" not in ebpf_v030
+      and "Err(_) => return false" in ebpf_v030)
+
+check("v0.3.0：WebUI 日志策略控件 + 只读作用域弹窗 + 严格串联",
+      "log_policy.conf" in web and "val-log-max" in web and "sw-clean-boot" in web
+      and "logMaxTitle" in web and "cleanBoot" in web
+      and "scope_detail.state" in web and "scope-sheet-search" in web
+      and "SYNC_OK" in web and "POLICY_OK" in web)
+check("v0.3.0：WebUI 三区后不再保留 allow/deny 在线编辑器",
+      "saveScopeEntries" not in web and "data-scope-remove" not in web
+      and "data-picker-pkg" not in web and "target + \".tmp\"" not in web
+      and "config/allow.list" not in web)
+
+# 交付采集脚本不含本机开发机硬编码用户路径（构建脚本的工具链路径不在此列）
+_priv_files = ["capture_boot_logcat.sh", "collect_stage2_logs.sh", "verify_device.ps1"]
+_priv_hit = []
+for _fn in _priv_files:
+    _fp = os.path.join(RUST, "scripts", _fn)
+    if os.path.exists(_fp):
+        _t = open(_fp, encoding="utf-8", errors="ignore").read()
+        if "/Users/VIP" in _t or "/c/Users/VIP" in _t or "C:\\Users\\VIP" in _t:
+            _priv_hit.append(_fn)
+check("v0.3.0：交付采集脚本不含本机用户硬编码路径", not _priv_hit, ",".join(_priv_hit))
+
+readme = open(os.path.join(SRC_ROOT, "README.md"), encoding="utf-8").read()
+check("v0.3.0：README 移除过期 beta 索引与目录残留，含多 eBPF 共存说明",
+      "v0.1-beta7" not in readme and "vector-zd/" not in readme
+      and "unmap_uprobes" in readme and "tracepoint" in readme)
+
+check("v0.3.0 scope：eBPF task 事件先固定偏移栈拷贝再判 nested",
+      "read_volatile(&event.new_comm[i])" in ebpf_v030
+      and "read_volatile(&event._comm[i])" in ebpf_v030
+      and "is_nested_zygote_comm(&event.new_comm)" not in ebpf_v030
+      and "is_nested_zygote_comm(&event._comm)" not in ebpf_v030)
+check("v0.3.0 scope：nested_zygote_skip 计数后立即发布 runtime_state",
+      "fn note_nested_zygote_skip()" in monitor_src
+      and "NESTED_ZYGOTE_SKIPPED.fetch_add(1, Ordering::Relaxed);" in monitor_src
+      and "publish_runtime_state();" in monitor_src
+      and "nested_zygote_skipped" in monitor_src)
+check("v0.3.0 scope：loader 按进程过滤模块清单并在 tracepoint 空派发时 SIGCONT 返回",
+      "pub(crate) fn filter_modules_for_process(" in ldr_src
+      and "filter_modules_for_process(" in ldr_src
+      and "skip empty_dispatch: uid={uid} pkg={pkg}" in ldr_src
+      and "read_enabled_modules()" in ldr_src
+      and "&pkg" in ldr_src)
+check("v0.3.0 scope：zl_scope_sync 扫描模块 scopes 且无 Vector DB 时仍继续",
+      "collect_module_scope_entries" in zl_sync_src
+      and "module_scopes_dir()" in zl_sync_src
+      and "module_scopes={}" in zl_sync_src
+      and "Vec::new()" in zl_sync_src
+      and "std::process::exit(2)" not in zl_sync_src)
+check("v0.3.0 scope：开机脚本镜像 config/scopes 到运行时 scopes",
+      "config/scopes" in pfd_src and "SCOPE_DST" in pfd_src
+      and "config/scopes" in svc_src and "sync_scope_mirror" in svc_src
+      and pfd_src.count('chmod 0755 "$SCOPE_SRC" "$SCOPE_DST"') >= 1
+      and 'chmod 0755 "$_src" "$_dst"' in svc_src
+      and 'chmod 0755 "$SCOPE_SRC" "$SCOPE_DST"' in sa)
+check("v0.3.0 scope：WebUI 模块页四模式面板与双写热生效",
+      "data-module-scope" in web and "scope-mode-grid" in web
+      and all(x in web for x in ("scopeGlobal", "scopeSystem", "scopeScoped", "scopeNone"))
+      and "pm list packages -3" in web and "SCOPE_OK" in web
+      and "config/scopes" in web and "zl_scope_sync" in web
+      and r'chmod 0755 \"${R%/*}\" \"${P%/*}\"' in web)
+
+check("v0.3.0 webui-scope：moduleScopeCmd 管道符已正确引用",
+      "echo MS|FILE" not in web and "echo MS|ABSENT" not in web
+      and "echo 'MS|FILE'" in web and "echo 'MS|ABSENT'" in web)
+check("v0.3.0 webui-scope：模块列表 shell 端过滤非法模块 ID",
+      r'case \"$id\" in *[!A-Za-z0-9._-]*|*..*) continue' in web)
+check("v0.3.0 webui-scope：moduleScopeCmd / scopeSaveCmd 双入口校验模块 ID",
+      "if (!MOD_ID_RE.test(id)) return \"echo 'BADID'; exit 2\";" in web
+      and web.count("if (!MOD_ID_RE.test(id))") >= 3
+      and "(?!.*\\.\\.)" in web
+      and "if (!/^(global|system|scoped|none)$/.test(mode))" in web)
+check("v0.3.0 webui-scope：仅系统服务提示包含密钥模块/闪退引导",
+      "scopeSystemHint" in web and "密钥" in web and "闪退" in web)
+
+# v0.3.0：第三方 KSU 模块自动分类与作用域桥接
+scope_src = open(os.path.join(RUST, "common/src/scope.rs"), encoding="utf-8").read()
+check("v0.3.0 ksu-auto：common 纯函数分类器覆盖四类与框架排除",
+      "pub enum ModuleCategory" in scope_src
+      and "pub fn classify_external_module" in scope_src
+      and all(x in scope_src for x in ("KeymintSystem", "ApplistHide", "SeccompFilter", "Generic"))
+      and "FRAMEWORK_MODULE_IDS" in scope_src
+      and "is_framework_module" in scope_src)
+check("v0.3.0 decouple：allow.list 自动区块只收 Vector raw，第三方 scope 不再混写",
+      "fn compose_synced(raw: &[String], deny: &[String])" in zs
+      and "for entry in module_scopes" not in zs
+      and "for entry in external" not in zs
+      and "compose_synced(&raw, &deny)" in zs
+      and "collect_module_scope_entries(&enabled, &runtime_scopes)" in zs
+      and "module_scopes={}" in zs)
+check("v0.3.0 decouple：monitor 直接消费 scopes 且只并入 merged",
+      all(x in monitor_src for x in ("module_scope_extras", "ScopeOrigin::ModuleScope",
+                                     "scope_plan_with_extras", "module_scope_watch_paths",
+                                     "watch.replace_paths", "module_categories.state"))
+      and "for id in modules" in monitor_src
+      and "refresh_lsposed_uids(&plan.base_entries" in monitor_src
+      and "parse_scope_keys(&plan.merged" in monitor_src)
+check("v0.3.0 media-provider：分类、默认两包与自动迁移/手工保护",
+      "MediaProvider" in scope_src
+      and all(x in scope_src for x in ("fusehide", "fuse_hide", "mediaprovider", "media_provider"))
+      and "MEDIA_PROVIDER_SCOPE_ENTRIES" in zs
+      and "com.android.providers.media.module" in zs
+      and "com.google.android.providers.media.module" in zs
+      and "ModuleCategory::MediaProvider" in zs
+      and "fusehide_defaults_to_two_media_provider_packages" in zs
+      and "old_generic_auto_file_migrates_to_media_provider" in zs
+      and "manual_fusehide_file_is_never_overwritten" in zs)
+check("v0.3.0 webui-media：四语言标签与炭灰夜景主题不回退纯黑",
+      web.count("catMedia:") == 4
+      and "存储路径 / MediaProvider" in web
+      and "Storage / MediaProvider" in web
+      and "--bg:#1b1d22" in web and "--card-solid:#262930" in web
+      and "--bg:#1d2026" in web and "--card-solid:#272b33" in web
+      and "--bg:#000000" not in web)
+check("v0.3.0 ksu-auto：zl_scope_sync 只读桥接与路径/符号链接防护",
+      all(x in zs for x in ("bridge_external_module_scope", "scope_pkg_is_valid",
+                             "scope_uid_value", "module_id_is_safe", "read_external_file",
+                             "symlink_metadata", "trim_end_matches(['!', '?'])"))
+      and "/data/adb/modules/<module_id>" not in zs)
+check("v0.3.0 ksu-auto：手工锁定/自动头可更新/状态摘要/参数与计数",
+      "AUTO_HEADER_PREFIX" in zs and "# auto-classified: {}" in zs
+      and "has_manual" in zs and 'origin: "manual"' in zs
+      and "module_categories.state" in zs and "auto_classified={auto_classified}" in zs
+      and "bridged={bridged}" in zs and "--no-auto-classify" in zs
+      and "KeymintSystem" in zs and "SeccompFilter" in zs)
+check("v0.3.0 media-provider：不误标建议收窄、不误报 system_server 重启",
+      'var suggest = (c.category === "seccomp_filter" || c.category === "generic") && c.source === "default";' in web
+      and 'return c.category === "keymint_system" || c.category === "applist_hide";' in web
+      and "media_provider" not in web.split('var suggest =',1)[1].split(';',1)[0])
+check("v0.3.0 ksu-ui：概览/模块初始化卡、确认热刷、恢复自动归类",
+      all(x in web for x in ("scope-init-home", "scope-init-modules",
+                             "data-scope-init-confirm", "data-scope-init-adjust",
+                             "scope-restore-auto", "scope_init.stamp",
+                             "module_categories.state", "scopeInitSuggest"))
+      and "confirmScopeInit" in web and "restoreAutoScope" in web)
+check("v0.3.0 ksu-ui：四语言分类/初始化/建议重启词条齐备",
+      web.count("catKeymint:") == 4 and web.count("catApplist:") == 4
+      and web.count("scopeInitTitle:") == 4 and web.count("scopeInitDoneRestart:") == 4
+      and web.count("scopeRestoreAuto:") == 4)
+check("v0.3.0 ksu-ui：单应用/独立范围显示与手工全局锁定",
+      "then sm=system; else sm=scoped; fi;" in web
+      and "printf '%s\\\\n' '*'" in web
+      and "rm -f \\\"$R\\\" \\\"$P\\\" || exit 6;" not in web)
+check("v0.3.0 ksu-auto：常驻/临时 Root 均默认自动分类且模块根可推导",
+      'ZLOADER_VARDIR="$VARDIR" "$MODDIR/bin/zl_scope_sync"' in sa
+      and '"$MODDIR/bin/zl_scope_sync" >> "$LOG"' in svc_src
+      and 'std::env::var("ZLOADER_MODDIR")' in zs
+      and 'module_root().join("modules")' in zs)
+check("v0.3.0 uprobe：uprobe 入口与 tracepoint 同样空派发短路",
+      "fn read_pid_uid" in ldr_src and "read_pid_uid(pid)" in ldr_src
+      and "skip empty_dispatch" in ldr_src and "path=uprobe" in ldr_src
+      and "filter_modules_for_process(" in ldr_src)
+check("v0.3.0 observability：boot cfg 落盘日志同时记录模块 ID 摘要",
+      "fn module_ids_summary" in ldr_src and "mods={mods_summary}" in ldr_src
+      and "mods_bytes={mods_len}" in ldr_src)
+check("v0.3.0 late-inject：reinject 先判 maps 已加载，再写 boot cfg 并带 timeout/detach",
+      "fn process_has_library" in ldr_src
+      and "already loaded, skip" in ldr_src
+      and "fn wait_syscall_stop" in ldr_src
+      and "write_boot_cfg(" in ldr_src
+      and "ptrace::detach(tracee.pid, None)" in ldr_src
+      and "system_server" in ldr_src)
+check("v0.3.0 late-inject：companion broker 优先跟随 ZLOADER_VARDIR",
+      "fn companion_broker_path_in" in ldr_src
+      and "companion_broker_path_in(crate::monitor::state_dir())" in ldr_src
+      and 'const BROKER_SOCK: &str = "/data/adb/zloader-vector/companion_broker.sock"' not in ldr_src)
+check("v0.3.0 temp-root：载荷探测 zygisk/<abi>.so 优先于 lib/<abi>/libzygisk.so",
+      'for _cand in "$VEC_DIR/zygisk/arm64-v8a.so" "$VEC_DIR/lib/arm64-v8a/libzygisk.so"' in sa
+      and 'for _cand in "$VEC_DIR/zygisk/armeabi-v7a.so" "$VEC_DIR/lib/armeabi-v7a/libzygisk.so"' in sa)
+check("v0.3.0 temp-root：镜像第三方模块/scopes/enabled 并调用 zl_scope_sync",
+      'MIRROR_DIR/modules32' in sa and 'enabled_modules.list seeded' in sa
+      and 'SCOPE_SRC="$MODDIR/config/scopes"' in sa
+      and 'ZLOADER_VARDIR="$VARDIR" "$MODDIR/bin/zl_scope_sync"' in sa)
+start_body = sa[sa.index("cmd_start() {"):sa.index("cmd_stop() {")]
+check("v0.3.0 temp-root：冲突/根cgroup/镜像/companion/Vector/zloader 顺序",
+      'if ! late_conflict_check; then' in start_body
+      and 'migrate_root_cgroup' in start_body
+      and 'prepare_standalone_mirror' in start_body
+      and 'run_standalone_scope_sync' in start_body
+      and 'companion broker ready' in start_body
+      and 'VEC_DIR=$(find_vector_dir)' in start_body
+      and 'standalone_vectord.pid' in start_body
+      and 'zloader started' in start_body)
+check("v0.3.0 temp-root：alive_pid 支持 cmdline 清空后的 exe/comm 回退 / 僵尸过滤",
+      'readlink "/proc/$_ap/exe"' in sa and '_ast" = "Z"' in sa
+      and 'readlink "/proc/$_ap/exe"' in svc_src and '_ast" = "Z"' in svc_src)
+check("v0.3.0 temp-root：零策略时 hot_apply_sepolicy 直接跳过",
+      'if [ -z "$_rules" ]; then' in sa and "no non-empty rule to apply" in sa)
+
+# v0.3.0 本轮：通用配置桥接 + WebUI 中文应用名搜索 + 开机零窗口期
+check("v0.3.0 bridge：外部候选覆盖 apps.list / targets.txt / config 与 legacy target/config",
+      all(x in zs for x in ('dir.join("apps.list")', 'dir.join("targets.txt")',
+                            'dir.join("config")', 'legacy.join("target.txt")',
+                            'legacy.join("config")'))
+      and "FILE_SUFFIXES" in zs and "1024 * 1024" in zs
+      and "meta.len() > 1024 * 1024" in zs)
+check("v0.3.0 bridge：结构化配置只收 value，跳过 JSON key 与文件名后缀",
+      "strict_external_pkg" in zs and "structured_external_entries" in zs
+      and "let is_key = j < bytes.len() && bytes[j] == ':'" in zs
+      and "trim_end_matches(['!', '?'])" in zs
+      and "KeymintSystem" in zs and "ApplistHide" in zs)
+check("v0.3.0 webui：中文应用名显示、双字段搜索与 ksu 包信息兼容降级",
+      "packageEntriesFromInfo" in web and "appLabelForPkg" in web
+      and "loadModuleAppLabels" in web and "moduleAppSorted" in web
+      and 'listPackages("user")' in web and "ksu.getPackagesInfo" in web
+      and "i += 80" in web and "pm list packages -3" in web
+      and all(x in web for x in ("scope-chip-sub", "title=",
+                                 "搜索应用名或包名…", "搜尋應用名稱或包名…",
+                                 "Search app name or package…", "アプリ名またはパッケージ名を検索…"))
+      and web.count("scopeSearchApp:") == 4)
+check("v0.3.0 post-fs-data：镜像前零窗口期自动分类，且失败不阻断开机",
+      "5.6a v0.3.0：开机零窗口期自动分类" in pfd_src
+      and 'ZLOADER_MODDIR="$MODDIR" ZLOADER_VARDIR="$VARDIR" "$MODDIR/bin/zl_scope_sync" >> "$LOG" 2>&1 || true' in pfd_src
+      and '[ -x "$MODDIR/bin/zl_scope_sync" ]' in pfd_src
+      and pfd_src.index("5.6a v0.3.0") < pfd_src.index("5.6b v0.3.0")
+      and pfd_src.index("zl_scope_sync") < pfd_src.index('SCOPE_SRC="$MODDIR/config/scopes"'))
+
+check("v0.3.0 elf-unload：ZlbBootCfg 增加私有映射三字段并对齐版本",
+      "pub self_base: u64" in br_src and "pub self_len: u64" in br_src
+      and "pub munmap_addr: u64" in br_src
+      and "ZLB_BOOT_CFG_VERSION: u32 = 2" in br_src
+      and "CFG_OFF_MODS_BUF: usize = 72" in br_src
+      and "BOOT_CFG_SIZE: usize = 72 + 4096" in ldr_src
+      and "BOOT_CFG_VERSION: u32 = 2" in ldr_src)
+check("v0.3.0 elf-unload：UnloadPlan 显式出参与 dlclose/munmap 优先级",
+      "pub struct UnloadPlan" in br_src and "pub fn_addr: usize" in br_src
+      and "pub arg0: usize" in br_src and "pub arg1: usize" in br_src
+      and "pub fn plan_self_unload" in br_src
+      and "if handle != 0 && dlclose != 0" in br_src
+      and "if base != 0 && len != 0 && munmap != 0" in br_src
+      and "NO_SELF_UNLOAD_FLAG" in br_src)
+check("v0.3.0 elf-unload：AArch64 trampoline 48B 栈 + x16 尾调 + x30 恢复",
+      "sub sp, sp, #0x30" in br_src and "str x0, [sp, #24]" in br_src
+      and "ldr x16, [sp, #0]" in br_src and "ldr x30, [sp, #24]" in br_src
+      and "br x16" in br_src)
+check("v0.3.0 elf-unload：ARM32 trampoline 16B plan 区 + Thumb bx 尾调",
+      "sub sp, sp, #16" in br_src and "ldr r3, [sp, #0]" in br_src
+      and "mov lr, r2" in br_src and "bx r3" in br_src
+      and "bx r2" in br_src)
+check("v0.3.0 elf-unload：x86_64 trampoline 32B 栈 + jmp fn_addr",
+      "sub rsp, 32" in br_src and "mov rdi, [rsp+8]" in br_src
+      and "mov rsi, [rsp+16]" in br_src and "push rcx" in br_src
+      and "jmp rax" in br_src)
+check("v0.3.0 elf-unload：loader 记录私有 base/len 并解析 libc munmap",
+      "dyn_private_base: u64" in ldr_src and "dyn_private_len: u64" in ldr_src
+      and "wrapper.dyn_private_base = base as u64" in ldr_src
+      and "wrapper.dyn_private_len = total as u64" in ldr_src
+      and 'find_symbol_addr("libc.so", "munmap")' in ldr_src
+      and "private munmap fallback" in ldr_src)
+check("v0.3.0 elf-unload：system_server 五项自卸载字段强制归零",
+      "fn self_unload_fields" in ldr_src
+      and "if is_server {" in ldr_src and "SelfUnloadFields::default()" in ldr_src
+      and "if !is_server && wrapper.dyn_handle != 0" in ldr_src
+      and "let munmap_lookup = if !is_server" in ldr_src)
+check("v0.3.0 elf-unload：旧 bridge v1 目标回退 legacy 布局，避免 v2 偏移覆盖",
+      "target bridge is ZlbBootCfg v1" in ldr_src
+      and "tracee.peek32(cfg_addr + 4)" in ldr_src
+      and "use legacy layout" in ldr_src)
+check("v0.3.0 elf-unload：自卸载后 late-trace EFAULT 安静跳过 + reinject 防重复",
+      "bridge trace buffer unavailable" in ldr_src
+      and "ss_reinject_marker_matches" in ldr_src
+      and "record_ss_reinject" in ldr_src
+      and "ss_reinjected.pid" in ldr_src
+      and "proc_start_ticks" in ldr_src)
+
+check("v0.2.3：pack 失败门禁位于全部 check 之后",
+      open(__file__, encoding="utf-8").read().rfind("if fails:") >
+      open(__file__, encoding="utf-8").read().rfind("check("))
+
 if fails:
     print(f"!! {len(fails)} FAILED:")
     for f in fails:
         print("   -", f)
     sys.exit(1)
+
 print("[*] all assertions passed")

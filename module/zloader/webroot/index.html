@@ -1,1429 +1,2791 @@
-<!DOCTYPE html>
-<html lang="zh-CN">
+<!doctype html>
+<html lang="zh-CN" data-ui="miuix" data-theme="dark" data-style="TonalSpot">
 <head>
-<meta charset="UTF-8">
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
 <title>ZLoader-Vega</title>
 <style>
-  :root {
-    --bg: #f5f6fa;
-    --surface: #ffffff;
-    --surface-2: #f0f2f7;
-    --tonal: #eef1f8;
-    --tonal-ok: #e2f6ea;
-    --tonal-warn: #fdf1dc;
-    --tonal-err: #fdeaea;
-    --text: #1a1c1e;
-    --muted: #646a76;
-    --primary: #3b66d4;
-    --ok: #1b8a4b;
-    --warn: #b56c00;
-    --err: #c62828;
-    --line: rgba(0,0,0,0.07);
-    --radius: 16px;
-    --radius-lg: 22px;
-    --ease: cubic-bezier(.2,.8,.2,1);
-    --spring: cubic-bezier(.34,1.32,.64,1);
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #0f1115;
-      --surface: #1a1d23;
-      --surface-2: #22262f;
-      --tonal: #232833;
-      --tonal-ok: #17301f;
-      --tonal-warn: #322712;
-      --tonal-err: #331a1a;
-      --text: #e4e6ec;
-      --muted: #9aa1b0;
-      --primary: #8ab4f8;
-      --ok: #6dd59c;
-      --warn: #f6c365;
-      --err: #f28b82;
-      --line: rgba(255,255,255,0.08);
-    }
-  }
-  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-  html, body { margin: 0; padding: 0; }
-  body {
-    background: var(--bg);
-    color: var(--text);
-    font: 15px/1.5 -apple-system, "Segoe UI", Roboto, "Noto Sans SC", "Noto Sans TC", sans-serif;
-    padding: 0 14px 36px;
-    max-width: 720px;
-    margin: 0 auto;
-    -webkit-font-smoothing: antialiased;
-  }
+:root{
+  --font:-apple-system,BlinkMacSystemFont,"MiSans","HarmonyOS Sans SC","PingFang SC","Noto Sans CJK SC","Segoe UI",Roboto,sans-serif;
+  --mono:ui-monospace,"SFMono-Regular","JetBrains Mono",Menlo,Consolas,monospace;
+  --bg:#1b1d22;
+  --bg-ambient-1:rgba(52,130,255,0.16);
+  --bg-ambient-2:rgba(99,102,241,0.10);
+  --card:rgba(24,26,32,0.62);
+  --card-solid:#262930;
+  --card-hover:rgba(36,39,48,0.72);
+  --card-border:rgba(255,255,255,0.09);
+  --card-rim:inset 0 1px 0 rgba(255,255,255,0.08);
+  --glass-bar:rgba(20,22,28,0.72);
+  --glass-sheet:rgba(22,24,30,0.86);
+  --text:#f5f7fa;
+  --text-2:rgba(235,240,250,0.64);
+  --text-3:rgba(235,240,250,0.40);
+  --divider:rgba(255,255,255,0.07);
+  --input-bg:rgba(255,255,255,0.06);
+  --chip-bg:rgba(255,255,255,0.07);
+  --accent:#3482ff;
+  --accent-2:#6366f1;
+  --accent-soft:rgba(52,130,255,0.18);
+  --accent-border:rgba(52,130,255,0.34);
+  --accent-fg:#ffffff;
+  --ok:#22c55e;
+  --ok-soft:rgba(34,197,94,0.16);
+  --warn:#f59e0b;
+  --warn-soft:rgba(245,158,11,0.16);
+  --err:#ef4444;
+  --err-soft:rgba(239,68,68,0.16);
+  --radius-card:22px;
+  --radius-hero:26px;
+  --radius-pill:999px;
+  --radius-sm:12px;
+  --blur:saturate(185%) blur(26px);
+  --shadow-bar:0 12px 36px rgba(0,0,0,0.52);
+  --shadow-card:0 4px 20px rgba(0,0,0,0.22);
+}
 
-  /* ---------- 顶栏：标题永不换行 ----------
-     胶囊用 flex:0 0 auto 钉住宽度，标题用 min-width:0 + nowrap + ellipsis
-     吸收剩余空间。旧版让两者都参与收缩，窄屏上版本胶囊会被挤到第二行。 */
-  header {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 22px 2px 12px;
-  }
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    /* flex-basis 归零：只占「剩余宽度」，不按内容宽度参与分配。
-       配合 min-width:0 + overflow:hidden，标题再长也只会自己省略，
-       不会把右侧两个按钮顶出屏幕（旧版在 320dp 窄屏上就会）。 */
-    flex: 1 1 0;
-    min-width: 0;
-    overflow: hidden;
-  }
-  h1 {
-    margin: 0;
-    flex: 0 1 auto;
-    font-size: clamp(17px, 5.2vw, 21px);
-    font-weight: 680;
-    letter-spacing: -0.3px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    min-width: 0;
-  }
-  .ver {
-    flex: 0 0 auto;
-    max-width: 44%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    font-size: 11.5px;
-    font-weight: 650;
-    color: var(--primary);
-    background: var(--tonal);
-    padding: 3px 9px;
-    border-radius: 999px;
-    white-space: nowrap;
-    letter-spacing: 0;
-  }
-  .acts { display: flex; gap: 7px; flex: 0 0 auto; }
-  .ico {
-    width: 34px; height: 34px;
-    padding: 0;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 15px;
-    font-weight: 700;
-    border-radius: 11px;
-    border: 1px solid var(--line);
-    background: var(--surface);
-    color: var(--muted);
-    cursor: pointer;
-    line-height: 1;
-    transition: background .18s var(--ease), transform .12s var(--ease);
-  }
-  .ico:active { transform: scale(.94); background: var(--surface-2); }
-  #btn-refresh.spin span { display: inline-block; animation: spin .7s linear; }
-  @keyframes spin { to { transform: rotate(360deg); } }
+html[data-theme="light"]{
+  --bg:#f2f4f8;
+  --card:rgba(255,255,255,0.72);
+  --card-solid:#ffffff;
+  --card-hover:rgba(255,255,255,0.88);
+  --card-border:rgba(15,23,42,0.07);
+  --card-rim:inset 0 1px 0 rgba(255,255,255,0.92);
+  --glass-bar:rgba(255,255,255,0.78);
+  --glass-sheet:rgba(250,251,254,0.90);
+  --text:#111827;
+  --text-2:rgba(17,24,39,0.62);
+  --text-3:rgba(17,24,39,0.42);
+  --divider:rgba(15,23,42,0.07);
+  --input-bg:rgba(15,23,42,0.05);
+  --chip-bg:rgba(15,23,42,0.06);
+  --ok:#16a34a;
+  --ok-soft:rgba(22,163,74,0.12);
+  --warn:#d97706;
+  --warn-soft:rgba(217,119,6,0.12);
+  --err:#dc2626;
+  --err-soft:rgba(220,38,38,0.12);
+  --shadow-bar:0 10px 30px rgba(15,23,42,0.12);
+  --shadow-card:0 4px 18px rgba(15,23,42,0.05);
+}
 
-  /* ---------- Hero 状态卡 ---------- */
-  .hero {
-    display: flex;
-    align-items: center;
-    gap: 14px;
-    padding: 18px 18px;
-    border-radius: var(--radius-lg);
-    background: linear-gradient(135deg, var(--tonal-ok) 0%, var(--surface) 72%);
-    border: 1px solid var(--line);
-    margin-bottom: 14px;
-    transition: background .25s var(--ease);
-  }
-  .hero.stopped { background: linear-gradient(135deg, var(--tonal-err) 0%, var(--surface) 72%); }
-  .hero.breaker { background: linear-gradient(135deg, var(--tonal-warn) 0%, var(--surface) 72%); }
-  .hero-icon {
-    flex: 0 0 auto;
-    width: 44px; height: 44px;
-    border-radius: 14px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 18px;
-    font-weight: 700;
-    color: #fff;
-    background: var(--ok);
-    box-shadow: 0 4px 14px rgba(27,138,75,.22);
-  }
-  .hero.stopped .hero-icon { background: var(--err); box-shadow: 0 4px 14px rgba(198,40,40,.2); }
-  .hero.breaker .hero-icon { background: var(--warn); box-shadow: 0 4px 14px rgba(181,108,0,.2); }
-  .hero-main { min-width: 0; flex: 1 1 auto; }
-  .hero-title {
-    font-size: 19px;
-    font-weight: 680;
-    letter-spacing: -0.2px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .hero-meta {
-    margin-top: 3px;
-    font-size: 12px;
-    color: var(--muted);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
+/* Material 3 Expressive Override (Distinct Tonal Surfaces, Full-Width Docked Nav, Pill Buttons) */
+html[data-ui="m3"]{
+  --radius-card:24px;
+  --radius-hero:28px;
+  --radius-sm:16px;
+  --blur:none;
+  --card-rim:none;
+  --shadow-card:none;
+  --shadow-bar:0 -1px 0 var(--divider);
+}
+html[data-ui="m3"] body::before,
+html[data-ui="m3"] body::after{opacity:0 !important}
+html[data-ui="m3"][data-theme="dark"]{
+  --bg:#1d2026;
+  --card:#272b33;
+  --card-solid:#272b33;
+  --card-hover:#252936;
+  --card-border:rgba(255,255,255,0.07);
+  --glass-bar:#181b24;
+  --glass-sheet:#1f232f;
+  --input-bg:#242836;
+  --chip-bg:#272c3b;
+}
+html[data-ui="m3"][data-theme="light"]{
+  --bg:#f7f8fc;
+  --card:#eef1f8;
+  --card-solid:#eef1f8;
+  --card-hover:#e4e8f3;
+  --card-border:rgba(15,23,42,0.06);
+  --glass-bar:#edf0f7;
+  --glass-sheet:#f3f5fb;
+  --input-bg:#e5e9f4;
+  --chip-bg:#e2e7f4;
+}
+html[data-ui="m3"] .card,
+html[data-ui="m3"] .metric,
+html[data-ui="m3"] .hero,
+html[data-ui="m3"] .icon-btn,
+html[data-ui="m3"] .search-input,
+html[data-ui="m3"] .sheet{
+  backdrop-filter:none !important;-webkit-backdrop-filter:none !important;
+}
+html[data-ui="m3"] .brand-badge{border-radius:50%}
+html[data-ui="m3"] .icon-btn{border-radius:50%}
+html[data-ui="m3"] .btn{border-radius:999px;padding:12px 18px}
+html[data-ui="m3"] .btn.sm{border-radius:999px;padding:7px 14px}
+html[data-ui="m3"] .search-input{border-radius:999px;padding-left:44px}
+html[data-ui="m3"] .seg{border-radius:999px;padding:4px}
+html[data-ui="m3"] .seg-btn{border-radius:999px}
+html[data-ui="m3"] .metric{border-radius:24px}
+html[data-ui="m3"] .hero{border:none;background:var(--accent-soft)}
+html[data-ui="m3"] .hero.running{background:var(--ok-soft)}
+html[data-ui="m3"] .hero.breaker{background:var(--warn-soft)}
+html[data-ui="m3"] .hero.stopped{background:var(--err-soft)}
+html[data-ui="m3"] .hero-orb{border-radius:50%}
+html[data-ui="m3"] .mod-avatar,
+html[data-ui="m3"] .app-icon-box{border-radius:50%}
+html[data-ui="m3"] .tabbar{
+  left:0;right:0;bottom:0;transform:none;width:100%;max-width:none;
+  border-radius:0;border:none;border-top:1px solid var(--divider);
+  padding:8px 12px calc(env(safe-area-inset-bottom, 10px) + 8px);
+  backdrop-filter:none !important;-webkit-backdrop-filter:none !important;
+}
+html[data-ui="m3"] .tab-btn{border-radius:16px;padding:4px 4px 2px;gap:5px}
+html[data-ui="m3"] .tab-btn.active{background:transparent;color:var(--text)}
+html[data-ui="m3"] .tab-btn svg{
+  width:22px;height:22px;padding:4px 18px;box-sizing:content-box;border-radius:999px;
+  transition:background .2s ease,color .2s ease;
+}
+html[data-ui="m3"] .tab-btn.active svg{background:var(--accent-soft);color:var(--accent)}
+html[data-ui="m3"] .sheet{border-radius:28px 28px 0 0;margin-bottom:-12px}
 
-  /* ---------- 卡片 ---------- */
-  .card {
-    background: var(--surface);
-    border-radius: var(--radius);
-    padding: 4px 16px;
-    margin-bottom: 12px;
-    border: 1px solid var(--line);
-  }
-  .card > h2 {
-    font-size: 12px;
-    font-weight: 650;
-    color: var(--muted);
-    letter-spacing: .4px;
-    margin: 14px 0 4px;
-  }
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;padding:0;min-height:100%;background:var(--bg);color:var(--text);font-family:var(--font);font-size:14px;line-height:1.45;-webkit-font-smoothing:antialiased;overscroll-behavior-y:contain}
 
-  /* 阶梯淡入：只动 transform / opacity，全部走 GPU 合成 */
-  @keyframes rise {
-    from { opacity: 0; transform: translate3d(0, 10px, 0); }
-    to   { opacity: 1; transform: translate3d(0, 0, 0); }
-  }
-  .anim { animation: rise .26s var(--ease) both; }
-  .anim:nth-of-type(1) { animation-delay: 0s; }
-  .anim:nth-of-type(2) { animation-delay: .03s; }
-  .anim:nth-of-type(3) { animation-delay: .06s; }
-  .anim:nth-of-type(4) { animation-delay: .09s; }
-  .anim:nth-of-type(5) { animation-delay: .12s; }
+/* Ambient translucent aura behind glass cards */
+body::before,body::after{
+  content:"";position:fixed;pointer-events:none;z-index:0;border-radius:50%;filter:blur(72px);transition:background .45s ease,opacity .45s ease;
+}
+body::before{
+  top:-120px;left:-90px;width:320px;height:320px;background:var(--bg-ambient-1);opacity:.95;
+}
+body::after{
+  bottom:40px;right:-100px;width:300px;height:300px;background:var(--bg-ambient-2);opacity:.85;
+}
 
-  .row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 11px 0;
-    border-bottom: 1px solid var(--line);
-    min-height: 44px;
-  }
-  .row:last-child { border-bottom: none; }
-  /* 诊断抽屉：默认折叠，摘要行与 .row 同高；展开箭头随状态翻转 */
-  details.diag { border-top: 0; }
-  details.diag summary {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 11px 0;
-    min-height: 44px;
-    cursor: pointer;
-    color: var(--muted);
-    font-size: 14px;
-    list-style: none;
-  }
-  details.diag summary::-webkit-details-marker { display: none; }
-  details.diag[open] summary { color: var(--text); }
-  .diag-side { display: flex; align-items: center; gap: 8px; }
-  .diag-side .chev { display: inline-block; transition: transform .2s var(--ease); }
-  details.diag[open] .diag-side .chev { transform: rotate(180deg); }
-  .row .k { color: var(--muted); font-size: 14px; flex: 0 0 auto; }
-  .row .v {
-    font-size: 14px;
-    font-weight: 560;
-    text-align: right;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    min-width: 0;
-  }
-  .v.ok { color: var(--ok); }
-  .v.warn { color: var(--warn); }
-  .v.err { color: var(--err); }
-  .v.mono { font-variant-numeric: tabular-nums; }
+.app-shell{
+  position:relative;z-index:1;max-width:680px;margin:0 auto;
+  padding:calc(env(safe-area-inset-top, 12px) + 12px) 16px calc(env(safe-area-inset-bottom, 16px) + 96px);
+}
 
-  /* ---------- 操作行（Action Row） ----------
-     瞬时动作不该长得像开关：整行可点 + 右侧箭头 + 按下微缩放。 */
-  .action {
-    cursor: pointer;
-    border-radius: 12px;
-    margin: 0 -8px;
-    padding: 11px 8px;
-    transition: background .16s var(--ease), transform .12s var(--ease);
-  }
-  .action:active { transform: scale(.985); background: var(--surface-2); }
-  .action .row-main { min-width: 0; flex: 1 1 auto; }
-  .action .row-t { font-size: 14px; font-weight: 600; }
-  .action .row-d {
-    font-size: 11.5px;
-    color: var(--muted);
-    margin-top: 2px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .chev {
-    flex: 0 0 auto;
-    color: var(--muted);
-    font-size: 17px;
-    line-height: 1;
-    padding-left: 4px;
-    transition: transform .16s var(--ease);
-  }
-  .action:active .chev { transform: translateX(2px); }
-  .action.busy { pointer-events: none; opacity: .55; }
+/* Header */
+.topbar{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px;padding:4px 2px;
+}
+.brand{display:flex;align-items:center;gap:12px;min-width:0}
+.brand-badge{
+  width:42px;height:42px;border-radius:14px;display:flex;align-items:center;justify-content:center;
+  font-weight:700;font-size:15px;letter-spacing:.4px;color:var(--accent-fg);
+  background:linear-gradient(135deg,var(--accent),var(--accent-2));
+  box-shadow:0 6px 18px var(--accent-soft),inset 0 1px 0 rgba(255,255,255,0.28);
+  flex-shrink:0;
+}
+.brand-text{min-width:0}
+.brand-title{font-size:20px;font-weight:700;letter-spacing:-.2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.brand-sub{font-size:12px;color:var(--text-2);margin-top:1px}
+.top-actions{display:flex;align-items:center;gap:8px;flex-shrink:0}
+.ver-pill{
+  font-family:var(--mono);font-size:11.5px;font-weight:600;padding:5px 10px;border-radius:var(--radius-pill);
+  background:var(--accent-soft);color:var(--accent);border:1px solid var(--accent-border);
+  backdrop-filter:var(--blur);-webkit-backdrop-filter:var(--blur);
+}
+.icon-btn{
+  width:36px;height:36px;border-radius:12px;border:1px solid var(--card-border);
+  background:var(--card);color:var(--text);display:flex;align-items:center;justify-content:center;
+  cursor:pointer;backdrop-filter:var(--blur);-webkit-backdrop-filter:var(--blur);
+  box-shadow:var(--card-rim);transition:transform .14s ease,background .2s ease;
+}
+.icon-btn:active{transform:scale(0.92)}
+.icon-btn svg{width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.spin svg{animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
 
-  .sw-row .row-main { min-width: 0; flex: 1 1 auto; }
-  .sw-row .row-t { font-size: 14px; font-weight: 600; }
-  .sw-row .row-d {
-    font-size: 11.5px;
-    color: var(--muted);
-    margin-top: 2px;
-  }
+/* Views */
+.view{display:none;animation:fadeUp .22s ease}
+.view.active{display:block}
+@keyframes fadeUp{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}
 
-  /* ---------- Switch ---------- */
-  .sw {
-    position: relative;
-    width: 46px; height: 27px;
-    flex: 0 0 auto;
-    border-radius: 999px;
-    background: var(--tonal);
-    border: 1px solid var(--line);
-    cursor: pointer;
-    transition: background .22s var(--ease);
-  }
-  .sw::after {
-    content: "";
-    position: absolute;
-    top: 2px; left: 2px;
-    width: 21px; height: 21px;
-    border-radius: 50%;
-    background: #fff;
-    box-shadow: 0 1px 3px rgba(0,0,0,.28);
-    transition: transform .26s var(--spring);
-  }
-  .sw.on { background: var(--primary); border-color: transparent; }
-  .sw.on::after { transform: translateX(19px); }
-  .sw.locked { opacity: .45; pointer-events: none; }
+/* Glass Cards */
+.card{
+  background:var(--card);border:1px solid var(--card-border);border-radius:var(--radius-card);
+  box-shadow:var(--card-rim),var(--shadow-card);
+  backdrop-filter:var(--blur);-webkit-backdrop-filter:var(--blur);
+  overflow:hidden;margin-bottom:14px;transition:background .2s ease,border-color .2s ease;
+}
+.card-pad{padding:16px}
 
-  /* ---------- 模块列表 ---------- */
-  .mod {
-    display: flex;
-    align-items: center;
-    gap: 11px;
-    padding: 12px 0;
-    border-bottom: 1px solid var(--line);
-  }
-  .mod:last-child { border-bottom: none; }
-  .mod .meta { flex: 1 1 auto; min-width: 0; }
-  .mod .name {
-    font-size: 14.5px;
-    font-weight: 600;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .mod .id {
-    font-size: 11.5px;
-    color: var(--muted);
-    margin-top: 2px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .badges { display: flex; gap: 5px; margin-top: 6px; flex-wrap: wrap; }
-  .badge {
-    font-size: 10.5px;
-    font-weight: 650;
-    padding: 2px 7px;
-    border-radius: 6px;
-    background: var(--tonal);
-    color: var(--muted);
-  }
-  .badge.b64 { background: var(--tonal-ok); color: var(--ok); }
-  .badge.b32 { background: var(--tonal-warn); color: var(--warn); }
-  .badge.both { background: var(--tonal-ok); color: var(--ok); }
-  .badge.pb { background: var(--tonal); color: var(--primary); }
+.sec-head{
+  display:flex;align-items:center;justify-content:space-between;margin:18px 4px 10px;
+}
+.sec-head:first-child{margin-top:4px}
+.sec-title{font-size:13px;font-weight:600;color:var(--text-2);letter-spacing:.2px}
+.sec-meta{font-size:12px;color:var(--text-3)}
 
-  .empty {
-    padding: 22px 0;
-    text-align: center;
-    color: var(--muted);
-    font-size: 13px;
-    line-height: 1.7;
-  }
+/* Hero Status Card */
+.hero{
+  position:relative;padding:20px;border-radius:var(--radius-hero);margin-bottom:14px;
+  background:linear-gradient(135deg,var(--accent-soft),var(--card) 68%);
+  border:1px solid var(--accent-border);
+  box-shadow:var(--card-rim),var(--shadow-card);
+  backdrop-filter:var(--blur);-webkit-backdrop-filter:var(--blur);
+  display:flex;align-items:center;gap:16px;overflow:hidden;
+}
+.hero.running{background:linear-gradient(135deg,var(--ok-soft),var(--card) 66%);border-color:rgba(34,197,94,0.32)}
+.hero.breaker{background:linear-gradient(135deg,var(--warn-soft),var(--card) 66%);border-color:rgba(245,158,11,0.34)}
+.hero.stopped{background:linear-gradient(135deg,var(--err-soft),var(--card) 66%);border-color:rgba(239,68,68,0.32)}
+.hero-orb{
+  width:52px;height:52px;border-radius:18px;display:flex;align-items:center;justify-content:center;flex-shrink:0;
+  background:var(--ok);color:#fff;box-shadow:0 8px 22px rgba(34,197,94,0.34);
+}
+.hero.breaker .hero-orb{background:var(--warn);box-shadow:0 8px 22px rgba(245,158,11,0.32)}
+.hero.stopped .hero-orb{background:var(--err);box-shadow:0 8px 22px rgba(239,68,68,0.32)}
+.hero-orb svg{width:26px;height:26px;stroke:currentColor;fill:none;stroke-width:2.3;stroke-linecap:round;stroke-linejoin:round}
+.hero-body{min-width:0;flex:1}
+.hero-title{font-size:19px;font-weight:700;letter-spacing:-.2px}
+.hero-meta{font-size:12.5px;color:var(--text-2);margin-top:3px;word-break:break-word}
 
-  /* ---------- 诊断 2×2 网格 ---------- */
-  .grid2 {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 9px;
-    padding: 10px 0 14px;
-  }
-  .tile {
-    font: inherit;
-    font-size: 13.5px;
-    font-weight: 600;
-    padding: 14px 10px;
-    border-radius: 13px;
-    border: 1px solid var(--line);
-    background: var(--surface-2);
-    color: var(--text);
-    cursor: pointer;
-    text-align: center;
-    transition: transform .12s var(--ease), background .16s var(--ease);
-  }
-  .tile:active { transform: scale(.97); }
-  /* 清理熔断默认中性：只有真的存在熔断标记时由 JS 加 .attn 才轻微高亮 */
-  .tile.attn {
-    background: var(--tonal-warn);
-    color: var(--warn);
-    border-color: transparent;
-  }
-  .tile.danger { color: var(--err); background: var(--tonal-err); border-color: transparent; }
+/* Banners */
+.banner{
+  display:none;align-items:flex-start;gap:11px;padding:13px 15px;border-radius:18px;margin-bottom:12px;
+  backdrop-filter:var(--blur);-webkit-backdrop-filter:var(--blur);border:1px solid transparent;
+}
+.banner.show{display:flex}
+.banner.warn{background:var(--warn-soft);border-color:rgba(245,158,11,0.34);color:var(--text)}
+.banner.err{background:var(--err-soft);border-color:rgba(239,68,68,0.34);color:var(--text)}
+.banner-ico{flex-shrink:0;margin-top:1px}
+.banner-title{font-size:13.5px;font-weight:650}
+.banner-desc{font-size:12px;color:var(--text-2);margin-top:2px;word-break:break-word}
 
-  footer {
-    text-align: center;
-    color: var(--muted);
-    font-size: 11.5px;
-    line-height: 1.7;
-    padding: 8px 0 6px;
-  }
-  footer .dim { opacity: .65; }
+/* Key-Value List Rows */
+.row{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 16px;
+  border-bottom:1px solid var(--divider);transition:background .15s ease;
+}
+.row:last-child{border-bottom:none}
+.row.clickable{cursor:pointer}
+.row.clickable:active{background:var(--card-hover)}
+.row-left{min-width:0;flex:1}
+.row-label{font-size:14.5px;font-weight:550;color:var(--text)}
+.row-sub{font-size:12px;color:var(--text-2);margin-top:2px;line-height:1.38}
+.row-val{font-size:13.5px;font-weight:600;color:var(--text-2);text-align:right;flex-shrink:0;max-width:56%;word-break:break-word}
+.row-val.ok{color:var(--ok)}
+.row-val.warn{color:var(--warn)}
+.row-val.err{color:var(--err)}
+.row-val.accent{color:var(--accent)}
+.row-chevron{display:inline-flex;align-items:center;gap:5px;color:var(--text-2);font-size:13px;font-weight:550}
+.row-chevron svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:2}
 
-  /* ---------- Toast ---------- */
-  #toast {
-    position: fixed;
-    left: 50%; bottom: 26px;
-    transform: translate3d(-50%, 8px, 0);
-    background: rgba(20,22,26,.94);
-    color: #fff;
-    font-size: 13px;
-    padding: 11px 18px;
-    border-radius: 12px;
-    max-width: 82vw;
-    text-align: center;
-    opacity: 0;
-    pointer-events: none;
-    z-index: 99;
-    word-break: break-all;
-    transition: opacity .2s var(--ease), transform .22s var(--ease);
-  }
-  #toast.show { opacity: 1; transform: translate3d(-50%, 0, 0); }
+/* Metric Grid */
+.metric-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-bottom:14px}
+.metric{
+  background:var(--card);border:1px solid var(--card-border);border-radius:20px;padding:14px 15px;
+  box-shadow:var(--card-rim),var(--shadow-card);
+  backdrop-filter:var(--blur);-webkit-backdrop-filter:var(--blur);
+}
+.metric-k{font-size:12px;color:var(--text-2)}
+.metric-v{font-size:18px;font-weight:700;margin-top:4px;letter-spacing:-.2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.metric.clickable{cursor:pointer;transition:background .16s ease,transform .16s ease}
+.metric.clickable:active{transform:scale(0.98);background:var(--card-hover)}
+.metric-sub{font-size:11.5px;color:var(--text-3);margin-top:2px}
 
-  /* ---------- 底部弹层 ---------- */
-  .sheet {
-    position: fixed; inset: 0;
-    background: rgba(0,0,0,.42);
-    display: flex;
-    align-items: flex-end;
-    opacity: 0;
-    pointer-events: none;
-    z-index: 90;
-    transition: opacity .2s var(--ease);
-  }
-  .sheet.open { opacity: 1; pointer-events: auto; }
-  .sheet-body {
-    background: var(--surface);
-    width: 100%;
-    max-height: 82vh;
-    border-radius: 20px 20px 0 0;
-    padding: 18px 18px 26px;
-    overflow: auto;
-    transform: translate3d(0, 14px, 0);
-    transition: transform .24s var(--ease);
-  }
-  .sheet.open .sheet-body { transform: translate3d(0, 0, 0); }
-  .sheet-title {
-    font-size: 15px;
-    font-weight: 650;
-    display: block;
-    margin-bottom: 12px;
-  }
-  pre {
-    background: var(--bg);
-    border-radius: 11px;
-    padding: 12px;
-    font-size: 11.5px;
-    line-height: 1.55;
-    overflow: auto;
-    max-height: 56vh;
-    white-space: pre-wrap;
-    word-break: break-all;
-    margin: 0;
-    color: var(--text);
-  }
-  .sheet-actions {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 9px;
-    margin-top: 14px;
-  }
-  .sheet-actions button {
-    font: inherit;
-    font-size: 14px;
-    font-weight: 600;
-    padding: 13px 10px;
-    border-radius: 13px;
-    border: 1px solid var(--line);
-    background: var(--surface-2);
-    color: var(--text);
-    cursor: pointer;
-    transition: transform .12s var(--ease);
-  }
-  .sheet-actions button:active { transform: scale(.97); }
-  .sheet-actions button.danger { background: var(--err); color: #fff; border-color: transparent; }
-  .confirm-text {
-    margin: 0 0 4px;
-    font-size: 13.5px;
-    line-height: 1.7;
-    color: var(--muted);
-  }
+/* Buttons */
+.btn-row{display:flex;gap:10px;flex-wrap:wrap}
+.btn{
+  flex:1;min-width:120px;border:1px solid var(--card-border);border-radius:15px;
+  background:var(--card);color:var(--text);font-family:var(--font);font-size:13.5px;font-weight:600;
+  padding:11px 14px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:7px;
+  backdrop-filter:var(--blur);-webkit-backdrop-filter:var(--blur);box-shadow:var(--card-rim);
+  transition:transform .14s ease,background .18s ease,border-color .18s ease;
+}
+.btn:active{transform:scale(0.97)}
+.btn.primary{background:var(--accent);color:var(--accent-fg);border-color:transparent;box-shadow:0 6px 18px var(--accent-soft)}
+.btn.soft{background:var(--accent-soft);color:var(--accent);border-color:var(--accent-border)}
+.btn.danger{background:var(--err-soft);color:var(--err);border-color:rgba(239,68,68,0.28)}
+.btn.sm{flex:0 0 auto;min-width:0;padding:7px 12px;font-size:12.5px;border-radius:11px}
 
-  /* 低动态偏好：全部动画/过渡归零，布局保持原样 */
-  @media (prefers-reduced-motion: reduce) {
-    *, *::before, *::after {
-      animation: none !important;
-      transition: none !important;
-    }
-    #toast { transform: translate3d(-50%, 0, 0); }
-    .sheet-body { transform: none; }
-  }
+/* MIUIX & Material 3 Toggle Switch */
+.switch{
+  position:relative;width:48px;height:28px;border-radius:999px;border:none;padding:0;
+  background:var(--input-bg);box-shadow:inset 0 0 0 1px var(--card-border);
+  cursor:pointer;flex-shrink:0;transition:background .22s ease,box-shadow .22s ease;
+}
+.switch::after{
+  content:"";position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;
+  background:#ffffff;box-shadow:0 2px 6px rgba(0,0,0,0.28);
+  transition:transform .22s cubic-bezier(.34,1.35,.64,1),width .16s ease;
+}
+.switch.on{background:var(--accent);box-shadow:0 3px 12px var(--accent-soft)}
+.switch.on::after{transform:translateX(20px)}
+html[data-ui="m3"] .switch{width:52px;height:30px;box-shadow:inset 0 0 0 1.5px var(--text-3)}
+html[data-ui="m3"] .switch::after{top:5px;left:5px;width:20px;height:20px;background:var(--text-2)}
+html[data-ui="m3"] .switch.on{box-shadow:none}
+html[data-ui="m3"] .switch.on::after{transform:translateX(22px);width:24px;height:24px;top:3px;left:3px;background:var(--accent-fg)}
+
+/* Segmented Pills */
+.seg{
+  display:flex;gap:6px;padding:4px;border-radius:16px;background:var(--input-bg);
+  border:1px solid var(--card-border);margin-bottom:12px;
+}
+.seg-btn{
+  flex:1;border:none;background:transparent;color:var(--text-2);font-family:var(--font);
+  font-size:13px;font-weight:600;padding:8px 10px;border-radius:12px;cursor:pointer;
+  transition:all .18s ease;
+}
+.seg-btn.active{
+  background:var(--accent);color:var(--accent-fg);box-shadow:0 4px 12px var(--accent-soft);
+}
+
+/* Module Cards */
+.mod-card{padding:15px 16px}
+.mod-top{display:flex;align-items:flex-start;gap:12px}
+.mod-avatar{
+  width:42px;height:42px;border-radius:14px;display:flex;align-items:center;justify-content:center;
+  font-weight:700;font-size:14px;background:var(--accent-soft);color:var(--accent);
+  border:1px solid var(--accent-border);flex-shrink:0;
+}
+.mod-info{min-width:0;flex:1}
+.mod-name-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.mod-name{font-size:15px;font-weight:650;color:var(--text);word-break:break-word}
+.mod-id{font-family:var(--mono);font-size:11.5px;color:var(--text-3);margin-top:2px}
+.mod-tags{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:8px}
+.tag{
+  display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:600;
+  padding:3px 8px;border-radius:8px;background:var(--chip-bg);color:var(--text-2);
+  border:1px solid var(--card-border);
+}
+.tag.accent{background:var(--accent-soft);color:var(--accent);border-color:var(--accent-border)}
+.tag.ok{background:var(--ok-soft);color:var(--ok);border-color:rgba(34,197,94,0.28)}
+.tag.err{background:var(--err-soft);color:var(--err);border-color:rgba(239,68,68,0.28);cursor:pointer}
+.tag.pend{background:var(--chip-bg);color:var(--text-2)}
+.mod-foot{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  margin-top:12px;padding-top:10px;border-top:1px solid var(--divider);
+}
+.mod-foot-label{font-size:12.5px;color:var(--text-2)}
+.mod-foot-left{display:flex;align-items:center;gap:9px;min-width:0;flex-wrap:wrap}
+.tag.scope-global{background:var(--chip-bg);color:var(--text-2)}
+.tag.scope-system{background:var(--accent-soft);color:var(--accent);border-color:var(--accent-border)}
+.tag.scope-scoped{background:var(--ok-soft);color:var(--ok);border-color:rgba(34,197,94,0.28)}
+.tag.scope-none{background:var(--err-soft);color:var(--err);border-color:rgba(239,68,68,0.28)}
+.tag.cat{background:var(--accent-soft);color:var(--accent);border-color:var(--accent-border)}
+.scope-init-card{border-color:var(--accent-border);background:linear-gradient(135deg,var(--accent-soft),var(--card) 72%)}
+.scope-init-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:15px 16px 8px}
+.scope-init-title{font-size:14px;font-weight:680}
+.scope-init-desc{font-size:12px;line-height:1.5;color:var(--text-2);margin-top:3px}
+.scope-init-list{padding:2px 10px 4px}
+.scope-init-row{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:9px;border-radius:12px}
+.scope-init-row + .scope-init-row{border-top:1px solid var(--divider)}
+.scope-init-main{min-width:0;flex:1}
+.scope-init-name{font-size:13px;font-weight:620;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.scope-init-meta{font-family:var(--mono);font-size:10.5px;color:var(--text-3);margin-top:2px}
+.scope-init-tags{display:flex;align-items:center;gap:5px;flex-wrap:wrap;justify-content:flex-end;max-width:58%}
+.scope-init-hint{padding:6px 16px 2px;font-size:11.5px;line-height:1.5;color:var(--text-2)}
+.scope-init-actions{display:flex;gap:8px;padding:10px 16px 15px}
+.scope-init-actions .btn{flex:1}
+.scope-restore-row{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:14px;padding-top:12px;border-top:1px solid var(--divider)}
+.scope-restore-hint{font-size:11.5px;line-height:1.4;color:var(--text-3);flex:1}
+.scope-mode-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:4px 0 12px}
+.scope-mode{
+  text-align:left;border:1px solid var(--card-border);background:var(--card);color:var(--text);
+  border-radius:14px;padding:11px 12px;cursor:pointer;font-family:var(--font);
+  transition:border-color .16s ease,background .16s ease;
+}
+.scope-mode b{display:block;font-size:13px;margin-bottom:3px}
+.scope-mode span{display:block;font-size:11.5px;line-height:1.4;color:var(--text-3)}
+.scope-mode.active{border-color:var(--accent);background:var(--accent-soft)}
+.scope-mode.active span{color:var(--text-2)}
+.scope-tools{display:flex;gap:8px;margin:10px 0}
+.scope-tools .search-input{margin:0;padding:10px 14px}
+.scope-manual{display:flex;gap:8px;margin:10px 0}
+.scope-manual .search-input{flex:1;margin:0;padding:10px 14px}
+.scope-app-list{max-height:42vh;overflow-y:auto;border:1px solid var(--divider);border-radius:14px}
+.scope-app{
+  display:flex;align-items:center;gap:10px;padding:11px 13px;border-bottom:1px solid var(--divider);
+}
+.scope-app:last-child{border-bottom:none}
+.scope-app .scope-body{flex:1}
+.scope-app input{width:18px;height:18px;accent-color:var(--accent);flex:0 0 auto}
+.scope-empty{padding:16px;text-align:center;color:var(--text-3);font-size:13px}
+.scope-selected-chips{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0 12px}
+.scope-chip{display:inline-flex;align-items:center;gap:5px;padding:5px 8px;border-radius:9px;background:var(--accent-soft);color:var(--accent);font-family:var(--font);font-size:11px;border:1px solid var(--accent-border);max-width:100%}
+.scope-chip-label{font-weight:600}
+.scope-chip-sub{font-family:var(--mono);font-size:9.5px;color:var(--text-3);max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.scope-chip button{border:none;background:none;color:inherit;cursor:pointer;font-size:13px;line-height:1;padding:0}
+.scope-save-row{display:flex;gap:8px;margin-top:14px}
+.scope-save-row .btn{flex:1}
+
+/* Search & Scope */
+.search-wrap{position:relative;margin-bottom:12px}
+.search-input{
+  width:100%;padding:12px 38px 12px 40px;border-radius:16px;
+  border:1px solid var(--card-border);background:var(--card);color:var(--text);
+  font-family:var(--font);font-size:14px;outline:none;
+  backdrop-filter:var(--blur);-webkit-backdrop-filter:var(--blur);
+  box-shadow:var(--card-rim);transition:border-color .18s ease,box-shadow .18s ease;
+}
+.search-input:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.search-input::placeholder{color:var(--text-3)}
+.search-ico{
+  position:absolute;left:13px;top:50%;transform:translateY(-50%);width:17px;height:17px;
+  color:var(--text-3);pointer-events:none;
+}
+.search-clear{
+  position:absolute;right:10px;top:50%;transform:translateY(-50%);
+  width:24px;height:24px;border-radius:50%;border:none;background:var(--chip-bg);
+  color:var(--text-2);font-size:14px;display:none;align-items:center;justify-content:center;cursor:pointer;
+}
+.search-clear.show{display:flex}
+
+.scope-item{display:flex;align-items:center;gap:12px;padding:13px 15px;border-bottom:1px solid var(--divider)}
+.scope-item:last-child{border-bottom:none}
+.app-icon-box{
+  position:relative;width:42px;height:42px;border-radius:13px;overflow:hidden;flex-shrink:0;
+  background:var(--accent-soft);border:1px solid var(--card-border);
+  display:flex;align-items:center;justify-content:center;font-weight:700;font-size:15px;color:var(--accent);
+}
+.app-icon{width:100%;height:100%;object-fit:cover;display:block}
+.scope-body{min-width:0;flex:1}
+.scope-name{font-size:14.5px;font-weight:620;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.scope-pkg{font-family:var(--mono);font-size:11.5px;color:var(--text-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
+.scope-chips{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:6px}
+.scope-readonly-hint{font-size:12.5px;line-height:1.5;color:var(--text-2);margin:2px 0 12px}
+.scope-sheet-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 2px 10px;font-size:12px;color:var(--text-2)}
+.scope-sheet-head .tag{flex:0 0 auto}
+.scope-readonly-hint + .search-wrap{margin-top:0}
+
+/* Accent Color Swatches */
+.swatches{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:4px 16px 15px}
+.swatch{
+  width:30px;height:30px;border-radius:50%;border:2px solid transparent;cursor:pointer;
+  position:relative;transition:transform .16s ease,box-shadow .18s ease;
+}
+.swatch:active{transform:scale(0.9)}
+.swatch.active{border-color:var(--text);box-shadow:0 0 0 3px var(--accent-soft);transform:scale(1.06)}
+
+/* Floating 3-Tab Bottom Bar */
+.tabbar{
+  position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom, 12px) + 10px);
+  transform:translateX(-50%);width:min(calc(100% - 28px), 520px);z-index:40;
+  display:grid;grid-template-columns:repeat(3,1fr);gap:4px;padding:6px;
+  border-radius:26px;background:var(--glass-bar);border:1px solid var(--card-border);
+  box-shadow:var(--card-rim),var(--shadow-bar);
+  backdrop-filter:var(--blur);-webkit-backdrop-filter:var(--blur);
+}
+.tab-btn{
+  border:none;background:transparent;color:var(--text-2);font-family:var(--font);
+  padding:8px 4px 7px;border-radius:20px;display:flex;flex-direction:column;
+  align-items:center;justify-content:center;gap:3px;cursor:pointer;
+  transition:background .2s ease,color .2s ease,transform .14s ease;
+}
+.tab-btn:active{transform:scale(0.94)}
+.tab-btn svg{width:20px;height:20px;stroke:currentColor;fill:none;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+.tab-btn span{font-size:11px;font-weight:600}
+.tab-btn.active{background:var(--accent-soft);color:var(--accent)}
+/* M3 docked tabbar styled above */
+
+/* Bottom Sheet & Picker Modal */
+.overlay{
+  position:fixed;inset:0;z-index:80;background:rgba(0,0,0,0.52);
+  backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);
+  display:none;align-items:flex-end;justify-content:center;padding:12px;
+}
+.overlay.show{display:flex;animation:fadeIn .18s ease}
+@keyframes fadeIn{from{opacity:0}to{opacity:1}}
+.sheet{
+  width:100%;max-width:560px;max-height:78vh;display:flex;flex-direction:column;
+  background:var(--glass-sheet);border:1px solid var(--card-border);border-radius:26px;
+  box-shadow:var(--card-rim),0 20px 56px rgba(0,0,0,0.55);
+  backdrop-filter:var(--blur);-webkit-backdrop-filter:var(--blur);
+  overflow:hidden;animation:sheetUp .22s cubic-bezier(.22,1,.36,1);
+}
+@keyframes sheetUp{from{transform:translateY(22px);opacity:0}to{transform:translateY(0);opacity:1}}
+.sheet-head{
+  display:flex;align-items:center;justify-content:space-between;padding:15px 18px;
+  border-bottom:1px solid var(--divider);
+}
+.sheet-title{font-size:15.5px;font-weight:700}
+.sheet-close{
+  border:none;background:var(--chip-bg);color:var(--text-2);width:30px;height:30px;
+  border-radius:50%;font-size:16px;cursor:pointer;display:flex;align-items:center;justify-content:center;
+}
+.sheet-body{padding:14px 18px 20px;overflow-y:auto;-webkit-overflow-scrolling:touch}
+.sheet-pre{
+  margin:0;font-family:var(--mono);font-size:11.5px;line-height:1.5;white-space:pre-wrap;
+  word-break:break-all;color:var(--text-2);
+}
+
+.picker-opt{
+  width:100%;border:none;background:transparent;color:var(--text);font-family:var(--font);
+  display:flex;align-items:center;justify-content:space-between;padding:13px 14px;
+  border-radius:14px;cursor:pointer;text-align:left;transition:background .15s ease;
+}
+.picker-opt:active{background:var(--card-hover)}
+.picker-opt.selected{background:var(--accent-soft);color:var(--accent);font-weight:650}
+.picker-opt-sub{font-size:11.5px;color:var(--text-2);margin-top:2px;font-weight:400}
+
+/* Empty & Toast */
+.empty{padding:36px 18px;text-align:center;color:var(--text-2);font-size:13.5px}
+.toast{
+  position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom, 12px) + 86px);
+  transform:translate(-50%,10px);z-index:95;pointer-events:none;opacity:0;
+  padding:10px 16px;border-radius:999px;font-size:13px;font-weight:600;
+  background:var(--glass-sheet);color:var(--text);border:1px solid var(--card-border);
+  box-shadow:0 10px 28px rgba(0,0,0,0.42);backdrop-filter:var(--blur);-webkit-backdrop-filter:var(--blur);
+  transition:opacity .2s ease,transform .2s ease;max-width:calc(100% - 32px);text-align:center;
+}
+.toast.show{opacity:1;transform:translate(-50%,0)}
 </style>
 </head>
 <body>
-
-<header>
-  <div class="brand">
-    <h1>ZLoader-Vega</h1>
-    <span class="ver" id="ver">…</span>
-  </div>
-  <div class="acts">
-    <button class="ico" id="btn-refresh" aria-label="refresh"><span>&#8635;</span></button>
-    <button class="ico" id="btn-lang">中</button>
-  </div>
-</header>
-
-<section class="hero anim" id="hero">
-  <div class="hero-icon" id="hero-icon">·</div>
-  <div class="hero-main">
-    <div class="hero-title" id="hero-title">…</div>
-    <div class="hero-meta" id="hero-meta">&nbsp;</div>
-  </div>
-</section>
-
-<section class="card anim">
-  <div class="row"><span class="k" data-i18n="stInj">注入器</span><span class="v" id="st-zloader">…</span></div>
-  <div class="row"><span class="k" data-i18n="stTrig">触发引擎</span><span class="v" id="st-trig">…</span></div>
-  <div class="row"><span class="k" data-i18n="stScope">作用域条目</span><span class="v" id="st-scope">…</span></div>
-  <div class="row"><span class="k" data-i18n="stThird">第三方模块</span><span class="v" id="st-third">…</span></div>
-  <details class="diag" id="diag-details">
-    <summary><span data-i18n="stDiag">诊断详情</span><span class="diag-side"><span class="chev">&#9662;</span></span></summary>
-    <div class="row"><span class="k" data-i18n="stSock">scope.sock</span><span class="v" id="st-sock">…</span></div>
-    <div class="row"><span class="k" data-i18n="stComp">companion</span><span class="v" id="st-comp">…</span></div>
-    <div class="row"><span class="k" data-i18n="stLoader">加载器模式</span><span class="v" id="st-loader">…</span></div>
-    <div class="row"><span class="k" data-i18n="stMode">运行形态</span><span class="v" id="st-mode">…</span></div>
-    <div class="row"><span class="k" data-i18n="stBg">开机看门狗</span><span class="v" id="st-bg">…</span></div>
-    <div class="row"><span class="k" data-i18n="stLog">日志占用</span><span class="v mono" id="st-log">…</span></div>
-    <div class="row"><span class="k" data-i18n="stProbe">只读探针</span><span class="v" id="st-probe">…</span></div>
-  </details>
-</section>
-
-<section class="card anim">
-  <h2 data-i18n="secMods">支持的 KSU 模块</h2>
-  <div id="mod-list"><div class="empty" data-i18n="scanning">正在扫描…</div></div>
-</section>
-
-<section class="card anim">
-  <h2 data-i18n="secAdv">高级选项</h2>
-  <div class="row sw-row">
-    <div class="row-main">
-      <div class="row-t" data-i18n="syncT">作用域实时同步</div>
-      <div class="row-d" data-i18n="syncD">inotifyd 监听 Vector 作用域库，勾选即生效</div>
+<div class="app-shell">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-badge">ZV</div>
+      <div class="brand-text">
+        <div class="brand-title">ZLoader-Vega</div>
+        <div class="brand-sub" data-i18n="subtitle">eBPF Zygote 注入框架</div>
+      </div>
     </div>
-    <div class="sw" id="sw-sync" role="switch" aria-checked="false"></div>
-  </div>
-  <div class="row action" id="row-reload" role="button" tabindex="0">
-    <div class="row-main">
-      <div class="row-t" data-i18n="reloadT">热重载注入器</div>
-      <div class="row-d" data-i18n="reloadD">重启 zloader 使模块白名单变更生效</div>
+    <div class="top-actions">
+      <span class="ver-pill" id="ver-pill">v0.3.0</span>
+      <button class="icon-btn" id="btn-refresh" aria-label="Refresh" title="Refresh">
+        <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+      </button>
     </div>
-    <div class="chev">&#8250;</div>
-  </div>
-  <div class="row action" id="row-open" role="button" tabindex="0">
-    <div class="row-main">
-      <div class="row-t" data-i18n="openT">打开 Vector-ZD</div>
-      <div class="row-d" data-i18n="openD">进入管理器配置作用域与模块</div>
+  </header>
+
+  <!-- ==================== 1. 概览 HOME ==================== -->
+  <section class="view active" id="view-home">
+    <div class="banner err" id="banner-conflict">
+      <div class="banner-ico">⚠️</div>
+      <div>
+        <div class="banner-title" data-i18n="conflictTitle">检测到多框架冲突</div>
+        <div class="banner-desc" id="conflict-text"></div>
+      </div>
     </div>
-    <div class="chev">&#8250;</div>
-  </div>
-</section>
-
-<section class="card anim">
-  <h2 data-i18n="secDiag">诊断与维护</h2>
-  <div class="grid2">
-    <button class="tile" id="btn-log" data-i18n="btnLog">运行日志</button>
-    <button class="tile" id="btn-avc" data-i18n="btnAvc">AVC 拒绝</button>
-    <button class="tile" id="btn-trig" data-i18n="btnTrig">切换档位</button>
-    <button class="tile" id="btn-diag" data-i18n="btnDiag">诊断摘要</button>
-    <button class="tile" id="btn-clear" data-i18n="btnClear">清理熔断</button>
-    <button class="tile danger" id="btn-stop" data-i18n="btnStop">紧急停止</button>
-  </div>
-</section>
-
-<footer>
-  <div id="foot-line">ZLoader-Vega</div>
-  <div id="foot-authors">wangxin3531 / Mufanc</div>
-  <div class="dim" data-i18n="thanks">致谢 ZLoader 原作者 Mufanc</div>
-</footer>
-
-<div class="sheet" id="sheet">
-  <div class="sheet-body">
-    <span class="sheet-title" id="sheet-title" data-i18n="logTitle">日志</span>
-    <pre id="sheet-content">…</pre>
-    <div class="sheet-actions">
-      <button id="sheet-close" data-i18n="close">关闭</button>
+    <div class="banner warn" id="banner-boot">
+      <div class="banner-ico">🛡️</div>
+      <div>
+        <div class="banner-title" data-i18n="bootTitle">开机熔断保护已触发</div>
+        <div class="banner-desc" id="boot-text"></div>
+      </div>
     </div>
+    <div id="scope-init-home"></div>
+
+    <div class="hero running" id="hero">
+      <div class="hero-orb" id="hero-orb">
+        <svg viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>
+      </div>
+      <div class="hero-body">
+        <div class="hero-title" id="hero-title">--</div>
+        <div class="hero-meta" id="hero-meta">--</div>
+      </div>
+    </div>
+
+    <div class="metric-grid">
+      <div class="metric">
+        <div class="metric-k" data-i18n="triggerEngine">触发引擎</div>
+        <div class="metric-v" id="home-mode">--</div>
+        <div class="metric-sub" id="home-arch">--</div>
+      </div>
+      <div class="metric">
+        <div class="metric-k" data-i18n="loaderEngine">加载器</div>
+        <div class="metric-v" id="home-loader">--</div>
+        <div class="metric-sub" id="home-loader-sub">--</div>
+      </div>
+      <div class="metric clickable" id="metric-scope" role="button" tabindex="0">
+        <div class="metric-k" data-i18n="scopeEntries">生效作用域</div>
+        <div class="metric-v" id="home-scope">0</div>
+        <div class="metric-sub" id="home-scope-sub" data-i18n="scopeEntriesHint">点击只读查看当前生效作用域</div>
+      </div>
+      <div class="metric">
+        <div class="metric-k" data-i18n="bootGuardShort">开机保护</div>
+        <div class="metric-v" id="home-boot">0</div>
+        <div class="metric-sub" id="home-circuit">--</div>
+      </div>
+    </div>
+
+    <div class="sec-head">
+      <span class="sec-title" data-i18n="loaderSwitchTitle">加载器档位切换</span>
+      <span class="sec-meta" id="loader-flag-hint">use_system_linker.flag</span>
+    </div>
+    <div class="card">
+      <div class="row">
+        <div class="row-left">
+          <div class="row-label" data-i18n="privateLoader">私有 ELF 加载器（推荐）</div>
+          <div class="row-sub" data-i18n="privateLoaderHint">默认开启；关闭后写入 use_system_linker.flag 回退系统 linker，重启注入器生效</div>
+        </div>
+        <button class="switch on" id="sw-loader" role="switch" aria-checked="true"></button>
+      </div>
+    </div>
+
+    <div class="btn-row">
+      <button class="btn primary" id="btn-restart" data-i18n="restart">重启注入器</button>
+      <button class="btn" id="btn-soft" data-i18n="softReload">零中断热刷</button>
+      <button class="btn" id="btn-sync" data-i18n="syncScope">一键同步并热刷</button>
+      <button class="btn" id="btn-diag" data-i18n="diagnostics">诊断摘要</button>
+      <button class="btn" id="btn-export-diag-home" data-i18n="diagExport">导出诊断包</button>
+    </div>
+  </section>
+
+  <!-- ==================== 2. 模块 MODULES ==================== -->
+  <section class="view" id="view-modules">
+    <div id="scope-init-modules"></div>
+    <div class="sec-head">
+      <span class="sec-title" data-i18n="mainPayload">主载荷</span>
+      <span class="sec-meta" id="mod-count">0</span>
+    </div>
+    <div id="mod-main-list"></div>
+
+    <div class="sec-head">
+      <span class="sec-title" data-i18n="thirdPartyMods">第三方 Zygisk 模块</span>
+      <span class="sec-meta" data-i18n="ksuScan">KSU 模块目录扫描</span>
+    </div>
+    <div id="mod-third-list"></div>
+  </section>
+
+  <!-- ==================== 3. 设置 SETTINGS ==================== -->
+  <section class="view" id="view-settings">
+    <div class="sec-head">
+      <span class="sec-title" data-i18n="appearance">外观与色彩引擎</span>
+      <span class="sec-meta">MIUIX · Monet</span>
+    </div>
+    <div class="card">
+      <div class="row clickable" id="row-ui-style">
+        <div class="row-left">
+          <div class="row-label" data-i18n="uiStyle">UI 风格</div>
+          <div class="row-sub" data-i18n="uiStyleHint">默认 MIUIX 高通透玻璃风格，可切换 Material 3</div>
+        </div>
+        <div class="row-chevron"><span id="val-ui-style">MIUIX</span><svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg></div>
+      </div>
+      <div class="row clickable" id="row-theme-mode">
+        <div class="row-left">
+          <div class="row-label" data-i18n="themeMode">深浅模式</div>
+          <div class="row-sub" data-i18n="themeModeHint">跟随系统、OLED 纯黑或冰川浅色</div>
+        </div>
+        <div class="row-chevron"><span id="val-theme-mode">跟随系统</span><svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg></div>
+      </div>
+      <div class="row clickable" id="row-color-style">
+        <div class="row-left">
+          <div class="row-label" data-i18n="colorStyle">色彩风格</div>
+          <div class="row-sub" data-i18n="colorStyleHint">动态色相与通透氛围策略</div>
+        </div>
+        <div class="row-chevron"><span id="val-color-style">TonalSpot</span><svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg></div>
+      </div>
+      <div class="row" style="border-bottom:none;padding-bottom:8px">
+        <div class="row-left">
+          <div class="row-label" data-i18n="accentColor">强调色</div>
+        </div>
+        <div class="row-val" id="val-accent-name">MIUIX Blue</div>
+      </div>
+      <div class="swatches" id="accent-swatches"></div>
+    </div>
+
+    <div class="sec-head">
+      <span class="sec-title" data-i18n="general">通用与安全</span>
+    </div>
+    <div class="card">
+      <div class="row clickable" id="row-lang">
+        <div class="row-left">
+          <div class="row-label" data-i18n="language">界面语言</div>
+          <div class="row-sub" data-i18n="languageHint">简体中文 / 繁體中文 / English / 日本語</div>
+        </div>
+        <div class="row-chevron"><span id="val-lang">简体中文</span><svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg></div>
+      </div>
+      <div class="row">
+        <div class="row-left">
+          <div class="row-label" data-i18n="bootGuard">单次开机失败自动终止</div>
+          <div class="row-sub" data-i18n="bootGuardHint">由 boot_guard.cnt 与 disable 文件共同保证</div>
+        </div>
+        <div class="row-val" id="set-boot-status">--</div>
+      </div>
+    </div>
+
+    <div class="sec-head">
+      <span class="sec-title" data-i18n="scopeSyncTitle">作用域同步</span>
+    </div>
+    <div class="card">
+      <div class="row" style="border-bottom:none">
+        <div class="row-left">
+          <div class="row-label" data-i18n="expandExternal">自动同步外部模块作用域</div>
+          <div class="row-sub" data-i18n="expandExternalHint">开启后同步第三方模块配置的普通 App；关闭时仅同步 Vector 作用域</div>
+        </div>
+        <button class="switch" id="sw-expand-external" role="switch" aria-checked="false"></button>
+      </div>
+    </div>
+
+    <div class="sec-head">
+      <span class="sec-title" data-i18n="logsTitle">运行日志</span>
+      <div style="display:flex;align-items:center;gap:8px">
+        <button class="btn soft sm" id="btn-export-diag" data-i18n="diagExport">导出诊断包</button>
+        <button class="btn danger sm" id="btn-clear-logs" data-i18n="clearAllLogs">一键清空</button>
+      </div>
+    </div>
+    <div class="card" id="policy-card">
+      <div class="row clickable" id="row-log-max">
+        <div class="row-left">
+          <div class="row-label" data-i18n="logMaxTitle">日志自动清理上限</div>
+          <div class="row-sub" data-i18n="logMaxHint">单份日志超过上限后自动轮转</div>
+        </div>
+        <div class="row-chevron"><span id="val-log-max">256 KB（默认）</span><svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg></div>
+      </div>
+      <div class="row" style="border-bottom:none">
+        <div class="row-left">
+          <div class="row-label" data-i18n="cleanBoot">开机自动清理旧日志</div>
+          <div class="row-sub" data-i18n="cleanBootHint">下次开机清空上一轮运行日志，保留当次启动记录</div>
+        </div>
+        <button class="switch" id="sw-clean-boot" role="switch" aria-checked="false"></button>
+      </div>
+    </div>
+    <div class="card" id="logs-card">
+      <div class="empty" data-i18n="loading">加载中...</div>
+    </div>
+
+    <div class="sec-head">
+      <span class="sec-title" data-i18n="aboutTitle">关于作者</span>
+    </div>
+    <div class="card card-pad">
+      <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px">
+        <div class="brand-badge" style="width:44px;height:44px">ZV</div>
+        <div>
+          <div style="font-size:15.5px;font-weight:700">ZLoader-Vega</div>
+          <div style="font-size:12.5px;color:var(--text-2)" data-i18n="authorLine">作者：wangxin3531 · 致谢 Mufanc</div>
+        </div>
+      </div>
+      <div style="font-size:12.5px;color:var(--text-2);margin-bottom:14px;line-height:1.5" data-i18n="aboutDesc">
+        面向 Android 12–17 (ARM64/ARM32) 的轻量级 eBPF Zygote 注入与兼容框架，采用私有 ELF 加载器与单次开机熔断保护。
+      </div>
+      <div class="btn-row">
+        <button class="btn soft" id="btn-gh-vega">GitHub · ZLoader-Vega</button>
+        <button class="btn" id="btn-gh-vector">GitHub · Vector-ZD</button>
+      </div>
+    </div>
+  </section>
+</div>
+
+<!-- Floating 4-Tab Bottom Navigation -->
+<nav class="tabbar" role="tablist">
+  <button class="tab-btn active" data-tab="home" role="tab" aria-selected="true">
+    <svg viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"/></svg>
+    <span data-i18n="tabHome">概览</span>
+  </button>
+  <button class="tab-btn" data-tab="modules" role="tab" aria-selected="false">
+    <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></svg>
+    <span data-i18n="tabModules">模块</span>
+  </button>
+  <button class="tab-btn" data-tab="settings" role="tab" aria-selected="false">
+    <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+    <span data-i18n="tabSettings">设置</span>
+  </button>
+</nav>
+
+<!-- Reusable Modal Sheet -->
+<div class="overlay" id="sheet-overlay">
+  <div class="sheet" role="dialog" aria-modal="true">
+    <div class="sheet-head">
+      <div class="sheet-title" id="sheet-title">Details</div>
+      <button class="sheet-close" id="sheet-close" aria-label="Close">×</button>
+    </div>
+    <div class="sheet-body" id="sheet-body"></div>
   </div>
 </div>
 
-<div class="sheet" id="confirm">
-  <div class="sheet-body">
-    <span class="sheet-title" id="confirm-title">…</span>
-    <p class="confirm-text" id="confirm-text">…</p>
-    <div class="sheet-actions">
-      <button id="confirm-cancel" data-i18n="cancel">取消</button>
-      <button id="confirm-ok" class="danger" data-i18n="confirmStopOk">停止并禁用</button>
-    </div>
-  </div>
-</div>
-
-<div id="toast"></div>
+<div class="toast" id="toast"></div>
 
 <script>
+(function(){
 "use strict";
-
-/* ============================================================================
- * 多语言词典：zh-CN / zh-TW / en
- * 所有界面文字（含 Toast、弹窗、Hero 状态）都从这里取；新增文案必须三语齐补。
- * ==========================================================================*/
-var I18N = {
-  "zh-CN": {
-    stInj: "注入器",
-    stScope: "作用域条目",
-    stSock: "scope.sock",
-    stThird: "第三方模块",
-    stDiag: "诊断详情",
-    stLog: "日志占用",
-    stMode: "运行形态",
-    stLoader: "加载器模式",
-    stTrig: "触发引擎",
-    stComp: "companion",
-    stBg: "开机看门狗",
-    trigTracepoint: "tracepoint（无脏页）",
-    trigUprobe: "uprobe（兼容档）",
-    bgOk: "正常（计数 {n}）",
-    bgTrip: "已触发保护",
-    stProbe: "只读探针",
-    probeOn: "已开启（采样中）",
-    probeOff: "关闭",
-    btnTrig: "切换档位",
-    btnDiag: "诊断摘要",
-    diagTitle: "诊断摘要",
-    needReload: "重启注入器后生效",
-    modePersistent: "常驻 Root",
-    modeTemp: "临时 Root",
-    modeHybrid: "热拉起模式",
-    loaderCustom: "自研 ELF 加载器（绕开系统 Linker）",
-    loaderSystem: "系统 Linker（回退）",
-    running: "运行中",
-    stopped: "未运行",
-    disabled: "已停用",
-    breaker: "已熔断",
-    unknown: "未知",
-    ready: "就绪",
-    notReady: "未就绪",
-    nItems: "{n} 条",
-    nEnabled: "{n} 个已启用",
-    kb: "{n} KB",
-    kbZero: "0 KB",
-    secMods: "支持的 KSU 模块",
-    scanning: "正在扫描…",
-    noMods: "未发现带 zygisk/*.so 的模块",
-    badgePrimary: "主框架载荷 · 始终加载",
-    badgeBoth: "64+32 位",
-    badge64: "64 位",
-    badge32: "仅 32 位（暂不支持）",
-    badgeOff: "已禁用",
-    secAdv: "高级选项",
-    syncT: "作用域实时同步",
-    syncD: "inotifyd 监听 Vector 作用域库，勾选即生效",
-    reloadT: "热重载注入器",
-    reloadD: "重启 zloader 使模块白名单变更生效",
-    openT: "打开 Vector-ZD",
-    openD: "进入管理器配置作用域与模块",
-    secDiag: "诊断与维护",
-    btnLog: "运行日志",
-    btnAvc: "AVC 拒绝",
-    btnClear: "清理熔断",
-    btnStop: "紧急停止",
-    logTitle: "运行日志",
-    avcTitle: "AVC 拒绝",
-    avcNone: "无 AVC 拒绝记录",
-    emptyText: "(空)",
-    close: "关闭",
-    cancel: "取消",
-    noKsu: "未检测到 KSU WebUI 接口",
-    writeFail: "写入失败：",
-    badModuleId: "模块名非法，已拒绝：",
-    unknownErr: "未知错误",
-    modOn: "已启用 · 重启注入器后生效",
-    modOff: "已停用 · 重启注入器后生效",
-    syncOff: "已暂停实时同步",
-    syncOn: "实时同步已开启",
-    syncNoDir: "作用域目录不存在，Vector 尚未初始化",
-    reloading: "正在重启注入器…",
-    reloaded: "注入器已重启，约 30 秒内恢复",
-    cleared: "已清理熔断标记与禁用状态",
-    clearFail: "清理失败：",
-    stoppedMsg: "已紧急停止并禁用模块",
-    stopFail: "停止失败：",
-    confirmStopTitle: "确认紧急停止？",
-    confirmStopText: "将立即杀掉注入器与 companion，并写入 disable 标记。开机后模块不会自动启动，直到你在管理器里重新启用或点「清理熔断」。",
-    confirmStopOk: "停止并禁用",
-    langLabel: "中",
-    refreshT: "刷新状态",
-    heroMode: "eBPF + ptrace",
-    archBoth: "64+32 位",
-    arch64: "64 位",
-    thanks: "致谢 ZLoader 原作者 Mufanc"
-  },
-  "zh-TW": {
-    stInj: "注入器",
-    stScope: "作用域條目",
-    stSock: "scope.sock",
-    stThird: "第三方模組",
-    stDiag: "診斷詳情",
-    stLog: "日誌佔用",
-    stMode: "運行形態",
-    stLoader: "載入器模式",
-    stTrig: "觸發引擎",
-    stComp: "companion",
-    stBg: "開機看門狗",
-    trigTracepoint: "tracepoint（無髒頁）",
-    trigUprobe: "uprobe（相容檔）",
-    bgOk: "正常（計數 {n}）",
-    bgTrip: "已觸發保護",
-    stProbe: "唯讀探針",
-    probeOn: "已開啟（取樣中）",
-    probeOff: "關閉",
-    btnTrig: "切換檔位",
-    btnDiag: "診斷摘要",
-    diagTitle: "診斷摘要",
-    needReload: "重啟注入器後生效",
-    modePersistent: "常駐 Root",
-    modeTemp: "臨時 Root",
-    modeHybrid: "熱拉起模式",
-    loaderCustom: "自研 ELF 載入器（繞開系統 Linker）",
-    loaderSystem: "系統 Linker（回退）",
-    running: "執行中",
-    stopped: "未執行",
-    disabled: "已停用",
-    breaker: "已熔斷",
-    unknown: "未知",
-    ready: "就緒",
-    notReady: "未就緒",
-    nItems: "{n} 條",
-    nEnabled: "{n} 個已啟用",
-    kb: "{n} KB",
-    kbZero: "0 KB",
-    secMods: "支援的 KSU 模組",
-    scanning: "正在掃描…",
-    noMods: "未發現帶 zygisk/*.so 的模組",
-    badgePrimary: "主框架載荷 · 始終載入",
-    badgeBoth: "64+32 位元",
-    badge64: "64 位元",
-    badge32: "僅 32 位元（暫不支援）",
-    badgeOff: "已停用",
-    secAdv: "進階選項",
-    syncT: "作用域即時同步",
-    syncD: "inotifyd 監聽 Vector 作用域庫，勾選即生效",
-    reloadT: "熱重載注入器",
-    reloadD: "重啟 zloader 使模組白名單變更生效",
-    openT: "開啟 Vector-ZD",
-    openD: "進入管理器設定作用域與模組",
-    secDiag: "診斷與維護",
-    btnLog: "執行日誌",
-    btnAvc: "AVC 拒絕",
-    btnClear: "清理熔斷",
-    btnStop: "緊急停止",
-    logTitle: "執行日誌",
-    avcTitle: "AVC 拒絕",
-    avcNone: "無 AVC 拒絕記錄",
-    emptyText: "(空)",
-    close: "關閉",
-    cancel: "取消",
-    noKsu: "未偵測到 KSU WebUI 介面",
-    writeFail: "寫入失敗：",
-    badModuleId: "模組名稱不合法，已拒絕：",
-    unknownErr: "未知錯誤",
-    modOn: "已啟用 · 重啟注入器後生效",
-    modOff: "已停用 · 重啟注入器後生效",
-    syncOff: "已暫停即時同步",
-    syncOn: "即時同步已開啟",
-    syncNoDir: "作用域目錄不存在，Vector 尚未初始化",
-    reloading: "正在重啟注入器…",
-    reloaded: "注入器已重啟，約 30 秒內恢復",
-    cleared: "已清理熔斷標記與停用狀態",
-    clearFail: "清理失敗：",
-    stoppedMsg: "已緊急停止並停用模組",
-    stopFail: "停止失敗：",
-    confirmStopTitle: "確認緊急停止？",
-    confirmStopText: "將立即終止注入器與 companion，並寫入 disable 標記。開機後模組不會自動啟動，直到你在管理器重新啟用或點「清理熔斷」。",
-    confirmStopOk: "停止並停用",
-    langLabel: "繁",
-    refreshT: "重新整理狀態",
-    heroMode: "eBPF + ptrace",
-    archBoth: "64+32 位元",
-    arch64: "64 位元",
-    thanks: "致謝 ZLoader 原作者 Mufanc"
-  },
-  "en": {
-    stInj: "Injector",
-    stScope: "Scope entries",
-    stSock: "scope.sock",
-    stThird: "Third-party modules",
-    stDiag: "Diagnostics",
-    stLog: "Log size",
-    stTrig: "Trigger engine",
-    stComp: "Companion",
-    stBg: "Boot guard",
-    trigTracepoint: "tracepoint (no dirty page)",
-    trigUprobe: "uprobe (compat)",
-    bgOk: "OK (count {n})",
-    bgTrip: "Tripped",
-    stProbe: "Read-only probe",
-    probeOn: "On (sampling)",
-    probeOff: "Off",
-    btnTrig: "Switch trigger",
-    btnDiag: "Diagnostics",
-    diagTitle: "Diagnostics",
-    needReload: "Reload injector to apply",
-    running: "Running",
-    stopped: "Stopped",
-    disabled: "Disabled",
-    breaker: "Tripped",
-    unknown: "Unknown",
-    ready: "Ready",
-    notReady: "Not ready",
-    nItems: "{n} entries",
-    nEnabled: "{n} enabled",
-    kb: "{n} KB",
-    kbZero: "0 KB",
-    secMods: "Supported KSU modules",
-    scanning: "Scanning…",
-    noMods: "No module with zygisk/*.so found",
-    badgePrimary: "Primary · Always Loaded",
-    badgeBoth: "64-bit + 32-bit",
-    badge64: "64-bit",
-    badge32: "32-bit only (Unsupported)",
-    badgeOff: "Disabled",
-    secAdv: "Advanced",
-    syncT: "Live scope sync",
-    syncD: "Watches Vector's scope store with inotifyd; toggle takes effect at once",
-    reloadT: "Hot reload injector",
-    reloadD: "Restart zloader to apply module list changes",
-    openT: "Open Vector-ZD",
-    openD: "Configure scope and modules in the manager",
-    secDiag: "Diagnostics",
-    btnLog: "Log",
-    btnAvc: "AVC denials",
-    btnClear: "Clear breaker",
-    btnStop: "Stop",
-    logTitle: "Log",
-    avcTitle: "AVC denials",
-    avcNone: "No AVC denial recorded",
-    emptyText: "(empty)",
-    close: "Close",
-    cancel: "Cancel",
-    noKsu: "KSU WebUI bridge not detected",
-    writeFail: "Write failed: ",
-    badModuleId: "Invalid module id, rejected: ",
-    unknownErr: "unknown error",
-    modOn: "Enabled · takes effect after injector restart",
-    modOff: "Disabled · takes effect after injector restart",
-    syncOff: "Live sync paused",
-    syncOn: "Live sync enabled",
-    syncNoDir: "Scope directory missing; Vector is not initialized yet",
-    reloading: "Restarting injector…",
-    reloaded: "Injector restarted; back in about 30s",
-    cleared: "Breaker flags and disable state cleared",
-    clearFail: "Clear failed: ",
-    stoppedMsg: "Stopped and disabled the module",
-    stopFail: "Stop failed: ",
-    confirmStopTitle: "Stop the module now?",
-    confirmStopText: "This kills the injector and companion immediately and writes the disable flag. The module will not start on boot until you re-enable it or use \"Clear breaker\".",
-    confirmStopOk: "Stop and disable",
-    langLabel: "EN",
-    refreshT: "Refresh status",
-    heroMode: "eBPF + ptrace",
-    archBoth: "64-bit + 32-bit",
-    arch64: "64-bit",
-    thanks: "Thanks to the original ZLoader author, Mufanc"
-  }
-};
-
-var LANGS = ["zh-CN", "zh-TW", "en"];
-var LANG_KEY = "zl.lang";
-var LANG = "zh-CN";
-
-function detectLang() {
-  var saved = null;
-  try { saved = localStorage.getItem(LANG_KEY); } catch (e) { saved = null; }
-  if (saved && LANGS.indexOf(saved) >= 0) return saved;
-  var nav = (navigator.language || navigator.userLanguage || "").toLowerCase();
-  if (nav.indexOf("zh") === 0) {
-    if (nav.indexOf("tw") >= 0 || nav.indexOf("hk") >= 0 || nav.indexOf("mo") >= 0 ||
-        nav.indexOf("hant") >= 0) return "zh-TW";
-    return "zh-CN";
-  }
-  return "en";
-}
-
-function t(key, n) {
-  var dict = I18N[LANG] || I18N["zh-CN"];
-  var s = dict[key];
-  if (s === undefined) s = (I18N["zh-CN"][key] !== undefined ? I18N["zh-CN"][key] : key);
-  if (n !== undefined) s = s.replace("{n}", n);
-  return s;
-}
-
-function applyStatic() {
-  document.documentElement.lang = LANG;
-  var nodes = document.querySelectorAll("[data-i18n]");
-  for (var i = 0; i < nodes.length; i++) {
-    var k = nodes[i].getAttribute("data-i18n");
-    nodes[i].textContent = t(k);
-  }
-  var lb = document.getElementById("btn-lang");
-  if (lb) lb.textContent = t("langLabel");
-  var rb = document.getElementById("btn-refresh");
-  if (rb) { rb.title = t("refreshT"); rb.setAttribute("aria-label", t("refreshT")); }
-  var ab = document.getElementById("confirm-title");
-  if (ab) ab.textContent = t("confirmStopTitle");
-  var at = document.getElementById("confirm-text");
-  if (at) at.textContent = t("confirmStopText");
-}
-
-function saveLang(v) {
-  try { localStorage.setItem(LANG_KEY, v); } catch (e) { /* 忽略 */ }
-}
-
-/* ---------- KSU 桥接 ---------- */
-var cbSeq = 0;
-function sh(cmd) {
-  return new Promise(function (resolve) {
-    if (typeof ksu === "undefined" || !ksu.exec) {
-      return resolve({ errno: 1, stdout: "", stderr: t("noKsu") });
-    }
-    var name = "_zl_cb_" + (++cbSeq);
-    window[name] = function (errno, stdout, stderr) {
-      delete window[name];
-      resolve({ errno: errno, stdout: stdout || "", stderr: stderr || "" });
-    };
-    try {
-      ksu.exec(cmd, "{}", name);
-    } catch (e) {
-      delete window[name];
-      resolve({ errno: 1, stdout: "", stderr: String(e) });
-    }
-  });
-}
 
 var VARDIR = "/data/adb/zloader-vector";
 var MODDIR = "/data/adb/modules/zloader_core";
 var LIST = VARDIR + "/enabled_modules.list";
+var REPO_VEGA = "https://github.com/wangxin3531/ZLoader-Vega";
+var REPO_VECTOR = "https://github.com/wangxin3531/Vector-ZD";
+var MOD_ID_RE = /^(?!\.)(?!.*\.\.)[A-Za-z0-9._-]+$/;
+var POLICY_CONF = VARDIR + "/log_policy.conf";
+var EXPAND_EXTERNAL_FLAG = VARDIR + "/expand_external_scope.flag";
 
+var ACCENTS = [
+  { id:"blue",    name:"MIUIX Blue", hex:"#3482ff" },
+  { id:"indigo",  name:"Indigo",     hex:"#6366f1" },
+  { id:"emerald", name:"Emerald",    hex:"#10b981" },
+  { id:"amber",   name:"Amber",      hex:"#f59e0b" },
+  { id:"coral",   name:"Coral",      hex:"#f43f5e" },
+  { id:"sakura",  name:"Sakura",     hex:"#ec4899" }
+];
+
+var COLOR_STYLES = [
+  { id:"TonalSpot",  desc:"Balanced tonal glass (Default)" },
+  { id:"Neutral",    desc:"Low-chroma serene monochrome" },
+  { id:"Vibrant",    desc:"High-chroma vivid accents" },
+  { id:"Expressive", desc:"Dual-tone shifted ambient hue" },
+  { id:"Rainbow",    desc:"Prismatic tri-stop glow" },
+  { id:"FruitSalad", desc:"Playful split-complementary" }
+];
+
+var LANG_NAMES = {
+  "zh-CN": "简体中文",
+  "zh-TW": "繁體中文",
+  "en": "English",
+  "ja": "日本語"
+};
+
+var I18N = {
+  "zh-CN": {
+    subtitle:"eBPF Zygote 注入框架",
+    tabHome:"概览", tabModules:"模块", tabSettings:"设置",
+    running:"运行中", stopped:"未运行", disabled:"已停用", breaker:"熔断 / 保护中",
+    triggerEngine:"触发引擎", loaderEngine:"加载器", scopeEntries:"作用域条目", bootGuardShort:"开机保护",
+    loaderSwitchTitle:"加载器档位切换", privateLoader:"私有 ELF 加载器（推荐）",
+    privateLoaderHint:"默认开启；关闭后写入 use_system_linker.flag 回退系统 linker，重启注入器生效",
+    loaderPrivate:"私有 ELF", loaderSystem:"系统 linker", loaderActive:"当前生效", loaderPending:"重启后生效",
+    restart:"重启注入器", softReload:"零中断热刷", softReloading:"已发送 SIGUSR1 热刷", diagnostics:"诊断摘要", restarting:"已触发重启注入器",
+    conflictTitle:"检测到多框架冲突", conflictMods:"冲突模块",
+    bootTitle:"开机熔断保护已触发", bootText:"上次开机未完成，已自动写入 disable 停止加载。",
+    bootOk:"正常", bootTripped:"已熔断", circuitOk:"熔断器正常", circuitOpen:"熔断开启",
+    crashCount:"崩溃计数",
+    mainPayload:"主载荷", mainTag:"主载荷", thirdPartyMods:"第三方 Zygisk 模块", ksuScan:"KSU 模块目录扫描",
+    modCountUnit:"个模块", noThirdMods:"暂未发现第三方 Zygisk 模块",
+    statusOk:"作用中", statusFail:"加载失败", statusPending:"待触发",
+    enabled:"已启用", modDisabled:"已停用", failReason:"失败原因",
+    moduleOn:"模块已启用", moduleOff:"模块已停用", needReload:"重启注入器或目标应用生效",
+    moduleScope:"作用域", scopePanelTitle:"模块作用域", cancel:"取消",
+    scopeGlobal:"跟随全局", scopeSystem:"仅系统服务", scopeScoped:"独立指定应用", scopeNone:"不注入进程",
+    scopeGlobalHint:"未配置作用域文件或含 *，沿用全局模块清单", scopeSystemHint:"仅对 system_server (uid:1000) 注入；密钥/系统级模块建议选此项，避免误注入普通应用导致闪退",
+    scopeScopedHint:"只对勾选的应用与指定 UID 注入", scopeNoneHint:"该模块不再注入任何进程",
+    scopeGlobalBadge:"全局", scopeSystemBadge:"仅系统", scopeScopedBadge:"独立", scopeNoneBadge:"不注入",
+    scopeSearchApp:"搜索应用名或包名…", scopeManualPkg:"手动输入包名", scopeAddPkg:"添加", scopeInvalidPkg:"包名格式不合法",
+    scopeNoSelection:"请至少选择一个应用或系统服务", scopeNoApps:"暂无可选第三方应用，可在上方手动输入包名",
+    scopeAppsLoading:"应用列表加载中...", scopeSave:"保存并热生效", scopeSaved:"作用域已保存，已同步并热生效",
+    scopeSaveFail:"保存作用域失败: ", scopeLoadFail:"读取作用域失败: ", scopeSystemServer:"system_server (uid:1000)",
+    scopeTitle:"当前生效作用域", searchPlaceholder:"搜索应用名、包名、UID 或模块名...",
+    scopeInitTitle:"第三方模块作用域初始化", scopeInitDesc:"已自动识别第三方模块并生成保守作用域；确认后立即热生效。",
+    scopeInitConfirm:"确认并立即热生效", scopeInitAdjust:"逐项微调", scopeInitPending:"待确认", scopeInitSuggest:"建议指定目标应用",
+    scopeInitAuto:"自动归类", scopeInitManual:"手工配置", scopeInitSourceDefault:"默认兜底", scopeInitSourceBridged:"已桥接外部配置",
+    scopeInitRestartHint:"含密钥/隐藏列表类模块：system_server 作用域建议重启后完全生效。", scopeInitHotHint:"确认后执行零中断热刷；下次开机仍会自动归类。",
+    scopeInitDone:"已热生效，重开目标应用即可生效", scopeInitDoneRestart:"已热生效；涉及系统服务模块，建议重启一次使全链路状态最干净", scopeInitFail:"初始化失败：",
+    scopeAutoBadge:"自动", scopeManualBadge:"手工",
+    scopeRestoreAuto:"恢复自动归类", scopeRestoreHint:"删除当前手工作用域，按分类规则重新生成。", scopeRestoreDone:"已恢复自动归类并热刷", scopeRestoreFail:"恢复自动归类失败：",
+    catKeymint:"密钥/系统", catApplist:"隐藏列表", catSeccomp:"Seccomp 过滤", catMedia:"存储路径 / MediaProvider", catGeneric:"通用模块",
+    scopeEntriesHint:"点击只读查看当前生效作用域", scopeActiveUnit:"条生效", noMatch:"没有匹配结果", emptyList:"列表为空",
+    scopeReadonly:"只读", scopeReadonlyHint:"数据来自 root 侧 scope_detail.state，仅供查看，不支持增删改。", scopeUid:"UID",
+    scopeSyncTitle:"作用域同步", expandExternal:"自动同步外部模块作用域", expandExternalHint:"开启后同步第三方模块配置的普通 App；关闭时仅同步 Vector 作用域", expandExternalSaved:"已切换并触发零中断热刷", expandExternalFail:"切换失败：",
+    syncScope:"一键同步并热刷", syncing:"正在同步作用域...", syncDone:"作用域已同步并热刷", syncFail:"同步失败：",
+    diagExport:"导出诊断包", diagExporting:"正在生成脱敏诊断包...", diagExported:"已导出至", diagExportFail:"导出失败：", diagPrivacy:"不含序列号、IMEI、MAC 等个人标识",
+    appearance:"外观与色彩引擎", uiStyle:"UI 风格", uiStyleHint:"默认 MIUIX 高通透玻璃风格，可切换 Material 3",
+    themeMode:"深浅模式", themeModeHint:"跟随系统、OLED 纯黑或冰川浅色",
+    themeSystem:"跟随系统", themeDark:"深色 (OLED)", themeLight:"浅色",
+    colorStyle:"色彩风格", colorStyleHint:"动态色相与通透氛围策略", accentColor:"强调色",
+    general:"通用与安全", language:"界面语言", languageHint:"简体中文 / 繁體中文 / English / 日本語",
+    bootGuard:"单次开机失败自动终止", bootGuardHint:"由 boot_guard.cnt 与 disable 文件共同保证",
+    logsTitle:"运行日志", clearAllLogs:"一键清空", tail:"查看", clear:"清空",
+    cleared:"日志已清空", clearFail:"清空失败：", emptyLog:"(日志为空)",
+    logMaxTitle:"日志自动清理上限", logMaxHint:"单份日志超过上限后自动轮转",
+    logMax128:"128 KB（轻量）", logMax256:"256 KB（默认）", logMax512:"512 KB（详尽）", logMaxOff:"关闭（仅手动）",
+    cleanBoot:"开机自动清理旧日志", cleanBootHint:"下次开机清空上一轮运行日志，保留当次启动记录",
+    policySaved:"日志策略已保存", policySaveFail:"日志策略保存失败：",
+    aboutTitle:"关于作者", authorLine:"作者：wangxin3531 · 致谢 Mufanc",
+    aboutDesc:"面向 Android 12–17 (ARM64/ARM32) 的轻量级 eBPF Zygote 注入与兼容框架，采用私有 ELF 加载器与单次开机熔断保护。",
+    loading:"加载中...", saved:"已保存", writeFail:"写入失败：", badModuleId:"非法模块 ID",
+    loaderSwitched:"加载器档位已切换，请重启注入器生效", noBridge:"未检测到 KSU WebUI 桥接，当前为预览模式"
+  },
+  "zh-TW": {
+    subtitle:"eBPF Zygote 注入框架",
+    tabHome:"概覽", tabModules:"模組", tabSettings:"設定",
+    running:"執行中", stopped:"未執行", disabled:"已停用", breaker:"熔斷 / 保護中",
+    triggerEngine:"觸發引擎", loaderEngine:"載入器", scopeEntries:"作用域條目", bootGuardShort:"開機保護",
+    loaderSwitchTitle:"載入器檔位切換", privateLoader:"私有 ELF 載入器（推薦）",
+    privateLoaderHint:"預設開啟；關閉後寫入 use_system_linker.flag 回退系統 linker，重啟注入器生效",
+    loaderPrivate:"私有 ELF", loaderSystem:"系統 linker", loaderActive:"目前生效", loaderPending:"重啟後生效",
+    restart:"重啟注入器", softReload:"零中斷熱刷", softReloading:"已送出 SIGUSR1 熱刷", diagnostics:"診斷摘要", restarting:"已觸發重啟注入器",
+    conflictTitle:"偵測到多框架衝突", conflictMods:"衝突模組",
+    bootTitle:"開機熔斷保護已觸發", bootText:"上次開機未完成，已自動寫入 disable 停止載入。",
+    bootOk:"正常", bootTripped:"已熔斷", circuitOk:"熔斷器正常", circuitOpen:"熔斷開啟",
+    crashCount:"崩潰計數",
+    mainPayload:"主載荷", mainTag:"主載荷", thirdPartyMods:"第三方 Zygisk 模組", ksuScan:"KSU 模組目錄掃描",
+    modCountUnit:"個模組", noThirdMods:"暫未發現第三方 Zygisk 模組",
+    statusOk:"作用中", statusFail:"載入失敗", statusPending:"待觸發",
+    enabled:"已啟用", modDisabled:"已停用", failReason:"失敗原因",
+    moduleOn:"模組已啟用", moduleOff:"模組已停用", needReload:"重啟注入器或目標應用生效",
+    moduleScope:"作用域", scopePanelTitle:"模組作用域", cancel:"取消",
+    scopeGlobal:"跟隨全域", scopeSystem:"僅系統服務", scopeScoped:"獨立指定應用", scopeNone:"不注入程序",
+    scopeGlobalHint:"未設定作用域檔案或含 *，沿用全域模組清單", scopeSystemHint:"僅對 system_server (uid:1000) 注入；密鑰/系統級模組建議選此項，避免誤注入一般應用導致閃退",
+    scopeScopedHint:"只對勾選的應用與指定 UID 注入", scopeNoneHint:"該模組不再注入任何程序",
+    scopeGlobalBadge:"全域", scopeSystemBadge:"僅系統", scopeScopedBadge:"獨立", scopeNoneBadge:"不注入",
+    scopeSearchApp:"搜尋應用名稱或包名…", scopeManualPkg:"手動輸入包名", scopeAddPkg:"新增", scopeInvalidPkg:"包名格式不合法",
+    scopeNoSelection:"請至少選擇一個應用或系統服務", scopeNoApps:"暫無可選第三方應用，可在上方手動輸入包名",
+    scopeAppsLoading:"應用清單載入中...", scopeSave:"儲存並熱生效", scopeSaved:"作用域已儲存，已同步並熱生效",
+    scopeSaveFail:"儲存作用域失敗: ", scopeLoadFail:"讀取作用域失敗: ", scopeSystemServer:"system_server (uid:1000)",
+    scopeTitle:"目前生效作用域", searchPlaceholder:"搜尋應用名、套件名、UID 或模組名...",
+    scopeInitTitle:"第三方模組作用域初始化", scopeInitDesc:"已自動識別第三方模組並產生保守作用域；確認後立即熱生效。",
+    scopeInitConfirm:"確認並立即熱生效", scopeInitAdjust:"逐項微調", scopeInitPending:"待確認", scopeInitSuggest:"建議指定目標應用",
+    scopeInitAuto:"自動歸類", scopeInitManual:"手動配置", scopeInitSourceDefault:"預設兜底", scopeInitSourceBridged:"已橋接外部配置",
+    scopeInitRestartHint:"含密鑰/隱藏清單類模組：system_server 作用域建議重啟後完全生效。", scopeInitHotHint:"確認後執行零中斷熱刷；下次開機仍會自動歸類。",
+    scopeInitDone:"已熱生效，重開目標應用即可生效", scopeInitDoneRestart:"已熱生效；涉及系統服務模組，建議重啟一次使全鏈路狀態最乾淨", scopeInitFail:"初始化失敗：",
+    scopeAutoBadge:"自動", scopeManualBadge:"手動",
+    scopeRestoreAuto:"恢復自動歸類", scopeRestoreHint:"刪除目前手動作用域，依分類規則重新產生。", scopeRestoreDone:"已恢復自動歸類並熱刷", scopeRestoreFail:"恢復自動歸類失敗：",
+    catKeymint:"密鑰/系統", catApplist:"隱藏清單", catSeccomp:"Seccomp 過濾", catMedia:"儲存路徑 / MediaProvider", catGeneric:"通用模組",
+    scopeEntriesHint:"點擊以唯讀方式查看目前生效作用域", scopeActiveUnit:"條生效", noMatch:"沒有符合的結果", emptyList:"清單為空",
+    scopeReadonly:"唯讀", scopeReadonlyHint:"資料來自 root 側 scope_detail.state，僅供檢視，不支援增刪改。", scopeUid:"UID",
+    scopeSyncTitle:"作用域同步", expandExternal:"自動同步外部模組作用域", expandExternalHint:"開啟後同步第三方模組設定的普通 App；關閉時僅同步 Vector 作用域", expandExternalSaved:"已切換並觸發零中斷熱刷", expandExternalFail:"切換失敗：",
+    syncScope:"一鍵同步並熱刷", syncing:"正在同步作用域...", syncDone:"作用域已同步並熱刷", syncFail:"同步失敗：",
+    diagExport:"匯出診斷包", diagExporting:"正在產生脫敏診斷包...", diagExported:"已匯出至", diagExportFail:"匯出失敗：", diagPrivacy:"不含序號、IMEI、MAC 等個人識別",
+    appearance:"外觀與色彩引擎", uiStyle:"UI 風格", uiStyleHint:"預設 MIUIX 高通透玻璃風格，可切換 Material 3",
+    themeMode:"深淺模式", themeModeHint:"跟隨系統、OLED 純黑或淺色",
+    themeSystem:"跟隨系統", themeDark:"深色 (OLED)", themeLight:"淺色",
+    colorStyle:"色彩風格", colorStyleHint:"動態色相與通透氛圍策略", accentColor:"強調色",
+    general:"一般與安全", language:"介面語言", languageHint:"简体中文 / 繁體中文 / English / 日本語",
+    bootGuard:"單次開機失敗自動終止", bootGuardHint:"由 boot_guard.cnt 與 disable 檔案共同保證",
+    logsTitle:"執行日誌", clearAllLogs:"一鍵清空", tail:"檢視", clear:"清空",
+    cleared:"日誌已清空", clearFail:"清空失敗：", emptyLog:"(日誌為空)",
+    logMaxTitle:"日誌自動清理上限", logMaxHint:"單份日誌超過上限後自動輪轉",
+    logMax128:"128 KB（輕量）", logMax256:"256 KB（預設）", logMax512:"512 KB（詳盡）", logMaxOff:"關閉（僅手動）",
+    cleanBoot:"開機自動清理舊日誌", cleanBootHint:"下次開機清空上一輪執行日誌，保留當次啟動記錄",
+    policySaved:"日誌策略已儲存", policySaveFail:"日誌策略儲存失敗：",
+    aboutTitle:"關於作者", authorLine:"作者：wangxin3531 · 致謝 Mufanc",
+    aboutDesc:"面向 Android 12–17 (ARM64/ARM32) 的輕量級 eBPF Zygote 注入與相容框架，採用私有 ELF 載入器與單次開機熔斷保護。",
+    loading:"載入中...", saved:"已儲存", writeFail:"寫入失敗：", badModuleId:"無效模組 ID",
+    loaderSwitched:"載入器檔位已切換，請重啟注入器生效", noBridge:"未偵測到 KSU WebUI 橋接，目前為預覽模式"
+  },
+  "en": {
+    subtitle:"eBPF Zygote Injection Framework",
+    tabHome:"Home", tabModules:"Modules", tabSettings:"Settings",
+    running:"Running", stopped:"Stopped", disabled:"Disabled", breaker:"Circuit / Guard",
+    triggerEngine:"Trigger", loaderEngine:"Loader", scopeEntries:"Scope", bootGuardShort:"Boot Guard",
+    loaderSwitchTitle:"Loader Mode", privateLoader:"Private ELF Loader (Recommended)",
+    privateLoaderHint:"On by default; turning off writes use_system_linker.flag to fall back to system linker after reload",
+    loaderPrivate:"Private ELF", loaderSystem:"System linker", loaderActive:"Active", loaderPending:"Applies on reload",
+    restart:"Restart Injector", softReload:"Zero-downtime Reload", softReloading:"SIGUSR1 soft reload sent", diagnostics:"Diagnostics", restarting:"Injector reload triggered",
+    conflictTitle:"Framework Conflict Detected", conflictMods:"Conflicting modules",
+    bootTitle:"Boot-Loop Guard Tripped", bootText:"Previous boot did not complete; disable file was created automatically.",
+    bootOk:"Healthy", bootTripped:"Tripped", circuitOk:"Circuit closed", circuitOpen:"Circuit open",
+    crashCount:"Crashes",
+    mainPayload:"Primary Payload", mainTag:"Primary", thirdPartyMods:"Third-Party Zygisk Modules", ksuScan:"KSU modules directory",
+    modCountUnit:"modules", noThirdMods:"No third-party Zygisk modules found",
+    statusOk:"Active", statusFail:"Failed", statusPending:"Pending",
+    enabled:"Enabled", modDisabled:"Disabled", failReason:"Failure detail",
+    moduleOn:"Module enabled", moduleOff:"Module disabled", needReload:"Reload injector or target app",
+    moduleScope:"Scope", scopePanelTitle:"Module scope", cancel:"Cancel",
+    scopeGlobal:"Follow global", scopeSystem:"System only", scopeScoped:"Selected apps", scopeNone:"No injection",
+    scopeGlobalHint:"No scope file or contains *, use the global module list", scopeSystemHint:"Inject only system_server (uid:1000); recommended for key/system modules to avoid crashing normal apps",
+    scopeScopedHint:"Inject only the checked apps and listed UIDs", scopeNoneHint:"This module will not inject any process",
+    scopeGlobalBadge:"Global", scopeSystemBadge:"System", scopeScopedBadge:"Scoped", scopeNoneBadge:"None",
+    scopeSearchApp:"Search app name or package…", scopeManualPkg:"Enter package name", scopeAddPkg:"Add", scopeInvalidPkg:"Invalid package name",
+    scopeNoSelection:"Select at least one app or system service", scopeNoApps:"No third-party apps; enter a package name above",
+    scopeAppsLoading:"Loading apps...", scopeSave:"Save and apply", scopeSaved:"Scope saved, synced and hot-applied",
+    scopeSaveFail:"Failed to save scope: ", scopeLoadFail:"Failed to read scope: ", scopeSystemServer:"system_server (uid:1000)",
+    scopeTitle:"Active Scope", searchPlaceholder:"Search app, package, UID, or module...",
+    scopeInitTitle:"Third-Party Module Scope Bootstrap", scopeInitDesc:"Third-party modules were auto-classified with conservative scopes. Confirm to apply now.",
+    scopeInitConfirm:"Confirm & Apply Now", scopeInitAdjust:"Fine-tune", scopeInitPending:"Pending", scopeInitSuggest:"Specify target apps",
+    scopeInitAuto:"Auto", scopeInitManual:"Manual", scopeInitSourceDefault:"Default fallback", scopeInitSourceBridged:"Bridged external config",
+    scopeInitRestartHint:"Keymint/app-list modules included: a reboot is recommended for full system_server scope.", scopeInitHotHint:"Confirm applies a zero-downtime reload; modules stay auto-classified on next boot.",
+    scopeInitDone:"Hot-applied; reopen the target app to take effect", scopeInitDoneRestart:"Hot-applied; system service modules may need one reboot for a clean full-chain state", scopeInitFail:"Bootstrap failed: ",
+    scopeAutoBadge:"Auto", scopeManualBadge:"Manual",
+    scopeRestoreAuto:"Restore auto-classification", scopeRestoreHint:"Delete the manual scope file and regenerate it from classification rules.", scopeRestoreDone:"Auto-classification restored and hot-applied", scopeRestoreFail:"Restore auto-classification failed: ",
+    catKeymint:"Keymint/System", catApplist:"App list hide", catSeccomp:"Seccomp filter", catMedia:"Storage / MediaProvider", catGeneric:"Generic module",
+    scopeEntriesHint:"Tap to view the active scope (read-only)", scopeActiveUnit:"active", noMatch:"No matching entries", emptyList:"List is empty",
+    scopeReadonly:"Read-only", scopeReadonlyHint:"Sourced from root-side scope_detail.state. View only; no add, edit, or delete.", scopeUid:"UID",
+    scopeSyncTitle:"Scope Sync", expandExternal:"Auto-sync external module scopes", expandExternalHint:"When on, sync ordinary apps configured by third-party modules; when off, sync Vector scopes only", expandExternalSaved:"Toggled; zero-downtime reload triggered", expandExternalFail:"Toggle failed: ",
+    syncScope:"Sync & Hot Reload", syncing:"Synchronizing scope...", syncDone:"Scope synced and hot-reloaded", syncFail:"Sync failed: ",
+    diagExport:"Export diagnostics", diagExporting:"Building sanitized diagnostics...", diagExported:"Saved to", diagExportFail:"Export failed: ", diagPrivacy:"No serial, IMEI, MAC, or other personal identifiers",
+    appearance:"Appearance & Color Engine", uiStyle:"UI Style", uiStyleHint:"MIUIX translucent glass by default, Material 3 optional",
+    themeMode:"Theme Mode", themeModeHint:"Follow system, OLED dark, or light",
+    themeSystem:"System", themeDark:"Dark (OLED)", themeLight:"Light",
+    colorStyle:"Color Style", colorStyleHint:"Dynamic hue and translucent atmosphere", accentColor:"Accent Color",
+    general:"General & Safety", language:"Language", languageHint:"简体中文 / 繁體中文 / English / 日本語",
+    bootGuard:"Auto-disable after one failed boot", bootGuardHint:"Enforced by boot_guard.cnt and the disable file",
+    logsTitle:"Runtime Logs", clearAllLogs:"Clear All", tail:"Tail", clear:"Clear",
+    cleared:"Logs cleared", clearFail:"Clear failed: ", emptyLog:"(Log is empty)",
+    logMaxTitle:"Log rotation limit", logMaxHint:"Auto-rotate each log once it exceeds the limit",
+    logMax128:"128 KB (Light)", logMax256:"256 KB (Default)", logMax512:"512 KB (Detailed)", logMaxOff:"Off (manual only)",
+    cleanBoot:"Clear old logs on boot", cleanBootHint:"Wipe previous run logs at next boot; keep this boot's startup record",
+    policySaved:"Log policy saved", policySaveFail:"Save failed: ",
+    aboutTitle:"About", authorLine:"Author: wangxin3531 · Credits: Mufanc",
+    aboutDesc:"Lightweight eBPF Zygote injection and compatibility framework for Android 12–17 (ARM64/ARM32) with private ELF loader and single-boot guard.",
+    loading:"Loading...", saved:"Saved", writeFail:"Write failed: ", badModuleId:"Invalid module ID",
+    loaderSwitched:"Loader mode updated; restart injector to apply", noBridge:"KSU WebUI bridge not detected (preview mode)"
+  },
+  "ja": {
+    subtitle:"eBPF Zygote インジェクション基盤",
+    tabHome:"概要", tabModules:"モジュール", tabSettings:"設定",
+    running:"動作中", stopped:"停止中", disabled:"無効", breaker:"保護 / 遮断中",
+    triggerEngine:"トリガー", loaderEngine:"ローダー", scopeEntries:"スコープ数", bootGuardShort:"起動保護",
+    loaderSwitchTitle:"ローダー切替", privateLoader:"プライベート ELF ローダー（推奨）",
+    privateLoaderHint:"既定で有効。無効にすると use_system_linker.flag を作成し、再起動後にシステム linker へ切替",
+    loaderPrivate:"Private ELF", loaderSystem:"System linker", loaderActive:"適用中", loaderPending:"再起動後に適用",
+    restart:"インジェクター再起動", softReload:"無停止リロード", softReloading:"SIGUSR1 を送信しました", diagnostics:"診断サマリー", restarting:"再起動を開始しました",
+    conflictTitle:"フレームワーク競合を検出", conflictMods:"競合モジュール",
+    bootTitle:"起動ループ保護が作動", bootText:"前回の起動が未完了のため disable を作成して停止しました。",
+    bootOk:"正常", bootTripped:"作動済み", circuitOk:"ブレーカー正常", circuitOpen:"ブレーカー開放",
+    crashCount:"クラッシュ",
+    mainPayload:"メインペイロード", mainTag:"メイン", thirdPartyMods:"サードパーティ Zygisk モジュール", ksuScan:"KSU モジュール走査",
+    modCountUnit:"個", noThirdMods:"サードパーティ Zygisk モジュールはありません",
+    statusOk:"動作中", statusFail:"読込失敗", statusPending:"待機中",
+    enabled:"有効", modDisabled:"無効", failReason:"失敗理由",
+    moduleOn:"モジュールを有効化", moduleOff:"モジュールを無効化", needReload:"再起動または対象アプリ再起動で反映",
+    moduleScope:"スコープ", scopePanelTitle:"モジュールスコープ", cancel:"キャンセル",
+    scopeGlobal:"グローバルに従う", scopeSystem:"システムのみ", scopeScoped:"指定アプリのみ", scopeNone:"プロセスに注入しない",
+    scopeGlobalHint:"スコープファイルなし、または * を含むためグローバル一覧に従う", scopeSystemHint:"system_server (uid:1000) のみに注入。鍵/システム系モジュールは通常アプリへの誤注入によるクラッシュ防止のため、この設定を推奨",
+    scopeScopedHint:"選択したアプリと指定 UID のみに注入", scopeNoneHint:"このモジュールはどのプロセスにも注入しない",
+    scopeGlobalBadge:"グローバル", scopeSystemBadge:"システム", scopeScopedBadge:"指定", scopeNoneBadge:"注入なし",
+    scopeSearchApp:"アプリ名またはパッケージ名を検索…", scopeManualPkg:"パッケージ名を入力", scopeAddPkg:"追加", scopeInvalidPkg:"パッケージ名が不正です",
+    scopeNoSelection:"アプリまたはシステムサービスを 1 つ以上選択してください", scopeNoApps:"選択できるサードパーティ製アプリがありません。上で手動入力できます",
+    scopeAppsLoading:"アプリ一覧を読み込み中...", scopeSave:"保存して反映", scopeSaved:"スコープを保存し、同期して反映しました",
+    scopeSaveFail:"スコープ保存失敗: ", scopeLoadFail:"スコープ読取失敗: ", scopeSystemServer:"system_server (uid:1000)",
+    scopeTitle:"現在の有効スコープ", searchPlaceholder:"アプリ名・パッケージ名・UID・モジュール名で検索...",
+    scopeInitTitle:"サードパーティモジュールスコープ初期化", scopeInitDesc:"サードパーティモジュールを自動分類し、保守的なスコープを生成しました。確認後すぐに反映します。",
+    scopeInitConfirm:"確認して今すぐ反映", scopeInitAdjust:"個別調整", scopeInitPending:"確認待ち", scopeInitSuggest:"対象アプリの指定を推奨",
+    scopeInitAuto:"自動分類", scopeInitManual:"手動設定", scopeInitSourceDefault:"既定フォールバック", scopeInitSourceBridged:"外部設定を橋渡し",
+    scopeInitRestartHint:"鍵/アプリ非表示系を含むため、system_server スコープは再起動後に完全反映されます。", scopeInitHotHint:"確認後は無停止リロードを実行し、次回起動時も自動分類されます。",
+    scopeInitDone:"反映済み。対象アプリを再度開いてください", scopeInitDoneRestart:"反映済み。システムサービス系モジュールは再起動で全経路を完全反映できます", scopeInitFail:"初期化失敗: ",
+    scopeAutoBadge:"自動", scopeManualBadge:"手動",
+    scopeRestoreAuto:"自動分類に戻す", scopeRestoreHint:"現在の手動スコープを削除し、分類ルールで再生成します。", scopeRestoreDone:"自動分類に戻し、反映しました", scopeRestoreFail:"自動分類への復元失敗: ",
+    catKeymint:"鍵/システム", catApplist:"アプリ非表示", catSeccomp:"Seccomp フィルタ", catMedia:"ストレージ / MediaProvider", catGeneric:"汎用モジュール",
+    scopeEntriesHint:"タップして現在の有効スコープを読み取り専用で表示", scopeActiveUnit:"件有効", noMatch:"一致する項目がありません", emptyList:"リストは空です",
+    scopeReadonly:"読み取り専用", scopeReadonlyHint:"root 側の scope_detail.state を参照。閲覧のみで、追加・編集・削除はできません。", scopeUid:"UID",
+    scopeSyncTitle:"スコープ同期", expandExternal:"外部モジュールのスコープを自動同期", expandExternalHint:"有効時はサードパーティモジュールが設定した通常アプリも同期し、無効時は Vector スコープのみ同期します", expandExternalSaved:"切替済み。無停止リロードを実行しました", expandExternalFail:"切替失敗: ",
+    syncScope:"同期してホットリロード", syncing:"スコープを同期中...", syncDone:"スコープを同期しホットリロードしました", syncFail:"同期失敗: ",
+    diagExport:"診断パッケージを出力", diagExporting:"マスク済み診断を生成中...", diagExported:"保存先", diagExportFail:"出力失敗: ", diagPrivacy:"シリアル・IMEI・MAC などの個人識別子を含みません",
+    appearance:"外観とカラーエンジン", uiStyle:"UI スタイル", uiStyleHint:"既定は MIUIX 透過ガラス、Material 3 へ切替可能",
+    themeMode:"テーマ", themeModeHint:"システム連動・OLED ダーク・ライト",
+    themeSystem:"システム連動", themeDark:"ダーク (OLED)", themeLight:"ライト",
+    colorStyle:"カラー展開", colorStyleHint:"動的色相と透過アンビエント設定", accentColor:"アクセント色",
+    general:"一般と保護", language:"表示言語", languageHint:"简体中文 / 繁體中文 / English / 日本語",
+    bootGuard:"起動失敗 1 回で自動停止", bootGuardHint:"boot_guard.cnt と disable ファイルで制御",
+    logsTitle:"動作ログ", clearAllLogs:"一括削除", tail:"表示", clear:"削除",
+    cleared:"ログを削除しました", clearFail:"削除失敗: ", emptyLog:"(ログは空です)",
+    logMaxTitle:"ログ自動削除の上限", logMaxHint:"各ログが上限を超えると自動でローテーション",
+    logMax128:"128 KB (軽量)", logMax256:"256 KB (既定)", logMax512:"512 KB (詳細)", logMaxOff:"オフ (手動のみ)",
+    cleanBoot:"起動時に旧ログを消去", cleanBootHint:"次回起動時に前回の実行ログを消去。今回の起動記録は保持",
+    policySaved:"ログ設定を保存しました", policySaveFail:"保存失敗: ",
+    aboutTitle:"作者について", authorLine:"作者: wangxin3531 · 謝辞: Mufanc",
+    aboutDesc:"Android 12–17 (ARM64/ARM32) 向け軽量 eBPF Zygote インジェクション基盤。プライベート ELF ローダーと起動保護を搭載。",
+    loading:"読み込み中...", saved:"保存しました", writeFail:"書き込み失敗: ", badModuleId:"不正なモジュール ID",
+    loaderSwitched:"ローダー設定を変更しました。再起動で反映されます", noBridge:"KSU WebUI ブリッジ未検出（プレビュー）"
+  }
+};
+
+var STATE = {
+  tab: "home",
+  lang: "zh-CN",
+  uiStyle: "miuix",
+  themeMode: "system",
+  colorStyle: "TonalSpot",
+  accent: "blue",
+  scopeQuery: "",
+  pkgMap: {},
+  home: null,
+  modules: null,
+  scope: null,
+  settings: null,
+  apps: null,
+  moduleApps: null,
+  moduleScope: null,
+  scopeCategories: [],
+  scopeStamp: []
+};
+
+var execSeq = 0;
 var toastTimer = null;
-function toast(msg) {
+
+function lsGet(k, def){
+  try { var v = localStorage.getItem(k); return v !== null ? v : def; } catch(e) { return def; }
+}
+function lsSet(k, v){
+  try { localStorage.setItem(k, v); } catch(e) {}
+}
+
+function detectLang(){
+  var saved = lsGet("zl_lang", "");
+  if (saved && I18N[saved]) return saved;
+  var nav = (navigator.language || "zh-CN").toLowerCase();
+  if (nav.indexOf("ja") === 0) return "ja";
+  if (nav.indexOf("zh-tw") === 0 || nav.indexOf("zh-hk") === 0 || nav.indexOf("zh-hant") === 0) return "zh-TW";
+  if (nav.indexOf("zh") === 0) return "zh-CN";
+  return "en";
+}
+
+function t(k){
+  var dict = I18N[STATE.lang] || I18N["zh-CN"];
+  return dict[k] || I18N["zh-CN"][k] || k;
+}
+
+function esc(s){
+  return String(s == null ? "" : s)
+    .replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")
+    .replace(/"/g,"&quot;").replace(/'/g,"&#39;");
+}
+
+function fmtSize(n){
+  var v = Number(n) || 0;
+  if (v < 1024) return v + " B";
+  if (v < 1048576) return (v / 1024).toFixed(1) + " KB";
+  return (v / 1048576).toFixed(2) + " MB";
+}
+
+function toast(msg){
   var el = document.getElementById("toast");
   el.textContent = msg;
   el.classList.add("show");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(function () { el.classList.remove("show"); }, 2400);
+  toastTimer = setTimeout(function(){ el.classList.remove("show"); }, 2200);
 }
 
-function setText(id, text, cls) {
-  var el = document.getElementById(id);
-  if (!el) return;
-  el.textContent = text;
-  el.className = "v" + (cls ? " " + cls : "");
+/* ================= Monet Dynamic Color & MIUIX Theme Engine ================= */
+function hexToHsl(hex){
+  var r = parseInt(hex.slice(1,3),16)/255;
+  var g = parseInt(hex.slice(3,5),16)/255;
+  var b = parseInt(hex.slice(5,7),16)/255;
+  var max = Math.max(r,g,b), min = Math.min(r,g,b);
+  var h = 0, s = 0, l = (max + min) / 2;
+  if (max !== min) {
+    var d = max - min;
+    s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+    if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) * 60;
+    else if (max === g) h = ((b - r) / d + 2) * 60;
+    else h = ((r - g) / d + 4) * 60;
+  }
+  return { h: Math.round(h), s: Math.round(s * 100), l: Math.round(l * 100) };
 }
 
-function fmtKB(bytes) {
-  var n = parseInt(bytes, 10);
-  if (!isFinite(n) || n <= 0) return t("kbZero");
-  var kb = Math.round(n / 1024);
-  return t("kb", kb < 1 ? 1 : kb);
+function resolveDark(){
+  if (STATE.themeMode === "dark") return true;
+  if (STATE.themeMode === "light") return false;
+  return !window.matchMedia || window.matchMedia("(prefers-color-scheme: dark)").matches;
 }
 
-/* ---------- 单次批量探测 ----------
- * 旧版每次刷新要 3 次 ksu.exec（状态 + 模块扫描 + 白名单），每次都是一次
- * fork/exec + WebView 回调，冷启动能明显看到两段跳变。这里合成一条命令：
- * 一行 ZL| 汇总状态，若干行 M| 描述模块，一次拿全。
- *
- * 全部用双引号，避免与外层 JS 单引号打架；pgrep 模式仍写成 [b]in 形式，
- * 免得进程自己的命令行被匹配到。
- */
-function probeCmd() {
+function applyAppearance(){
+  var isDark = resolveDark();
+  var root = document.documentElement;
+  root.setAttribute("data-ui", STATE.uiStyle);
+  root.setAttribute("data-theme", isDark ? "dark" : "light");
+  root.setAttribute("data-style", STATE.colorStyle);
+
+  var accObj = ACCENTS.filter(function(a){ return a.id === STATE.accent; })[0] || ACCENTS[0];
+  var hsl = hexToHsl(accObj.hex);
+  var h = hsl.h, s = hsl.s, l = isDark ? Math.max(56, hsl.l) : Math.min(50, hsl.l);
+  var h2 = (h + 28) % 360, s2 = s, ambA = isDark ? 0.18 : 0.14, ambB = isDark ? 0.12 : 0.10;
+
+  if (STATE.colorStyle === "Neutral") {
+    s = Math.max(14, Math.round(s * 0.28));
+    s2 = s;
+    ambA = isDark ? 0.10 : 0.07;
+    ambB = isDark ? 0.06 : 0.05;
+  } else if (STATE.colorStyle === "Vibrant") {
+    s = Math.min(98, Math.round(s * 1.16));
+    s2 = Math.min(98, s);
+    h2 = (h + 18) % 360;
+    ambA = isDark ? 0.25 : 0.18;
+    ambB = isDark ? 0.18 : 0.14;
+  } else if (STATE.colorStyle === "Expressive") {
+    h2 = (h + 52) % 360;
+    s2 = Math.min(92, s + 8);
+    ambA = isDark ? 0.22 : 0.16;
+    ambB = isDark ? 0.19 : 0.14;
+  } else if (STATE.colorStyle === "Rainbow") {
+    h2 = (h + 120) % 360;
+    s = Math.min(95, s + 6);
+    s2 = 90;
+    ambA = isDark ? 0.24 : 0.18;
+    ambB = isDark ? 0.22 : 0.16;
+  } else if (STATE.colorStyle === "FruitSalad") {
+    h2 = (h + 150) % 360;
+    s2 = Math.min(94, s + 10);
+    ambA = isDark ? 0.22 : 0.17;
+    ambB = isDark ? 0.20 : 0.15;
+  }
+
+  root.style.setProperty("--accent", "hsl(" + h + "," + s + "%," + l + "%)");
+  root.style.setProperty("--accent-2", "hsl(" + h2 + "," + s2 + "%," + (isDark ? 60 : 52) + "%)");
+  root.style.setProperty("--accent-soft", "hsla(" + h + "," + s + "%," + l + "%," + (isDark ? "0.18" : "0.13") + ")");
+  root.style.setProperty("--accent-border", "hsla(" + h + "," + s + "%," + l + "%," + (isDark ? "0.34" : "0.26") + ")");
+  root.style.setProperty("--bg-ambient-1", "hsla(" + h + "," + s + "%," + (isDark ? 56 : 62) + "%," + ambA + ")");
+  root.style.setProperty("--bg-ambient-2", "hsla(" + h2 + "," + s2 + "%," + (isDark ? 56 : 62) + "%," + ambB + ")");
+
+  var uiEl = document.getElementById("val-ui-style");
+  if (uiEl) uiEl.textContent = STATE.uiStyle === "miuix" ? "MIUIX" : "Material 3";
+  var tmEl = document.getElementById("val-theme-mode");
+  if (tmEl) tmEl.textContent = STATE.themeMode === "dark" ? t("themeDark") : (STATE.themeMode === "light" ? t("themeLight") : t("themeSystem"));
+  var csEl = document.getElementById("val-color-style");
+  if (csEl) csEl.textContent = STATE.colorStyle;
+  var anEl = document.getElementById("val-accent-name");
+  if (anEl) anEl.textContent = accObj.name;
+  var lnEl = document.getElementById("val-lang");
+  if (lnEl) lnEl.textContent = LANG_NAMES[STATE.lang] || STATE.lang;
+
+  renderSwatches();
+}
+
+function renderSwatches(){
+  var wrap = document.getElementById("accent-swatches");
+  if (!wrap) return;
+  wrap.innerHTML = ACCENTS.map(function(a){
+    return '<button class="swatch' + (STATE.accent === a.id ? ' active' : '') + '" data-accent="' + a.id + '" style="background:' + a.hex + '" title="' + esc(a.name) + '"></button>';
+  }).join("");
+}
+
+function applyI18n(){
+  document.documentElement.lang = STATE.lang;
+  var nodes = document.querySelectorAll("[data-i18n]");
+  for (var i = 0; i < nodes.length; i++) {
+    nodes[i].textContent = t(nodes[i].getAttribute("data-i18n"));
+  }
+  var phs = document.querySelectorAll("[data-i18n-ph]");
+  for (var j = 0; j < phs.length; j++) {
+    phs[j].setAttribute("placeholder", t(phs[j].getAttribute("data-i18n-ph")));
+  }
+  applyAppearance();
+}
+
+/* ================= KSU Shell Bridge ================= */
+function sh(cmd){
+  return new Promise(function(resolve){
+    if (typeof ksu === "undefined" || !ksu.exec) {
+      return resolve({ errno: 127, stdout: "", stderr: "no ksu bridge" });
+    }
+    var cb = "_zl_cb_" + (++execSeq) + "_" + Math.floor(Math.random() * 1e6);
+    var done = false;
+    var timer = setTimeout(function(){
+      if (done) return;
+      done = true;
+      try { delete window[cb]; } catch(e) {}
+      resolve({ errno: 124, stdout: "", stderr: "timeout" });
+    }, 10000);
+    window[cb] = function(errno, stdout, stderr){
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { delete window[cb]; } catch(e) {}
+      resolve({ errno: Number(errno) || 0, stdout: String(stdout || ""), stderr: String(stderr || "") });
+    };
+    try { ksu.exec(cmd, "{}", cb); }
+    catch(e) {
+      if (!done) {
+        done = true;
+        clearTimeout(timer);
+        try { delete window[cb]; } catch(err) {}
+        resolve({ errno: 1, stdout: "", stderr: String(e) });
+      }
+    }
+  });
+}
+
+/* ================= Modal Sheet ================= */
+function openSheet(title, htmlOrText, isHtml){
+  document.getElementById("sheet-title").textContent = title;
+  var body = document.getElementById("sheet-body");
+  body.onclick = null;
+  body.oninput = null;
+  body.onchange = null;
+  if (isHtml) body.innerHTML = htmlOrText;
+  else body.innerHTML = '<pre class="sheet-pre">' + esc(htmlOrText) + '</pre>';
+  document.getElementById("sheet-overlay").classList.add("show");
+}
+function closeSheet(){
+  document.getElementById("sheet-overlay").classList.remove("show");
+  STATE.scopeQuery = "";
+  STATE.moduleScope = null;
+}
+
+/* ================= 1. Home ================= */
+function homeCmd(){
   return "V=" + VARDIR + "; M=" + MODDIR + "; " +
     "P=0; _p=$(cat $V/zloader.pid 2>/dev/null); if [ \"x$_p\" != \"x\" ]; then kill -0 $_p 2>/dev/null && P=1; fi; " +
     "if [ \"$P\" = 0 ]; then pgrep -f \"[b]in/zloader\" >/dev/null 2>&1 && P=1; fi; " +
-    "A=0; if [ -f $V/allow.list ]; then A=$(grep -vc \"^#\" $V/allow.list 2>/dev/null); fi; " +
-    "S=0; if [ -S /dev/zloader-lsposed/scope.sock ]; then S=1; fi; " +
-    "T=0; if [ -f $V/enabled_modules.list ]; then T=$(grep -vc \"^#\" $V/enabled_modules.list 2>/dev/null); fi; " +
-    "I=0; pgrep -f \"[i]notifyd.*on_scope_change.sh\" >/dev/null 2>&1 && I=1; " +
-    "D=0; if [ -e $M/disable ]; then D=1; fi; " +
-    "W=0; if [ -e $V/watchdog_fired ]; then W=1; fi; " +
-    "Y=0; if [ -e $V/trying ]; then Y=1; fi; " +
-    "B=0; if [ -f /system/lib/libandroid_runtime.so ]; then B=1; fi; " +
+    "D=0; [ -e $M/disable ] && D=1; " +
+    "W=0; [ -e $V/watchdog_fired ] && W=1; " +
+    "T=0; [ -e $V/trying ] && T=1; " +
+    "BG=0; [ -f $V/boot_guard.cnt ] && BG=$(cat $V/boot_guard.cnt 2>/dev/null); case \"$BG\" in ''|*[!0-9]*) BG=0 ;; esac; " +
+    "BGT=0; [ -e $V/boot_guard.tripped ] && BGT=1; " +
+    "C=0; CM=; if [ -f $V/conflict.state ]; then CM=$(grep -m1 \"^modules=\" $V/conflict.state 2>/dev/null | cut -d= -f2-); if [ -n \"$CM\" ]; then C=1; fi; fi; " +
+    "LM=0; if [ -f $V/use_system_linker.flag ]; then LM=1; fi; " +
+    "TM=unknown; CS=0; SC=0; CC=0; LMD=elf_loader; LF=unknown; RC=0; NZ=0; " +
+    "if [ -f $V/runtime_state ]; then " +
+      "TM=$(grep -m1 \"^mode=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
+      "CS=$(grep -m1 \"^circuit_open=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
+      "SC=$(grep -m1 \"^scope_count=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
+      "CC=$(grep -m1 \"^crash_count=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
+      "LMD=$(grep -m1 \"^loader_mode=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
+      "LF=$(grep -m1 \"^lifecycle=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
+      "RC=$(grep -m1 \"^reload_count=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
+      "NZ=$(grep -m1 \"^nested_zygote_skipped=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
+    "fi; " +
     "VE=$(grep -m1 \"^version=\" $M/module.prop 2>/dev/null | cut -d= -f2-); " +
-    "LS=$(stat -c %s $V/zloader.out 2>/dev/null || echo 0); " +
-    "GS=$(stat -c %s /data/adb/zloader-vector.log 2>/dev/null || echo 0); " +
-    "RM=0; if [ -f $V/standalone.active ]; then RM=1; fi; " +
-    "RMV=2; if [ -f $V/boot_stage_ok ]; then RMV=0; else if [ \"$(getprop sys.boot_completed)\" = 1 ]; then RMV=1; fi; fi; " +
-    "LM=0; if [ -f /dev/zloader-lsposed/use_system_linker.flag ] || [ \"$ZLOADER_USE_SYSTEM_LINKER\" = 1 ]; then LM=1; fi; " +
-    "UP=0; if [ -f /dev/zloader-lsposed/use_uprobe.flag ]; then UP=1; fi; " +
-    "BG=0; if [ -f $V/boot_guard.cnt ]; then BG=$(cat $V/boot_guard.cnt 2>/dev/null); fi; " +
-    "case \"$BG\" in ''|*[!0-9]*) BG=0 ;; esac; " +
-    "BGT=0; if [ -e $V/boot_guard.tripped ]; then BGT=1; fi; " +
-    "CP=0; _c=$(cat $V/companion.pid 2>/dev/null); if [ \"x$_c\" != \"x\" ]; then kill -0 $_c 2>/dev/null && CP=1; fi; " +
-    "TP=0; if [ -f /dev/zloader-lsposed/probe_tp.flag ]; then TP=1; fi; " +
-    "TM=unknown; if [ -f $V/trigger_mode ]; then TM=$(cat $V/trigger_mode 2>/dev/null); fi; " +
-    "echo \"ZL|$P|$A|$S|$T|$I|$D|$W|$Y|$B|$VE|$LS|$GS|$RM|$RMV|$LM|$UP|$BG|$BGT|$CP|$TP|$TM\"; " +
-    "for m in /data/adb/modules/*; do " +
-      "[ -d \"$m\" ] || continue; " +
-      "id=${m##*/}; h64=0; h32=0; " +
-      "[ -f \"$m/zygisk/arm64-v8a.so\" ] && h64=1; " +
-      "[ -f \"$m/zygisk/armeabi-v7a.so\" ] && h32=1; " +
-      "[ \"$h64\" = 0 ] && [ \"$h32\" = 0 ] && continue; " +
-      "nm=$(grep -m1 \"^name=\" \"$m/module.prop\" 2>/dev/null | cut -d= -f2-); " +
-      "vr=$(grep -m1 \"^version=\" \"$m/module.prop\" 2>/dev/null | cut -d= -f2-); " +
-      "ds=0; [ -e \"$m/disable\" ] && ds=1; " +
-      "echo \"M|$id|$nm|$vr|$h64|$h32|$ds\"; " +
-    "done; " +
-    /* 白名单条目一起带出来：否则刷新还要再发一次 exec 去 grep，
-       两次往返在冷启动时能明显看出第二段跳变。 */
-    "if [ -f " + LIST + " ]; then " +
-      "while read -r _e; do " +
-        "case \"$_e\" in \"\"|\"#\"*) continue ;; esac; " +
-        "echo \"E|$_e\"; " +
-      "done < " + LIST + "; " +
-    "fi";
+    "UP=0; [ -f /dev/zloader-lsposed/use_uprobe.flag ] && UP=1; " +
+    "AR=64; [ -f /system/lib/libandroid_runtime.so ] && AR=32; " +
+    "echo \"OV|$P|$D|$W|$T|$BG|$BGT|$C|$CM|$LM|$TM|$CS|$SC|$CC|$LMD|$VE|$UP|$AR|$LF|$RC|$NZ\"";
 }
 
-var STATE = { running: false, breaker: false, disabled: false, ver: "", arch32: false };
+function parseHome(out){
+  var d = {
+    running:false, disabled:false, watchdog:false, trying:false,
+    bootGuard:0, bootTrip:false, conflict:false, conflictMods:"",
+    useSysFlag:false, mode:"unknown", circuit:false, scopeCount:0,
+    crashCount:0, loaderMode:"elf_loader", version:"v0.3.0", uprobe:false, arch:"64",
+    lifecycle:"unknown", reloadCount:0, nestedSkipped:0
+  };
+  (out || "").split("\n").forEach(function(l){
+    if (l.indexOf("OV|") !== 0) return;
+    var f = l.slice(3).split("|");
+    d.running = f[0] === "1";
+    d.disabled = f[1] === "1";
+    d.watchdog = f[2] === "1";
+    d.trying = f[3] === "1";
+    d.bootGuard = parseInt(f[4], 10) || 0;
+    d.bootTrip = f[5] === "1";
+    d.conflict = f[6] === "1";
+    d.conflictMods = f[7] || "";
+    d.useSysFlag = f[8] === "1";
+    d.mode = f[9] || "unknown";
+    d.circuit = f[10] === "1";
+    d.scopeCount = parseInt(f[11], 10) || 0;
+    d.crashCount = parseInt(f[12], 10) || 0;
+    d.loaderMode = f[13] || "elf_loader";
+    d.version = f[14] || "v0.3.0";
+    d.uprobe = f[15] === "1";
+    d.arch = f[16] === "32" ? "64+32-bit" : "64-bit";
+    d.lifecycle = f[17] || "unknown";
+    d.reloadCount = parseInt(f[18], 10) || 0;
+    d.nestedSkipped = parseInt(f[19], 10) || 0;
+  });
+  return d;
+}
 
-function renderState(zl) {
-  var running = zl[0] === "1";
-  var scope = zl[1] || "0";
-  var sock = zl[2] === "1";
-  var third = zl[3] || "0";
-  var inotify = zl[4] === "1";
-  var dis = zl[5] === "1";
-  var watchdog = zl[6] === "1";
-  var trying = zl[7] === "1";
-  var arch32 = zl[8] === "1";
-  var ver = zl[9] || "";
-  var logOut = zl[10] || "0";
-  var logMain = zl[11] || "0";
-  var standalone = zl[12] === "1";
-  var bootOk = zl[13] === "0";
-  var bootDone = zl[13] === "1";
-  var sysLinker = zl[14] === "1";
+function renderHome(d){
+  if (d.version) document.getElementById("ver-pill").textContent = d.version;
+  var conflict = document.getElementById("banner-conflict");
+  conflict.classList.toggle("show", d.conflict);
+  if (d.conflict) document.getElementById("conflict-text").textContent = t("conflictMods") + ": " + (d.conflictMods || "--");
 
-  STATE.running = running;
-  STATE.disabled = dis;
-  STATE.breaker = watchdog || trying;
-  STATE.ver = ver;
-  STATE.arch32 = arch32;
+  var boot = document.getElementById("banner-boot");
+  boot.classList.toggle("show", d.bootTrip);
+  if (d.bootTrip) document.getElementById("boot-text").textContent = t("bootText");
 
   var hero = document.getElementById("hero");
-  var icon = document.getElementById("hero-icon");
-  var title = document.getElementById("hero-title");
-  var meta = document.getElementById("hero-meta");
-
-  // 只增删状态类，不重设 className：重设会让入场动画每 30s 重播一次
-  hero.classList.remove("stopped", "breaker");
-  var titleText, iconText;
-  if (dis) {
-    hero.classList.add("stopped");
-    titleText = t("disabled"); iconText = "\u00d7";
-  } else if (watchdog || trying) {
-    hero.classList.add("breaker");
-    titleText = t("breaker"); iconText = "!";
-  } else if (running) {
-    titleText = t("running"); iconText = "\u25cf";
+  hero.classList.remove("running","breaker","stopped");
+  var title = t("stopped"), orbSvg = '<svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+  if (d.disabled) {
+    hero.classList.add("stopped"); title = t("disabled");
+  } else if (d.watchdog || d.trying || d.circuit || d.conflict || d.bootTrip) {
+    hero.classList.add("breaker"); title = t("breaker");
+    orbSvg = '<svg viewBox="0 0 24 24"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
+  } else if (d.running) {
+    hero.classList.add("running"); title = t("running");
+    orbSvg = '<svg viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>';
   } else {
     hero.classList.add("stopped");
-    titleText = t("stopped"); iconText = "\u25cf";
   }
-  title.textContent = titleText;
-  icon.textContent = iconText;
+  document.getElementById("hero-orb").innerHTML = orbSvg;
+  document.getElementById("hero-title").textContent = title;
+  document.getElementById("hero-meta").textContent = (d.version || "v0.3.0") + " · " + d.arch + " · " + (d.mode || "tracepoint")
+      + " · " + (d.lifecycle || "unknown") + " · reload=" + (d.reloadCount || 0) + " · nested=" + (d.nestedSkipped || 0);
 
-  var parts = [];
-  if (ver) parts.push(ver);
-  parts.push(arch32 ? t("archBoth") : t("arch64"));
-  parts.push(t("heroMode"));
-  meta.textContent = parts.join(" \u00b7 ");
+  document.getElementById("home-mode").textContent = d.mode || "tracepoint";
+  document.getElementById("home-arch").textContent = d.arch + (d.uprobe ? " · uprobe flag" : "");
 
-  setText("st-zloader", running ? t("running") : t("stopped"), running ? "ok" : "err");
-  setText("st-scope", t("nItems", scope));
-  setText("st-sock", sock ? t("ready") : t("notReady"), sock ? "ok" : "warn");
-  setText("st-third", t("nEnabled", third));
-  setText("st-mode", standalone ? t("modeTemp") : (bootOk ? t("modePersistent") : (bootDone ? t("modeHybrid") : t("modePersistent"))));
-  setText("st-loader", sysLinker ? t("loaderSystem") : t("loaderCustom"));
-  // v0.2-beta1：触发引擎档位 / companion 存活 / boot_guard 状态
-  // v0.2.0：以 zloader 实际写出的 trigger_mode 为准；文件缺失才回退看 flag
-  var mode = String(zl[20] || "").trim();
-  var useUprobe = mode === "uprobe" ? true : (mode === "tracepoint" ? false : zl[15] === "1");
-  var bgCnt = parseInt(zl[16], 10) || 0;
-  var bgTrip = zl[17] === "1";
-  var compAlive = zl[18] === "1";
-  setText("st-trig", useUprobe ? t("trigUprobe") : t("trigTracepoint"), useUprobe ? "warn" : "ok");
-  setText("st-comp", compAlive ? t("running") : t("stopped"), compAlive ? "ok" : "warn");
-  setText("st-bg", bgTrip ? t("bgTrip") : t("bgOk", bgCnt), bgTrip ? "err" : "ok");
-  setText("st-probe", zl[19] === "1" ? t("probeOn") : t("probeOff"), zl[19] === "1" ? "ok" : "warn");
+  var isRuntimePrivate = d.loaderMode === "elf_loader";
+  var wantPrivate = !d.useSysFlag;
+  document.getElementById("home-loader").textContent = isRuntimePrivate ? t("loaderPrivate") : t("loaderSystem");
+  document.getElementById("home-loader-sub").textContent = (isRuntimePrivate === wantPrivate) ? t("loaderActive") : t("loaderPending");
 
-  var total = (parseInt(logOut, 10) || 0) + (parseInt(logMain, 10) || 0);
-  setText("st-log", fmtKB(total));
+  document.getElementById("home-scope").textContent = String(d.scopeCount);
+  var scopeSub = document.getElementById("home-scope-sub");
+  if (scopeSub) scopeSub.textContent = t("scopeEntriesHint") + " · " + t("crashCount") + ": " + d.crashCount;
 
-  var sw = document.getElementById("sw-sync");
-  sw.classList.toggle("on", inotify);
-  sw.setAttribute("aria-checked", inotify ? "true" : "false");
+  document.getElementById("home-boot").textContent = d.bootTrip ? t("bootTripped") : t("bootOk");
+  document.getElementById("home-circuit").textContent = d.circuit ? t("circuitOpen") : (t("circuitOk") + " · cnt=" + d.bootGuard);
 
-  /* 熔断标记存在时才让「清理熔断」轻微高亮：普通状态下它只是个中性按钮 */
-  var clearBtn = document.getElementById("btn-clear");
-  if (dis || watchdog || trying) clearBtn.classList.add("attn");
-  else clearBtn.classList.remove("attn");
-
-  if (ver) {
-    document.getElementById("ver").textContent = ver;
-    document.getElementById("foot-line").textContent = "ZLoader-Vega " + ver + " \u00b7 " + t("heroMode");
-    document.title = "ZLoader-Vega " + ver;
-  }
+  var sw = document.getElementById("sw-loader");
+  sw.classList.toggle("on", wantPrivate);
+  sw.setAttribute("aria-checked", wantPrivate ? "true" : "false");
 }
 
-function makeBadge(text, cls) {
-  var b = document.createElement("span");
-  b.className = "badge" + (cls ? " " + cls : "");
-  b.textContent = text;
-  return b;
-}
-
-function renderModules(lines, enabledSet) {
-  var box = document.getElementById("mod-list");
-  while (box.firstChild) box.removeChild(box.firstChild);
-
-  if (!lines.length) {
-    var d = document.createElement("div");
-    d.className = "empty";
-    d.textContent = t("noMods");
-    box.appendChild(d);
-    return;
-  }
-
-  lines.forEach(function (line) {
-    var f = line.split("|");
-    if (f.length < 7) return;
-    var id = f[1] || "";
-    if (!id) return;
-    var name = f[2] || id;
-    var ver = f[3] || "";
-    var h64 = f[4] === "1";
-    var h32 = f[5] === "1";
-    var disabled = f[6] === "1";
-    var isPrimary = (id === "vector_zd");
-
-    var row = document.createElement("div");
-    row.className = "mod";
-
-    var meta = document.createElement("div");
-    meta.className = "meta";
-
-    var nm = document.createElement("div");
-    nm.className = "name";
-    nm.textContent = name;
-    meta.appendChild(nm);
-
-    var ids = document.createElement("div");
-    ids.className = "id";
-    ids.textContent = id + (ver ? " \u00b7 " + ver : "");
-    meta.appendChild(ids);
-
-    var badges = document.createElement("div");
-    badges.className = "badges";
-    if (isPrimary) badges.appendChild(makeBadge(t("badgePrimary"), "pb"));
-    if (h64 && h32) badges.appendChild(makeBadge(t("badgeBoth"), "both"));
-    else if (h64) badges.appendChild(makeBadge(t("badge64"), "b64"));
-    else if (h32) badges.appendChild(makeBadge(t("badge32"), "b32"));
-    if (disabled) badges.appendChild(makeBadge(t("badgeOff"), ""));
-    meta.appendChild(badges);
-    row.appendChild(meta);
-
-    var sw = document.createElement("div");
-    sw.className = "sw";
-    if (isPrimary) {
-      sw.classList.add("on", "locked");
-    } else if (h32 && !h64) {
-      sw.classList.add("locked");
-      sw.title = t("badge32");
-    } else {
-      if (enabledSet.has(id)) sw.classList.add("on");
-      sw.addEventListener("click", function () { toggleModule(id, sw); });
-    }
-    row.appendChild(sw);
-    box.appendChild(row);
-  });
-}
-
-/* 一次刷新 = 一次 ksu.exec（状态 + 模块 + 白名单三合一） */
-function refresh() {
-  return sh(probeCmd()).then(function (r) {
-    var out = r.stdout || "";
-    var zl = null;
-    var mods = [];
-    var enabledSet = new Set();
-    out.split("\n").forEach(function (l) {
-      if (l.indexOf("ZL|") === 0) zl = l.slice(3).split("|");
-      else if (l.indexOf("M|") === 0) mods.push(l);
-      else if (l.indexOf("E|") === 0) {
-        var id = l.slice(2).trim();
-        if (id) enabledSet.add(id);
-      }
-    });
-    if (!zl) {
-      setText("st-zloader", t("unknown"), "warn");
+function loadHome(){
+  return sh(homeCmd()).then(function(r){
+    if (r.errno === 127) {
+      STATE.home = { running:true, disabled:false, watchdog:false, trying:false, bootGuard:0, bootTrip:false, conflict:false, conflictMods:"", useSysFlag:false, mode:"tracepoint", circuit:false, scopeCount:28, crashCount:0, loaderMode:"elf_loader", version:"v0.3.0", uprobe:false, arch:"64+32-bit",
+        lifecycle:"unknown", reloadCount:0, nestedSkipped:0 };
+      renderHome(STATE.home);
       return;
     }
-    renderState(zl);
-    renderModules(mods, enabledSet);
+    STATE.home = parseHome(r.stdout);
+    renderHome(STATE.home);
+    loadScopeInit();
   });
 }
 
-/* 模块 ID 白名单：KSU 模块目录名来自 module.prop，但目录名本身可以是任意字符。
-   拼进 shell 前必须过一遍字符集 —— 忘了这一步，一个名为 `x"; rm -rf /data; #`
-   的模块目录就是一条 root 命令注入（红队 P1）。 */
-var MOD_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+function setLoader(wantPrivate){
+  var cmd = "V=" + VARDIR + "; mkdir -p \"$V\"; " +
+    (wantPrivate ? "rm -f \"$V/use_system_linker.flag\"" : ": > \"$V/use_system_linker.flag\"") + "; echo ok";
+  sh(cmd).then(function(r){
+    if (r.errno === 127) {
+      if (STATE.home) { STATE.home.useSysFlag = !wantPrivate; renderHome(STATE.home); }
+      toast(t("noBridge"));
+      return;
+    }
+    if (r.errno !== 0) return toast(t("writeFail") + (r.stderr || ""));
+    toast(t("loaderSwitched"));
+    loadHome();
+  });
+}
 
-async function toggleModule(id, sw) {
-  if (typeof id !== "string" || !MOD_ID_RE.test(id)) {
-    toast(t("badModuleId") + String(id).slice(0, 32));
+/* ================= 2. Modules ================= */
+function modulesCmd(){
+  return "V=" + VARDIR + "; " +
+    "if [ -f $V/module_status.state ]; then while IFS= read -r _l; do [ -n \"$_l\" ] && echo \"ST|$_l\"; done < $V/module_status.state; fi; " +
+    "if [ -f $V/enabled_modules.list ]; then while IFS= read -r _l; do case \"$_l\" in ''|'#'*) continue ;; esac; echo \"EL|$_l\"; done < $V/enabled_modules.list; fi; " +
+    "for m in /data/adb/modules/*; do " +
+      "[ -d \"$m\" ] || continue; id=${m##*/}; [ \"$id\" = zloader_core ] && continue; " +
+      "case \"$id\" in *[!A-Za-z0-9._-]*|*..*) continue ;; esac; " +
+      "nm=$(grep -m1 \"^name=\" \"$m/module.prop\" 2>/dev/null | cut -d= -f2-); " +
+      "vr=$(grep -m1 \"^version=\" \"$m/module.prop\" 2>/dev/null | cut -d= -f2-); " +
+      "h64=0; h32=0; [ -f \"$m/zygisk/arm64-v8a.so\" ] && h64=1; [ -f \"$m/zygisk/armeabi-v7a.so\" ] && h32=1; " +
+      "[ \"$h64\" = 0 ] && [ \"$h32\" = 0 ] && [ \"$id\" != vector_zd ] && continue; " +
+      "ds=0; [ -e \"$m/disable\" ] && ds=1; " +
+      "echo \"M|$id|$nm|$vr|$h64|$h32|$ds\"; " +
+      "sc=\"$V/scopes/$id.list\"; sm=global; sn=0; " +
+      "if [ -f \"$sc\" ]; then " +
+        "vals=$(grep -v '^[[:space:]]*#' \"$sc\" 2>/dev/null | grep -v '^[[:space:]]*$'); " +
+        "if [ -n \"$vals\" ]; then " +
+          "if echo \"$vals\" | grep -qxF '@none'; then sm=none; " +
+          "elif echo \"$vals\" | grep -qxF '*'; then sm=global; " +
+          "else " +
+            "sn=$(echo \"$vals\" | wc -l | tr -d ' '); " +
+            "sysc=$(echo \"$vals\" | grep -cE '^(system_server|uid:1000)$'); " +
+            "if [ \"$sn\" = \"1\" ] && [ \"$sysc\" = \"1\" ]; then sm=system; else sm=scoped; fi; " +
+          "fi; " +
+        "fi; " +
+      "fi; " +
+      "org=; cat=; if [ -f $V/module_categories.state ]; then while IFS='|' read -r _cid _ccat _corig _csrc; do [ \"$_cid\" = \"$id\" ] && { cat=$_ccat; org=$_corig; break; }; done < $V/module_categories.state; fi; " +
+      "echo \"SC|$id|$sm|$sn|$org|$cat\"; " +
+    "done";
+}
+
+function parseModules(out){
+  var status = {}, mods = [], enabled = {}, hasList = false, scopes = {};
+  (out || "").split("\n").forEach(function(l){
+    if (l.indexOf("ST|") === 0) {
+      var p = l.slice(3).split("|");
+      if (p[0]) status[p[0]] = { state: p[1] || "", detail: p.slice(2).join("|") };
+    } else if (l.indexOf("EL|") === 0) {
+      var e = l.slice(3).trim();
+      if (e) { enabled[e] = true; hasList = true; }
+    } else if (l.indexOf("M|") === 0) {
+      var q = l.slice(2).split("|");
+      if (!q[0]) return;
+      mods.push({ id:q[0], name:q[1]||q[0], version:q[2]||"", h64:q[3]==="1", h32:q[4]==="1", disableFile:q[5]==="1" });
+    } else if (l.indexOf("SC|") === 0) {
+      var s = l.slice(3).split("|");
+      if (s[0]) scopes[s[0]] = { mode:s[1]||"global", count:parseInt(s[2], 10) || 0, origin:s[3]||"", category:s[4]||"" };
+    }
+  });
+  mods.forEach(function(m){
+    m.enabled = !m.disableFile && (!hasList || !!enabled[m.id] || m.id === "vector_zd");
+    var sc = scopes[m.id] || { mode:"global", count:0, origin:"", category:"" };
+    m.scopeMode = sc.mode;
+    m.scopeCount = sc.count;
+    m.scopeOrigin = sc.origin;
+    m.category = sc.category;
+  });
+  return { status: status, mods: mods };
+}
+
+function scopeModeLabel(mode, count){
+  if (mode === "none") return t("scopeNoneBadge");
+  if (mode === "system") return t("scopeSystemBadge");
+  if (mode === "scoped") return t("scopeScopedBadge") + (count ? " · " + count : "");
+  return t("scopeGlobalBadge");
+}
+
+function categoryLabel(cat){
+  if (cat === "keymint_system") return t("catKeymint");
+  if (cat === "applist_hide") return t("catApplist");
+  if (cat === "seccomp_filter") return t("catSeccomp");
+  if (cat === "media_provider") return t("catMedia");
+  if (cat === "generic") return t("catGeneric");
+  return "";
+}
+
+function categoryBadgeHtml(m){
+  var label = categoryLabel(m.category);
+  return label ? '<span class="tag cat">' + esc(label) + '</span>' : "";
+}
+
+function scopeBadgeHtml(m){
+  var mode = m.scopeMode || "global";
+  var prefix = m.scopeOrigin === "auto" ? t("scopeAutoBadge") + " · "
+    : m.scopeOrigin === "manual" ? t("scopeManualBadge") + " · " : "";
+  return '<span class="tag scope-' + esc(mode) + '">' + esc(prefix + scopeModeLabel(mode, m.scopeCount || 0)) + '</span>';
+}
+
+function statusBadgeHtml(id, st){
+  if (st && st.state === "ok") {
+    var cnt = st.detail && /^\d+$/.test(st.detail) ? (" · " + st.detail) : "";
+    return '<span class="tag ok">✓ ' + esc(t("statusOk") + cnt) + '</span>';
+  }
+  if (st && st.state === "fail") {
+    return '<span class="tag err" data-fail-mod="' + esc(id) + '" data-fail-reason="' + esc(st.detail || "unknown") + '">✗ ' + esc(t("statusFail")) + '</span>';
+  }
+  return '<span class="tag pend">○ ' + esc(t("statusPending")) + '</span>';
+}
+
+function modCardHtml(m, isMain, st){
+  var abbr = (m.name || m.id || "M").replace(/[^A-Za-z0-9\u4e00-\u9fa5]/g,"").slice(0,2).toUpperCase() || "MD";
+  var archTags = "";
+  if (m.h64) archTags += '<span class="tag accent">64-bit</span>';
+  if (m.h32) archTags += '<span class="tag accent">32-bit</span>';
+  if (m.version) archTags = '<span class="tag">' + esc(m.version) + '</span>' + archTags;
+  var foot = isMain ? "" :
+    '<div class="mod-foot">' +
+      '<div class="mod-foot-left">' +
+        '<button class="btn sm" data-module-scope="' + esc(m.id) + '">' + esc(t("moduleScope")) + '</button>' +
+        '<span class="mod-foot-label">' + esc(m.enabled ? t("enabled") : t("modDisabled")) + '</span>' +
+      '</div>' +
+      '<button class="switch' + (m.enabled ? ' on' : '') + '" data-module-toggle="' + esc(m.id) + '" data-enabled="' + (m.enabled ? '1' : '0') + '" role="switch" aria-checked="' + (m.enabled ? 'true' : 'false') + '"></button>' +
+    '</div>';
+  return '<div class="card mod-card">' +
+    '<div class="mod-top">' +
+      '<div class="mod-avatar">' + esc(abbr) + '</div>' +
+      '<div class="mod-info">' +
+        '<div class="mod-name-row">' +
+          '<span class="mod-name">' + esc(m.name) + '</span>' +
+          (isMain ? '<span class="tag accent">' + esc(t("mainTag")) + '</span>' : '') +
+        '</div>' +
+        '<div class="mod-id">' + esc(m.id) + '</div>' +
+        '<div class="mod-tags">' + statusBadgeHtml(m.id, st) + archTags + (isMain ? '' : categoryBadgeHtml(m) + scopeBadgeHtml(m)) + '</div>' +
+      '</div>' +
+    '</div>' +
+    foot +
+  '</div>';
+}
+
+function renderModules(d){
+  var main = [], third = [];
+  (d.mods || []).forEach(function(m){
+    if (m.id === "vector_zd") main.push(m); else third.push(m);
+  });
+  document.getElementById("mod-count").textContent = (d.mods.length) + " " + t("modCountUnit");
+  document.getElementById("mod-main-list").innerHTML = main.length
+    ? main.map(function(m){ return modCardHtml(m, true, d.status[m.id]); }).join("")
+    : '<div class="card"><div class="empty">Vector-ZD (vector_zd)</div></div>';
+  document.getElementById("mod-third-list").innerHTML = third.length
+    ? third.map(function(m){ return modCardHtml(m, false, d.status[m.id]); }).join("")
+    : '<div class="card"><div class="empty">' + esc(t("noThirdMods")) + '</div></div>';
+}
+
+function loadModules(){
+  return sh(modulesCmd()).then(function(r){
+    if (r.errno === 127) {
+      STATE.modules = {
+        status: { vector_zd:{state:"ok",detail:"28"}, hma_oss_zygisk:{state:"ok",detail:"12"}, oh_my_keymint:{state:"ok",detail:"6"} },
+        mods: [
+          { id:"vector_zd", name:"Vector-ZD", version:"v1.0.0", h64:true, h32:true, disableFile:false, enabled:true },
+          { id:"hma_oss_zygisk", name:"HMA-OSS Zygisk", version:"future-16548b68", h64:true, h32:true, disableFile:false, enabled:true },
+          { id:"oh_my_keymint", name:"CustomMyKeymint", version:"1.4.6", h64:true, h32:false, disableFile:false, enabled:true }
+        ]
+      };
+      renderModules(STATE.modules);
+      return;
+    }
+    STATE.modules = parseModules(r.stdout);
+    renderModules(STATE.modules);
+    renderInitCards();
+  });
+}
+
+/* ================= 2a. Scope auto-classification bootstrap ================= */
+function scopeInitCmd(){
+  return "V=" + VARDIR + "; M=" + MODDIR + "; " +
+    "if [ -f \"$M/config/scope_init.stamp\" ]; then while IFS= read -r _l; do [ -n \"$_l\" ] && echo \"SI|$_l\"; done < \"$M/config/scope_init.stamp\"; fi; " +
+    "if [ -f $V/module_categories.state ]; then while IFS='|' read -r _cid _ccat _corig _csrc; do [ -n \"$_cid\" ] && echo \"CA|$_cid|$_ccat|$_corig|$_csrc\"; done < $V/module_categories.state; fi";
+}
+
+function parseScopeInit(out){
+  var categories = [], stamp = [];
+  (out || "").split("\n").forEach(function(l){
+    if (l.indexOf("CA|") === 0) {
+      var p = l.slice(3).split("|");
+      if (p[0] && MOD_ID_RE.test(p[0])) {
+        categories.push({ id:p[0], category:p[1]||"generic", origin:p[2]||"auto", source:p.slice(3).join("|")||"default" });
+      }
+    } else if (l.indexOf("SI|") === 0) {
+      var id = l.slice(3).trim();
+      if (id && MOD_ID_RE.test(id)) stamp.push(id);
+    }
+  });
+  return { categories: categories, stamp: stamp };
+}
+
+function loadScopeInit(){
+  return sh(scopeInitCmd()).then(function(r){
+    if (r.errno === 127) { STATE.scopeCategories = []; STATE.scopeStamp = []; renderInitCards(); return; }
+    var parsed = parseScopeInit(r.stdout);
+    STATE.scopeCategories = parsed.categories;
+    STATE.scopeStamp = parsed.stamp;
+    if (!STATE.modules) {
+      loadModules();
+    } else {
+      renderInitCards();
+    }
+  });
+}
+
+function initCategoryName(cat){ return categoryLabel(cat) || t("catGeneric"); }
+
+function initModuleName(id){
+  if (STATE.modules && STATE.modules.mods) {
+    var m = STATE.modules.mods.filter(function(x){ return x.id === id; })[0];
+    if (m && m.name) return m.name;
+  }
+  return id;
+}
+
+function initModuleScope(id){
+  if (!STATE.modules || !STATE.modules.mods) return null;
+  return STATE.modules.mods.filter(function(x){ return x.id === id; })[0] || null;
+}
+
+function initPendingRows(){
+  var cats = STATE.scopeCategories || [];
+  var stamp = STATE.scopeStamp || [];
+  if (!stamp.length) return cats;
+  return cats.filter(function(c){ return stamp.indexOf(c.id) < 0; });
+}
+
+function initRowHtml(c){
+  var m = initModuleScope(c.id);
+  var origin = c.origin === "manual" ? t("scopeInitManual") : t("scopeInitAuto");
+  var source = c.source === "default" || !c.source ? t("scopeInitSourceDefault")
+    : c.source.indexOf("bridged:") === 0 ? t("scopeInitSourceBridged") : c.source;
+  var scope = m ? (m.scopeMode === "system" ? t("scopeSystem") + " (uid:1000)" : scopeModeLabel(m.scopeMode, m.scopeCount)) : "--";
+  var suggest = (c.category === "seccomp_filter" || c.category === "generic") && c.source === "default";
+  return '<div class="scope-init-row">' +
+    '<div class="scope-init-main"><div class="scope-init-name">' + esc(initModuleName(c.id)) + '</div>' +
+      '<div class="scope-init-meta" title="' + esc(c.source) + '">' + esc(c.id) + ' · ' + esc(origin) + ' · ' + esc(c.source) + '</div></div>' +
+    '<div class="scope-init-tags">' +
+      '<span class="tag cat">' + esc(initCategoryName(c.category)) + '</span>' +
+      '<span class="tag">' + esc(origin) + '</span>' +
+      '<span class="tag">' + esc(source) + '</span>' +
+      (suggest ? '<span class="tag pend">' + esc(t("scopeInitSuggest")) + '</span>' : '') +
+      '<span class="tag scope-' + esc(m ? m.scopeMode : "global") + '">' + esc(scope) + '</span>' +
+    '</div></div>';
+}
+
+function renderInitCards(){
+  var pending = initPendingRows();
+  var html = "";
+  if ((STATE.scopeCategories || []).length && pending.length) {
+    var keymint = pending.some(function(c){ return c.category === "keymint_system" || c.category === "applist_hide"; });
+    html = '<div class="card scope-init-card">' +
+      '<div class="scope-init-head"><div><div class="scope-init-title">' + esc(t("scopeInitTitle")) + '</div>' +
+        '<div class="scope-init-desc">' + esc(t("scopeInitDesc")) + '</div></div>' +
+        '<span class="tag accent">' + esc(t("scopeInitPending")) + '</span></div>' +
+      '<div class="scope-init-list">' + pending.map(initRowHtml).join("") + '</div>' +
+      '<div class="scope-init-hint">' + esc(keymint ? t("scopeInitRestartHint") : t("scopeInitHotHint")) + '</div>' +
+      '<div class="scope-init-actions"><button class="btn primary sm" data-scope-init-confirm="1">' + esc(t("scopeInitConfirm")) + '</button>' +
+        '<button class="btn sm" data-scope-init-adjust="1">' + esc(t("scopeInitAdjust")) + '</button></div></div>';
+  }
+  var a = document.getElementById("scope-init-home");
+  var b = document.getElementById("scope-init-modules");
+  if (a) a.innerHTML = html;
+  if (b) b.innerHTML = html;
+}
+
+function confirmScopeInit(){
+  var ids = (STATE.scopeCategories || []).map(function(c){ return c.id; })
+    .filter(function(id){ return MOD_ID_RE.test(id); }).sort();
+  if (!ids.length) return;
+  var args = ids.map(function(id){ return "'" + id + "'"; }).join(" ");
+  var cmd = "V=" + VARDIR + "; M=" + MODDIR + "; B=\"$M/bin/zl_scope_sync\"; " +
+    "if [ -x \"$B\" ]; then \"$B\" >/dev/null 2>&1 || exit 8; fi; " +
+    "if [ -x \"$M/bin/reload_zloader.sh\" ]; then sh \"$M/bin/reload_zloader.sh\" --soft >/dev/null 2>&1 || exit 7; fi; " +
+    "mkdir -p \"$M/config\" && chmod 0755 \"$M/config\" 2>/dev/null; " +
+    "T=\"$M/config/scope_init.stamp.tmp\"; printf '%s\\n' " + args + " > \"$T\" && chmod 0644 \"$T\" && mv -f \"$T\" \"$M/config/scope_init.stamp\" || exit 6; echo INIT_OK";
+  sh(cmd).then(function(r){
+    if (r.errno === 127) return toast(t("noBridge"));
+    if (r.errno !== 0 || (r.stdout || "").indexOf("INIT_OK") === -1) return toast(t("scopeInitFail") + (r.stderr || ""));
+    var needRestart = initPendingRows().some(function(c){ return c.category === "keymint_system" || c.category === "applist_hide"; });
+    toast(needRestart ? t("scopeInitDoneRestart") : t("scopeInitDone"));
+    loadScopeInit(); loadHome(); loadModules();
+  });
+}
+
+function adjustScopeInit(){
+  switchTab("modules");
+  setTimeout(function(){
+    var el = document.getElementById("mod-third-list");
+    if (el && el.scrollIntoView) el.scrollIntoView({ behavior:"smooth", block:"start" });
+  }, 80);
+}
+
+function restoreAutoScope(id){
+  if (!MOD_ID_RE.test(id)) return toast(t("badModuleId"));
+  var cmd = "V=" + VARDIR + "; M=" + MODDIR + "; F=\"$M/config/scopes/" + id + ".list\"; R=\"$V/scopes/" + id + ".list\"; " +
+    "rm -f \"$F\" \"$R\" || exit 6; B=\"$M/bin/zl_scope_sync\"; if [ -x \"$B\" ]; then \"$B\" >/dev/null 2>&1 || exit 8; fi; " +
+    "if [ -x \"$M/bin/reload_zloader.sh\" ]; then sh \"$M/bin/reload_zloader.sh\" --soft >/dev/null 2>&1 || exit 7; fi; echo AUTO_OK";
+  sh(cmd).then(function(r){
+    if (r.errno === 127) return toast(t("noBridge"));
+    if (r.errno !== 0 || (r.stdout || "").indexOf("AUTO_OK") === -1) return toast(t("scopeRestoreFail") + (r.stderr || ""));
+    closeSheet();
+    toast(t("scopeRestoreDone"));
+    loadScopeInit(); loadModules(); loadHome();
+  });
+}
+
+function toggleModule(id, wantOn){
+  if (!MOD_ID_RE.test(id)) return toast(t("badModuleId"));
+  var m = "/data/adb/modules/" + id;
+  var cmd = "M=" + m + "; L=" + LIST + "; mkdir -p " + VARDIR + "; " +
+    "if [ \"" + (wantOn ? "1" : "0") + "\" = \"1\" ]; then rm -f \"$M/disable\"; else touch \"$M/disable\"; fi; " +
+    "if [ \"" + (wantOn ? "0" : "1") + "\" = \"1\" ]; then rm -f \"$M/remove\"; fi; " +
+    "if [ ! -f \"$L\" ]; then : > \"$L\"; fi; T=\"${L}.tmp\"; grep -vxF '" + id + "' \"$L\" > \"$T\" 2>/dev/null || : > \"$T\"; " +
+    (wantOn ? "printf '%s\\n' '" + id + "' >> \"$T\"; " : "") +
+    "mv -f \"$T\" \"$L\"; chmod 0644 \"$L\" 2>/dev/null; " +
+    "for D in /dev/zloader-lsposed /debug_ramdisk/zloader-lsposed; do if [ -d \"$D\" ]; then cp -f \"$L\" \"$D/enabled_modules.list\" 2>/dev/null; chmod 0644 \"$D/enabled_modules.list\" 2>/dev/null; chcon u:object_r:system_file:s0 \"$D/enabled_modules.list\" 2>/dev/null || true; fi; done; echo ok";
+  sh(cmd).then(function(r){
+    if (r.errno === 127) {
+      if (STATE.modules) {
+        STATE.modules.mods.forEach(function(item){ if (item.id === id) item.enabled = wantOn; });
+        renderModules(STATE.modules);
+      }
+      toast(t("noBridge"));
+      return;
+    }
+    if (r.errno !== 0) return toast(t("writeFail") + (r.stderr || ""));
+    toast((wantOn ? t("moduleOn") : t("moduleOff")) + " · " + t("needReload"));
+    setTimeout(loadModules, 450);
+  });
+}
+
+/* ================= 2b. Module scope config ================= */
+var SCOPE_PKG_RE = /^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*$/;
+function validScopePkg(p){ return !!p && p.length <= 255 && SCOPE_PKG_RE.test(p); }
+function validScopeUid(t){ return /^uid:[1-9][0-9]*$/.test(t); }
+
+function moduleScopeCmd(id){
+  if (!MOD_ID_RE.test(id)) return "echo 'BADID'; exit 2";
+  return "V=" + VARDIR + "; F=\"$V/scopes/" + id + ".list\"; " +
+    "if [ -f \"$F\" ]; then echo 'MS|FILE'; while IFS= read -r _l; do echo \"SL|$_l\"; done < \"$F\"; else echo 'MS|ABSENT'; fi";
+}
+
+function parseModuleScope(out){
+  var entries = [], absent = true;
+  (out || "").split("\n").forEach(function(l){
+    if (l.indexOf("MS|") === 0) {
+      absent = l.slice(3).trim() !== "FILE";
+    } else if (l.indexOf("SL|") === 0) {
+      entries.push(l.slice(3));
+    }
+  });
+  return { entries: entries, absent: absent };
+}
+
+function applyScopeEntries(s, entries){
+  s.packages = [];
+  s.extras = [];
+  s.system = false;
+  var clean = [];
+  (entries || []).forEach(function(raw){
+    var v = String(raw || "").trim();
+    if (!v || v.charAt(0) === "#") return;
+    clean.push(v);
+  });
+  if (clean.indexOf("*") !== -1 || !clean.length) {
+    s.mode = "global";
     return;
   }
-  if (sw.dataset.busy === "1") return;
-  sw.dataset.busy = "1";
-  var wantOn = !sw.classList.contains("on");
-  // 单引号包裹：id 已过字符集校验，不含单引号，这里再包一层就够安全；
-  // grep 用 -F 固定串匹配，避免 id 里的 . 被当正则。
-  var q = "'" + id + "'";
-  var cmd =
-    "mkdir -p " + VARDIR + "; L=" + LIST + "; T=\"${L}.tmp\"; " +
-    "if [ -f \"$L\" ]; then grep -vxF " + q + " \"$L\" > \"$T\" 2>/dev/null; else : > \"$T\"; fi; " +
-    (wantOn ? "printf '%s\\n' " + q + " >> \"$T\"; " : "") +
-    "mv -f \"$T\" \"$L\"; chmod 0644 \"$L\" 2>/dev/null; " +
-    "for D in /dev/zloader-lsposed /debug_ramdisk/zloader-lsposed; do " +
-      "if [ -d \"$D\" ]; then " +
-        "cp -f \"$L\" \"$D/enabled_modules.list\" 2>/dev/null; " +
-        "chmod 0644 \"$D/enabled_modules.list\" 2>/dev/null; " +
-        "chcon u:object_r:system_file:s0 \"$D/enabled_modules.list\" 2>/dev/null; " +
-      "fi; " +
-    "done; " +
-    "grep -vc \"^#\" \"$L\" 2>/dev/null; true";
-  var r;
-  try {
-    r = await sh(cmd);
-  } finally {
-    delete sw.dataset.busy;
+  if (clean.indexOf("@none") !== -1) {
+    s.mode = "none";
+    return;
   }
-  if (r.errno !== 0) { toast(t("writeFail") + (r.stderr || t("unknownErr"))); return; }
-  sw.classList.toggle("on", wantOn);
-  toast(wantOn ? t("modOn") : t("modOff"));
-  setText("st-third", t("nEnabled", (r.stdout || "0").trim()));
+  clean.forEach(function(v){
+    if (v === "system_server" || v === "uid:1000") s.system = true;
+    else if (validScopePkg(v)) { if (s.packages.indexOf(v) < 0) s.packages.push(v); }
+    else if (validScopeUid(v)) { if (s.extras.indexOf(v) < 0) s.extras.push(v); }
+  });
+  if (s.packages.length || s.extras.length) s.mode = "scoped";
+  else if (s.system) s.mode = "system";
+  else s.mode = "global";
 }
 
-/* ---------- 开关：作用域实时同步 ---------- */
-document.getElementById("sw-sync").addEventListener("click", async function () {
-  var on = this.classList.contains("on");
-  var r;
-  if (on) {
-    r = await sh("for p in $(pgrep -f \"[i]notifyd.*on_scope_change.sh\" 2>/dev/null); do kill \"$p\" 2>/dev/null; done; echo done");
-    if (r.errno === 0) { this.classList.remove("on"); toast(t("syncOff")); }
+function scopeModeDesc(mode){
+  if (mode === "system") return t("scopeSystemHint");
+  if (mode === "scoped") return t("scopeScopedHint");
+  if (mode === "none") return t("scopeNoneHint");
+  return t("scopeGlobalHint");
+}
+
+function scopeModeButton(mode, s){
+  var label = mode === "global" ? t("scopeGlobal")
+    : mode === "system" ? t("scopeSystem")
+    : mode === "scoped" ? t("scopeScoped") : t("scopeNone");
+  return '<button class="scope-mode' + (s.mode === mode ? ' active' : '') + '" data-scope-mode="' + mode + '">' +
+    '<b>' + esc(label) + '</b><span>' + esc(scopeModeDesc(mode)) + '</span></button>';
+}
+
+function scopeChip(label, kind, value, sub){
+  return '<span class="scope-chip" title="' + esc(sub || value || label) + '">' +
+    '<span class="scope-chip-label">' + esc(label) + '</span>' +
+    (sub ? '<span class="scope-chip-sub">' + esc(sub) + '</span>' : '') +
+    '<button data-module-scope-remove="' + esc(kind) + '" data-module-scope-value="' + esc(value) + '" aria-label="remove">×</button></span>';
+}
+
+function appLabelForPkg(pkg, list){
+  var p = String(pkg || "");
+  var arr = list || [];
+  for (var i = 0; i < arr.length; i++) {
+    if (arr[i] && arr[i].pkg === p && arr[i].label) return String(arr[i].label);
+  }
+  if (STATE.pkgMap[p]) return String(STATE.pkgMap[p]);
+  return p;
+}
+
+function moduleAppList(s){
+  var out = [];
+  function add(pkg, label){
+    if (!validScopePkg(pkg)) return;
+    for (var i = 0; i < out.length; i++) if (out[i].pkg === pkg) return;
+    out.push({ pkg:pkg, label:String(label || appLabelForPkg(pkg, s.appList) || pkg) });
+  }
+  (s.appList || []).forEach(function(x){ if (x && x.pkg) add(x.pkg, x.label); });
+  (s.apps || []).forEach(function(p){ add(p, appLabelForPkg(p, s.appList)); });
+  (s.packages || []).forEach(function(p){ add(p, appLabelForPkg(p, s.appList)); });
+  return out;
+}
+
+function moduleAppSorted(list, selected){
+  var sel = selected || [];
+  return list.slice().sort(function(a, b){
+    var sa = sel.indexOf(a.pkg) >= 0 ? 0 : 1;
+    var sb = sel.indexOf(b.pkg) >= 0 ? 0 : 1;
+    if (sa !== sb) return sa - sb;
+    var la = String(a.label || a.pkg).toLowerCase();
+    var lb = String(b.label || b.pkg).toLowerCase();
+    return la < lb ? -1 : la > lb ? 1 : 0;
+  });
+}
+
+function scopeSelectedChips(s){
+  var chips = [];
+  s.packages.forEach(function(p){
+    var label = appLabelForPkg(p, s.appList);
+    chips.push(scopeChip(label, "pkg", p, label !== p ? p : ""));
+  });
+  if (s.system) chips.push(scopeChip(t("scopeSystemServer"), "system", "", ""));
+  s.extras.forEach(function(u){ chips.push(scopeChip(u, "uid", u, "")); });
+  return chips.length ? '<div class="scope-selected-chips">' + chips.join("") + '</div>' : '';
+}
+
+function scopeAppsInner(s){
+  var all = moduleAppSorted(moduleAppList(s), s.packages);
+  var q = (s.query || "").trim().toLowerCase();
+  var shown = all.filter(function(a){
+    return !q || String(a.label || "").toLowerCase().indexOf(q) >= 0 || String(a.pkg || "").toLowerCase().indexOf(q) >= 0;
+  });
+  var html = "";
+  if (s.mode === "scoped" || s.mode === "system") {
+    html += '<div class="scope-app">' +
+      '<input type="checkbox" data-scope-system="1"' + (s.system || s.mode === "system" ? ' checked' : '') + '>' +
+      '<div class="scope-body"><div class="scope-name">' + esc(t("scopeSystemServer")) + '</div>' +
+      '<div class="scope-pkg">system_server · uid:1000</div></div></div>';
+  }
+  if (s.mode === "scoped") {
+    shown.forEach(function(a){
+      var pkg = a.pkg, label = a.label || pkg;
+      html += '<label class="scope-app"><input type="checkbox" data-scope-pkg="' + esc(pkg) + '"' +
+        (s.packages.indexOf(pkg) >= 0 ? ' checked' : '') + '>' +
+        '<div class="scope-body"><div class="scope-name">' + esc(label) + '</div>' +
+        (label !== pkg ? '<div class="scope-pkg">' + esc(pkg) + '</div>' : '') +
+        '</div></label>';
+    });
+    if (!shown.length && !s.appsLoading) {
+      html += '<div class="scope-empty">' + esc(all.length ? t("noMatch") : t("scopeNoApps")) + '</div>';
+    }
+    if (s.appsLoading) html += '<div class="scope-empty">' + esc(t("scopeAppsLoading")) + '</div>';
+  }
+  return html;
+}
+
+function renderModuleScopeApps(){
+  var el = document.getElementById("scope-app-list");
+  if (!el || !STATE.moduleScope) return;
+  el.innerHTML = scopeAppsInner(STATE.moduleScope);
+}
+
+function renderModuleScope(){
+  var s = STATE.moduleScope;
+  if (!s) return;
+  var body = document.getElementById("sheet-body");
+  var editor = "";
+  if (s.mode === "scoped") {
+    editor = scopeSelectedChips(s) +
+      '<div class="scope-tools"><input class="search-input" id="scope-app-search" type="search" autocomplete="off" placeholder="' +
+        esc(t("scopeSearchApp")) + '" value="' + esc(s.query || "") + '"></div>' +
+      '<div class="scope-manual"><input class="search-input" id="scope-manual-pkg" type="text" autocomplete="off" placeholder="' +
+        esc(t("scopeManualPkg")) + '"><button class="btn soft sm" id="scope-add-pkg">' + esc(t("scopeAddPkg")) + '</button></div>' +
+      '<div class="scope-app-list" id="scope-app-list">' + scopeAppsInner(s) + '</div>';
+  } else if (s.mode === "system") {
+    editor = '<div class="scope-app-list" id="scope-app-list">' + scopeAppsInner(s) + '</div>';
+  }
+  body.innerHTML = '<div class="scope-readonly-hint">' + esc(s.id) + ' · ' + esc(scopeModeDesc(s.mode)) + '</div>' +
+    '<div class="scope-mode-grid">' + scopeModeButton("global", s) + scopeModeButton("system", s) +
+      scopeModeButton("scoped", s) + scopeModeButton("none", s) + '</div>' + editor +
+    '<div class="scope-restore-row"><div class="scope-restore-hint">' + esc(t("scopeRestoreHint")) + '</div>' +
+      '<button class="btn sm" id="scope-restore-auto">' + esc(t("scopeRestoreAuto")) + '</button></div>' +
+    '<div class="scope-save-row"><button class="btn primary" id="scope-save-btn">' + esc(t("scopeSave")) +
+      '</button><button class="btn" id="scope-cancel-btn">' + esc(t("cancel")) + '</button></div>';
+
+  body.onclick = function(ev){
+    var mb = ev.target.closest("[data-scope-mode]");
+    if (mb) { s.mode = mb.getAttribute("data-scope-mode"); renderModuleScope(); return; }
+    var rm = ev.target.closest("[data-module-scope-remove]");
+    if (rm) {
+      var kind = rm.getAttribute("data-module-scope-remove"), val = rm.getAttribute("data-module-scope-value");
+      if (kind === "pkg") s.packages = s.packages.filter(function(p){ return p !== val; });
+      else if (kind === "uid") s.extras = s.extras.filter(function(u){ return u !== val; });
+      else s.system = false;
+      renderModuleScope();
+      return;
+    }
+    if (ev.target.closest("#scope-add-pkg")) {
+      var inp = document.getElementById("scope-manual-pkg");
+      var pkg = inp ? inp.value.trim() : "";
+      if (!validScopePkg(pkg)) return toast(t("scopeInvalidPkg"));
+      if (s.packages.indexOf(pkg) < 0) s.packages.push(pkg);
+      renderModuleScope();
+      return;
+    }
+    if (ev.target.closest("#scope-save-btn")) return saveModuleScope();
+    if (ev.target.closest("#scope-restore-auto")) return restoreAutoScope(s.id);
+    if (ev.target.closest("#scope-cancel-btn")) return closeSheet();
+  };
+  body.oninput = function(ev){
+    if (!ev.target || ev.target.id !== "scope-app-search") return;
+    s.query = ev.target.value;
+    renderModuleScopeApps();
+  };
+  body.onchange = function(ev){
+    if (!ev.target) return;
+    if (ev.target.hasAttribute("data-scope-system")) {
+      if (s.mode === "system") { s.mode = "scoped"; s.system = true; }
+      else s.system = ev.target.checked;
+      renderModuleScope();
+      return;
+    }
+    var pkg = ev.target.getAttribute && ev.target.getAttribute("data-scope-pkg");
+    if (pkg) {
+      if (ev.target.checked) { if (s.packages.indexOf(pkg) < 0) s.packages.push(pkg); }
+      else s.packages = s.packages.filter(function(p){ return p !== pkg; });
+      renderModuleScope();
+    }
+  };
+}
+
+function packageEntriesFromInfo(info){
+  var arr = normalizePkgList(info), out = [];
+  (arr || []).forEach(function(x){
+    var p = typeof x === "string" ? x : (x && (x.packageName || x.pkg || x.name));
+    var label = (x && typeof x === "object") ? (x.appLabel || x.label || x.appName || "") : "";
+    if (!validScopePkg(p)) return;
+    for (var i = 0; i < out.length; i++) if (out[i].pkg === p) return;
+    out.push({ pkg:p, label:String(label || "") });
+  });
+  return out;
+}
+
+function modulePmEntries(){
+  return new Promise(function(resolve){
+    sh("pm list packages -3").then(function(r){
+      var entries = [];
+      (r.stdout || "").split("\n").forEach(function(line){
+        var l = line.trim();
+        if (l.indexOf("package:") === 0) l = l.slice(8);
+        if (validScopePkg(l)) {
+          var exists = false;
+          for (var i = 0; i < entries.length; i++) if (entries[i].pkg === l) { exists = true; break; }
+          if (!exists) entries.push({ pkg:l, label:"" });
+        }
+      });
+      entries.sort(function(a, b){ return a.pkg < b.pkg ? -1 : a.pkg > b.pkg ? 1 : 0; });
+      resolve(entries);
+    }).catch(function(){ resolve([]); });
+  });
+}
+
+function moduleUserPackages(){
+  var api = null;
+  try { api = (typeof ksu !== "undefined" && ksu) ? ksu : (window.ksu || null); } catch(e) {}
+  if (api && typeof api.getPackagesInfo === "function" && typeof api.listPackages === "function") {
+    try {
+      var direct = api.listPackages("user");
+      return Promise.resolve(direct).then(function(raw){
+        var entries = packageEntriesFromInfo(raw);
+        return entries.length ? entries : modulePmEntries();
+      }).catch(function(){ return modulePmEntries(); });
+    } catch(e) {}
+  }
+  return modulePmEntries();
+}
+
+function loadModuleAppLabels(pkgs){
+  var need = (pkgs || []).filter(function(p){ return validScopePkg(p) && !STATE.pkgMap[p]; });
+  if (!need.length) return Promise.resolve([]);
+  var batches = [];
+  for (var i = 0; i < need.length; i += 80) batches.push(need.slice(i, i + 80));
+  return Promise.all(batches.map(function(batch){ return loadPackages(batch); })).then(function(all){
+    var infos = [];
+    (all || []).forEach(function(batch){ (batch || []).forEach(function(x){ infos.push(x); }); });
+    infos.forEach(function(p){
+      if (!p) return;
+      var name = p.packageName || p.pkg || p.name || "";
+      var label = p.appLabel || p.label || p.appName || "";
+      if (name && label) STATE.pkgMap[name] = String(label);
+    });
+    return infos;
+  });
+}
+
+function loadModuleScopeApps(){
+  var s = STATE.moduleScope;
+  if (!s) return;
+  if (STATE.moduleApps && STATE.moduleApps.length) {
+    s.appList = STATE.moduleApps;
+    s.appsLoading = false;
+    renderModuleScope();
+    return;
+  }
+  s.appsLoading = true;
+  renderModuleScope();
+  moduleUserPackages().then(function(entries){
+    var all = (entries || []).slice();
+    (s.packages || []).forEach(function(p){
+      if (!validScopePkg(p)) return;
+      var exists = false;
+      for (var i = 0; i < all.length; i++) if (all[i].pkg === p) { exists = true; break; }
+      if (!exists) all.push({ pkg:p, label:"" });
+    });
+    all.forEach(function(x){ if (x && x.pkg && x.label) STATE.pkgMap[x.pkg] = String(x.label); });
+    var names = all.map(function(x){ return x.pkg; });
+    return loadModuleAppLabels(names).then(function(){
+      var list = all.map(function(x){
+        var label = appLabelForPkg(x.pkg, [{ pkg:x.pkg, label:x.label }]);
+        return { pkg:x.pkg, label:label };
+      });
+      list = moduleAppSorted(list, s.packages);
+      STATE.moduleApps = list;
+      if (STATE.moduleScope === s) {
+        s.appList = list;
+        s.appsLoading = false;
+        renderModuleScope();
+      }
+    });
+  }).catch(function(){
+    if (STATE.moduleScope === s) {
+      s.appsLoading = false;
+      renderModuleScope();
+    }
+  });
+}
+
+function openModuleScope(id){
+  if (!MOD_ID_RE.test(id)) return toast(t("badModuleId"));
+  var m = STATE.modules && STATE.modules.mods.filter(function(x){ return x.id === id; })[0];
+  var s = { id:id, mode:"global", packages:[], extras:[], system:false, apps:[], appList:(STATE.moduleApps || []), appsLoading:false, query:"", origin:(m ? (m.scopeOrigin || "") : "") };
+  STATE.moduleScope = s;
+  openSheet((m ? m.name : id) + " · " + t("scopePanelTitle"), '<div class="empty">' + esc(t("loading")) + '</div>', true);
+  sh(moduleScopeCmd(id)).then(function(r){
+    if (STATE.moduleScope !== s) return;
+    if (r.errno !== 0) { toast(t("scopeLoadFail") + (r.stderr || "")); return; }
+    var parsed = parseModuleScope(r.stdout);
+    s.absent = parsed.absent;
+    applyScopeEntries(s, parsed.entries);
+    renderModuleScope();
+    loadModuleScopeApps();
+  });
+}
+
+function scopeSaveCmd(id, mode, entries){
+  if (!MOD_ID_RE.test(id)) return "echo 'BADID'; exit 2";
+  if (!/^(global|system|scoped|none)$/.test(mode)) return "echo 'BADMODE'; exit 2";
+  var R = VARDIR + "/scopes/" + id + ".list";
+  var P = MODDIR + "/config/scopes/" + id + ".list";
+  var cmd = "V=" + VARDIR + "; M=" + MODDIR + "; R=\"" + R + "\"; P=\"" + P + "\"; " +
+    "mkdir -p \"${R%/*}\" \"${P%/*}\" || exit 6; chmod 0755 \"${R%/*}\" \"${P%/*}\" 2>/dev/null; ";
+  if (mode === "global") {
+    cmd += "T=\"${R}.tmp\"; printf '%s\\n' '*' > \"$T\" && chmod 0644 \"$T\" && mv -f \"$T\" \"$R\" && cp -f \"$R\" \"$P\" && chmod 0644 \"$P\" || exit 6; ";
   } else {
-    r = await sh(
-      "if [ -d /data/adb/lspd/config ]; then " +
-      "setsid inotifyd " + MODDIR + "/bin/on_scope_change.sh /data/adb/lspd/config:cwy >/dev/null 2>&1 & " +
-      "echo ok; else echo nodir; fi"
-    );
-    if ((r.stdout || "").trim() === "ok") { this.classList.add("on"); toast(t("syncOn")); }
-    else toast(t("syncNoDir"));
+    var args = entries.map(function(e){ return "'" + e + "'"; }).join(" ");
+    cmd += "T=\"${R}.tmp\"; printf '%s\\n' " + args + " > \"$T\" && chmod 0644 \"$T\" && mv -f \"$T\" \"$R\" && cp -f \"$R\" \"$P\" && chmod 0644 \"$P\" || exit 6; ";
+  }
+  cmd += "B=\"$M/bin/zl_scope_sync\"; if [ -x \"$B\" ]; then \"$B\" >/dev/null 2>&1 || exit 8; fi; " +
+    "if [ -x \"$M/bin/reload_zloader.sh\" ]; then sh \"$M/bin/reload_zloader.sh\" --soft >/dev/null 2>&1 || exit 7; fi; echo SCOPE_OK";
+  return cmd;
+}
+
+function saveModuleScope(){
+  var s = STATE.moduleScope;
+  if (!s) return;
+  var entries = [];
+  if (s.mode === "none") entries = ["@none"];
+  else if (s.mode === "system") entries = ["system_server"];
+  else if (s.mode === "scoped") {
+    entries = s.packages.slice();
+    if (s.system) entries.push("system_server");
+    s.extras.forEach(function(u){ if (entries.indexOf(u) < 0) entries.push(u); });
+    if (!entries.length) return toast(t("scopeNoSelection"));
+  }
+  var bad = entries.filter(function(e){ return !(validScopePkg(e) || validScopeUid(e) || e === "system_server" || e === "@none"); });
+  if (bad.length) return toast(t("scopeInvalidPkg"));
+  toast(t("syncing"));
+  sh(scopeSaveCmd(s.id, s.mode, entries)).then(function(r){
+    if (r.errno === 127) return toast(t("noBridge"));
+    if (r.errno !== 0 || (r.stdout || "").indexOf("SCOPE_OK") === -1) {
+      return toast(t("scopeSaveFail") + (r.stderr || r.stdout || ""));
+    }
+    closeSheet();
+    toast(t("scopeSaved"));
+    loadScopeInit();
+    loadModules();
+    loadHome();
+  });
+}
+
+/* ================= 3. Scope read-only detail ================= */
+function scopeCmd(){
+  return "V=" + VARDIR + "; " +
+    "if [ -f $V/scope_detail.state ]; then while IFS= read -r _l; do [ -n \"$_l\" ] && echo \"SD|$_l\"; done < $V/scope_detail.state; fi";
+}
+
+function parseScope(out){
+  var rows = [];
+  (out || "").split("\n").forEach(function(l){
+    if (l.indexOf("SD|") !== 0) return;
+    var p = l.slice(3).split("|");
+    if (p[0]) rows.push({ pkg:p[0], uid:p[1]||"-", origin:p[2]||"lsposed", modules:p[3]||"-" });
+  });
+  return { rows: rows };
+}
+
+function normalizePkgList(info){
+  var obj = info;
+  if (typeof obj === "string") {
+    try { obj = JSON.parse(obj); } catch(e) { obj = []; }
+  }
+  if (obj && obj.packages) obj = obj.packages;
+  if (obj && obj.data) obj = obj.data;
+  if (!Array.isArray(obj) && obj && typeof obj === "object") {
+    var arr = [];
+    Object.keys(obj).forEach(function(k){
+      var v = obj[k];
+      if (v && typeof v === "object") {
+        if (!v.packageName && !v.pkg) v.packageName = k;
+        arr.push(v);
+      } else if (typeof v === "string") {
+        arr.push({ packageName: k, appLabel: v });
+      }
+    });
+    obj = arr;
+  }
+  return Array.isArray(obj) ? obj : [];
+}
+
+function loadPackages(pkgs){
+  return new Promise(function(resolve){
+    var request = (pkgs || []).filter(function(p){ return p && p !== "*" && p.indexOf("uid:") !== 0 && !STATE.pkgMap[p]; });
+    if (!request.length) return resolve([]);
+    var list = [];
+    var ksuApi = null;
+    try { ksuApi = (typeof ksu !== "undefined" && ksu) ? ksu : (window.ksu || null); } catch(e) {}
+
+    /* 1) Primary: Synchronous 1-arg ksu.getPackagesInfo(JSON.stringify(request)) */
+    if (ksuApi && typeof ksuApi.getPackagesInfo === "function") {
+      try {
+        var syncRes = ksuApi.getPackagesInfo(JSON.stringify(request));
+        if (syncRes) list = normalizePkgList(syncRes);
+      } catch(e) {}
+    }
+
+    /* 2) Fallback: WebUI-X $packageManager bridge */
+    if (!list.length && typeof window.$packageManager !== "undefined") {
+      request.forEach(function(pkg){
+        try {
+          var ai = window.$packageManager.getApplicationInfo(pkg, 0, 0);
+          var lbl = ai ? window.$packageManager.getApplicationLabel(ai) : "";
+          if (lbl) list.push({ packageName: pkg, appLabel: String(lbl) });
+        } catch(e) {}
+      });
+    }
+
+    if (list.length) return resolve(list);
+
+    /* 3) Legacy async 2-arg callback fallback */
+    if (ksuApi && typeof ksuApi.getPackagesInfo === "function") {
+      var done = false;
+      var cbName = "_zl_pkg_" + (++execSeq);
+      var tm = setTimeout(function(){ if (!done) { done = true; try { delete window[cbName]; } catch(e){} resolve([]); } }, 2200);
+      window[cbName] = function(res){
+        if (done) return;
+        done = true; clearTimeout(tm);
+        try { delete window[cbName]; } catch(e){}
+        resolve(normalizePkgList(res));
+      };
+      try { ksuApi.getPackagesInfo(JSON.stringify(request), cbName); }
+      catch(e) { if (!done) { done = true; clearTimeout(tm); resolve([]); } }
+      return;
+    }
+    resolve([]);
+  });
+}
+
+function appInitial(label, pkg){
+  var src = (label || pkg || "?").trim();
+  if (src.indexOf("uid:") === 0) return "ID";
+  if (/[\u4e00-\u9fa5]/.test(src.charAt(0))) return src.charAt(0);
+  var parts = src.split(/[.\s_-]+/).filter(Boolean);
+  var w = parts.length > 1 ? parts[parts.length - 1] : src;
+  return w.slice(0, 2).toUpperCase();
+}
+
+function appIconHtml(pkg, label){
+  var init = esc(appInitial(label, pkg));
+  if (!pkg || pkg === "*" || pkg.indexOf("uid:") === 0) {
+    return '<div class="app-icon-box">' + init + '</div>';
+  }
+  return '<div class="app-icon-box">' +
+    '<img class="app-icon" src="ksu://icon/' + encodeURIComponent(pkg) + '" loading="lazy" alt="" onerror="this.style.display=\'none\';this.nextElementSibling.style.display=\'flex\'">' +
+    '<span style="display:none;align-items:center;justify-content:center;width:100%;height:100%">' + init + '</span>' +
+  '</div>';
+}
+
+function scopeRowLabel(r){
+  if (STATE.pkgMap[r.pkg]) return STATE.pkgMap[r.pkg];
+  if (r.pkg === "*") return "ALL";
+  if (r.pkg.indexOf("uid:") === 0) return "System " + r.pkg;
+  return r.pkg;
+}
+
+function renderScopeSheet(){
+  var list = document.getElementById("scope-sheet-list");
+  if (!list) return;
+  var d = STATE.scope || { rows: [] };
+  var q = (STATE.scopeQuery || "").trim().toLowerCase();
+  var rows = d.rows.filter(function(r){
+    if (!q) return true;
+    return scopeRowLabel(r).toLowerCase().indexOf(q) !== -1
+      || r.pkg.toLowerCase().indexOf(q) !== -1
+      || (r.uid || "").toLowerCase().indexOf(q) !== -1
+      || (r.origin || "").toLowerCase().indexOf(q) !== -1
+      || (r.modules || "").toLowerCase().indexOf(q) !== -1;
+  });
+  var count = document.getElementById("scope-sheet-count");
+  if (count) count.textContent = rows.length + " " + t("scopeActiveUnit");
+  if (!rows.length) {
+    list.innerHTML = '<div class="empty">' + esc(q ? t("noMatch") : t("emptyList")) + '</div>';
+    return;
+  }
+  list.innerHTML = rows.map(function(r){
+    var label = scopeRowLabel(r);
+    var modChips = (r.modules || "-").split(",").filter(Boolean).map(function(m){
+      return '<span class="tag accent">' + esc(m.trim()) + '</span>';
+    }).join("");
+    return '<div class="scope-item">' +
+      appIconHtml(r.pkg, label) +
+      '<div class="scope-body">' +
+        '<div class="scope-name">' + esc(label) + '</div>' +
+        '<div class="scope-pkg">' + esc(r.pkg) + (r.uid && r.uid !== "-" ? (" · " + t("scopeUid") + " " + esc(r.uid)) : "") + '</div>' +
+        '<div class="scope-chips"><span class="tag">' + esc(r.origin) + '</span>' + modChips + '</div>' +
+      '</div>' +
+    '</div>';
+  }).join("");
+}
+
+function openScopeDetail(){
+  openSheet(t("scopeTitle"),
+    '<div class="scope-readonly-hint">' + esc(t("scopeReadonlyHint")) + '</div>' +
+    '<div class="search-wrap"><svg class="search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>' +
+      '<input class="search-input" id="scope-sheet-search" type="search" autocomplete="off" placeholder="' + esc(t("searchPlaceholder")) + '" value="' + esc(STATE.scopeQuery || "") + '">' +
+    '</div>' +
+    '<div class="scope-sheet-head"><span class="tag">' + esc(t("scopeReadonly")) + '</span><span id="scope-sheet-count">0</span></div>' +
+    '<div class="card" id="scope-sheet-list"><div class="empty">' + esc(t("loading")) + '</div></div>', true);
+  var body = document.getElementById("sheet-body");
+  body.oninput = function(ev){
+    if (!ev.target || ev.target.id !== "scope-sheet-search") return;
+    STATE.scopeQuery = ev.target.value;
+    renderScopeSheet();
+  };
+  sh(scopeCmd()).then(function(r){
+    if (!document.getElementById("scope-sheet-list")) return;
+    if (r.errno === 127) {
+      STATE.scope = { rows: [
+        { pkg:"uid:1000", uid:"1000", origin:"system", modules:"vector_zd,oh_my_keymint,hma_oss_zygisk" },
+        { pkg:"com.ss.android.ugc.aweme", uid:"10312", origin:"lsposed", modules:"vector_zd" }
+      ] };
+      STATE.pkgMap["com.ss.android.ugc.aweme"] = "抖音";
+      renderScopeSheet();
+      return;
+    }
+    STATE.scope = parseScope(r.stdout);
+    renderScopeSheet();
+    loadPackages(STATE.scope.rows.map(function(x){ return x.pkg; })).then(function(infos){
+      (infos || []).forEach(function(p){
+        if (!p) return;
+        var name = p.packageName || p.pkg || p.name || "";
+        var label = p.appLabel || p.label || p.appName || "";
+        if (name && label) STATE.pkgMap[name] = String(label);
+      });
+      renderScopeSheet();
+    });
+  });
+}
+
+function syncAndReload(){
+  if (typeof ksu === "undefined" || !ksu.exec) return toast(t("noBridge"));
+  toast(t("syncing"));
+  var cmd = "V=" + VARDIR + "; M=" + MODDIR + "; B=$M/bin/zl_scope_sync; " +
+    "if [ ! -x \"$B\" ]; then echo NO_SYNC; exit 3; fi; " +
+    "OUT=$($B 2>&1); RC=$?; if [ $RC -ne 0 ]; then echo \"$OUT\"; exit $RC; fi; " +
+    "sh $M/bin/reload_zloader.sh --soft >/dev/null 2>&1 || exit 4; echo \"$OUT\"; echo SYNC_OK";
+  sh(cmd).then(function(r){
+    if (r.errno !== 0 || (r.stdout || "").indexOf("SYNC_OK") === -1) {
+      toast(t("syncFail") + (r.stderr || r.stdout || ""));
+      return;
+    }
+    toast(t("syncDone"));
+    loadHome();
+    if (document.getElementById("scope-sheet-list")) openScopeDetail();
+  });
+}
+
+function setExpandExternal(wantOn){
+  if (typeof ksu === "undefined" || !ksu.exec) return toast(t("noBridge"));
+  var cmd = "V=" + VARDIR + "; M=" + MODDIR + "; F=$V/expand_external_scope.flag; mkdir -p \"$V\"; " +
+    (wantOn ? ": > \"$F\"" : "rm -f \"$F\"") + " || exit 5; " +
+    "DB=0; [ -f /data/adb/lspd/config/modules_config.db ] && DB=1; [ -f /data/adb/lspd/config/modules_config_lsposed.db ] && DB=1; " +
+    "if [ \"$DB\" = 1 ] && [ -x \"$M/bin/zl_scope_sync\" ]; then \"$M/bin/zl_scope_sync\" >/dev/null 2>&1 || true; fi; " +
+    "if [ -x \"$M/bin/reload_zloader.sh\" ]; then sh \"$M/bin/reload_zloader.sh\" --soft >/dev/null 2>&1 || true; fi; echo EXPAND_OK";
+  sh(cmd).then(function(r){
+    if (r.errno !== 0 || (r.stdout || "").indexOf("EXPAND_OK") === -1) {
+      toast(t("expandExternalFail") + (r.stderr || ""));
+      return;
+    }
+    if (STATE.settings) STATE.settings.expandExternal = !!wantOn;
+    renderSettings(STATE.settings || { bootGuard:0, bootTrip:false, disabled:false, logs:[], policy:{ maxKb:256, cleanBoot:false }, expandExternal:!!wantOn });
+    toast(t("expandExternalSaved"));
+    loadHome();
+  });
+}
+
+function exportDiag(){
+  if (typeof ksu === "undefined" || !ksu.exec) return toast(t("noBridge"));
+  toast(t("diagExporting"));
+  sh("sh " + MODDIR + "/bin/export_diag.sh").then(function(r){
+    var line = "";
+    (r.stdout || "").split("\n").forEach(function(l){
+      if (l.indexOf("DIAG_OK|") === 0) line = l;
+    });
+    var f = line.split("|");
+    if (r.errno !== 0 || !line || f.length < 3) {
+      toast(t("diagExportFail") + (r.stderr || ""));
+      return;
+    }
+    var path = f[1] || "";
+    var size = parseInt(f[2], 10) || 0;
+    var html = '<div style="font-size:13.5px;font-weight:650;margin-bottom:4px">' + esc(t("diagExported")) + '</div>' +
+      '<div style="font-family:var(--mono);font-size:11.5px;word-break:break-all;color:var(--text-2);margin-bottom:8px">' + esc(path) + '</div>' +
+      '<div style="font-size:12.5px;color:var(--text-2);margin-bottom:10px">' + esc(fmtSize(size)) + ' · ' + esc(t("diagPrivacy")) + '</div>' +
+      '<pre class="sheet-pre">' + esc(line) + '</pre>';
+    openSheet(t("diagExport"), html, true);
+    toast(t("diagExported"));
+  });
+}
+
+/* ================= 4. Settings ================= */
+function settingsCmd(){
+  return "V=" + VARDIR + "; M=" + MODDIR + "; " +
+    "BG=0; [ -f $V/boot_guard.cnt ] && BG=$(cat $V/boot_guard.cnt 2>/dev/null); case \"$BG\" in ''|*[!0-9]*) BG=0 ;; esac; " +
+    "BGT=0; [ -e $V/boot_guard.tripped ] && BGT=1; " +
+    "D=0; [ -e $M/disable ] && D=1; " +
+    "MK=256; CB=0; if [ -f $V/log_policy.conf ]; then " +
+      "MK=$(grep -m1 '^max_kb=' $V/log_policy.conf 2>/dev/null | cut -d= -f2- | tr -d ' \\r'); case \"$MK\" in 0|128|256|512) ;; *) MK=256 ;; esac; " +
+      "CB=$(grep -m1 '^clean_on_boot=' $V/log_policy.conf 2>/dev/null | cut -d= -f2- | tr -d ' \\r'); case \"$CB\" in 1) ;; *) CB=0 ;; esac; " +
+    "fi; " +
+    "ES=0; [ -e $V/expand_external_scope.flag ] && ES=1; " +
+    "echo \"BG|$BG|$BGT|$D\"; " +
+    "echo \"PL|$MK|$CB\"; " +
+    "echo \"ES|$ES\"; " +
+    "for n in inject.log seed.log companion.log zloader-vector.log; do " +
+      "if [ \"$n\" = zloader-vector.log ]; then f=/data/adb/zloader-vector.log; else f=$V/$n; fi; " +
+      "sz=$(stat -c %s \"$f\" 2>/dev/null || echo 0); echo \"LG|$n|$sz\"; " +
+    "done";
+}
+
+function parseSettings(out){
+  var d = { bootGuard:0, bootTrip:false, disabled:false, logs:[], policy:{ maxKb:256, cleanBoot:false }, expandExternal:false };
+  (out || "").split("\n").forEach(function(l){
+    if (l.indexOf("BG|") === 0) {
+      var p = l.slice(3).split("|");
+      d.bootGuard = parseInt(p[0], 10) || 0;
+      d.bootTrip = p[1] === "1";
+      d.disabled = p[2] === "1";
+    } else if (l.indexOf("PL|") === 0) {
+      var q = l.slice(3).split("|");
+      var mk = parseInt(q[0], 10);
+      d.policy.maxKb = (q[0] === "0" || mk === 128 || mk === 256 || mk === 512) ? mk : 256;
+      d.policy.cleanBoot = q[1] === "1";
+    } else if (l.indexOf("ES|") === 0) {
+      d.expandExternal = l.slice(3).trim() === "1";
+    } else if (l.indexOf("LG|") === 0) {
+      var q = l.slice(3).split("|");
+      if (q[0]) d.logs.push({ name:q[0], size:parseInt(q[1], 10) || 0 });
+    }
+  });
+  return d;
+}
+
+function logPath(name){
+  return name === "zloader-vector.log" ? "/data/adb/zloader-vector.log" : (VARDIR + "/" + name);
+}
+
+function logMaxLabel(mk){
+  if (mk === 0) return t("logMaxOff");
+  if (mk === 128) return t("logMax128");
+  if (mk === 512) return t("logMax512");
+  return t("logMax256");
+}
+
+function renderSettings(d){
+  var bEl = document.getElementById("set-boot-status");
+  bEl.textContent = d.bootTrip ? t("bootTripped") : (t("bootOk") + " (cnt=" + d.bootGuard + ")");
+  bEl.className = "row-val " + (d.bootTrip ? "err" : "ok");
+
+  var pol = d.policy || { maxKb:256, cleanBoot:false };
+  var maxEl = document.getElementById("val-log-max");
+  if (maxEl) maxEl.textContent = logMaxLabel(pol.maxKb);
+  var sw = document.getElementById("sw-clean-boot");
+  if (sw) {
+    sw.classList.toggle("on", !!pol.cleanBoot);
+    sw.setAttribute("aria-checked", pol.cleanBoot ? "true" : "false");
+  }
+  var expandSw = document.getElementById("sw-expand-external");
+  if (expandSw) {
+    expandSw.classList.toggle("on", !!d.expandExternal);
+    expandSw.setAttribute("aria-checked", d.expandExternal ? "true" : "false");
+  }
+
+  var card = document.getElementById("logs-card");
+  if (!d.logs.length) {
+    card.innerHTML = '<div class="empty">' + esc(t("emptyList")) + '</div>';
+    return;
+  }
+  card.innerHTML = d.logs.map(function(lg){
+    return '<div class="row">' +
+      '<div class="row-left">' +
+        '<div class="row-label" style="font-family:var(--mono);font-size:13px">' + esc(lg.name) + '</div>' +
+        '<div class="row-sub">' + esc(fmtSize(lg.size)) + '</div>' +
+      '</div>' +
+      '<div style="display:flex;gap:6px">' +
+        '<button class="btn sm" data-log-tail="' + esc(lg.name) + '">' + esc(t("tail")) + '</button>' +
+        '<button class="btn sm danger" data-log-clear="' + esc(lg.name) + '">' + esc(t("clear")) + '</button>' +
+      '</div>' +
+    '</div>';
+  }).join("");
+}
+
+function loadSettings(){
+  return sh(settingsCmd()).then(function(r){
+    if (r.errno === 127) {
+      STATE.settings = {
+        bootGuard:0, bootTrip:false, disabled:false, expandExternal:false,
+        logs: [
+          { name:"inject.log", size:18420 },
+          { name:"seed.log", size:2140 },
+          { name:"companion.log", size:840 },
+          { name:"zloader-vector.log", size:6412 }
+        ]
+      };
+      renderSettings(STATE.settings);
+      return;
+    }
+    STATE.settings = parseSettings(r.stdout);
+    renderSettings(STATE.settings);
+  });
+}
+
+function tailLog(name){
+  var p = logPath(name);
+  sh("if [ -f '" + p + "' ]; then tail -n 120 '" + p + "'; else echo ''; fi").then(function(r){
+    openSheet(name, (r.stdout && r.stdout.trim()) ? r.stdout : t("emptyLog"), false);
+  });
+}
+
+function clearLog(name){
+  var p = logPath(name);
+  sh("if [ -f '" + p + "' ]; then : > '" + p + "'; fi; echo ok").then(function(r){
+    if (r.errno === 0) { toast(t("cleared")); loadSettings(); }
+    else toast(t("clearFail") + (r.stderr || ""));
+  });
+}
+
+function writeLogPolicy(patch){
+  if (typeof ksu === "undefined" || !ksu.exec) { toast(t("noBridge")); return Promise.resolve(false); }
+  var cur = (STATE.settings && STATE.settings.policy) || { maxKb:256, cleanBoot:false };
+  var mk = patch.maxKb !== undefined ? patch.maxKb : cur.maxKb;
+  var cb = patch.cleanBoot !== undefined ? (patch.cleanBoot ? 1 : 0) : (cur.cleanBoot ? 1 : 0);
+  var tmp = POLICY_CONF + ".tmp";
+  var cmd = "F=" + POLICY_CONF + "; T=" + tmp + "; mkdir -p \"$(dirname \"$F\")\"; " +
+    "if [ -f \"$F\" ]; then grep -v '^max_kb=' \"$F\" | grep -v '^clean_on_boot=' > \"$T\"; else : > \"$T\"; fi; " +
+    "printf 'max_kb=%s\\n' '" + mk + "' >> \"$T\"; " +
+    "printf 'clean_on_boot=%s\\n' '" + cb + "' >> \"$T\"; " +
+    "mv -f \"$T\" \"$F\" && chmod 0644 \"$F\" 2>/dev/null && echo POLICY_OK";
+  return sh(cmd).then(function(r){
+    if (r.errno === 127) { toast(t("noBridge")); return false; }
+    if (r.errno !== 0 || (r.stdout || "").indexOf("POLICY_OK") === -1) {
+      toast(t("policySaveFail") + (r.stderr || ""));
+      return false;
+    }
+    if (STATE.settings) STATE.settings.policy = { maxKb:mk, cleanBoot:cb === 1 };
+    renderSettings(STATE.settings);
+    toast(t("policySaved"));
+    return true;
+  });
+}
+
+function openUrl(url){
+  sh("am start -a android.intent.action.VIEW -d '" + url + "' >/dev/null 2>&1; echo ok").then(function(r){
+    if (r.errno !== 0) {
+      try { window.open(url, "_blank"); } catch(e) {}
+    }
+  });
+}
+
+/* ================= Navigation & Pickers ================= */
+function switchTab(name){
+  STATE.tab = name;
+  var tabs = document.querySelectorAll(".tab-btn");
+  for (var i = 0; i < tabs.length; i++) {
+    var active = tabs[i].getAttribute("data-tab") === name;
+    tabs[i].classList.toggle("active", active);
+    tabs[i].setAttribute("aria-selected", active ? "true" : "false");
+  }
+  var views = document.querySelectorAll(".view");
+  for (var j = 0; j < views.length; j++) {
+    views[j].classList.toggle("active", views[j].id === "view-" + name);
+  }
+  if (name === "home") loadHome();
+  else if (name === "modules") loadModules();
+  else if (name === "settings") loadSettings();
+}
+
+function openPicker(title, options, currentVal, onPick){
+  var html = options.map(function(o){
+    var sel = o.val === currentVal;
+    return '<button class="picker-opt' + (sel ? ' selected' : '') + '" data-pick="' + esc(o.val) + '">' +
+      '<div><div>' + esc(o.label) + '</div>' + (o.sub ? '<div class="picker-opt-sub">' + esc(o.sub) + '</div>' : '') + '</div>' +
+      '<span>' + (sel ? '✓' : '') + '</span>' +
+    '</button>';
+  }).join("");
+  openSheet(title, html, true);
+  var body = document.getElementById("sheet-body");
+  body.onclick = function(ev){
+    var btn = ev.target.closest("[data-pick]");
+    if (!btn) return;
+    body.onclick = null;
+    closeSheet();
+    onPick(btn.getAttribute("data-pick"));
+  };
+}
+
+/* ================= Event Wiring ================= */
+document.querySelector(".tabbar").addEventListener("click", function(ev){
+  var btn = ev.target.closest("[data-tab]");
+  if (btn) switchTab(btn.getAttribute("data-tab"));
+});
+
+document.getElementById("btn-refresh").addEventListener("click", function(){
+  var btn = this;
+  btn.classList.add("spin");
+  var p = STATE.tab === "home" ? loadHome()
+        : STATE.tab === "modules" ? loadModules()
+        : loadSettings();
+  Promise.resolve(p).then(function(){ setTimeout(function(){ btn.classList.remove("spin"); }, 320); });
+});
+
+document.getElementById("sw-loader").addEventListener("click", function(){
+  var wantPrivate = !this.classList.contains("on");
+  setLoader(wantPrivate);
+});
+
+document.getElementById("btn-restart").addEventListener("click", function(){
+  sh("setsid sh " + MODDIR + "/bin/reload_zloader.sh </dev/null >/dev/null 2>&1 & echo started").then(function(r){
+    if (r.errno === 127) return toast(t("noBridge"));
+    toast(t("restarting"));
+    setTimeout(loadHome, 1200);
+  });
+});
+
+document.getElementById("btn-soft").addEventListener("click", function(){
+  sh("sh " + MODDIR + "/bin/reload_zloader.sh --soft >/dev/null 2>&1; echo soft-reloaded").then(function(r){
+    if (r.errno === 127) return toast(t("noBridge"));
+    toast(t("softReloading"));
+    setTimeout(loadHome, 800);
+  });
+});
+
+document.getElementById("btn-diag").addEventListener("click", function(){
+  var cmd = "V=" + VARDIR + "; " +
+    "echo '=== runtime_state ==='; cat $V/runtime_state 2>/dev/null; " +
+    "echo '=== boot_guard ==='; echo \"cnt=$(cat $V/boot_guard.cnt 2>/dev/null || echo 0) tripped=$([ -e $V/boot_guard.tripped ] && echo yes || echo no)\"; " +
+    "echo '=== conflict ==='; cat $V/conflict.state 2>/dev/null || echo none; " +
+    "echo '=== recent inject ==='; tail -n 12 $V/inject.log 2>/dev/null";
+  sh(cmd).then(function(r){
+    openSheet(t("diagnostics"), r.stdout || t("noBridge"), false);
+  });
+});
+
+document.getElementById("view-home").addEventListener("click", function(ev){
+  if (ev.target.closest("[data-scope-init-confirm]")) return confirmScopeInit();
+  if (ev.target.closest("[data-scope-init-adjust]")) return adjustScopeInit();
+});
+
+document.getElementById("view-modules").addEventListener("click", function(ev){
+  if (ev.target.closest("[data-scope-init-confirm]")) return confirmScopeInit();
+  if (ev.target.closest("[data-scope-init-adjust]")) return adjustScopeInit();
+  var sw = ev.target.closest("[data-module-toggle]");
+  if (sw) {
+    var id = sw.getAttribute("data-module-toggle");
+    var wantOn = sw.getAttribute("data-enabled") !== "1";
+    toggleModule(id, wantOn);
+    return;
+  }
+  var scBtn = ev.target.closest("[data-module-scope]");
+  if (scBtn) {
+    openModuleScope(scBtn.getAttribute("data-module-scope"));
+    return;
+  }
+  var failTag = ev.target.closest("[data-fail-mod]");
+  if (failTag) {
+    openSheet(failTag.getAttribute("data-fail-mod") + " · " + t("failReason"), failTag.getAttribute("data-fail-reason"), false);
   }
 });
 
-/* ---------- Action Row：热重载 ---------- */
-document.getElementById("row-reload").addEventListener("click", async function () {
-  // 防重入：连点会并发拉起多个 reload_zloader.sh，虽然脚本里有 mkdir 锁兜底，
-  // 但每次都要走一遍 pgrep + kill，没必要。
-  if (this.classList.contains("busy")) return;
-  this.classList.add("busy");
-  toast(t("reloading"));
-  // 交给 reload_zloader.sh 自己处理：它内部有原子 mkdir 互斥锁 + trap 清理，
-  // 还会把自身迁回根 cgroup、刷新退避时间戳。旧实现在这里先 kill 所有 zloader
-  // 再 rm -rf reload.lock —— 等于在脚本持锁期间把锁拆了，第二个请求就能进来，
-  // 正是"热重载后双实例"的来源（红队 P1）。
-  await sh("setsid sh " + MODDIR + "/bin/reload_zloader.sh </dev/null >/dev/null 2>&1 & echo started");
-  var el = this;
-  setTimeout(async function () {
-    el.classList.remove("busy");
-    await refresh();
-    toast(t("reloaded"));
-  }, 1600);
+document.getElementById("metric-scope").addEventListener("click", openScopeDetail);
+document.getElementById("metric-scope").addEventListener("keydown", function(ev){
+  if (ev.key === "Enter" || ev.key === " ") {
+    ev.preventDefault();
+    openScopeDetail();
+  }
 });
 
-/* ---------- Action Row：打开 Vector-ZD ---------- */
-document.getElementById("row-open").addEventListener("click", async function () {
-  if (this.classList.contains("busy")) return;
-  this.classList.add("busy");
-  await sh("monkey -p org.matrix.vector.manager -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || am start -n org.matrix.vector.manager/.activity.MainActivity >/dev/null 2>&1; echo done");
-  var el = this;
-  setTimeout(function () { el.classList.remove("busy"); }, 700);
+document.getElementById("btn-sync").addEventListener("click", syncAndReload);
+
+document.getElementById("btn-export-diag").addEventListener("click", exportDiag);
+document.getElementById("btn-export-diag-home").addEventListener("click", exportDiag);
+
+document.getElementById("row-ui-style").addEventListener("click", function(){
+  openPicker(t("uiStyle"), [
+    { val:"miuix", label:"MIUIX", sub:"Translucent glass & OLED contrast" },
+    { val:"m3",    label:"Material 3", sub:"Tonal surfaces & pill indicators" }
+  ], STATE.uiStyle, function(v){
+    STATE.uiStyle = v; lsSet("zl_ui_style", v); applyAppearance(); toast(t("saved"));
+  });
 });
 
-/* ---------- 弹层 ---------- */
-function openSheet(titleKey, text, fallbackKey) {
-  document.getElementById("sheet-title").textContent = t(titleKey);
-  document.getElementById("sheet-content").textContent =
-    text || t(fallbackKey || "emptyText");
-  document.getElementById("sheet").classList.add("open");
+document.getElementById("row-theme-mode").addEventListener("click", function(){
+  openPicker(t("themeMode"), [
+    { val:"system", label:t("themeSystem") },
+    { val:"dark",   label:t("themeDark") },
+    { val:"light",  label:t("themeLight") }
+  ], STATE.themeMode, function(v){
+    STATE.themeMode = v; lsSet("zl_theme", v); applyAppearance(); toast(t("saved"));
+  });
+});
+
+document.getElementById("row-color-style").addEventListener("click", function(){
+  openPicker(t("colorStyle"), COLOR_STYLES.map(function(s){
+    return { val:s.id, label:s.id, sub:s.desc };
+  }), STATE.colorStyle, function(v){
+    STATE.colorStyle = v; lsSet("zl_color_style", v); applyAppearance(); toast(t("saved"));
+  });
+});
+
+document.getElementById("accent-swatches").addEventListener("click", function(ev){
+  var sw = ev.target.closest("[data-accent]");
+  if (!sw) return;
+  STATE.accent = sw.getAttribute("data-accent");
+  lsSet("zl_accent", STATE.accent);
+  applyAppearance();
+});
+
+document.getElementById("row-lang").addEventListener("click", function(){
+  openPicker(t("language"), [
+    { val:"zh-CN", label:"简体中文" },
+    { val:"zh-TW", label:"繁體中文" },
+    { val:"en",    label:"English" },
+    { val:"ja",    label:"日本語" }
+  ], STATE.lang, function(v){
+    STATE.lang = v; lsSet("zl_lang", v);
+    applyI18n();
+    if (STATE.home) renderHome(STATE.home);
+    if (STATE.modules) renderModules(STATE.modules);
+    if (document.getElementById("scope-sheet-list")) renderScopeSheet();
+    if (STATE.settings) renderSettings(STATE.settings);
+    toast(t("saved"));
+  });
+});
+
+document.getElementById("logs-card").addEventListener("click", function(ev){
+  var tailBtn = ev.target.closest("[data-log-tail]");
+  if (tailBtn) return tailLog(tailBtn.getAttribute("data-log-tail"));
+  var clrBtn = ev.target.closest("[data-log-clear]");
+  if (clrBtn) return clearLog(clrBtn.getAttribute("data-log-clear"));
+});
+
+document.getElementById("btn-clear-logs").addEventListener("click", function(){
+  var cmd = "V=" + VARDIR + "; for f in $V/inject.log $V/seed.log $V/companion.log /data/adb/zloader-vector.log; do [ -f \"$f\" ] && : > \"$f\"; done; echo ok";
+  sh(cmd).then(function(r){
+    if (r.errno === 0) { toast(t("cleared")); loadSettings(); }
+    else if (r.errno === 127) toast(t("noBridge"));
+    else toast(t("clearFail") + (r.stderr || ""));
+  });
+});
+
+document.getElementById("row-log-max").addEventListener("click", function(){
+  var pol = (STATE.settings && STATE.settings.policy) || { maxKb:256, cleanBoot:false };
+  openPicker(t("logMaxTitle"), [
+    { val:"128", label:t("logMax128") },
+    { val:"256", label:t("logMax256") },
+    { val:"512", label:t("logMax512") },
+    { val:"0",   label:t("logMaxOff") }
+  ], String(pol.maxKb), function(v){ writeLogPolicy({ maxKb:parseInt(v, 10) }); });
+});
+
+document.getElementById("sw-clean-boot").addEventListener("click", function(){
+  var pol = (STATE.settings && STATE.settings.policy) || { maxKb:256, cleanBoot:false };
+  writeLogPolicy({ cleanBoot: !pol.cleanBoot });
+});
+
+document.getElementById("sw-expand-external").addEventListener("click", function(){
+  var on = !(STATE.settings && STATE.settings.expandExternal);
+  setExpandExternal(on);
+});
+
+document.getElementById("btn-gh-vega").addEventListener("click", function(){ openUrl(REPO_VEGA); });
+document.getElementById("btn-gh-vector").addEventListener("click", function(){ openUrl(REPO_VECTOR); });
+
+document.getElementById("sheet-close").addEventListener("click", closeSheet);
+document.getElementById("sheet-overlay").addEventListener("click", function(ev){
+  if (ev.target === this) closeSheet();
+});
+
+if (window.matchMedia) {
+  try {
+    window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", function(){
+      if (STATE.themeMode === "system") applyAppearance();
+    });
+  } catch(e) {}
 }
-document.getElementById("sheet").addEventListener("click", function (e) {
-  if (e.target === this) this.classList.remove("open");
-});
-document.getElementById("sheet-close").addEventListener("click", function () {
-  document.getElementById("sheet").classList.remove("open");
-});
 
-/* ---------- 诊断按钮 ---------- */
-document.getElementById("btn-log").addEventListener("click", async function () {
-  var r = await sh(
-    "echo \"--- zloader-vector.log (tail 40) ---\"; tail -n 40 /data/adb/zloader-vector.log 2>/dev/null; " +
-    "echo; echo \"--- zloader.out (tail 40) ---\"; tail -n 40 " + VARDIR + "/zloader.out 2>/dev/null; " +
-    "echo; echo \"--- zloader.exit (tail 20) ---\"; tail -n 20 " + VARDIR + "/zloader.exit 2>/dev/null"
-  );
-  openSheet("logTitle", r.stdout + (r.stderr ? "\n[stderr]\n" + r.stderr : ""));
-});
-
-document.getElementById("btn-avc").addEventListener("click", async function () {
-  var r = await sh("dmesg 2>/dev/null | grep -i avc | tail -n 40");
-  openSheet("avcTitle", r.stdout, "avcNone");
-});
-
-/* v0.2-beta1：触发引擎档位切换。文件存在=uprobe 兼容档，不存在=默认 tracepoint。
-   只改标志文件，不改正在运行的进程——必须重启注入器才换档。 */
-document.getElementById("btn-trig").addEventListener("click", async function () {
-  var r = await sh(
-    "F=/dev/zloader-lsposed/use_uprobe.flag; " +
-    "if [ -f $F ]; then rm -f $F; echo tp; " +
-    "else mkdir -p /dev/zloader-lsposed 2>/dev/null; : > $F; echo up; fi"
-  );
-  if (r.errno !== 0) return toast(t("writeFail") + (r.stderr || t("unknownErr")));
-  toast((String(r.stdout).trim() === "up" ? t("trigUprobe") : t("trigTracepoint")) + " \u00b7 " + t("needReload"));
-  await refresh();
-});
-
-/* 诊断摘要：只汇总版本/档位/看门狗/进程状态，刻意不含 allow.list 与日志原文，
-   避免把作用域包名这类隐私带出去。 */
-document.getElementById("btn-diag").addEventListener("click", async function () {
-  var r = await sh(
-    "V=" + VARDIR + "; M=" + MODDIR + "; " +
-    "echo '# ZLoader-Vega diagnostics (privacy-safe)'; " +
-    "date '+%Y-%m-%d %H:%M:%S'; echo; " +
-    "grep -E '^(version|versionCode|author)=' \"$M/module.prop\" 2>/dev/null; echo; " +
-    "echo \"trigger=$( [ -f /dev/zloader-lsposed/use_uprobe.flag ] && echo uprobe || echo tracepoint )\"; " +
-    "echo \"boot_guard=$(cat $V/boot_guard.cnt 2>/dev/null || echo 0) tripped=$( [ -e $V/boot_guard.tripped ] && echo yes || echo no )\"; " +
-    "echo \"watchdog=$( [ -e $V/watchdog_fired ] && echo fired || echo ok ) trying=$( [ -e $V/trying ] && echo yes || echo no )\"; " +
-    "echo \"module_disabled=$( [ -e $M/disable ] && echo yes || echo no )\"; " +
-    "echo; echo '## processes'; " +
-    "for n in zloader zl_companion zl_scope_sync; do p=$(pidof $n 2>/dev/null); echo \"$n=${p:-down}\"; done; " +
-    "echo; echo '## system'; " +
-    "echo \"android=$(getprop ro.build.version.release) sdk=$(getprop ro.build.version.sdk)\""
-  );
-  openSheet("diagTitle", r.stdout + (r.stderr ? "\n[stderr]\n" + r.stderr : ""));
-});
-
-document.getElementById("btn-clear").addEventListener("click", async function () {
-  var r = await sh(
-    "rm -f " + VARDIR + "/trying " + VARDIR + "/watchdog_fired 2>/dev/null; " +
-    "rm -f " + MODDIR + "/disable 2>/dev/null; " +
-    "echo cleared"
-  );
-  if (r.errno === 0) { toast(t("cleared")); await refresh(); }
-  else toast(t("clearFail") + (r.stderr || t("unknownErr")));
-});
-
-/* 紧急停止：二次确认，避免在维护网格里误触 */
-var stopArmed = false;
-document.getElementById("btn-stop").addEventListener("click", function () {
-  if (stopArmed) return;
-  document.getElementById("confirm").classList.add("open");
-});
-document.getElementById("confirm-cancel").addEventListener("click", function () {
-  document.getElementById("confirm").classList.remove("open");
-});
-document.getElementById("confirm").addEventListener("click", function (e) {
-  if (e.target === this) this.classList.remove("open");
-});
-document.getElementById("confirm-ok").addEventListener("click", async function () {
-  if (stopArmed) return;
-  stopArmed = true;
-  var self = this;
-  self.disabled = true;
-  var r = await sh(
-    "for p in $(pgrep -f \"[b]in/zloader\" 2>/dev/null); do kill -9 \"$p\" 2>/dev/null; done; " +
-    "for p in $(pgrep -f \"[z]l_companion\" 2>/dev/null); do kill -9 \"$p\" 2>/dev/null; done; " +
-    "for p in $(pgrep -f \"[i]notifyd.*on_scope_change.sh\" 2>/dev/null); do kill \"$p\" 2>/dev/null; done; " +
-    "touch " + MODDIR + "/disable; echo stopped"
-  );
-  document.getElementById("confirm").classList.remove("open");
-  self.disabled = false;
-  stopArmed = false;
-  if (r.errno === 0) { toast(t("stoppedMsg")); await refresh(); }
-  else toast(t("stopFail") + (r.stderr || t("unknownErr")));
-});
-
-document.getElementById("btn-refresh").addEventListener("click", async function () {
-  var el = this;
-  el.classList.remove("spin");
-  void el.offsetWidth;
-  el.classList.add("spin");
-  await refresh();
-});
-
-document.getElementById("btn-lang").addEventListener("click", async function () {
-  var idx = LANGS.indexOf(LANG);
-  LANG = LANGS[(idx + 1) % LANGS.length];
-  saveLang(LANG);
-  applyStatic();
-  await refresh();
-});
-
-/* 回到前台才刷新：不做任何定时轮询 */
-document.addEventListener("visibilitychange", function () {
-  if (!document.hidden) refresh();
-});
-
-(async function init() {
-  LANG = detectLang();
-  applyStatic();
-  await refresh();
+/* ================= Init ================= */
+STATE.lang = detectLang();
+STATE.uiStyle = lsGet("zl_ui_style", "miuix");
+STATE.themeMode = lsGet("zl_theme", "system");
+STATE.colorStyle = lsGet("zl_color_style", "TonalSpot");
+STATE.accent = lsGet("zl_accent", "blue");
+applyI18n();
+switchTab("home");
 })();
 </script>
 </body>

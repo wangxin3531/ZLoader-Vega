@@ -1,12 +1,11 @@
 #![feature(try_blocks)]
 
-use std::fs::File;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::Mutex;
 use anyhow::Result;
-use log::error;
 use ::common::zygote::SpecializeArgs;
 
 use bridge::ApiBridge;
@@ -21,7 +20,6 @@ mod abi;
 mod plthook;
 mod filter;
 mod anon;
-mod memfd_load;
 mod elf_loader;
 
 /// v0.2：统一从这里拿载荷 fd。
@@ -31,16 +29,14 @@ mod elf_loader;
 /// memfd 不可用（老内核 / SELinux 拒绝 / 空间不足）就老老实实打开原文件 ——
 /// 加载失败比"路径可见"严重得多，功能优先。
 fn open_payload(path: &str) -> Result<OwnedFd> {
-    // v0.1-beta3：memfd 用空名，避免与 ART 的 `jit-cache` 撞名（见 common::memfd）。
-    match memfd_load::open_as_memfd(path, ::common::memfd::MEMFD_NAME) {
-        Ok(fd) => Ok(fd),
-        Err(err) => {
-            trace_api(&format!(
-                "payload: {path} memfd 失败（{err}），回退直接打开（maps 会暴露真实路径）"
-            ));
-            Ok(File::open(path)?.into())
-        }
-    }
+    // v0.2.2：私有 ELF Loader 直接 read_at 读 fd 再匿名映射，fd 本身不会进 maps。
+    // v0.2.8：显式 O_CLOEXEC，任何后续 fork/exec 都不会把载荷 fd 继承给子进程。
+    // 不使用 memfd（memfd 只在系统 linker 调试兜底时才有意义）。
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC)
+        .open(path)?;
+    Ok(file.into())
 }
 
 /// 主载荷的两个基址（post-fs-data 可能把 tmpfs 建在 /dev 或 /debug_ramdisk）。
@@ -457,6 +453,9 @@ impl ApiBridge for ZygiskCompat {
 
     fn after_specialize(&self) -> bool {
         trace_api("after_specialize");
+        // v0.2.8 debug/test：注入回调结束后统计 /proc/self/fd 净增；
+        // 正常路径必须为 0，任何 non-CLOEXEC 泄漏都会在 trace 中留下证据。
+        let _fd_probe = abi::FdLeakProbe::new("after_specialize");
         let mut lock = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
 
         if lock.args.is_empty() {
@@ -467,8 +466,9 @@ impl ApiBridge for ZygiskCompat {
             let can_unload = !args_ref.is_system_server()
                 && !lock.primary_loaded
                 && !std::path::Path::new("/dev/zloader-lsposed/no_self_unload.flag").exists();
+            // post 回调结束后不再允许 connectCompanion，无论是否卸载都必须关 fd。
+            abi::close_companion_fd();
             if can_unload {
-                abi::close_companion_fd();
                 trace_api("after_specialize: no active modules -> request bridge self-unload");
             }
             return can_unload;
@@ -534,8 +534,10 @@ impl ApiBridge for ZygiskCompat {
             && !lock.primary_loaded
             && all_unloaded
             && !std::path::Path::new("/dev/zloader-lsposed/no_self_unload.flag").exists();
+        // p10 收口：无论 can_unload 为 true 还是 false，post 阶段结束后一律关闭
+        // companion_fd，杜绝 resident 进程永久持有 socketpair 对端。
+        abi::close_companion_fd();
         if can_unload {
-            abi::close_companion_fd();
             trace_api("after_specialize: all modules unloaded -> request bridge self-unload");
         }
         can_unload
@@ -566,18 +568,23 @@ pub fn bridge_main() {
 ///      读端直接按结构解释，任何一端偏移错了都只会在真机表现为"配置全空"。
 #[cfg(test)]
 mod boot_cfg_tests {
-    use super::*;
 
     #[test]
     fn boot_cfg_layout_matches_offsets() {
         use core::mem::{offset_of, size_of};
         assert_eq!(size_of::<bridge::ZlbBootCfg>(), bridge::CFG_SIZE);
-        assert_eq!(bridge::CFG_SIZE, 48 + 4096);
+        assert_eq!(bridge::CFG_SIZE, 72 + 4096);
+        assert_eq!(bridge::CFG_OFF_SELF_BASE, 32);
+        assert_eq!(bridge::CFG_OFF_SELF_LEN, 40);
+        assert_eq!(bridge::CFG_OFF_MUNMAP_ADDR, 48);
         assert_eq!(offset_of!(bridge::ZlbBootCfg, magic), bridge::CFG_OFF_MAGIC);
         assert_eq!(offset_of!(bridge::ZlbBootCfg, version), bridge::CFG_OFF_VERSION);
         assert_eq!(offset_of!(bridge::ZlbBootCfg, return_addr), bridge::CFG_OFF_RETURN_ADDR);
         assert_eq!(offset_of!(bridge::ZlbBootCfg, self_handle), bridge::CFG_OFF_SELF_HANDLE);
         assert_eq!(offset_of!(bridge::ZlbBootCfg, dlclose_addr), bridge::CFG_OFF_DLCLOSE_ADDR);
+        assert_eq!(offset_of!(bridge::ZlbBootCfg, self_base), bridge::CFG_OFF_SELF_BASE);
+        assert_eq!(offset_of!(bridge::ZlbBootCfg, self_len), bridge::CFG_OFF_SELF_LEN);
+        assert_eq!(offset_of!(bridge::ZlbBootCfg, munmap_addr), bridge::CFG_OFF_MUNMAP_ADDR);
         assert_eq!(offset_of!(bridge::ZlbBootCfg, companion_fd), bridge::CFG_OFF_COMPANION_FD);
         assert_eq!(offset_of!(bridge::ZlbBootCfg, want_lsposed), bridge::CFG_OFF_WANT_LSPOSED);
         assert_eq!(offset_of!(bridge::ZlbBootCfg, enabled_mods_set), bridge::CFG_OFF_MODS_SET);
@@ -593,6 +600,9 @@ mod boot_cfg_tests {
             return_addr: 0x0000_7f12_3456_789a,
             self_handle: 0x7f00_0000_1000,
             dlclose_addr: 0x7f00_0000_2000,
+            self_base: 0x7f00_1000_0000,
+            self_len: 0x0000_0000_000e_a000,
+            munmap_addr: 0x7f00_0000_3000,
             companion_fd: 42,
             want_lsposed: 1,
             enabled_mods_set: 1,
@@ -611,12 +621,71 @@ mod boot_cfg_tests {
         assert_eq!(back.return_addr, cfg.return_addr);
         assert_eq!(back.self_handle, cfg.self_handle);
         assert_eq!(back.dlclose_addr, cfg.dlclose_addr);
+        assert_eq!(back.self_base, cfg.self_base);
+        assert_eq!(back.self_len, cfg.self_len);
+        assert_eq!(back.munmap_addr, cfg.munmap_addr);
         assert_eq!(back.companion_fd, cfg.companion_fd);
         assert_eq!(back.want_lsposed, cfg.want_lsposed);
         assert_eq!(back.enabled_mods_set, cfg.enabled_mods_set);
         assert_eq!(back.enabled_mods_len, cfg.enabled_mods_len);
         assert_eq!(&back.enabled_mods_buf[..3], b"a\nb");
         assert_eq!(back.enabled_mods_buf[3], 0, "buf 尾部必须保持 NUL");
+    }
+
+    #[test]
+    fn unload_plan_prefers_dlclose_then_private_munmap_then_resident() {
+        let base = bridge::ZlbBootCfg {
+            magic: bridge::ZLB_BOOT_CFG_MAGIC,
+            version: bridge::ZLB_BOOT_CFG_VERSION,
+            return_addr: 0x1000,
+            self_handle: 0,
+            dlclose_addr: 0,
+            self_base: 0,
+            self_len: 0,
+            munmap_addr: 0,
+            companion_fd: -1,
+            want_lsposed: 0,
+            enabled_mods_set: 0,
+            enabled_mods_len: 0,
+            enabled_mods_buf: [0u8; 4096],
+        };
+
+        // dlopen 模式：handle + dlclose 优先，即使 munmap 字段也有值。
+        let mut dlopen = base;
+        dlopen.self_handle = 0x7f00_0000_1000;
+        dlopen.dlclose_addr = 0x7f00_0000_2000;
+        dlopen.self_base = 0x7f00_1000_0000;
+        dlopen.self_len = 0x1000;
+        dlopen.munmap_addr = 0x7f00_0000_3000;
+        assert_eq!(
+            bridge::plan_self_unload(&dlopen, true),
+            bridge::UnloadPlan { fn_addr: 0x7f00_0000_2000, arg0: 0x7f00_0000_1000, arg1: 0 }
+        );
+
+        // elf_loader 模式：self_handle == 0，选 munmap(self_base, self_len)。
+        let mut private = base;
+        private.self_base = 0x7f00_1000_0000;
+        private.self_len = 0x0000_0000_000e_a000;
+        private.munmap_addr = 0x7f00_0000_3000;
+        assert_eq!(
+            bridge::plan_self_unload(&private, true),
+            bridge::UnloadPlan {
+                fn_addr: 0x7f00_0000_3000,
+                arg0: 0x7f00_1000_0000,
+                arg1: 0x0000_0000_000e_a000,
+            }
+        );
+
+        // 任一必要参数为 0 -> 安全常驻。
+        let mut missing_len = private;
+        missing_len.self_len = 0;
+        assert_eq!(bridge::plan_self_unload(&missing_len, true), bridge::UnloadPlan::default());
+        let mut missing_munmap = private;
+        missing_munmap.munmap_addr = 0;
+        assert_eq!(bridge::plan_self_unload(&missing_munmap, true), bridge::UnloadPlan::default());
+
+        // should_unload == false 永远全 0。
+        assert_eq!(bridge::plan_self_unload(&private, false), bridge::UnloadPlan::default());
     }
 
     #[test]
@@ -628,5 +697,29 @@ mod boot_cfg_tests {
         future[0..4].copy_from_slice(&bridge::ZLB_BOOT_CFG_MAGIC.to_le_bytes());
         future[4..8].copy_from_slice(&(bridge::ZLB_BOOT_CFG_VERSION + 1).to_le_bytes());
         assert!(bridge::ZlbBootCfg::from_le_bytes(&future).is_none(), "更高版本必须拒绝");
+    }
+
+}
+
+#[cfg(test)]
+mod fd_leak_tests {
+    use super::*;
+
+    #[test]
+    fn after_specialize_leaves_zero_leaked_fds() {
+        let before = abi::open_fd_count();
+        {
+            let fd = open_payload("/proc/self/exe").expect("open_payload 必须成功");
+            let during = abi::open_fd_count();
+            assert!(during >= before, "打开载荷期间 fd 数不应减少");
+            drop(fd);
+        }
+        // close_companion_fd 必须幂等；即使 boot cfg 未初始化也不允许留下 fd。
+        abi::close_companion_fd();
+        abi::close_companion_fd();
+        assert_eq!(
+            abi::open_fd_count(), before,
+            "open_payload / close_companion_fd 结束后 fd 净增必须为 0"
+        );
     }
 }

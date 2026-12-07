@@ -18,12 +18,14 @@ function Ok($m)   { Write-Host "  [OK]   $m" -ForegroundColor Green }
 function Bad($m)  { Write-Host "  [FAIL] $m" -ForegroundColor Red }
 function Warn($m) { Write-Host "  [WARN] $m" -ForegroundColor Yellow }
 
-$tc = 'C:\Users\VIP\zloader-tc'
-$adb = Join-Path $tc 'platform-tools\adb.exe'
+$tc = if ($env:ZL_TC) { $env:ZL_TC } else { Join-Path $HOME 'zloader-tc' }
+$adbCmd = Get-Command adb -ErrorAction SilentlyContinue
+if ($adbCmd) { $adb = $adbCmd.Source } else { $adb = Join-Path $tc 'platform-tools\adb.exe' }
 $llvm = Join-Path $tc 'android-ndk-r26d\toolchains\llvm\prebuilt\windows-x86_64\bin'
 $nm  = Join-Path $llvm 'llvm-nm.exe'
 $re  = Join-Path $llvm 'llvm-readelf.exe'
-foreach ($p in @($adb, $nm, $re)) { if (-not (Test-Path $p)) { throw "缺工具: $p" } }
+foreach ($p in @($nm, $re)) { if (-not (Test-Path $p)) { throw "缺工具: $p" } }
+if (-not (Test-Path $adb)) { throw "缺工具: $adb" }
 
 # adb 输出在 Windows 上带 \r，第一行是 "List of devices attached"，逐行 Trim 再匹配。
 # 注意：筛出来只有一台时 PowerShell 会退化成标量，必须 @() 包住再取下标。

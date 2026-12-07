@@ -16,18 +16,40 @@ rm -rf "$VARDIR/supervisor.lock" "$VARDIR/reload.lock" "$VARDIR/scope_watch.lock
 rm -f "$VARDIR/boot_reloaded"
 # beta9: 上一轮遗留的初始化完成标记必须先清掉，避免热拉起档位误判
 rm -f "$VARDIR/boot_stage_ok"
+# v0.2.8：late-load 标记/退避只属于上一次运行，开机必须清掉，避免误判本次档位。
+rm -f "$VARDIR/late_load.flag" "$VARDIR/late_stage_last" "$VARDIR/late_stage_ok"
 mkdir -p "$VARDIR"
 
-# 0.5 开机先给日志做一次体积检查：上次关机前若刚好在阈值边缘，
-#     这一步能保证本次开机的第一批日志写进干净文件，而不是继续堆在旧账上。
-LOG_MAX=262144
-for _lf in "$LOG" "$VARDIR/zloader.out" "$VARDIR/inject.log" "$VARDIR/companion.out"; do
+# 0.5 读取日志策略：clean_on_boot=1 时启动守护前原地清空上一轮旧运行日志
+#     （保留当次 zloader-vector.log 启动记录）；max_kb 用于开机体积兜底检查。
+POLICY="$VARDIR/log_policy.conf"
+CLEAN_ON_BOOT=0
+LOG_MAX_KB=256
+if [ -f "$POLICY" ]; then
+    _cb=$(grep -m1 '^clean_on_boot=' "$POLICY" 2>/dev/null | cut -d= -f2- | tr -d ' \r')
+    case "$_cb" in 1) CLEAN_ON_BOOT=1 ;; esac
+    _mk=$(grep -m1 '^max_kb=' "$POLICY" 2>/dev/null | cut -d= -f2- | tr -d ' \r')
+    case "$_mk" in 0|128|256|512) LOG_MAX_KB=$_mk ;; *) LOG_MAX_KB=256 ;; esac
+fi
+LOG_MAX=$((LOG_MAX_KB * 1024))
+
+if [ "$CLEAN_ON_BOOT" = "1" ]; then
+    for _lf in "$VARDIR/inject.log" "$VARDIR/companion.log" "$VARDIR/seed.log" "$VARDIR/zloader.out" "$VARDIR/companion.out"; do
+        : > "$_lf" 2>/dev/null
+        rm -f "$_lf.1" 2>/dev/null
+    done
+fi
+
+# 0.6 开机体积兜底：上次关机前若在阈值边缘，保证第一批日志写进干净文件。
+if [ "$LOG_MAX_KB" != "0" ]; then
+for _lf in "$LOG" "$VARDIR/zloader.out" "$VARDIR/inject.log" "$VARDIR/companion.out" "$VARDIR/companion.log" "$VARDIR/seed.log"; do
     [ -f "$_lf" ] || continue
     _sz=$(stat -c %s "$_lf" 2>/dev/null || echo 0)
     [ "$_sz" -gt "$LOG_MAX" ] || continue
     cp -f "$_lf" "$_lf.1" 2>/dev/null
     : > "$_lf" 2>/dev/null
 done
+fi
 
 exec >>"$LOG" 2>&1
 # 版本号不再写死：从 module.prop 读，避免升级后日志还标着旧版
@@ -42,19 +64,11 @@ set_desc() {
 }
 echo "===== $(date '+%m-%d %H:%M:%S') zloader_core post-fs-data (${VERSION:-unknown}) ====="
 
-# 1. 上次开机熔断检查
-if [ -e "$VARDIR/trying" ]; then
-    echo "! 上次开机未完成（trying 存在），自动禁用 zloader_core"
-    set_desc "[❌ Disabled] Boot-loop protection triggered; runtime bypassed. Supports Android 12–17 (ARM64/ARM32, Kernel 5.10–6.x)."
-    touch "$MODDIR/disable"
-    rm -f "$VARDIR/trying"
-    exit 0
-fi
-
-# 1.5 v0.2.0 防卡开机看门狗（boot guard）
-#     计数在每次 post-fs-data 起始 +1，service.sh 在 sys.boot_completed=1 后清零。
-#     连续 2 次没走完开机流程 → 说明上次拉起让设备卡在开机阶段，本次跳过拉起，
-#     留 tripped 标记供 WebUI 与日志排查。纯 mksh：只用 cat / case / test / echo。
+# 1. v0.2.6 单次开机失败自动终止（boot guard）
+#     service.sh 在 sys.boot_completed=1 后把计数清零；因此这里读到 >=1
+#     就说明上一次系统启动没有走完，本次必须在拉起任何守护前停机。
+#     触发时同时落 tripped、写 disable、复位计数，用户手动重新启用不会
+#     立即二次误触发。纯 mksh：只用 cat / case / test / echo / printf。
 BG_CNT="$VARDIR/boot_guard.cnt"
 BG_TRIP="$VARDIR/boot_guard.tripped"
 BG_N=0
@@ -62,12 +76,25 @@ BG_N=0
 case "$BG_N" in
     ''|*[!0-9]*) BG_N=0 ;;
 esac
-BG_N=$((BG_N + 1))
-echo "$BG_N" > "$BG_CNT"
-if [ "$BG_N" -ge 2 ]; then
-    echo "! boot_guard: 连续 ${BG_N} 次未完成开机，本次跳过拉起 zloader（$BG_TRIP）"
-    : > "$BG_TRIP"
-    set_desc "[❌ Disabled] Boot-loop protection triggered; runtime bypassed. Supports Android 12–17 (ARM64/ARM32, Kernel 5.10–6.x)."
+if [ "$BG_N" -ge 1 ]; then
+    echo "! boot_guard: 上一次开机失败 1 次，自动停用 zloader_core（$BG_TRIP）"
+    printf 'timestamp=%s\nreason=boot_failed_once\n' "$(date +%s)" > "$BG_TRIP" 2>/dev/null
+    touch "$MODDIR/disable"
+    echo 0 > "$BG_CNT" 2>/dev/null
+    set_desc "[❌ Disabled] Boot-loop protection triggered after 1 failed boot; module disabled. Supports Android 12–17 (ARM64/ARM32, Kernel 5.10–6.x)."
+    exit 0
+fi
+# 正常分支：先记 1，等 service.sh 收到 boot_completed 再清零。
+echo 1 > "$BG_CNT"
+
+# 1.1 兼容旧版 trying 标记：旧包可能在开机中途留下它，同样按单次失败处理。
+if [ -e "$VARDIR/trying" ]; then
+    echo "! 上次开机未完成（trying 存在），自动禁用 zloader_core"
+    printf 'timestamp=%s\nreason=boot_failed_once\n' "$(date +%s)" > "$BG_TRIP" 2>/dev/null
+    set_desc "[❌ Disabled] Boot-loop protection triggered after 1 failed boot; module disabled. Supports Android 12–17 (ARM64/ARM32, Kernel 5.10–6.x)."
+    touch "$MODDIR/disable"
+    rm -f "$VARDIR/trying"
+    echo 0 > "$BG_CNT" 2>/dev/null
     exit 0
 fi
 
@@ -75,13 +102,43 @@ fi
 for m in zygisksu rezygisk neo_zygisk nyazygisk zloader_probe; do
     if [ -d "/data/adb/modules/$m" ] && [ ! -e "/data/adb/modules/$m/disable" ]; then
         echo "conflict: $m 仍处于启用状态，跳过启动"
-        set_desc "[❌ Conflict] Another Zygisk implementation is active; runtime skipped. Supports Android 12–17 (ARM64/ARM32, Kernel 5.10–6.x)."
+        echo 0 > "$BG_CNT" 2>/dev/null
+        set_desc "[❌ Conflict] Another Zygisk implementation is active; eBPF-based Zygote process injection framework skipped. Supports Android 12–17 (ARM64/ARM32, Kernel 5.10–6.x)."
         exit 0
     fi
 done
 
+# 2.5 v0.2.6 多 Xposed / LSPosed 框架并发检测。
+#     同时启用 vector_zd 与 zygisk_lsposed（或 lsposed / jingmatrix_lsposed）
+#     会让两个框架争抢同一个进程的注入窗口；这里命中 >=2 就直接跳过启动，
+#     并写 conflict.state 供 WebUI 高亮冲突模块。纯 mksh，无数组。
+XP_COUNT=0
+XP_MODS=""
+for xm in vector_zd zygisk_vector zygisk_lsposed lsposed jingmatrix_lsposed; do
+    xd="/data/adb/modules/$xm"
+    if [ -d "$xd" ] && [ ! -e "$xd/disable" ] && [ ! -e "$xd/remove" ]; then
+        XP_COUNT=$((XP_COUNT + 1))
+        if [ -z "$XP_MODS" ]; then
+            XP_MODS="$xm"
+        else
+            XP_MODS="$XP_MODS,$xm"
+        fi
+    fi
+done
+if [ "$XP_COUNT" -ge 2 ]; then
+    echo "conflict: multiple Xposed frameworks active ($XP_MODS), skip startup"
+    printf 'type=xp_framework\nmodules=%s\ntimestamp=%s\n' "$XP_MODS" "$(date +%s)" > "$VARDIR/conflict.state" 2>/dev/null
+    echo 0 > "$BG_CNT" 2>/dev/null
+    set_desc "[❌ Conflict] Multiple Xposed frameworks active ($XP_MODS); only one framework may be enabled. Supports Android 12–17 (ARM64/ARM32, Kernel 5.10–6.x)."
+    exit 0
+fi
+# 无冲突：清掉上一次遗留的 conflict.state，避免 WebUI 误报。
+if [ -f "$VARDIR/conflict.state" ]; then
+    : > "$VARDIR/conflict.state" 2>/dev/null
+fi
+
 # 3. 修复执行位
-chmod 0755 "$MODDIR/bin/zloader" "$MODDIR/bin/zl_companion" "$MODDIR/bin/zl_scope_sync" "$MODDIR/bin/on_scope_change.sh" "$MODDIR/bin/reload_zloader.sh" 2>/dev/null
+chmod 0755 "$MODDIR/bin/zloader" "$MODDIR/bin/zl_companion" "$MODDIR/bin/zl_scope_sync" "$MODDIR/bin/on_scope_change.sh" "$MODDIR/bin/reload_zloader.sh" "$MODDIR/bin/export_diag.sh" 2>/dev/null
 
 # 3.5 v0.1-beta6 P2-D：pgrep 只认属主为 root 的进程。
 #     pgrep 匹配的是命令行，普通 App 一条 `exec -a zl_companion sleep 999999` 就能
@@ -233,6 +290,43 @@ else
     echo "enabled list absent: 第三方模块保持关闭"
 fi
 
+# 5.6a v0.3.0：开机零窗口期自动分类。
+#     在镜像 config/scopes 之前先跑一次自动分类/桥接，把密钥/HMA 与第三方
+#     Seccomp 的独立作用域从第 0 秒起落盘；失败或脚本缺失都不阻断开机。
+if [ -x "$MODDIR/bin/zl_scope_sync" ]; then
+    ZLOADER_MODDIR="$MODDIR" ZLOADER_VARDIR="$VARDIR" "$MODDIR/bin/zl_scope_sync" >> "$LOG" 2>&1 || true
+    echo "scope sync at post-fs-data: done"
+else
+    echo "scope sync at post-fs-data: bin/zl_scope_sync missing"
+fi
+
+# 5.6b v0.3.0：独立作用域目录镜像。
+#     持久化真源在模块目录 config/scopes/<module_id>.list；注入器与 zl_scope_sync
+#     只认运行时 $VARDIR/scopes。开机整体镜像一次，避免旧文件残留导致模块继续
+#     命中已经删除的作用域。纯 mksh：只用 test/cp/chmod/chcon 等基础命令。
+SCOPE_SRC="$MODDIR/config/scopes"
+SCOPE_DST="$VARDIR/scopes"
+mkdir -p "$SCOPE_SRC" 2>/dev/null
+if [ -d "$SCOPE_SRC" ]; then
+    rm -rf "$SCOPE_DST"
+    mkdir -p "$SCOPE_DST"
+    chmod 0755 "$SCOPE_SRC" "$SCOPE_DST" 2>/dev/null
+    for _sf in "$SCOPE_SRC"/*.list; do
+        [ -f "$_sf" ] || continue
+        _base=${_sf##*/}
+        case "$_base" in
+            */*|*..*) continue ;;
+        esac
+        if cp -f "$_sf" "$SCOPE_DST/$_base" 2>/dev/null; then
+            chmod 0644 "$SCOPE_DST/$_base" 2>/dev/null
+        else
+            echo "! scope 镜像失败: $_base"
+        fi
+    done
+    chcon -R u:object_r:system_file:s0 "$SCOPE_DST" 2>/dev/null
+    echo "scope mirror synced: $SCOPE_DST"
+fi
+
 # 5.7 模块目录镜像：为 getModuleDir 准备 tmpfs 镜像目录
 #     system_server / untrusted_app 打不开 /data/adb/modules/<id>（DAC 0700 + SELinux 域隔离），
 #     所以把模块目录里会被 getModuleDir 读取的文件（dex / jar / so / 资源）
@@ -305,11 +399,10 @@ echo "allow.list: $(grep -v '^#' "$VARDIR/allow.list" 2>/dev/null | grep -v '^$'
 ' ' ')"
 
 # 6.5 v1.0.2：分流清单 —— LSPosed 只加载到这些 uid 的进程里
-#     allow.list 里同时装着「Vector-ZD 作用域」和「第三方模块扩白」两类目标，
-#     loader 无从区分，以前一律给它们加载 liblsposed.so，导致纯第三方目标
-#     （如春秋检测）在 /proc/self/maps 里直接看到 LSPosed 载荷。
-#     这里只把 Vector-ZD 推下来的条目换算成 uid 写进 lsposed_uids.list；
-#     第三方扩白的目标不在此列，它们只拿第三方模块。
+#     v0.3.0 起 allow.list 的自动同步区只承载 Vector-ZD 数据库作用域；
+#     第三方模块的 scopes/*.list 目标只进入 monitor 的 eBPF 扩白集合，不再
+#     混进这里。boot 阶段仍按 allow.list 原文换算 LSPosed uid；纯第三方目标
+#     （只由 scopes/*.list 放行）不会出现在 allow，因此不会加载 LSPosed。
 #     1000（system_server）恒在列首：清单异常时系统服务也不能哑。
 LSP_UIDS="$LSPDIR/lsposed_uids.list"
 LSP_TMP="$LSPDIR/.lsposed_uids.list.tmp"
@@ -374,7 +467,7 @@ fi
         echo "===== $(date '+%m-%d %H:%M:%S') WATCHDOG: 180s 未完成开机，自动熔断 =====" >> "$LOG"
         for p in $(root_pids '[b]in/zloader'); do kill -9 "$p" 2>/dev/null; done
         for p in $(root_pids '[z]l_companion'); do kill -9 "$p" 2>/dev/null; done
-        set_desc "[❌ Disabled] Boot-loop protection triggered; runtime bypassed. Supports Android 12–17 (ARM64/ARM32, Kernel 5.10–6.x)."
+        set_desc "[❌ Disabled] Boot-loop protection triggered; eBPF-based Zygote process injection framework bypassed. Supports Android 12–17 (ARM64/ARM32, Kernel 5.10–6.x)."
     touch "$MODDIR/disable"
         touch "$VARDIR/watchdog_fired"
     else

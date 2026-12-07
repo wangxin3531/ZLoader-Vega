@@ -186,7 +186,7 @@ pub fn begin() {
     };
 
     let text = format!(
-        "=== ZLoader-Vega v0.2.0 · Pre-flight 体检 ===\n\
+        "=== ZLoader-Vega v0.3.0 · Pre-flight 体检 ===\n\
          time          : {}\n\
          device        : {} {}\n\
          soc           : {} / {} / {}\n\

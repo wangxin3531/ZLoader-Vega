@@ -25,7 +25,8 @@ pub static mut ZLB_RETURN_ADDRESS: usize = 0;
 
 /// v0.1-beta10：由 zloader 写入的本桥接库 dlopen 句柄与 libdl.so!dlclose 地址。
 /// 非 system_server 且所有模块均已卸载时，trampoline 通过尾调用 dlclose(handle)
-/// 完成自身完整回收并直接返回到 ZLB_RETURN_ADDRESS（零额外可执行页、零 execmem）。
+/// 或 libc.so!munmap(self_base, self_len) 完成自身完整回收并直接返回宿主返回地址
+/// （零额外可执行页、零 execmem）。
 #[no_mangle]
 pub static mut ZLB_SELF_HANDLE: usize = 0;
 
@@ -55,6 +56,13 @@ pub struct ZlbBootCfg {
     pub self_handle: u64,
     /// libdl.so!dlclose 地址
     pub dlclose_addr: u64,
+    /// elf_loader 为 `liblsposed_loader.so` 保留的连续虚拟映射起始地址。
+    /// 系统 dlopen 路径或 system_server 恒为 0。
+    pub self_base: u64,
+    /// 上述私有映射的总字节数（页对齐）。
+    pub self_len: u64,
+    /// 目标进程 libc.so!munmap 地址；0 = 找不到，安全退回常驻。
+    pub munmap_addr: u64,
     /// 匿名 socketpair 控制通道 fd，-1 = 未建立
     pub companion_fd: i32,
     /// 1 = 需要加载主载荷（Vector-ZD / LSPosed）
@@ -68,7 +76,7 @@ pub struct ZlbBootCfg {
 }
 
 pub const ZLB_BOOT_CFG_MAGIC: u32 = 0x5A4C_4232; // "ZLB2"
-pub const ZLB_BOOT_CFG_VERSION: u32 = 1;
+pub const ZLB_BOOT_CFG_VERSION: u32 = 2;
 pub const ZLB_BOOT_CFG_MODS_CAP: usize = 4096;
 
 /// 由 zloader 单批写入；`magic` 非 MAGIC 时所有消费者按"未配置"处理。
@@ -79,6 +87,9 @@ pub static mut ZLB_BOOT_CFG: ZlbBootCfg = ZlbBootCfg {
     return_addr: 0,
     self_handle: 0,
     dlclose_addr: 0,
+    self_base: 0,
+    self_len: 0,
+    munmap_addr: 0,
     companion_fd: -1,
     want_lsposed: 0,
     enabled_mods_set: 0,
@@ -93,12 +104,15 @@ pub const CFG_OFF_VERSION: usize = 4;
 pub const CFG_OFF_RETURN_ADDR: usize = 8;
 pub const CFG_OFF_SELF_HANDLE: usize = 16;
 pub const CFG_OFF_DLCLOSE_ADDR: usize = 24;
-pub const CFG_OFF_COMPANION_FD: usize = 32;
-pub const CFG_OFF_WANT_LSPOSED: usize = 36;
-pub const CFG_OFF_MODS_SET: usize = 40;
-pub const CFG_OFF_MODS_LEN: usize = 44;
-pub const CFG_OFF_MODS_BUF: usize = 48;
-pub const CFG_SIZE: usize = 48 + ZLB_BOOT_CFG_MODS_CAP;
+pub const CFG_OFF_SELF_BASE: usize = 32;
+pub const CFG_OFF_SELF_LEN: usize = 40;
+pub const CFG_OFF_MUNMAP_ADDR: usize = 48;
+pub const CFG_OFF_COMPANION_FD: usize = 56;
+pub const CFG_OFF_WANT_LSPOSED: usize = 60;
+pub const CFG_OFF_MODS_SET: usize = 64;
+pub const CFG_OFF_MODS_LEN: usize = 68;
+pub const CFG_OFF_MODS_BUF: usize = 72;
+pub const CFG_SIZE: usize = CFG_OFF_MODS_BUF + ZLB_BOOT_CFG_MODS_CAP;
 
 impl ZlbBootCfg {
     /// 小端序列化。loader 用同一布局拼字节，一次 process_vm_writev 写进目标进程。
@@ -112,6 +126,12 @@ impl ZlbBootCfg {
             .copy_from_slice(&self.self_handle.to_le_bytes());
         b[CFG_OFF_DLCLOSE_ADDR..CFG_OFF_DLCLOSE_ADDR + 8]
             .copy_from_slice(&self.dlclose_addr.to_le_bytes());
+        b[CFG_OFF_SELF_BASE..CFG_OFF_SELF_BASE + 8]
+            .copy_from_slice(&self.self_base.to_le_bytes());
+        b[CFG_OFF_SELF_LEN..CFG_OFF_SELF_LEN + 8]
+            .copy_from_slice(&self.self_len.to_le_bytes());
+        b[CFG_OFF_MUNMAP_ADDR..CFG_OFF_MUNMAP_ADDR + 8]
+            .copy_from_slice(&self.munmap_addr.to_le_bytes());
         b[CFG_OFF_COMPANION_FD..CFG_OFF_COMPANION_FD + 4]
             .copy_from_slice(&self.companion_fd.to_le_bytes());
         b[CFG_OFF_WANT_LSPOSED..CFG_OFF_WANT_LSPOSED + 4]
@@ -145,6 +165,9 @@ impl ZlbBootCfg {
             return_addr: rd_u64(CFG_OFF_RETURN_ADDR),
             self_handle: rd_u64(CFG_OFF_SELF_HANDLE),
             dlclose_addr: rd_u64(CFG_OFF_DLCLOSE_ADDR),
+            self_base: rd_u64(CFG_OFF_SELF_BASE),
+            self_len: rd_u64(CFG_OFF_SELF_LEN),
+            munmap_addr: rd_u64(CFG_OFF_MUNMAP_ADDR),
             companion_fd: rd_i32(CFG_OFF_COMPANION_FD),
             want_lsposed: rd_i32(CFG_OFF_WANT_LSPOSED),
             enabled_mods_set: rd_i32(CFG_OFF_MODS_SET),
@@ -276,8 +299,9 @@ pub extern "C" fn zlb_tp_specialize(
 
 /// v0.2.0 tracepoint 档：注入后立即执行 post。
 ///
-/// 不做 dlclose：自卸载要求尾调（trampoline 的 `br x1`），普通栈帧里调 dlclose
-/// 会在返回时落到已卸载的指令上。tracepoint 档因此常驻，内存代价是一个载荷映像。
+/// 不做 dlclose：自卸载要求尾调（trampoline 的 `br`/`bx`/`jmp`），普通栈帧里调
+/// dlclose/munmap 会在返回时落到已卸载的指令上。tracepoint 档因此常驻，内存代价
+/// 是一个载荷映像。
 #[no_mangle]
 pub extern "C" fn zlb_tp_after() -> i32 {
     let unload = G_BRIDGE.after_specialize();
@@ -334,7 +358,8 @@ static PID: Lazy<i32> = Lazy::new(|| unsafe { libc::getpid() });
 pub trait ApiBridge: Send + Sync {
     fn on_dlopen(&self);
     fn on_specialize(&self, args: SpecializeArgs);
-    /// 返回 true 表示本进程不再需要任何常驻模块，允许 trampoline 尾调用 dlclose 回收桥接库。
+    /// 返回 true 表示本进程不再需要任何常驻模块，允许 trampoline 尾调用
+    /// dlclose/munmap 回收桥接库。
     fn after_specialize(&self) -> bool;
     /// zygote 里初始化一次（Magisk Zygisk 的语义：模块在 zygote 完成初始化，
     /// 之后每个 App 作为 fork 继承）。
@@ -403,20 +428,9 @@ unsafe fn attach_env() -> *mut jni_sys::JNIEnv {
     env_from_vm(vm)
 }
 
-fn trace_defer(msg: &str) {
-    use std::io::Write;
-    let line = format!("[{}] {msg}", unsafe { libc::getpid() });
-    for path in ["/data/system/zloader_api.log", "/data/local/tmp/zloader_api.log"] {
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(f, "{line}");
-            break;
-        }
-    }
-}
-
 // 【已移除】schedule_deferred_entry：曾在 system_server 内延迟重入模块入口，
 // 实测会让 system_server 崩溃并导致反复重启。**不要恢复**。
-// 相关的 attach_env / trace_defer 保留下来仅供以后参考，不再被调用。
+// 相关的 attach_env 保留下来仅供以后参考，不再被调用。
 
 // ---------------------------------------------------------------------------
 // v1.0.5：ARMv8.3-A 指针认证（PAC）辅助
@@ -655,26 +669,68 @@ extern "C" fn on_specialize(args: *mut u64, _args_len: usize) {
     G_BRIDGE.on_specialize(args);
 }
 
-/// 双指针结构体按 AAPCS64 (x0/x1)、AAPCS32 (r0/r1)、SysV x86_64 (rax/rdx) 返回，
-/// 避免在汇编里做 PIC/GOT 符号寻址。
+/// v0.3.0：trampoline 的卸载计划。`after_specialize` 通过显式出参写回，
+/// 避免 3 字段结构体返回值在不同 ABI 下的寄存器/隐藏指针差异。
 #[repr(C)]
-struct UnloadPlan {
-    handle: usize,
-    dlclose: usize,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UnloadPlan {
+    /// dlclose 或 munmap 地址；0 表示常驻
+    pub fn_addr: usize,
+    /// handle 或 self_base
+    pub arg0: usize,
+    /// dlclose 路径为 0，munmap 路径为 self_len
+    pub arg1: usize,
 }
 
-extern "C" fn after_specialize() -> UnloadPlan {
+/// 纯决策函数：供 `after_specialize` 与宿主单测共用。
+///
+/// 优先级：
+///   1. 系统 dlopen 句柄可用 -> `dlclose(self_handle)`；
+///   2. elf_loader 私有映射完整 -> `munmap(self_base, self_len)`；
+///   3. 任一必要参数缺失 -> 全 0，安全常驻。
+pub fn plan_self_unload(cfg: &ZlbBootCfg, should_unload: bool) -> UnloadPlan {
+    if !should_unload {
+        return UnloadPlan::default();
+    }
+    let handle = cfg.self_handle as usize;
+    let dlclose = cfg.dlclose_addr as usize;
+    if handle != 0 && dlclose != 0 {
+        return UnloadPlan { fn_addr: dlclose, arg0: handle, arg1: 0 };
+    }
+    let base = cfg.self_base as usize;
+    let len = cfg.self_len as usize;
+    let munmap = cfg.munmap_addr as usize;
+    if base != 0 && len != 0 && munmap != 0 {
+        return UnloadPlan { fn_addr: munmap, arg0: base, arg1: len };
+    }
+    UnloadPlan::default()
+}
+
+const NO_SELF_UNLOAD_FLAG: &str = "/dev/zloader-lsposed/no_self_unload.flag";
+
+extern "C" fn after_specialize(out: *mut UnloadPlan) {
     debug!("[{}] after specialize", *PID);
 
     let should_unload = G_BRIDGE.after_specialize();
-    if should_unload {
-        let handle = unsafe { ZLB_BOOT_CFG.self_handle as usize };
-        let dlclose = unsafe { ZLB_BOOT_CFG.dlclose_addr as usize };
-        if handle != 0 && dlclose != 0 {
-            return UnloadPlan { handle, dlclose };
+    // p10 收口：trampoline 主路径也做兜底关闭。无论 should_unload 真/假，
+    // post 回调结束后都不再允许 connectCompanion，fd 必须归零。
+    unsafe {
+        let fd = ZLB_BOOT_CFG.companion_fd;
+        if fd >= 0 {
+            libc::close(fd);
+            ZLB_BOOT_CFG.companion_fd = -1;
+            log::debug!("[{}] companion fd {} closed (trampoline)", *PID, fd);
         }
     }
-    UnloadPlan { handle: 0, dlclose: 0 }
+    if out.is_null() {
+        return;
+    }
+    unsafe { std::ptr::write(out, UnloadPlan::default()); }
+    if !should_unload || std::path::Path::new(NO_SELF_UNLOAD_FLAG).exists() {
+        return;
+    }
+    let plan = unsafe { plan_self_unload(&*std::ptr::addr_of!(ZLB_BOOT_CFG), true) };
+    unsafe { std::ptr::write(out, plan); }
 }
 
 /// 把 `ZLB_RETURN_ADDRESS` 的值取出来的辅助入口。
@@ -693,24 +749,23 @@ unsafe extern "C" fn trampoline() {
     asm!(
         "push rbp",             // 1. 保 callee-saved，同时对齐栈
         "mov rbp, rsp",
-        "sub rsp, 16",          // 2. 调用前 sp 必须 16 字节对齐
+        "sub rsp, 32",          // 2. [rsp+0..24] UnloadPlan，[rsp+24] 返回地址
         "call {probe}",         // 3. rax = ZLB_RETURN_ADDRESS
-        "mov [rsp], rax",       // 4. 原返回地址落栈
-        "call {hook}",          // 5. rax = handle, rdx = dlclose
-        "mov rcx, [rsp]",       // 6. 取回原返回地址
-        "add rsp, 16",
+        "mov [rsp+24], rax",    // 4. 原返回地址落栈
+        "mov rdi, rsp",         // 5. out = UnloadPlan*
+        "call {hook}",          // 6. after_specialize(out)
+        "mov rax, [rsp]",       // 7. rax = fn_addr
+        "mov rdi, [rsp+8]",     // 8. rdi = arg0
+        "mov rsi, [rsp+16]",    // 9. rsi = arg1
+        "mov rcx, [rsp+24]",    // 10. rcx = 原返回地址
+        "add rsp, 32",
         "pop rbp",
-        // v0.2.0：入口是 ret 跳进来的，原返回槽已由 ret 弹出，
-        // 这里再 add rsp,8 会多弹 8 字节把调用者栈顶带走（beta10-r2 的回归点）。
         "test rax, rax",
         "jz 2f",
-        "test rdx, rdx",
-        "jz 2f",
-        "mov rdi, rax",         // 7. arg0 = handle
-        "push rcx",             // 8. 压入真实返回地址：dlclose 的 ret 直接弹回 ZLB_RETURN_ADDRESS
-        "jmp rdx",
+        "push rcx",             // 11. 压入真实返回地址：尾调函数的 ret 直接返回宿主
+        "jmp rax",
         "2:",
-        "jmp rcx",              // 9. 常驻路径：跳回真实返回地址
+        "jmp rcx",              // 12. 常驻路径：跳回真实返回地址
         probe = sym zlb_probe_ra,
         hook = sym after_specialize,
         options(noreturn)
@@ -721,17 +776,20 @@ unsafe extern "C" fn trampoline() {
 #[naked]
 unsafe extern "C" fn trampoline() {
     asm!(
-        "stp x30, xzr, [sp, -0x10]!",  // 1. 占 16 字节并保持 16 字节栈对齐
+        "sub sp, sp, #0x30",           // 1. 48 字节：plan[0..24]，返回地址[24]
         "bl {probe}",                  // 2. x0 = ZLB_RETURN_ADDRESS
-        "str x0, [sp, #8]",            // 3. 返回地址落栈（bl 会覆盖 x0）
-        "bl {hook}",                   // 4. x0 = handle, x1 = dlclose
-        "ldr x30, [sp, #8]",           // 5. x30 = 真实返回地址（不能用 ldp 回填入口旧 LR）
-        "add sp, sp, #0x10",           // 6. 抬栈，恢复等价 ret 状态
-        "cbz x0, 2f",                  // 7. handle == 0 -> 常驻
-        "cbz x1, 2f",                  // 8. dlclose == 0 -> 常驻
-        "br x1",                       // 9. 尾调 dlclose(x0)，其 ret 弹回 x30
+        "str x0, [sp, #24]",           // 3. 返回地址落栈
+        "mov x0, sp",                  // 4. out = UnloadPlan*
+        "bl {hook}",                   // 5. after_specialize(out)
+        "ldr x16, [sp, #0]",           // 6. x16 = fn_addr
+        "ldr x0, [sp, #8]",            // 7. x0 = arg0
+        "ldr x1, [sp, #16]",           // 8. x1 = arg1
+        "ldr x30, [sp, #24]",          // 9. x30 = 真实返回地址
+        "add sp, sp, #0x30",           // 10. 抬栈，恢复等价 ret 状态
+        "cbz x16, 2f",                 // 11. fn_addr == 0 -> 常驻
+        "br x16",                      // 12. 尾调 dlclose/munmap；其 ret 弹回 x30
         "2:",
-        "ret",                         // 10. 回到 x30（真实返回地址）
+        "ret",                         // 13. 回到 x30（真实返回地址）
         probe = sym zlb_probe_ra,
         hook = sym after_specialize,
         options(noreturn)
@@ -745,25 +803,29 @@ unsafe extern "C" fn trampoline() {
 ///     hook 安装点未必用 `bl` 进入，LR 不可信；
 ///   * 跳回去用 `bx`（目标地址 bit0 带 Thumb 标志，`bx` 会自己切换指令集，
 ///     用 `mov pc, reg` 在 Thumb 下语义不同，不能替代）；
-///   * `push {r4, lr}` 共 8 字节，保持 AAPCS 要求的 8 字节栈对齐。
+///   * `push {r4, lr}` + 16 字节 plan 区共 24 字节，保持 AAPCS 要求的 8 字节栈对齐。
 #[cfg(target_arch = "arm")]
 #[naked]
 unsafe extern "C" fn trampoline() {
     asm!(
-        "push {{r4, lr}}",      // 1. 保住 r4（callee-saved）并让栈 8 字节对齐
-        "bl {probe}",           // 2. r0 = ZLB_RETURN_ADDRESS
-        "mov r4, r0",           // 3. 返回地址暂存到 r4
-        "bl {hook}",            // 4. r0 = handle, r1 = dlclose
-        "mov r2, r4",           // 5. 取回原返回地址（r0/r1 要留给判定）
-        "pop {{r4, lr}}",       // 6. 恢复现场（ lr 已被 bl 覆盖，不再使用）
-        "cmp r0, #0",
-        "beq 2f",
-        "cmp r1, #0",
-        "beq 2f",
-        "mov lr, r2",           // 7. LR 设为原返回地址，尾调用 dlclose(r0)
-        "bx r1",
+        "push {{r4, lr}}",       // 1. 保住 r4（callee-saved）并让栈 8 字节对齐
+        "sub sp, sp, #16",       // 2. [sp+0..12] UnloadPlan
+        "bl {probe}",            // 3. r0 = ZLB_RETURN_ADDRESS
+        "mov r4, r0",            // 4. 返回地址暂存到 r4
+        "mov r0, sp",            // 5. out = UnloadPlan*
+        "bl {hook}",             // 6. after_specialize(out)
+        "ldr r3, [sp, #0]",      // 7. r3 = fn_addr
+        "ldr r0, [sp, #4]",      // 8. r0 = arg0
+        "ldr r1, [sp, #8]",      // 9. r1 = arg1
+        "add sp, sp, #16",       // 10. 抬栈
+        "mov r2, r4",            // 11. r2 = 原返回地址
+        "pop {{r4, lr}}",        // 12. 恢复现场
+        "cmp r3, #0",
+        "beq 2f",                // 13. fn_addr == 0 -> 常驻
+        "mov lr, r2",            // 14. LR 设为原返回地址，尾调 dlclose/munmap
+        "bx r3",
         "2:",
-        "bx r2",                // 8. 跳回去（自动处理 Thumb 位）
+        "bx r2",                 // 15. 跳回去（自动处理 Thumb 位）
         probe = sym zlb_probe_ra,
         hook = sym after_specialize,
         options(noreturn)
@@ -813,11 +875,25 @@ mod setcontext_hook {
     const DT_PLTRELSZ: u64 = 2;
     const DT_STRTAB: u64 = 5;
     const DT_SYMTAB: u64 = 6;
+    const DT_STRSZ: u64 = 10;
+    const PF_R: u32 = 4;
     const DT_RELA: u64 = 7;
     const DT_RELASZ: u64 = 8;
     const DT_JMPREL: u64 = 23;
     const R_AARCH64_JUMP_SLOT: u32 = 1026;
     const R_AARCH64_GLOB_DAT: u32 = 1025;
+
+    /// 按 strtab 上限读取符号名；不调用裸 C 字符串解引用，也不触发 libc `strlen`。
+    fn bounded_strtab(strtab: usize, str_size: usize, off: usize) -> Option<&'static str> {
+        if strtab == 0 || off >= str_size {
+            return None;
+        }
+        let start = strtab.checked_add(off)?;
+        let remain = str_size - off;
+        let bytes = unsafe { std::slice::from_raw_parts(start as *const u8, remain) };
+        let nul = bytes.iter().position(|&b| b == 0)?;
+        std::str::from_utf8(&bytes[..nul]).ok()
+    }
 
     /// 已定位的 GOT 槽与原始函数地址。
     static mut GOT_SLOT: usize = 0;
@@ -863,29 +939,55 @@ mod setcontext_hook {
         }
 
         let base = info.dlpi_addr as usize;
-        let mut dynamic: *const u64 = std::ptr::null();
-        for i in 0..info.dlpi_phnum as usize {
-            let ph = &*info.dlpi_phdr.add(i);
-            if ph.p_type == libc::PT_DYNAMIC {
-                dynamic = (base + ph.p_vaddr as usize) as *const u64;
-                break;
-            }
-        }
-        if dynamic.is_null() {
+        let phdr = info.dlpi_phdr;
+        let phnum = info.dlpi_phnum as usize;
+        if phdr.is_null() || phnum == 0 {
             return 0;
         }
 
-        let (mut symtab, mut strtab, mut jmprel, mut pltrelsz, mut rela, mut relasz) =
-            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
-        let mut d = dynamic;
-        loop {
-            let tag = *d;
-            let val = *d.add(1);
-            d = d.add(2);
+        let mut segs: Vec<(usize, usize)> = Vec::new();
+        let mut dynamic = 0usize;
+        let mut dynamic_sz = 0usize;
+        for i in 0..phnum {
+            let ph = &*phdr.add(i);
+            if ph.p_type == libc::PT_LOAD && ph.p_flags & PF_R != 0 {
+                let start = base.wrapping_add(ph.p_vaddr as usize);
+                if let Some(end) = start.checked_add(ph.p_memsz as usize) {
+                    if end > start {
+                        segs.push((start, end));
+                    }
+                }
+            }
+            if ph.p_type == libc::PT_DYNAMIC {
+                dynamic = base.wrapping_add(ph.p_vaddr as usize);
+                dynamic_sz = ph.p_memsz as usize;
+            }
+        }
+        let in_loaded_seg = |addr: usize, len: usize| -> bool {
+            let Some(end) = addr.checked_add(len) else { return false };
+            segs.iter().any(|&(s, e)| addr >= s && end <= e)
+        };
+        if dynamic == 0 || dynamic_sz < 16 || !in_loaded_seg(dynamic, 16) {
+            return 0;
+        }
+
+        let (mut symtab, mut strtab, mut jmprel, mut pltrelsz, mut rela, mut relasz, mut strsz) =
+            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        let dyn_entries = dynamic_sz / 16;
+        for i in 0..dyn_entries {
+            let Some(addr) = dynamic.checked_add(i * 16) else { break };
+            if !in_loaded_seg(addr, 16) {
+                break;
+            }
+            let tag = *(addr as *const u64);
+            let val = *((addr + 8) as *const u64);
+            if tag == DT_NULL {
+                break;
+            }
             match tag {
-                DT_NULL => break,
                 DT_SYMTAB => symtab = val as usize,
                 DT_STRTAB => strtab = val as usize,
+                DT_STRSZ => strsz = val as usize,
                 DT_JMPREL => jmprel = val as usize,
                 DT_PLTRELSZ => pltrelsz = val as usize,
                 DT_RELA => rela = val as usize,
@@ -894,7 +996,6 @@ mod setcontext_hook {
             }
         }
 
-        // bionic 对部分库在 PT_DYNAMIC 里保留相对偏移，判据 `v < base` 归一化。
         let fix = |v: usize| -> usize {
             if v == 0 {
                 0
@@ -908,18 +1009,33 @@ mod setcontext_hook {
         let strtab = fix(strtab);
         let jmprel = fix(jmprel);
         let rela = fix(rela);
-        if symtab == 0 || strtab == 0 {
+        let sym_size = std::mem::size_of::<Elf64Sym>();
+        if symtab == 0 || strtab == 0
+            || !in_loaded_seg(symtab, sym_size)
+            || !in_loaded_seg(strtab, 1)
+        {
+            return 0;
+        }
+        let str_remain = segs.iter()
+            .find(|&&(s, e)| strtab >= s && strtab < e)
+            .map(|&(_s, e)| e - strtab)
+            .unwrap_or(0);
+        let str_limit = if strsz != 0 { strsz.min(str_remain) } else { str_remain.min(4096) };
+        if str_limit == 0 {
             return 0;
         }
 
-        let sym_size = std::mem::size_of::<Elf64Sym>();
         for (table, size) in [(jmprel, pltrelsz), (rela, relasz)] {
-            if table == 0 || size == 0 {
+            if table == 0 || size == 0 || !in_loaded_seg(table, size) {
                 continue;
             }
             let count = size / std::mem::size_of::<Elf64Rela>();
             for i in 0..count {
-                let r = &*((table + i * std::mem::size_of::<Elf64Rela>()) as *const Elf64Rela);
+                let Some(addr) = table.checked_add(i * std::mem::size_of::<Elf64Rela>()) else { break };
+                if !in_loaded_seg(addr, std::mem::size_of::<Elf64Rela>()) {
+                    break;
+                }
+                let r = &*(addr as *const Elf64Rela);
                 let rtype = (r.r_info & 0xffff_ffff) as u32;
                 if rtype != R_AARCH64_JUMP_SLOT && rtype != R_AARCH64_GLOB_DAT {
                     continue;
@@ -928,13 +1044,25 @@ mod setcontext_hook {
                 if sym_idx == 0 {
                     continue;
                 }
-                let sym = &*((symtab + sym_idx * sym_size) as *const Elf64Sym);
+                let Some(sym_addr) = sym_idx.checked_mul(sym_size).and_then(|x| symtab.checked_add(x)) else {
+                    continue;
+                };
+                if !in_loaded_seg(sym_addr, sym_size) {
+                    continue;
+                }
+                let sym = &*(sym_addr as *const Elf64Sym);
                 if sym.st_name == 0 {
                     continue;
                 }
-                let nm = CStr::from_ptr((strtab + sym.st_name as usize) as *const c_char);
-                if nm.to_str().map(|s| s == want).unwrap_or(false) {
-                    let got = (base + r.r_offset as usize) as *mut usize;
+                let Some(nm) = bounded_strtab(strtab, str_limit, sym.st_name as usize) else {
+                    continue;
+                };
+                if nm == want {
+                    let Some(got_addr) = base.checked_add(r.r_offset as usize) else { continue };
+                    if !in_loaded_seg(got_addr, 8) {
+                        continue;
+                    }
+                    let got = got_addr as *mut usize;
                     st.orig = *got;
                     st.slot = got as usize;
                     return 1;

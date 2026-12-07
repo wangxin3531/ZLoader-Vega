@@ -13,6 +13,7 @@ android_logger = "0.13"
 anyhow = "1"
 aya = { git = "https://github.com/aya-rs/aya", features = ["async_tokio"] }
 aya-log = { git = "https://github.com/aya-rs/aya" }
+bytes = "1"
 clap = { version = "4.5", features = ["derive"] }
 common = { path  = "../../common", features = ["demangle"] }
 cpp_demangle = "0.4"

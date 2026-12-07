@@ -60,29 +60,46 @@ fn build_userspace(build_configs: &BuildConfigs) -> Result<()> {
 fn build_ebpf(build_configs: &BuildConfigs) -> Result<()> {
     let arch = build_configs.target.split('-').next().context("failed to find target arch")?;
     let project_dir = PathBuf::from(env!("PROJECT_ROOT")).join("loader/ebpf");
-    
+
     let mut rustflags = format!("--cfg ebpf_target_arch=\"{arch}\" ");
-    
+
     if build_configs.release {
         rustflags.push_str("--cfg is_debug");
     }
 
-    let code = Command::new("cargo")
-        .current_dir(project_dir)
-        .env_remove("RUSTUP_TOOLCHAIN")
-        .env("CARGO_CFG_BPF_TARGET_ARCH", arch)
-        .arg("build")
-        .args(["--target", env!("EBPF_TARGET")])
-        .arg("-Z")
-        .arg("build-std=core")
-        .also(|cmd| if build_configs.release { cmd.arg("--release"); })
-        .also(|cmd| debug!("exec: cargo {:?}", cmd.get_args()))
-        .env("RUSTFLAGS", rustflags)
-        .status()?
-        .code().unwrap();
+    // v0.2.1：同一套源码产出两份字节码 —— 默认 RingBuf 与 perf-channel 备选。
+    // 产物统一落到 target/<EBPF_TARGET>/<PROFILE>/zloader-ebpf-{ringbuf,perf}，
+    // userspace 直接 include_bytes，加载期按内核能力选择。
+    let out_dir = PathBuf::from(env!("PROJECT_ROOT"))
+        .join("target")
+        .join(env!("EBPF_TARGET"))
+        .join(build_configs.profile());
 
-    if code != 0 {
-        bail!("build zygote_monitor: cargo command failed with code {code}");
+    for (feature, name) in [("", "zloader-ebpf-ringbuf"), ("perf-channel", "zloader-ebpf-perf")] {
+        let mut cmd = Command::new("cargo");
+        cmd.current_dir(&project_dir)
+            .env_remove("RUSTUP_TOOLCHAIN")
+            .env("CARGO_CFG_BPF_TARGET_ARCH", arch)
+            .arg("build")
+            .args(["--target", env!("EBPF_TARGET")])
+            .arg("-Z")
+            .arg("build-std=core")
+            .also(|cmd| if build_configs.release { cmd.arg("--release"); })
+            .also(|cmd| if !feature.is_empty() { cmd.args(["--features", feature]); })
+            .also(|cmd| debug!("exec: cargo {:?}", cmd.get_args()))
+            .env("RUSTFLAGS", rustflags.clone());
+
+        let code = cmd.status()?.code().unwrap();
+        if code != 0 {
+            bail!("build zygote_monitor ({name}): cargo command failed with code {code}");
+        }
+
+        let built = out_dir.join("zloader-ebpf");
+        if !built.exists() {
+            bail!("eBPF output missing: {}", built.display());
+        }
+        std::fs::copy(&built, out_dir.join(name))
+            .with_context(|| format!("copy eBPF variant {name}"))?;
     }
 
     Ok(())

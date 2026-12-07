@@ -10,6 +10,10 @@ ebpf-common = { path = "../common" }
 log = "0.4.20"
 seq-macro = "0.3"
 
+[features]
+# v0.2.1：切换事件通道为 PerfEventArray（内核不支持 RingBuf 时使用）
+perf-channel = []
+
 [[bin]]
 name = "zloader-ebpf"
 path = "src/main.rs"

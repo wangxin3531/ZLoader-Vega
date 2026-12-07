@@ -15,13 +15,77 @@ if [ -f "$MODDIR/bin/env_detect.sh" ]; then
 fi
 RUNTIME_MODE=${RUNTIME_MODE:-persistent}
 
-# 单个日志文件的上限（256 KB）。超过就滚动一份 .1 再原地截断。
-LOG_MAX=262144
+# v0.3.0：service 阶段再镜像一次独立作用域，覆盖“开机后 WebUI 尚未启动、
+# 但模块目录里已经有 scopes”的场景。持久化真源只读模块目录，运行时目录整份重建。
+sync_scope_mirror() {
+    _src="$MODDIR/config/scopes"
+    _dst="$VARDIR/scopes"
+    [ -d "$_src" ] || return 0
+    rm -rf "$_dst"
+    mkdir -p "$_dst"
+    chmod 0755 "$_src" "$_dst" 2>/dev/null
+    for _sf in "$_src"/*.list; do
+        [ -f "$_sf" ] || continue
+        _base=${_sf##*/}
+        case "$_base" in
+            */*|*..*) continue ;;
+        esac
+        cp -f "$_sf" "$_dst/$_base" 2>/dev/null || continue
+        chmod 0644 "$_dst/$_base" 2>/dev/null
+    done
+    chcon -R u:object_r:system_file:s0 "$_dst" 2>/dev/null
+    echo "scope mirror synced: $_dst"
+}
+sync_scope_mirror
 
-# ---- 日志轮转 ----------------------------------------------------------------
-# 用 `cp` + `: >` 而不是 `mv`：mv 会换 inode，Rust 侧若还持有旧 fd，
-# 后续写入会全部落进已被改名的那份（.1），主日志看起来"停止增长"，
-# 备份却无限膨胀——恰好是这次要消灭的现象。
+# ---- 日志策略（log_policy.conf，文件缺失回落默认） ---------------------------
+# max_kb=256（允许 0/128/256/512；0=关闭自动截断，仅手工清理）；
+# keep_backup=0（0=原地保最新 120 行尾部并清 .1 残留；1=留一份 .1 备份后原地清空）。
+POLICY="$VARDIR/log_policy.conf"
+LOG_MAX_KB=256
+KEEP_BACKUP=0
+LOG_MAX=$((256 * 1024))
+
+load_log_policy() {
+    LOG_MAX_KB=256
+    KEEP_BACKUP=0
+    LOG_MAX=$((256 * 1024))
+    [ -f "$POLICY" ] || return 0
+    _mk=$(grep -m1 '^max_kb=' "$POLICY" 2>/dev/null | cut -d= -f2- | tr -d ' \r')
+    case "$_mk" in
+        0|128|256|512) LOG_MAX_KB=$_mk ;;
+        *) LOG_MAX_KB=256 ;;
+    esac
+    LOG_MAX=$((LOG_MAX_KB * 1024))
+    _kb=$(grep -m1 '^keep_backup=' "$POLICY" 2>/dev/null | cut -d= -f2- | tr -d ' \r')
+    case "$_kb" in
+        0|1) KEEP_BACKUP=$_kb ;;
+        *) KEEP_BACKUP=0 ;;
+    esac
+}
+
+rotate_log() {
+    [ -f "$1" ] || return 0
+    [ "$LOG_MAX_KB" = "0" ] && return 0
+    _sz=$(stat -c %s "$1" 2>/dev/null)
+    case "$_sz" in
+        ''|*[!0-9]*) _sz=$(wc -c < "$1" | tr -d ' ') ;;
+    esac
+    case "$_sz" in
+        ''|*[!0-9]*) _sz=0 ;;
+    esac
+    [ "$_sz" -gt "$LOG_MAX" ] || return 0
+    if [ "$KEEP_BACKUP" = "1" ]; then
+        cp -f "$1" "$1.1" 2>/dev/null
+        : > "$1" 2>/dev/null
+    else
+        # 原地保留最新 120 行尾部：先落 .trim 再覆写回原文件保 inode，最后清临时件与残留 .1
+        tail -n 120 "$1" > "$1.trim" 2>/dev/null
+        cat "$1.trim" > "$1" 2>/dev/null
+        rm -f "$1.trim" "$1.1" 2>/dev/null
+    fi
+}
+
 set_desc() {
     _cur=$(grep -m1 '^description=' "$MODDIR/module.prop" 2>/dev/null | cut -d= -f2-)
     [ "$_cur" = "$1" ] && return 0
@@ -29,14 +93,6 @@ set_desc() {
     printf 'description=%s\n' "$1" >> "$MODDIR/.module.prop.tmp"
     chmod 0644 "$MODDIR/.module.prop.tmp" 2>/dev/null
     mv -f "$MODDIR/.module.prop.tmp" "$MODDIR/module.prop" 2>/dev/null
-}
-
-rotate_log() {
-    [ -f "$1" ] || return 0
-    _sz=$(stat -c %s "$1" 2>/dev/null || echo 0)
-    [ "$_sz" -gt "$LOG_MAX" ] || return 0
-    cp -f "$1" "$1.1" 2>/dev/null
-    : > "$1" 2>/dev/null
 }
 
 # ---- 存活判断 ----------------------------------------------------------------
@@ -59,8 +115,23 @@ alive_pid() {
     [ "$_ap" -gt 1 ] 2>/dev/null || return 1
     kill -0 "$_ap" 2>/dev/null || return 1
     [ "$(stat -c %u "/proc/$_ap" 2>/dev/null)" = "0" ] || return 1
+    _ast=$(cat "/proc/$_ap/stat" 2>/dev/null)
+    _ast=${_ast##*) }
+    _ast=${_ast%% *}
+    [ "$_ast" = "Z" ] && return 1
     [ -z "$2" ] && return 0
-    tr '\000' ' ' < "/proc/$_ap/cmdline" 2>/dev/null | grep -q "$2"
+    if tr '\000' ' ' < "/proc/$_ap/cmdline" 2>/dev/null | grep -q "$2"; then
+        return 0
+    fi
+    _aexe=$(readlink "/proc/$_ap/exe" 2>/dev/null)
+    case "$_aexe" in
+        *"$2"*) return 0 ;;
+    esac
+    _acomm=$(cat "/proc/$_ap/comm" 2>/dev/null)
+    case "$_acomm" in
+        *"$2"*) return 0 ;;
+    esac
+    return 1
 }
 
 # pgrep 兜底捞 PID 时同样只认 root（P2-D）。pgrep 自己只看命令行，一条
@@ -73,6 +144,56 @@ root_pid_from() {
         fi
     done
     return 1
+}
+
+# 模块列表简介：只读 runtime_state 与守护 pidfile，不触发任何拉起动作。
+# 启动路径在 zloader 就绪后立即调用一次，主循环每 30s 再刷新，避免模块管理器
+# 首个轮询周期内一直显示静态/过期描述。
+update_desc() {
+    _lsp_d=/dev/zloader-lsposed
+    [ -d "$_lsp_d" ] || _lsp_d=/debug_ramdisk/zloader-lsposed
+    _mc=0
+    for _mf in "$_lsp_d"/modules/*.so; do
+        [ -f "$_mf" ] && _mc=$((_mc + 1))
+    done
+    _mode=tracepoint
+    _loader=default
+    _circuit=0
+    _scope=0
+    _crash=0
+    if [ -f "$VARDIR/runtime_state" ]; then
+        _mode=$(grep -m1 '^mode=' "$VARDIR/runtime_state" 2>/dev/null | cut -d= -f2-)
+        _loader=$(grep -m1 '^loader_mode=' "$VARDIR/runtime_state" 2>/dev/null | cut -d= -f2-)
+        _circuit=$(grep -m1 '^circuit_open=' "$VARDIR/runtime_state" 2>/dev/null | cut -d= -f2-)
+        _scope=$(grep -m1 '^scope_count=' "$VARDIR/runtime_state" 2>/dev/null | cut -d= -f2-)
+        _crash=$(grep -m1 '^crash_count=' "$VARDIR/runtime_state" 2>/dev/null | cut -d= -f2-)
+    fi
+    case "$_mode" in
+        tracepoint|uprobe|uprobe_fallback) ;;
+        *) _mode=tracepoint ;;
+    esac
+    # 兼容旧状态：runtime_state 尚未落盘时，用 trigger_mode 兜底。
+    if [ ! -f "$VARDIR/runtime_state" ] && [ -f "$VARDIR/trigger_mode" ]; then
+        _trig=$(cat "$VARDIR/trigger_mode" 2>/dev/null)
+        case "$_trig" in tracepoint|uprobe|uprobe_fallback) _mode=$_trig ;; esac
+    fi
+    case "$_loader" in
+        default|elf_loader) ;;
+        *) _loader=default ;;
+    esac
+    case "$_circuit" in 0|1) ;; *) _circuit=0 ;; esac
+    case "$_scope" in ''|*[!0-9]*) _scope=0 ;; esac
+    case "$_crash" in ''|*[!0-9]*) _crash=0 ;; esac
+    if [ "$_mode" = "tracepoint" ] && [ -f "$VARDIR/use_uprobe.flag" ]; then
+        _mode=uprobe
+    fi
+    if [ "$_circuit" = "1" ]; then
+        set_desc "[⛔ Circuit Open | $_mode/$_loader] paused after $_crash zygote crashes; scope=$_scope, modules=$_mc"
+    elif alive_pid "$VARDIR/zloader.pid" "bin/zloader" && alive_pid "$VARDIR/companion.pid" "zl_companion"; then
+        set_desc "[✅ Active | $_mode/$_loader] eBPF Zygote injection · modules=$_mc · scope=$_scope · crash=$_crash"
+    else
+        set_desc "[❌ Stopped | $_mode/$_loader] daemon down (retrying) · modules=$_mc · scope=$_scope"
+    fi
 }
 
 if [ "$1" = "--supervise" ]; then
@@ -90,11 +211,14 @@ if [ "$1" = "--supervise" ]; then
     while true; do
         [ -e "$MODDIR/disable" ] && exit 0
 
-        # 每轮先看日志体积，任何阶段都受控
+        # 每轮先重读日志策略（非法/缺失安全回落默认），再按策略轮转
+        load_log_policy
         rotate_log "$LOG"
         rotate_log "$VARDIR/zloader.out"
         rotate_log "$VARDIR/inject.log"
         rotate_log "$VARDIR/companion.out"
+        rotate_log "$VARDIR/companion.log"
+        rotate_log "$VARDIR/seed.log"
 
         # 开机未完成：5s 一探，只做这一件事，不碰任何守护
         if [ "$(getprop sys.boot_completed)" != "1" ]; then
@@ -114,6 +238,25 @@ if [ "$1" = "--supervise" ]; then
             "$SLEEP" 3
             # 只需 zl_scope_sync 重写 allow.list，zloader 内置热更新会自行检测变更
             [ -x "$MODDIR/bin/zl_scope_sync" ] && "$MODDIR/bin/zl_scope_sync" >> "$LOG" 2>&1
+        fi
+
+        # 1.5 v0.2.8 late-load 自愈：开机完成而 staging/loader 缺失时，
+        #     由 reload 脚本幂等重建 loader、payload、enabled list 并拉起 zloader。
+        #     30s 退避，避免 staging 持续不可写时每轮 fork 重试。
+        _lsp=/dev/zloader-lsposed
+        [ -f "$_lsp/liblsposed_loader.so" ] || _lsp=/debug_ramdisk/zloader-lsposed
+        _boot_ready=0
+        [ -f "$VARDIR/boot_stage_ok" ] && _boot_ready=1
+        [ -f "$VARDIR/late_stage_ok" ] && _boot_ready=1
+        if { [ ! -f "$_lsp/liblsposed_loader.so" ] || [ ! -f "$_lsp/liblsposed.so" ] || [ "$_boot_ready" = "0" ]; } && [ ! -d "$VARDIR/reload.lock" ]; then
+            _now=$(date +%s)
+            _last=$(cat "$VARDIR/late_stage_last" 2>/dev/null || echo 0)
+            if [ $((_now - _last)) -ge 30 ]; then
+                echo "$_now" > "$VARDIR/late_stage_last"
+                echo "$(date '+%m-%d %H:%M:%S') late-load: staging missing, rebuild and start" >> "$LOG"
+                ZLB_LATE_LOAD=1 "$MODDIR/bin/reload_zloader.sh" >> "$LOG" 2>&1
+                update_desc
+            fi
         fi
 
         # 2) companion：常驻提供 getModuleDir 的 root 代理与第三方模块通道。
@@ -198,6 +341,7 @@ if [ "$1" = "--supervise" ]; then
                             [ -n "$_zp" ] && echo "$_zp" > "$VARDIR/zloader.pid"
                         fi
                         "$SLEEP" 4
+                        update_desc
                     fi
                 fi
             fi
@@ -226,19 +370,7 @@ if [ "$1" = "--supervise" ]; then
 
 
         # Dynamic module.prop status (Zygisk-Next style)
-        _lsp_d=/dev/zloader-lsposed
-        [ -d "$_lsp_d" ] || _lsp_d=/debug_ramdisk/zloader-lsposed
-        _mc=0
-        for _mf in "$_lsp_d"/modules/*.so; do
-            [ -f "$_mf" ] && _mc=$((_mc + 1))
-        done
-        _mode=tracepoint
-        [ -f "$VARDIR/use_uprobe.flag" ] && _mode=uprobe
-        if alive_pid "$VARDIR/zloader.pid" "bin/zloader" && alive_pid "$VARDIR/companion.pid" "zl_companion"; then
-            set_desc "[✅ Active | $_mode] Zygisk API v4/v5 runtime loaded ($_mc modules). Supports Android 12–17 (ARM64/ARM32, Kernel 5.10–6.x)."
-        else
-            set_desc "[❌ Stopped] Daemon not running (retrying); runtime inactive. Supports Android 12–17 (ARM64/ARM32, Kernel 5.10–6.x)."
-        fi
+        update_desc
 
         "$SLEEP" 30
     done

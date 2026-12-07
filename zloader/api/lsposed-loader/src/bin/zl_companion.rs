@@ -46,10 +46,23 @@ static SOCKCREATE_LOCK: Mutex<()> = Mutex::new(());
 const SOCK_PATH: &str = "/dev/zloader-lsposed/companion.sock";
 /// v0.1-beta10：root 专属内部接管通道（su <-> su，0600 root:root，零自定义 SELinux 类型）。
 /// zloader 通过 pidfd_getfd 取回目标进程的匿名 socketpair 对端并经此通道转交给 zl_companion。
-const BROKER_SOCK_PATH: &str = "/data/adb/zloader-vector/companion_broker.sock";
+/// v0.2.1：运行目录优先取 ZLOADER_VARDIR（临时 Root / 独立目录），
+/// 未设置时回退 beta10 的 /data/adb/zloader-vector。
+fn vardir() -> String {
+    std::env::var("ZLOADER_VARDIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "/data/adb/zloader-vector".to_string())
+}
+
+fn broker_sock_path() -> String {
+    format!("{}/companion_broker.sock", vardir())
+}
 const LEGACY_SOCK_FLAG: &str = "/dev/zloader-lsposed/legacy_sock.flag";
 const PAYLOAD: &str = "/dev/zloader-lsposed/liblsposed.so";
-const LOG_FILE: &str = "/data/adb/zloader-vector/companion.log";
+fn log_file_path() -> String {
+    format!("{}/companion.log", vardir())
+}
 const SOCKCREATE_PROC: &str = "/proc/self/attr/sockcreate";
 
 /// v1.4.4 双命令协议（与 loader 侧 abi.rs 严格对应）。
@@ -95,15 +108,21 @@ const REQ_TIMEOUT_MS: i64 = 1500;
 // ---------------------------------------------------------------------------
 
 /// 注入作用域白名单（`uid:N` / 包名 / `*` / `#` 注释）。
-const ALLOW_LIST: &str = "/data/adb/zloader-vector/allow.list";
+fn allow_list_path() -> String {
+    format!("{}/allow.list", vardir())
+}
+
+fn enabled_lists() -> Vec<String> {
+    vec![
+        format!("{}/enabled_modules.list", vardir()),
+        "/dev/zloader-lsposed/enabled_modules.list".to_string(),
+        "/debug_ramdisk/zloader-lsposed/enabled_modules.list".to_string(),
+    ]
+}
 /// 包名 → uid 的映射源（Android 的包数据库，纯文本）。
 const PACKAGES_LIST: &str = "/data/system/packages.list";
 /// 已启用模块名单的候选路径（tmpfs 镜像优先，/debug_ramdisk 兜底）。
-const ENABLED_LISTS: [&str; 3] = [
-    "/data/adb/zloader-vector/enabled_modules.list",
-    "/dev/zloader-lsposed/enabled_modules.list",
-    "/debug_ramdisk/zloader-lsposed/enabled_modules.list",
-];
+
 /// 框架核心模块：名单还没落盘时也要放行，否则 Vector-ZD 自己的
 /// getModuleDir / companion 会在开机早期被误杀。
 const CORE_MODULES: [&str; 1] = ["vector_zd"];
@@ -198,14 +217,14 @@ fn resolve_pkg_uids(pkgs: &[&str], out: &mut Vec<u32>) {
 
 /// 取当前生效的 allow 集合；mtime/长度没变就复用缓存，不重读磁盘。
 fn allow_snapshot() -> AllowSet {
-    let stamp = file_stamp(ALLOW_LIST);
+    let stamp = file_stamp(&allow_list_path());
     let mut guard = ALLOW_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(c) = guard.as_ref() {
         if c.stamp == stamp && stamp != (0, 0, 0) {
             return c.clone();
         }
     }
-    let text = fs::read_to_string(ALLOW_LIST).unwrap_or_default();
+    let text = fs::read_to_string(allow_list_path()).unwrap_or_default();
     let (wildcard, mut uids, pkgs) = parse_allow_rows(&text);
     resolve_pkg_uids(&pkgs, &mut uids);
     uids.sort_unstable();
@@ -217,9 +236,9 @@ fn allow_snapshot() -> AllowSet {
 
 /// 已启用模块名单；同样按 mtime 缓存。两个候选路径取第一个存在的。
 fn enabled_snapshot() -> EnabledSet {
-    let mut picked: Option<(&str, Stamp)> = None;
-    for p in ENABLED_LISTS {
-        let st = file_stamp(p);
+    let mut picked: Option<(String, Stamp)> = None;
+    for p in enabled_lists() {
+        let st = file_stamp(&p);
         if st != (0, 0, 0) {
             picked = Some((p, st));
             break;
@@ -297,9 +316,10 @@ fn peer_allowed_by(uid: u32, wildcard: bool, uids: &[u32]) -> bool {
 //
 // 由 zloader 经 pidfd_getfd 转交来的 ctrl_fd，其调用链在 root 侧已经过完整准入：
 // run_broker_loop() 用 SO_PEERCRED 确认接入方 uid==0（只有 zloader 自己），
-// 目标 App 由 zloader 的 allow.list + augment_with_module_targets()（第三方模块
-// 扩白）判过。这里如果再按 allow.list 复核一遍，就会误杀「只由模块 config 扩白、
-// 未在 allow.list 显式列出」的 App —— beta10-r2 的 P0 回归正是这条。
+// 目标 App 由 zloader 的 eBPF 作用域计划（allow.list base + 第三方模块
+// scopes/*.list 扩白）判过。这里如果再按 allow.list 复核一遍，就会误杀
+// 「只由第三方独立作用域放行、未在 allow.list 显式列出」的 App ——
+// beta10-r2 的 P0 回归与 v0.3.0 的作用域解耦都要求 broker 保持只读 uid 红线。
 //
 // 所以 broker 路径只守 P2-A 红线：radio(1001)/shell(2000) 以及所有 <10000 的
 // 系统公共身份一律拒绝；0/1000 与 uid>=10000 放行，交给闸门 2（module_allowed）
@@ -499,7 +519,7 @@ fn log_prio(prio: c_int, msg: &str) {
     }
 
     // 开机早期 logcat 不可靠，同时落盘
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(LOG_FILE) {
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(log_file_path()) {
         let _ = writeln!(f, "[{}] {}", std::process::id(), msg);
     }
 }
@@ -510,28 +530,6 @@ fn log(msg: &str) {
 
 fn log_err(msg: &str) {
     log_prio(LOG_ERROR, msg);
-}
-
-/// beta8 §3.3：读对端进程的 SELinux 域（`/proc/<pid>/attr/current`），**仅供日志观测**。
-///
-/// 用途：真机可直接看出调用发生在 pre*Specialize（`u:r:zygote:s0`，uid 0）还是
-/// post-specialize（`u:r:untrusted_app:s0`），为以后收紧 App 域规则攒数据。
-/// 读失败（进程已退出 / SELinux 拒绝 / 非 Android 环境）一律返回 `?`，不参与任何判定。
-fn peer_scontext(pid: i32) -> String {
-    if pid <= 0 {
-        return "?".to_string();
-    }
-    match fs::read_to_string(format!("/proc/{pid}/attr/current")) {
-        Ok(s) => {
-            let t = s.trim();
-            if t.is_empty() {
-                "?".to_string()
-            } else {
-                t.to_string()
-            }
-        }
-        Err(_) => "?".to_string(),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -897,7 +895,7 @@ fn serve_module_companion(client_fd: c_int, id: &str) {
 // ---------------------------------------------------------------------------
 
 fn main() {
-    log("=== zl_companion start (v0.2.0 匿名 socketpair broker + 零 SELinux 策略) ===");
+    log("=== zl_companion start (v0.3.0 匿名 socketpair broker + 零 SELinux 策略) ===");
     // 记下自己的域：万一 sockcreate 失败，排查 sepolicy 时需要知道 socket 实际落在哪个域
     if let Ok(ctx) = fs::read_to_string("/proc/self/context") {
         log(&format!("self context: {}", ctx.trim()));
@@ -1115,9 +1113,8 @@ fn main() {
                     }
                     let dir = format!("/data/adb/modules/{id}");
                     log(&format!(
-                        "REQ_MODULE_DIR id={id} uid={} scontext={}",
-                        cred.uid,
-                        peer_scontext(cred.pid)
+                        "REQ_MODULE_DIR id={id} uid={}",
+                        cred.uid
                     ));
                     send_dir_fd(client_fd, &dir);
                 }
@@ -1146,9 +1143,8 @@ fn main() {
                 }
             };
             log(&format!(
-                "REQ_COMPANION id={id} uid={} scontext={}",
-                cred.uid,
-                peer_scontext(cred.pid)
+                "REQ_COMPANION id={id} uid={}",
+                cred.uid
             ));
             // P0 闸门 2：0x02 会 dlopen 模块的 .so 并以 root 执行它的 entry，
             // 未启用模块必须挡在 spawn 之前，不能等进了线程再判断。
@@ -1370,7 +1366,7 @@ mod tests {
     #[test]
     fn ordinary_uid_denied_when_list_missing() {
         // 真机上 allow.list 不存在时快照为空集合 —— 普通 App 一律拒绝
-        if std::path::Path::new(ALLOW_LIST).exists() {
+        if std::path::Path::new(&allow_list_path()).exists() {
             return; // 宿主环境被污染，跳过
         }
         let a = allow_snapshot();
@@ -1380,7 +1376,7 @@ mod tests {
 
     #[test]
     fn unknown_module_denied_when_lists_missing() {
-        if ENABLED_LISTS
+        if enabled_lists()
             .iter()
             .any(|p| std::path::Path::new(p).exists())
         {
@@ -1569,11 +1565,12 @@ fn serve_brokered_client(ctrl_fd: c_int, cred: libc::ucred, payload_entry: Optio
 }
 
 fn run_broker_loop(payload_entry: Option<usize>) {
-    if let Some(dir) = std::path::Path::new(BROKER_SOCK_PATH).parent() {
+    let broker_path = broker_sock_path();
+    if let Some(dir) = std::path::Path::new(&broker_path).parent() {
         let _ = fs::create_dir_all(dir);
     }
-    let _ = fs::remove_file(BROKER_SOCK_PATH);
-    let Ok(c_sock) = CString::new(BROKER_SOCK_PATH) else { return };
+    let _ = fs::remove_file(&broker_path);
+    let Ok(c_sock) = CString::new(broker_path.as_str()) else { return };
     let Some((addr, len)) = (unsafe { sockaddr_un(&c_sock) }) else { return };
 
     // 不设置自定义 sockcreate：su <-> su 通信天然合法，零 SELinux 策略
@@ -1585,7 +1582,7 @@ fn run_broker_loop(payload_entry: Option<usize>) {
         return;
     }
     if unsafe { libc::bind(listen_fd, &addr as *const _ as *const libc::sockaddr, len) } != 0 {
-        log_err(&format!("[broker] bind {BROKER_SOCK_PATH} failed: {}", std::io::Error::last_os_error()));
+        log_err(&format!("[broker] bind {broker_path} failed: {}", std::io::Error::last_os_error()));
         unsafe { libc::close(listen_fd) };
         return;
     }
@@ -1598,7 +1595,7 @@ fn run_broker_loop(payload_entry: Option<usize>) {
         unsafe { libc::close(listen_fd) };
         return;
     }
-    log(&format!("[broker] listening on {BROKER_SOCK_PATH} (0600 root:root, zero-sepolicy)"));
+    log(&format!("[broker] listening on {broker_path} (0600 root:root, zero-sepolicy)"));
 
     loop {
         let cfd = unsafe {

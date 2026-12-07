@@ -8,6 +8,7 @@ pub mod lazy;
 pub mod conceal;
 pub mod logcfg;
 pub mod stack;
+pub mod circuit;
 
 #[cfg(feature = "demangle")]
 pub mod signature;

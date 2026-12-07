@@ -1,6 +1,5 @@
-# ZLoader Core 注入白名单（WebUI 可随时可视化编辑并热重载）
+# ZLoader-Vega 默认注入白名单（可在 WebUI 中可视化勾选并零中断热重载）
 uid:1000
 uid:1001
-org.matrix.vector.manager
-com.coloros.calculator
 uid:2000
+org.matrix.vector.manager

@@ -10,12 +10,14 @@ OUTDIR="${1:-$HERE/../deliverables/diag_$(date +%Y%m%d_%H%M%S)}"
 export MSYS_NO_PATHCONV=1
 
 # --- 找 adb ---
-if command -v adb >/dev/null 2>&1; then
+if [ -n "${ZL_ADB:-}" ] && [ -x "$ZL_ADB" ]; then
+  ADB="$ZL_ADB"
+elif command -v adb >/dev/null 2>&1; then
   ADB=adb
-elif [ -x "/c/Users/VIP/zloader-tc/platform-tools/adb.exe" ]; then
-  ADB="/c/Users/VIP/zloader-tc/platform-tools/adb.exe"
+elif [ -x "$HOME/zloader-tc/platform-tools/adb.exe" ]; then
+  ADB="$HOME/zloader-tc/platform-tools/adb.exe"
 else
-  echo "找不到 adb，请把 platform-tools 加进 PATH" >&2; exit 1
+  echo "找不到 adb（可设置 ZL_ADB 环境变量指定，或把 platform-tools 加进 PATH）" >&2; exit 1
 fi
 
 echo "== adb: $ADB"

@@ -1,8 +1,10 @@
 use std::{fmt, fs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use anyhow::{bail, Context, Result};
 use cpp_demangle::{DemangleOptions, DemangleWrite, Symbol};
-use object::{File, Object, ObjectKind, ObjectSection, ObjectSymbol};
+use object::{File, Object, ObjectKind, ObjectSection, ObjectSymbol, SymbolFlags};
 
 pub struct ArgCounter {
     count: usize
@@ -35,19 +37,69 @@ impl ArgCounter {
     }
 }
 
-pub fn resolve<P : AsRef<Path>>(library: P, name: &str) -> Result<usize> {
-    let data = fs::read(library)?;
-    let object = File::parse(data.as_slice())?;
+struct CachedSymbols {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    symbols: Arc<HashMap<String, (usize, u8)>>,
+}
 
-    object.dynamic_symbols().chain(object.symbols())
-        .find_map(|sym| {
-            if sym.name() == Ok(name) {
-                Some(sym.address() as usize)
-            } else {
-                None
+static SYMBOL_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSymbols>>> = OnceLock::new();
+
+/// 进程内缓存动态符号表：v0.2.5 对每个外部导入优先在本地 libc/liblog 解析，
+/// 同一库会被查询几十次；不能每次都重新读 1MB+ 的 ELF 再扫一遍符号。
+pub fn resolve<P : AsRef<Path>>(library: P, name: &str) -> Result<usize> {
+    let path = library.as_ref().to_path_buf();
+    let meta = fs::metadata(&path).ok();
+    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let modified = meta.and_then(|m| m.modified().ok());
+    let cache = SYMBOL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(&path) {
+            if entry.len == len && entry.modified == modified {
+                return match entry.symbols.get(name) {
+                    Some((_, 10)) => bail!("symbol `{name}` is STT_GNU_IFUNC, requires remote dlsym"),
+                    Some((addr, _)) => Ok(*addr),
+                    None => Err(anyhow::anyhow!(
+                        "failed to resolve symbol {name} (or IFUNC requires dlsym)"
+                    )),
+                };
             }
-        })
-        .context(format!("failed to resolve symbol {name}"))
+        }
+    }
+
+    let data = fs::read(&path)?;
+    let object = File::parse(data.as_slice())?;
+    let mut map: HashMap<String, (usize, u8)> = HashMap::new();
+    for sym in object.dynamic_symbols().chain(object.symbols()) {
+        // P0 收口：只缓存已定义且地址非零的符号。SHN_UNDEF 占位符（例如 liblog.so
+        // 导出表中未定义的 free / __cxa_atexit）若被缓存为 0，GOT 会被写成
+        // liblog_base + 0，目标进程必崩 SIGSEGV。
+        if sym.is_undefined() || sym.address() == 0 {
+            continue;
+        }
+        let Ok(sym_name) = sym.name() else { continue };
+        let st_type = match sym.flags() {
+            SymbolFlags::Elf { st_info, .. } => st_info & 0xf,
+            _ => 0,
+        };
+        // .dynsym 在前、.symtab 在后：先出现的条目（含 STT_GNU_IFUNC=10）
+        // 不得被后扫到的 .symtab 覆盖。
+        map.entry(sym_name.to_string()).or_insert((sym.address() as usize, st_type));
+    }
+    let symbols = Arc::new(map);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(path, CachedSymbols {
+        len: data.len() as u64,
+        modified,
+        symbols: symbols.clone(),
+    });
+    match symbols.get(name) {
+        Some((_, 10)) => bail!("symbol `{name}` is STT_GNU_IFUNC, requires remote dlsym"),
+        Some((addr, _)) => Ok(*addr),
+        None => Err(anyhow::anyhow!("failed to resolve symbol {name} (or IFUNC requires dlsym)")),
+    }
 }
 
 pub fn resolve_for_uprobe<P : AsRef<Path>>(library: P, prefix: &str) -> Result<(String, u64)> {
@@ -143,4 +195,116 @@ pub fn resolve_vaddr_and_size<P: AsRef<Path>>(library: P, prefix: &str) -> Resul
     }
 
     internal(&data, prefix)
+}
+
+#[cfg(test)]
+mod symbols_tests {
+    use super::*;
+
+    fn put16(b: &mut [u8], o: usize, v: u16) { b[o..o + 2].copy_from_slice(&v.to_le_bytes()); }
+    fn put32(b: &mut [u8], o: usize, v: u32) { b[o..o + 4].copy_from_slice(&v.to_le_bytes()); }
+    fn put64(b: &mut [u8], o: usize, v: u64) { b[o..o + 8].copy_from_slice(&v.to_le_bytes()); }
+
+    /// 手工构造最小 ELF64：`.dynsym` 含一个 SHN_UNDEF（st_value=0）的 `free`，
+    /// 和一个已定义、非零地址的 `defined_sym`。
+    fn elf64_undefined_symbol_fixture() -> Vec<u8> {
+        let mut b = vec![0u8; 0x300];
+        b[0..4].copy_from_slice(b"\x7fELF");
+        b[4] = 2; // ELF64
+        b[5] = 1; // little endian
+        b[6] = 1;
+        put16(&mut b, 16, 3);   // ET_DYN
+        put16(&mut b, 18, 183); // EM_AARCH64
+        put32(&mut b, 20, 1);
+        put64(&mut b, 32, 64);    // e_phoff
+        put64(&mut b, 40, 0x180); // e_shoff
+        put16(&mut b, 52, 64);    // e_ehsize
+        put16(&mut b, 54, 56);    // e_phentsize
+        put16(&mut b, 56, 1);     // e_phnum
+        put16(&mut b, 58, 64);    // e_shentsize
+        put16(&mut b, 60, 4);     // e_shnum
+        put16(&mut b, 62, 3);     // e_shstrndx
+
+        // PT_LOAD（覆盖整份夹具，便于对象解析器读取 section 数据）。
+        let p0 = 64;
+        put32(&mut b, p0, 1);
+        put32(&mut b, p0 + 4, 5);
+        put64(&mut b, p0 + 8, 0);
+        put64(&mut b, p0 + 16, 0);
+        put64(&mut b, p0 + 24, 0);
+        put64(&mut b, p0 + 32, 0x300);
+        put64(&mut b, p0 + 40, 0x300);
+        put64(&mut b, p0 + 48, 0x1000);
+
+        // .dynstr @ 0x80：\0 free\0 defined_sym\0 .shstrtab\0
+        let dynstr = b"\0free\0defined_sym\0.shstrtab\0";
+        b[0x80..0x80 + dynstr.len()].copy_from_slice(dynstr);
+
+        // .dynsym @ 0xC0：3 × Elf64_Sym(24)。
+        // sym1: st_name=1 "free"，SHN_UNDEF=0，st_value=0。
+        let s1 = 0xC0 + 24;
+        put32(&mut b, s1, 1);
+        b[s1 + 4] = 0x12; // STB_GLOBAL | STT_FUNC
+        put16(&mut b, s1 + 6, 0); // st_shndx = SHN_UNDEF
+        put64(&mut b, s1 + 8, 0); // st_value = 0
+        // sym2: st_name=6 "defined_sym"，已定义，st_value=0x1234。
+        let s2 = s1 + 24;
+        put32(&mut b, s2, 6);
+        b[s2 + 4] = 0x12;
+        put16(&mut b, s2 + 6, 1);
+        put64(&mut b, s2 + 8, 0x1234);
+
+        // .shstrtab @ 0x120：\0 .dynsym\0 .dynstr\0 .shstrtab\0
+        let shstr = b"\0.dynsym\0.dynstr\0.shstrtab\0";
+        b[0x120..0x120 + shstr.len()].copy_from_slice(shstr);
+
+        // Section headers @ 0x180：null / .dynsym / .dynstr / .shstrtab。
+        let sh1 = 0x180 + 64;
+        put32(&mut b, sh1, 1);       // sh_name ".dynsym"
+        put32(&mut b, sh1 + 4, 11);  // SHT_DYNSYM
+        put64(&mut b, sh1 + 8, 0);
+        put64(&mut b, sh1 + 16, 0);
+        put64(&mut b, sh1 + 24, 0xC0); // sh_offset
+        put64(&mut b, sh1 + 32, 72);   // sh_size
+        put32(&mut b, sh1 + 40, 2);     // sh_link .dynstr
+        put32(&mut b, sh1 + 44, 0);
+        put64(&mut b, sh1 + 48, 8);     // sh_addralign
+        put64(&mut b, sh1 + 56, 24);    // sh_entsize
+
+        let sh2 = sh1 + 64;
+        put32(&mut b, sh2, 9);        // ".dynstr"
+        put32(&mut b, sh2 + 4, 3);    // SHT_STRTAB
+        put64(&mut b, sh2 + 24, 0x80);
+        put64(&mut b, sh2 + 32, dynstr.len() as u64);
+        put64(&mut b, sh2 + 48, 1);
+
+        let sh3 = sh2 + 64;
+        put32(&mut b, sh3, 0x11);     // ".shstrtab"
+        put32(&mut b, sh3 + 4, 3);
+        put64(&mut b, sh3 + 24, 0x120);
+        put64(&mut b, sh3 + 32, shstr.len() as u64);
+        put64(&mut b, sh3 + 48, 1);
+
+        b
+    }
+
+    #[test]
+    fn resolve_skips_undefined_and_zero_addr_symbols() {
+        let dir = std::env::temp_dir().join(format!("zl_sym_audit_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("liblog.so");
+        std::fs::write(&path, elf64_undefined_symbol_fixture()).unwrap();
+
+        // SHN_UNDEF + st_value=0 的占位符：必须 Err，绝不允许返回 Ok(0)。
+        let err = resolve(&path, "free")
+            .expect_err("undefined/zero 符号必须返回 Err，不能 Ok(0)");
+        assert!(
+            format!("{err:#}").contains("failed to resolve symbol free"),
+            "{err:#}"
+        );
+
+        // 对照：已定义且非零地址的符号仍应正常解析，避免合法符号被一并跳过。
+        let addr = resolve(&path, "defined_sym").expect("已定义非零符号应解析成功");
+        assert_eq!(addr, 0x1234);
+    }
 }

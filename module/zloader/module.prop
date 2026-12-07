@@ -1,6 +1,7 @@
 id=zloader_core
 name=ZLoader-Vega
-version=v0.2.0
-versionCode=200
+version=v0.3.0
+versionCode=300
 author=wangxin3531 / Mufanc
-description=Process-level Zygisk API v4/v5 injection runtime (tracepoint + stack trampoline). Supports Android 12–17 (ARM64/ARM32, Kernel 5.10–6.x).
+description=eBPF-based Zygote process injection framework | Android 12–17 | ARM64/ARM32 | Kernel 5.10–6.x
+updateJson=https://raw.githubusercontent.com/wangxin3531/ZLoader-Vega/main/update.json

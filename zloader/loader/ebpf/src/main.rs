@@ -4,21 +4,28 @@
 use core::cmp;
 
 use aya_ebpf::{EbpfContext, helpers};
-use aya_ebpf::bindings::{BPF_ANY, BPF_EXIST};
+use aya_ebpf::bindings::BPF_ANY;
 use aya_ebpf::macros::{map, tracepoint, uprobe};
-use aya_ebpf::maps::{LruHashMap, RingBuf};
+#[cfg(not(feature = "perf-channel"))]
+use aya_ebpf::maps::RingBuf;
+#[cfg(feature = "perf-channel")]
+use aya_ebpf::maps::PerfEventArray;
+use aya_ebpf::maps::LruHashMap;
 use aya_ebpf::programs::{ProbeContext, TracePointContext};
 use aya_log_ebpf::{debug, error};
 use seq_macro::seq;
 
 use ebpf_common::{EbpfEvent, UID_KEY_TAG, ALLOW_ALL_KEY,
-                  VAL_ZYGOTE, BIT_INJECT, VAL_ALLOW_ALL};
+                  VAL_ZYGOTE, BIT_INJECT, VAL_ALLOW_ALL, is_isolated_app,
+                  is_nested_zygote_comm};
 
 // v1.0.3：32 位 zygote 的 comm 就是 `zygote`（后跟 NUL），前缀与 zygote64 相同，
 // 所以这里必须带上结尾的 NUL 做**精确**匹配，否则会把 64 位 zygote 也吞进来。
 // strcmp16 按 min(len) 比较：b"zygote\0" 会把 "zygote64" 的第 7 字节 '6' 和 0 比出差异。
 const ZYGOTE_NAME: &[u8] = b"zygote64";
 const ZYGOTE_NAME_32: &[u8] = b"zygote\0";
+/// AID_WEBVIEW_ZYGOTE：webview_zygote 的固定 app id，必须无条件放行。
+const AID_WEBVIEW_ZYGOTE: u32 = 1053;
 const IS_DEBUG: bool = cfg!(is_debug);
 
 #[repr(u32)]
@@ -35,11 +42,19 @@ enum ProcessState {
     Injected
 }
 
+// v0.2.1：事件通道双轨。默认 RingBuf；内核裁剪 BPF_MAP_TYPE_RINGBUF 时，
+// xbuild / build_linux.sh 用 `--features perf-channel` 产出另一份字节码，
+// 由 userspace 在加载期探测并切换。两份共用同一套事件结构与探针逻辑。
+#[cfg(not(feature = "perf-channel"))]
 #[map]
 // 上游是 0x1000(4 KB)。开机时几十个进程同时 fork，22 字节一个事件很快就会塞满，
 // 一旦塞满 emit() 返回 false —— 而下面那三处的恢复动作原本被包在 IS_DEBUG 里，
 // 于是一批进程就永久停在 SIGSTOP。这里放大到 64 KB。
 static mut EVENT_CHANNEL: RingBuf = RingBuf::with_byte_size(0x10000, 0);
+
+#[cfg(feature = "perf-channel")]
+#[map]
+static mut EVENT_CHANNEL: PerfEventArray<EbpfEvent> = PerfEventArray::new(0);
 
 // 上游这里是 Array<i32> 单槽(with_max_entries(1))，只能记一个 zygote。
 // 但 MTK 机型同时跑两个 zygote64（2026-11-09 实测 RMX5060：pid 1118 和 1123，
@@ -130,10 +145,11 @@ fn strcmp16(str1: &[u8], str2: &[u8]) -> bool {
 }
 
 
+#[cfg(not(feature = "perf-channel"))]
 #[inline(always)]
-fn emit<T: 'static>(value: T) -> bool {
+fn emit<C: EbpfContext>(_ctx: &C, value: EbpfEvent) -> bool {
     unsafe {
-        let entry = EVENT_CHANNEL.reserve::<T>(0);
+        let entry = EVENT_CHANNEL.reserve::<EbpfEvent>(0);
         let mut entry = match entry {
             Some(entry) => entry,
             None => return false
@@ -143,6 +159,15 @@ fn emit<T: 'static>(value: T) -> bool {
         entry.submit(0);
     }
 
+    true
+}
+
+#[cfg(feature = "perf-channel")]
+#[inline(always)]
+fn emit<C: EbpfContext>(ctx: &C, value: EbpfEvent) -> bool {
+    unsafe {
+        EVENT_CHANNEL.output(ctx, &value, 0);
+    }
     true
 }
 
@@ -199,8 +224,9 @@ fn is_32_bit() -> bool {
         helpers::bpf_get_current_task() as *const TaskStruct
     };
 
-    let thread_info = unsafe {
-        helpers::bpf_probe_read_kernel(&(*task).thread_info).unwrap()
+    let thread_info = match unsafe { helpers::bpf_probe_read_kernel(&(*task).thread_info) } {
+        Ok(v) => v,
+        Err(_) => return false,
     };
 
     let flags = thread_info.flags;
@@ -225,7 +251,24 @@ pub fn handle_task_task_rename(ctx: TracePointContext) -> u32 {
 
     let event: &TaskRenameEvent = ctx.as_event();
 
-    if strcmp16(&event.new_comm, ZYGOTE_NAME) || strcmp16(&event.new_comm, ZYGOTE_NAME_32) {
+    // v0.3.0 P0：先把 16 字节 comm 从 ctx 的固定偏移拷到 BPF 栈数组，再交给
+    // 带变长索引/循环的判定函数。直接传 `&event.new_comm` 会让 LLVM 生成对
+    // 修改后 ctx 指针的算术/解引用，5.10–6.x Verifier 报
+    // `dereference of modified ctx ptr ... disallowed`，整支程序被拒载。
+    // 这里用 volatile 逐字节读，确保产出的始终是栈上对象，不是 ctx 切片。
+    let mut new_comm = [0u8; 16];
+    seq!(i in 0 .. 16 {
+        new_comm[i] = unsafe { core::ptr::read_volatile(&event.new_comm[i]) };
+    });
+
+    // v0.2.8：AppZygote / WebViewZygote 绝不进入 ZYGOTE_PID 注入表。
+    // 它们不是普通 App 的 SpecializeCommon 生命周期，写表会让用户态误 ptrace，
+    // 干扰 AMS / WebView 的 AppZygote 握手，严重时直接卡死 system_server。
+    if is_nested_zygote_comm(&new_comm) {
+        return 0;
+    }
+
+    if strcmp16(&new_comm, ZYGOTE_NAME) || strcmp16(&new_comm, ZYGOTE_NAME_32) {
         // 先把 pid 拷到局部变量再用。
         // 直接写 &event.pid 会让编译器把 ctx 指针原地 += 8 再解引用，
         // verifier 会报 "dereference of modified ctx ptr ... disallowed"。
@@ -235,7 +278,7 @@ pub fn handle_task_task_rename(ctx: TracePointContext) -> u32 {
             debug!(&ctx, "zygote (re)started: {}", pid);
         }
 
-        if !emit(EbpfEvent::ZygoteStarted(pid)) && IS_DEBUG {
+        if !emit(&ctx, EbpfEvent::ZygoteStarted(pid)) && IS_DEBUG {
             error!(&ctx, "failed to notify zygote start");
         }
 
@@ -283,11 +326,23 @@ pub fn handle_task_task_newtask(ctx: TracePointContext) -> u32 {
         return 0
     }
 
+    // v0.2.8：主 zygote fork 嵌套 Zygote 时，子进程也不能标成待注入。
+    // task_newtask 的 comm 是子进程名；命中 app_zygote/webview_zygote 直接放行。
+    // v0.3.0 P0：同样先固定偏移拷到栈数组，避免把 ctx 内存切片交给带变长
+    // 索引的函数，触发 Verifier 的 `dereference of modified ctx ptr` 拒载。
+    let mut child_comm = [0u8; 16];
+    seq!(i in 0 .. 16 {
+        child_comm[i] = unsafe { core::ptr::read_volatile(&event._comm[i]) };
+    });
+    if is_nested_zygote_comm(&child_comm) {
+        return 0;
+    }
+
     if IS_DEBUG {
         debug!(&ctx, "zygote forked: {} -> {} (clone_flags={:x})", current_pid, child_pid, event.clone_flags);
     }
 
-    if !emit(EbpfEvent::ZygoteForked(event.pid)) && IS_DEBUG {
+    if !emit(&ctx, EbpfEvent::ZygoteForked(event.pid)) && IS_DEBUG {
         error!(&ctx, "failed to notify zygote fork");
     }
 
@@ -324,7 +379,7 @@ pub fn handle_sched_sched_process_exit(ctx: TracePointContext) -> u32 {
                 debug!(&ctx, "zygote crashed ({})", pid);
             }
 
-            if !emit(EbpfEvent::ZygoteCrashed(pid)) && IS_DEBUG {
+            if !emit(&ctx, EbpfEvent::ZygoteCrashed(pid)) && IS_DEBUG {
                 error!(&ctx, "failed to notify zygote crashed");
             }
 
@@ -339,11 +394,7 @@ pub fn handle_sched_sched_process_exit(ctx: TracePointContext) -> u32 {
 }
 
 
-#[repr(C)]
-struct SyscallEnterEvent {
-    id: i64,
-    args: [u64; 6]
-}
+
 
 #[tracepoint]
 pub fn handle_raw_syscalls_sys_enter(ctx: TracePointContext) -> u32 {
@@ -392,7 +443,7 @@ pub fn handle_raw_syscalls_sys_exit(ctx: TracePointContext) -> u32 {
 
             stop_current();
 
-            if !emit(EbpfEvent::RequireUmount(current_pid)) {
+            if !emit(&ctx, EbpfEvent::RequireUmount(current_pid)) {
                 if IS_DEBUG {
                     error!(&ctx, "failed to require umount");
                 }
@@ -447,6 +498,12 @@ pub fn handle_sys_exit_setresuid(ctx: TracePointContext) -> u32 {
         return 0;
     }
 
+    // Android isolated_app (99000..99999) 与 app_zygote/webview_zygote (90000..98999)
+    // 处于受限域，不参与注入；webview_zygote 自身在 AID 1053 下，也必须放行。
+    if is_isolated_app(gid as u32) || (gid as u32) % 100_000 == AID_WEBVIEW_ZYGOTE {
+        return 0;
+    }
+
     // 位标志前置过滤：allow_all 或该 gid 带 BIT_INJECT 才继续
     let allowed = unsafe {
         let allow_all = ZYGOTE_PID
@@ -466,7 +523,7 @@ pub fn handle_sys_exit_setresuid(ctx: TracePointContext) -> u32 {
     }
 
     stop_current();
-    if !emit(EbpfEvent::RequireInjectTp(pid, gid)) {
+    if !emit(&ctx, EbpfEvent::RequireInjectTp(pid, gid)) {
         if IS_DEBUG {
             error!(&ctx, "failed to require inject (tracepoint)");
         }
@@ -499,7 +556,7 @@ pub fn handle_sys_exit_setresuid_probe(ctx: TracePointContext) -> u32 {
     }
 
     let pid = current_pid();
-    if !emit(EbpfEvent::TraceProbe(pid)) && IS_DEBUG {
+    if !emit(&ctx, EbpfEvent::TraceProbe(pid)) && IS_DEBUG {
         error!(&ctx, "failed to emit trace probe");
     }
     0
@@ -519,6 +576,17 @@ pub fn handle_specialize_common(ctx: ProbeContext) -> u32 {
         let gid_raw: u64 = ctx.arg(2)?;
         let uid: u64 = if is32 { uid_raw & 0xFFFF_FFFF } else { uid_raw };
         let gid: u64 = if is32 { gid_raw & 0xFFFF_FFFF } else { gid_raw };
+
+        // isolated_app (99000..99999) 与 app_zygote/webview_zygote（90000..98999）
+        // 多用户安全按 app_id 取模；webview_zygote 的 AID 1053 单独兜底；
+        // 隔离进程直接放行，绝不 SIGSTOP/派发事件。
+        if is_isolated_app(uid as u32)
+            || is_isolated_app(gid as u32)
+            || (uid as u32) % 100_000 == AID_WEBVIEW_ZYGOTE
+            || (gid as u32) % 100_000 == AID_WEBVIEW_ZYGOTE
+        {
+            return None;
+        }
 
         // 同上：非白名单 uid 直接走人，不再 stop_current()。
         //   key = uid|UID_KEY_TAG, value==2 → 白名单 uid
@@ -592,7 +660,7 @@ pub fn handle_specialize_common(ctx: ProbeContext) -> u32 {
 
         stop_current();
 
-        if !emit(EbpfEvent::RequireInject(current_pid, lr, sp, pc)) {
+        if !emit(ctx, EbpfEvent::RequireInject(current_pid, lr, sp, pc)) {
             if IS_DEBUG {
                 error!(ctx, "failed to require inject");
             }

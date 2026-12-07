@@ -9,9 +9,10 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 OUTDIR="${1:-$HERE/../deliverables/bootlog_$(date +%Y%m%d_%H%M%S)}"
 export MSYS_NO_PATHCONV=1
 
-if command -v adb >/dev/null 2>&1; then ADB=adb
-elif [ -x "/c/Users/VIP/zloader-tc/platform-tools/adb.exe" ]; then ADB="/c/Users/VIP/zloader-tc/platform-tools/adb.exe"
-else echo "找不到 adb" >&2; exit 1; fi
+if [ -n "${ZL_ADB:-}" ] && [ -x "$ZL_ADB" ]; then ADB="$ZL_ADB"
+elif command -v adb >/dev/null 2>&1; then ADB=adb
+elif [ -x "$HOME/zloader-tc/platform-tools/adb.exe" ]; then ADB="$HOME/zloader-tc/platform-tools/adb.exe"
+else echo "找不到 adb（可设置 ZL_ADB 环境变量指定）" >&2; exit 1; fi
 
 mkdir -p "$OUTDIR"
 LOG="$OUTDIR/boot.logcat"

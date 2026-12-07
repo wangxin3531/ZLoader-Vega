@@ -1,6 +1,6 @@
 use std::ffi::{c_void, CStr, CString};
 use std::fs::File;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::ptr;
 use std::sync::Arc;
 
@@ -30,15 +30,16 @@ fn dlerror() -> Result<()> {
     bail!("dlopen failed: {err}");
 }
 
-/// v0.1-beta9：加载句柄有两种来源。
+/// 加载句柄有两种来源。
 ///
 /// * `Custom` —— 自研用户态 ELF 加载器，**不进系统 linker 的 soinfo 链表**，
 ///   `dl_iterate_phdr` / `solist` 看不到；
-/// * `System` —— beta8 的 `memfd + android_dlopen_ext` 兜底路径。
+/// * `System` —— `memfd + android_dlopen_ext` 的标准 linker 路径。
 ///
-/// 二分开关：`/dev/zloader-lsposed/use_system_linker.flag` 或环境变量
-/// `ZLOADER_USE_SYSTEM_LINKER=1` 强制走 System；自研加载器遇到 PT_TLS /
-/// DT_TEXTREL / 未支持重定位 / 强未定义符号缺失时自动回退 System。
+/// v0.2.2 最终收口：默认走 `Custom`（自研用户态 ELF 加载器）；遇到不支持的
+/// ELF 特性或加载失败时安全回退 `System`（匿名 `memfd` + `android_dlopen_ext`，
+/// 返回后立即 `drop(memfd)`）。`use_system_linker.flag` /
+/// `ZLOADER_USE_SYSTEM_LINKER=1` 作为最高优先级应急开关，强制走 `System`。
 #[derive(Clone)]
 pub enum LibraryHandle {
     Custom(Arc<CustomLibraryHandle>),
@@ -49,25 +50,12 @@ unsafe impl Send for LibraryHandle {}
 unsafe impl Sync for LibraryHandle {}
 
 impl LibraryHandle {
-    /// 仅 System 句柄有裸指针；Custom 句柄返回 null（统一用 `close()` 卸载）。
-    pub fn as_ptr(self) -> *mut c_void {
-        match self {
-            Self::System(p) => p as *mut c_void,
-            Self::Custom(_) => ptr::null_mut(),
-        }
-    }
-
     pub const fn null() -> Self {
         Self::System(ptr::null())
     }
 
     pub fn is_null(&self) -> bool {
         matches!(self, Self::System(p) if p.is_null())
-    }
-
-    /// 是否由自研加载器加载（WebUI 状态栏用得上）。
-    pub fn is_custom(&self) -> bool {
-        matches!(self, Self::Custom(_))
     }
 
     /// 统一卸载：Custom 走 fini + munmap，System 走 libc::dlclose。
@@ -85,11 +73,93 @@ impl LibraryHandle {
 }
 
 fn force_system_linker() -> bool {
-    std::env::var_os("ZLOADER_USE_SYSTEM_LINKER").is_some_and(|v| v == "1")
-        || std::path::Path::new("/dev/zloader-lsposed/use_system_linker.flag").exists()
+    if std::env::var_os("ZLOADER_USE_SYSTEM_LINKER").is_some_and(|v| v == "1") {
+        return true;
+    }
+    if let Some(v) = std::env::var_os("ZLOADER_VARDIR") {
+        if std::path::Path::new(&v).join("use_system_linker.flag").exists() {
+            return true;
+        }
+    }
+    [
+        "/dev/zloader-lsposed/use_system_linker.flag",
+        "/debug_ramdisk/zloader-lsposed/use_system_linker.flag",
+        "/data/adb/modules/zloader_core/use_system_linker.flag",
+        "/data/adb/zloader-vector/use_system_linker.flag",
+        "/data/adb/zloader-probe/use_system_linker.flag",
+    ].iter().any(|p| std::path::Path::new(p).exists())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DlopenStrategy {
+    System,
+    Private,
+}
+
+/// 纯判定辅助函数：默认走私有 ELF 加载器；仅当显式开启强制系统 linker 时走 System。
+fn select_dlopen_strategy(force_system: bool) -> DlopenStrategy {
+    if force_system {
+        DlopenStrategy::System
+    } else {
+        DlopenStrategy::Private
+    }
+}
+
+fn errno_interrupted() -> bool {
+    std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+}
+
+fn create_memfd() -> Result<OwnedFd> {
+    // 空名 memfd：maps 显示 `/memfd: (deleted)`，不暴露磁盘路径。
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_memfd_create,
+            ::common::memfd::MEMFD_NAME_C.as_ptr() as *const libc::c_char,
+            1u32, // MFD_CLOEXEC
+        ) as libc::c_int
+    };
+    if fd < 0 {
+        return Err(anyhow::anyhow!("memfd_create: {}", std::io::Error::last_os_error()));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// 把来源 fd 完整拷贝到匿名 memfd。用 pread，保留调用方 fd 的偏移。
+fn copy_to_memfd(src: BorrowedFd) -> Result<OwnedFd> {
+    let dst = create_memfd()?;
+    let mut off: libc::off_t = 0;
+    let mut buf = [0u8; 1 << 16];
+    loop {
+        let n = unsafe {
+            libc::pread(src.as_raw_fd(), buf.as_mut_ptr() as *mut libc::c_void, buf.len(), off)
+        };
+        if n < 0 {
+            if errno_interrupted() { continue; }
+            return Err(anyhow::anyhow!("pread: {}", std::io::Error::last_os_error()));
+        }
+        if n == 0 { break; }
+        let n = n as usize;
+        let mut done = 0usize;
+        while done < n {
+            let w = unsafe {
+                libc::write(dst.as_raw_fd(), buf.as_ptr().add(done) as *const libc::c_void, n - done)
+            };
+            if w < 0 {
+                if errno_interrupted() { continue; }
+                return Err(anyhow::anyhow!("write memfd: {}", std::io::Error::last_os_error()));
+            }
+            if w == 0 { return Err(anyhow::anyhow!("write memfd: 短写")); }
+            done += w as usize;
+        }
+        off = off.saturating_add(n as libc::off_t);
+    }
+    unsafe { libc::lseek(dst.as_raw_fd(), 0, libc::SEEK_SET); }
+    Ok(dst)
 }
 
 fn system_dlopen(fd: BorrowedFd, flags: libc::c_int) -> Result<LibraryHandle> {
+    // 调试档也不能把磁盘路径交给 linker：先把来源 fd 拷成匿名 memfd。
+    let memfd = copy_to_memfd(fd)?;
     // filename 只作 soinfo 的 soname 标识，不参与路径查找；必须非空。
     let filename = ::common::memfd::MEMFD_SONAME.as_ptr() as *const libc::c_char;
     let info = ExtInfo {
@@ -97,58 +167,82 @@ fn system_dlopen(fd: BorrowedFd, flags: libc::c_int) -> Result<LibraryHandle> {
         reserved_addr: ptr::null(),
         reserved_size: 0,
         relro_fd: 0,
-        library_fd: fd.as_raw_fd(),
+        library_fd: memfd.as_raw_fd(),
         library_fd_offset: 0,
         library_namespace: ptr::null(),
     };
     unsafe {
         let handle = android_dlopen_ext(filename, flags, &info);
         if handle.is_null() {
-            dlerror()?;
+            let err = CStr::from_ptr(libc::dlerror()).to_string_lossy().into_owned();
+            drop(memfd);
+            return Err(anyhow::anyhow!("dlopen failed: {err}"));
         }
+        // Bionic 的 ANDROID_DLEXT_USE_LIBRARY_FD 只在 android_dlopen_ext 调用期间
+        // 用 library_fd 完成 ELF mmap，不接管 FD 所有权，也不会在 dlclose 时关闭它。
+        // 返回后立即释放 OwnedFd，避免每个目标进程永久泄漏 /memfd: (deleted)。
+        drop(memfd);
         Ok(LibraryHandle::System(handle))
     }
 }
 
-/// 加载 ELF fd。默认走自研加载器；不可安全处理时无缝回退 beta8 路径。
-pub fn dlopen_fd(fd: BorrowedFd, flags: libc::c_int) -> Result<LibraryHandle> {
-    if force_system_linker() {
-        return system_dlopen(fd, flags);
-    }
-    // 用 dup 出来的 fd 读完整 ELF。注意：dup 共享文件偏移，`read_to_end` 会把偏移推到
-    // EOF，而回退路径 `android_dlopen_ext(USE_LIBRARY_FD)` 用的还是调用方那个 fd。
-    // 这里改用 pread（read_at），既不依赖也不改动任何一方的偏移。
+/// 用 dup 出来的 fd 读完整 ELF。用 pread（read_at）既不依赖也不改动调用方偏移。
+fn read_fd_bytes(fd: BorrowedFd) -> Result<Vec<u8>> {
     let dup = unsafe { libc::dup(fd.as_raw_fd()) };
-    if dup >= 0 {
-        let file = unsafe { File::from_raw_fd(dup) };
-        let mut bytes = Vec::new();
-        let mut ok = true;
-        let mut off = 0u64;
-        let mut buf = [0u8; 1 << 16];
-        loop {
-            use std::os::unix::fs::FileExt;
-            match file.read_at(&mut buf, off) {
-                Ok(0) => break,
-                Ok(n) => { bytes.extend_from_slice(&buf[..n]); off += n as u64; }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => { ok = false; break; }
+    if dup < 0 {
+        return Err(anyhow::anyhow!("dup payload fd: {}", std::io::Error::last_os_error()));
+    }
+    let file = unsafe { File::from_raw_fd(dup) };
+    let mut bytes = Vec::new();
+    let mut off = 0u64;
+    let mut buf = [0u8; 1 << 16];
+    loop {
+        use std::os::unix::fs::FileExt;
+        match file.read_at(&mut buf, off) {
+            Ok(0) => break,
+            Ok(n) => {
+                bytes.extend_from_slice(&buf[..n]);
+                off += n as u64;
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(anyhow::anyhow!("payload fd 读取失败: {e}")),
         }
-        if ok && !bytes.is_empty() {
-            match elf_loader::load(&bytes) {
+    }
+    if bytes.is_empty() {
+        return Err(anyhow::anyhow!("payload fd 为空"));
+    }
+    Ok(bytes)
+}
+
+/// 加载 ELF fd。默认走自研私有 ELF 加载器（`elf_loader::load`）；
+/// 遇到不支持的 ELF 特性或失败时安全回退标准 linker（匿名 memfd + `android_dlopen_ext`），
+/// 绝不中断应用启动。
+pub fn dlopen_fd(fd: BorrowedFd, flags: libc::c_int) -> Result<LibraryHandle> {
+    let force = force_system_linker();
+    match select_dlopen_strategy(force) {
+        DlopenStrategy::System => {
+            crate::abi::trace_api("[dlfcn] force system linker via anonymous memfd");
+            system_dlopen(fd, flags)
+        }
+        DlopenStrategy::Private => {
+            match read_fd_bytes(fd).and_then(|bytes| elf_loader::load(&bytes)) {
                 Ok(h) => {
                     crate::abi::trace_api("[elf-loader] custom ELF load ok (bypass system linker)");
-                    return Ok(LibraryHandle::Custom(Arc::new(h)));
+                    Ok(LibraryHandle::Custom(Arc::new(h)))
                 }
                 Err(err) => {
-                    // 回退是设计内的安全网：PT_TLS / DT_TEXTREL / 未支持重定位一律
-                    // 降级到 beta8 的 memfd + android_dlopen_ext，绝不强行继续。
-                    crate::abi::trace_api(&format!("[elf-loader] fallback to system linker: {err}"));
+                    let kind = err
+                        .downcast_ref::<elf_loader::ElfLoadError>()
+                        .map(|e| e.kind_tag())
+                        .unwrap_or("Other");
+                    crate::abi::trace_api_err(&format!(
+                        "[elf-loader] private load failed, fallback to system linker [kind={kind}]: {err:#}"
+                    ));
+                    system_dlopen(fd, flags)
                 }
             }
         }
     }
-    system_dlopen(fd, flags)
 }
 
 pub fn dlsym(handle: &LibraryHandle, symbol: &str) -> Result<*const c_void> {
@@ -166,4 +260,31 @@ pub fn dlsym(handle: &LibraryHandle, symbol: &str) -> Result<*const c_void> {
             }
         }
     }
+}
+
+#[cfg(test)]
+mod dlopen_strategy_tests {
+    use super::*;
+
+    #[test]
+    fn default_uses_private_elf_loader() {
+        assert_eq!(select_dlopen_strategy(false), DlopenStrategy::Private);
+    }
+
+    #[test]
+    fn force_system_overrides_default() {
+        assert_eq!(select_dlopen_strategy(true), DlopenStrategy::System);
+    }
+    #[test]
+    fn memfd_is_closed_immediately_after_drop() {
+        let fd = create_memfd().expect("memfd_create 必须成功");
+        let raw = fd.as_raw_fd();
+        drop(fd);
+        let rc = unsafe { libc::fcntl(raw, libc::F_GETFD) };
+        assert_eq!(
+            rc, -1,
+            "drop(OwnedFd) 后 fd {raw} 必须已关闭，实际 fcntl={rc}"
+        );
+    }
+
 }

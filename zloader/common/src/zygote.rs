@@ -33,6 +33,39 @@ pub fn sdk_version() -> i32 {
 pub const SDK_MIN: i32 = 31;
 pub const SDK_MAX: i32 = 37;
 
+/// 嵌套 Zygote（AppZygote / WebViewZygote）的 comm 判定。
+///
+/// 这些进程由 zygote fork 但不承载普通 App 的 SpecializeCommon 生命周期，
+/// 不能进入 ZYGOTE_PID 注入表，也不能被 ptrace 注入；否则会干扰 AMS /
+/// WebView 的 AppZygote 握手，严重时直接卡死 system_server。
+///
+/// Android 的 comm 可能带结尾 NUL / 换行，也可能是 `app_zygote32/64` 变体；
+/// 这里按 NUL 截断并剥离尾部 CR/LF 后精确匹配，绝不用 `starts_with` 吞掉主 `zygote`。
+/// 另追加 `*_zygote` 后缀规则，覆盖 `detector_zygote`、`ivecheck_zygote` 这类
+/// 被 15 字节 TASK_COMM_LEN 截断的 child zygote 名字。
+pub fn is_nested_zygote_comm(comm: &[u8]) -> bool {
+    let end = comm.iter().position(|b| *b == 0).unwrap_or(comm.len());
+    let mut c = &comm[..end];
+    while let [rest @ .., last] = c {
+        if *last == b'\n' || *last == b'\r' {
+            c = rest;
+        } else {
+            break;
+        }
+    }
+    matches!(c,
+        b"app_zygote" | b"app_zygote32" | b"app_zygote64"
+        | b"app_zygote_32" | b"app_zygote_64"
+        | b"webview_zygote" | b"webview_zygote32" | b"webview_zygote64"
+        | b"webview_zygote_32" | b"webview_zygote_64")
+        || (c.len() > b"_zygote".len() && c.ends_with(b"_zygote"))
+}
+
+/// 隔离进程 UID 判定，保持既有 `uid % 100_000 >= 90_000` 规则。
+pub fn is_isolated_app(uid: u32) -> bool {
+    uid % 100_000 >= 90_000
+}
+
 /// 参数**个数**（不是槽数）。Android 12–14 是 20 个，15–17 是 22 个。
 ///
 /// 返回 `None` 表示这个 SDK 不在本版本的支持范围内 —— 调用方应放弃注入而不是猜。
@@ -241,6 +274,15 @@ impl SpecializeArgs {
             return false;
         }
         unsafe { *self.is_system_server }
+    }
+
+    /// 是否 child zygote（app_zygote / webview_zygote）。
+    /// 空指针保护：参数表不可用或 SDK 无此槽位时按 false 处理。
+    pub fn is_child_zygote(&self) -> bool {
+        if self.is_child_zygote.is_null() {
+            return false;
+        }
+        unsafe { *self.is_child_zygote }
     }
 }
 
@@ -811,5 +853,48 @@ mod build11_slot_tests {
         // instruction_set：field14 → [17]（SDK35）/ field13 → [15]（老）。
         assert_eq!(SLOT32_22[14], 17);
         assert_eq!(SLOT32_20[13], 15);
+    }
+}
+
+
+#[cfg(test)]
+mod nested_zygote_tests {
+    use super::*;
+
+    #[test]
+    fn nested_zygote_comm_matches_app_and_webview_zygote_only() {
+        for comm in [b"app_zygote".as_slice(), b"app_zygote32", b"app_zygote64",
+                     b"webview_zygote", b"webview_zygote32", b"webview_zygote64"] {
+            assert!(is_nested_zygote_comm(comm), "必须识别嵌套 Zygote: {comm:?}");
+        }
+        assert!(is_nested_zygote_comm(b"app_zygote\0"));
+        assert!(is_nested_zygote_comm(b"webview_zygote64\0"));
+        // /proc/<pid>/comm 可能带尾换行；15 字节 TASK_COMM_LEN 会截成 *_zygote。
+        assert!(is_nested_zygote_comm(b"app_zygote\n"));
+        assert!(is_nested_zygote_comm(b"detector_zygote"));
+        assert!(is_nested_zygote_comm(b"detector_zygote\n"));
+        assert!(is_nested_zygote_comm(b"ivecheck_zygote"));
+        for comm in [b"zygote".as_slice(), b"zygote64", b"zygote\0", b"zygote64\0",
+                     b"main", b"system_server", b"app_zygote_extra", b"_zygote"] {
+            assert!(!is_nested_zygote_comm(comm), "主 Zygote / 其他进程不能误判: {comm:?}");
+        }
+        assert!(is_isolated_app(90_000));
+        assert!(is_isolated_app(1_099_001));
+        assert!(!is_isolated_app(89_999));
+        assert!(!is_isolated_app(1_000));
+    }
+
+    #[test]
+    fn child_zygote_flag_has_null_safe_accessor() {
+        let mut vals = [0u64; 22];
+        vals[13] = 1;
+        let child = SpecializeArgs::from_with_sdk(vals.as_mut_ptr(), 35);
+        assert!(child.is_child_zygote());
+        let server = SpecializeArgs::from_with_sdk(vals.as_mut_ptr(), 35);
+        assert!(!server.is_system_server());
+        vals[13] = 0;
+        let normal = SpecializeArgs::from_with_sdk(vals.as_mut_ptr(), 35);
+        assert!(!normal.is_child_zygote());
+        assert!(!SpecializeArgs::default().is_child_zygote());
     }
 }

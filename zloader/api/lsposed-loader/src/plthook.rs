@@ -18,7 +18,7 @@
 //! 覆盖 `libart.so`、`.*libart.*`、`^/system/lib64/.*` 这类常见写法。
 //! 遇到复杂正则只会在日志里体现，不会误伤。
 
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_void, CStr};
 use std::sync::Mutex;
 
 /// 运行时页大小统一由 common 提供（Android 15 起有 16 KB 页机型）。
@@ -28,16 +28,41 @@ use common::conceal::page_size;
 
 
 // 自己定义 DT_*：libc 里的这些常量在 android target 上不全/类型不一致
+#[cfg(target_pointer_width = "64")]
 const DT_NULL: u64 = 0;
+#[cfg(target_pointer_width = "64")]
 const DT_PLTRELSZ: u64 = 2;
+#[cfg(target_pointer_width = "64")]
 const DT_STRTAB: u64 = 5;
+#[cfg(target_pointer_width = "64")]
 const DT_SYMTAB: u64 = 6;
+#[cfg(target_pointer_width = "64")]
+const DT_STRSZ: u64 = 10;
+const PF_R: u32 = 4;
+#[cfg(target_pointer_width = "64")]
 const DT_RELA: u64 = 7;
+#[cfg(target_pointer_width = "64")]
 const DT_RELASZ: u64 = 8;
+#[cfg(target_pointer_width = "64")]
 const DT_JMPREL: u64 = 23;
 
+#[cfg(target_pointer_width = "64")]
 const R_AARCH64_JUMP_SLOT: u32 = 1026;
+#[cfg(target_pointer_width = "64")]
 const R_AARCH64_GLOB_DAT: u32 = 1025;
+
+/// 按 strtab 上限读取符号名；不直接解引用裸 C 字符串，也不触发 libc `strlen`。
+/// `strtab .. strtab + str_size` 必须已由 `in_loaded_seg` 校验。
+fn bounded_strtab(strtab: usize, str_size: usize, off: usize) -> Option<&'static str> {
+    if strtab == 0 || off >= str_size {
+        return None;
+    }
+    let start = strtab.checked_add(off)?;
+    let remain = str_size - off;
+    let bytes = unsafe { std::slice::from_raw_parts(start as *const u8, remain) };
+    let nul = bytes.iter().position(|&b| b == 0)?;
+    std::str::from_utf8(&bytes[..nul]).ok()
+}
 
 #[derive(Clone)]
 struct Entry {
@@ -307,16 +332,9 @@ unsafe extern "C" fn callback(
     } else {
         CStr::from_ptr(info.dlpi_name).to_string_lossy().into_owned()
     };
-    // 主程序没有名字，跳过（我们只 hook 共享库）
     if name.is_empty() {
         return 0;
     }
-
-    // v1.0.4：入口预过滤，必须排在解析 PT_DYNAMIC 之前。
-    // 实机 SIGSEGV 证据：模块调用 pltHookCommit() 时 dl_iterate_phdr 会遍历进程内
-    // 数百个共享库（含 vDSO、[anon]、loader 自身），旧实现对每一个都去解析动态表；
-    // 其中不少库的 DT_* 存的是相对偏移，按绝对地址解引用必崩
-    // （CRASH pc=... at=/dev/zloader-lsposed/liblsposed_loader.so+0x6eaa8）。
     if !regs.iter().any(|e| pattern_matches(&e.lib_pattern, &name)) {
         return 0;
     }
@@ -324,33 +342,55 @@ unsafe extern "C" fn callback(
     let base = info.dlpi_addr as usize;
     let phdr = info.dlpi_phdr;
     let phnum = info.dlpi_phnum as usize;
-
-    // 找到 PT_DYNAMIC
-    let mut dynamic: *const u64 = std::ptr::null();
-    for i in 0..phnum {
-        let ph = &*phdr.add(i);
-        if ph.p_type == libc::PT_DYNAMIC {
-            dynamic = (base + ph.p_vaddr as usize) as *const u64;
-            break;
-        }
-    }
-    if dynamic.is_null() {
+    if phdr.is_null() || phnum == 0 {
         return 0;
     }
 
-    // 解析 dynamic：symtab / strtab / jmprel / relasz
-    let (mut symtab, mut strtab, mut jmprel, mut pltrelsz, mut rela, mut relasz) =
-        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    // 先收集当前库所有可读 PT_LOAD；动态表、符号表、字符串表、重定位表、
+    // 每一条 r/sym 以及 GOT 槽都必须落在这里，绝不对任意指针解引用。
+    let mut segs: Vec<(usize, usize)> = Vec::new();
+    let mut dynamic = 0usize;
+    let mut dynamic_sz = 0usize;
+    for i in 0..phnum {
+        let ph = &*phdr.add(i);
+        if ph.p_type == libc::PT_LOAD && ph.p_flags & PF_R != 0 {
+            let start = base.wrapping_add(ph.p_vaddr as usize);
+            if let Some(end) = start.checked_add(ph.p_memsz as usize) {
+                if end > start {
+                    segs.push((start, end));
+                }
+            }
+        }
+        if ph.p_type == libc::PT_DYNAMIC {
+            dynamic = base.wrapping_add(ph.p_vaddr as usize);
+            dynamic_sz = ph.p_memsz as usize;
+        }
+    }
+    let in_loaded_seg = |addr: usize, len: usize| -> bool {
+        let Some(end) = addr.checked_add(len) else { return false };
+        segs.iter().any(|&(s, e)| addr >= s && end <= e)
+    };
+    if dynamic == 0 || dynamic_sz < 16 || !in_loaded_seg(dynamic, 16) {
+        return 0;
+    }
 
-    let mut d = dynamic;
-    loop {
-        let tag = *d;
-        let val = *d.add(1);
-        d = d.add(2);
+    let (mut symtab, mut strtab, mut jmprel, mut pltrelsz, mut rela, mut relasz, mut strsz) =
+        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let dyn_entries = dynamic_sz / 16;
+    for i in 0..dyn_entries {
+        let Some(addr) = dynamic.checked_add(i * 16) else { break };
+        if !in_loaded_seg(addr, 16) {
+            break;
+        }
+        let tag = *(addr as *const u64);
+        let val = *((addr + 8) as *const u64);
+        if tag == DT_NULL {
+            break;
+        }
         match tag {
-            DT_NULL => break,
             DT_SYMTAB => symtab = val as usize,
             DT_STRTAB => strtab = val as usize,
+            DT_STRSZ => strsz = val as usize,
             DT_JMPREL => jmprel = val as usize,
             DT_PLTRELSZ => pltrelsz = val as usize,
             DT_RELA => rela = val as usize,
@@ -359,11 +399,6 @@ unsafe extern "C" fn callback(
         }
     }
 
-    // v1.0.4：动态表指针归一化。
-    // bionic 对部分库（尤其是 dlopen 进来、经 RELR 压缩重定位的）在 PT_DYNAMIC 里
-    // 保留的是**相对偏移**而非重定位后的绝对地址，直接解引用就是 SIGSEGV。
-    // 判据 `v < base` 足以区分：绝对地址必然落在映射区内（远大于 base），
-    // 相对偏移必然小于 base。
     let fix = |v: usize| -> usize {
         if v == 0 {
             0
@@ -377,19 +412,34 @@ unsafe extern "C" fn callback(
     let strtab = fix(strtab);
     let jmprel = fix(jmprel);
     let rela = fix(rela);
-
-    if symtab == 0 || strtab == 0 {
+    let sym_size = std::mem::size_of::<Elf64Sym>();
+    if symtab == 0 || strtab == 0
+        || !in_loaded_seg(symtab, sym_size)
+        || !in_loaded_seg(strtab, 1)
+    {
+        return 0;
+    }
+    let str_remain = segs.iter()
+        .find(|&&(s, e)| strtab >= s && strtab < e)
+        .map(|&(_s, e)| e - strtab)
+        .unwrap_or(0);
+    let str_limit = if strsz != 0 { strsz.min(str_remain) } else { str_remain.min(4096) };
+    if str_limit == 0 {
         return 0;
     }
 
     let mut guard = ProtGuard::new();
     let mut patch_table = |table: usize, size: usize, hooks: &mut usize| {
-        if table == 0 || size == 0 {
+        if table == 0 || size == 0 || !in_loaded_seg(table, size) {
             return;
         }
         let count = size / std::mem::size_of::<Elf64Rela>();
         for i in 0..count {
-            let r = &*((table + i * std::mem::size_of::<Elf64Rela>()) as *const Elf64Rela);
+            let Some(addr) = table.checked_add(i * std::mem::size_of::<Elf64Rela>()) else { break };
+            if !in_loaded_seg(addr, std::mem::size_of::<Elf64Rela>()) {
+                break;
+            }
+            let r = &*(addr as *const Elf64Rela);
             let rtype = (r.r_info & 0xffff_ffff) as u32;
             if rtype != R_AARCH64_JUMP_SLOT && rtype != R_AARCH64_GLOB_DAT {
                 continue;
@@ -398,23 +448,30 @@ unsafe extern "C" fn callback(
             if sym_idx == 0 {
                 continue;
             }
-            let sym = &*((symtab + sym_idx * std::mem::size_of::<Elf64Sym>()) as *const Elf64Sym);
+            let Some(sym_addr) = sym_idx.checked_mul(sym_size).and_then(|x| symtab.checked_add(x)) else { continue };
+            if !in_loaded_seg(sym_addr, sym_size) {
+                continue;
+            }
+            let sym = &*(sym_addr as *const Elf64Sym);
             if sym.st_name == 0 {
                 continue;
             }
-            let sym_name = CStr::from_ptr((strtab + sym.st_name as usize) as *const c_char);
-            let Ok(sym_name) = sym_name.to_str() else { continue };
-
+            let Some(sym_name) = bounded_strtab(strtab, str_limit, sym.st_name as usize) else {
+                continue;
+            };
             for e in regs.iter() {
                 if e.symbol != sym_name || !pattern_matches(&e.lib_pattern, &name) {
                     continue;
                 }
-                let got = (base + r.r_offset as usize) as *mut usize;
+                let Some(got_addr) = base.checked_add(r.r_offset as usize) else { continue };
+                if !in_loaded_seg(got_addr, 8) {
+                    continue;
+                }
+                let got = got_addr as *mut usize;
                 let original = *got;
                 if e.old_out != 0 {
                     *(e.old_out as *mut usize) = original;
                 }
-                // v1.0.4：按 maps 原始权限临时放开 / 写完还原，不再留下 rw-p 痕迹
                 guard.write(got, e.new_fn);
                 *hooks += 1;
 
@@ -450,6 +507,7 @@ unsafe extern "C" fn callback(
     const DT_PLTRELSZ32: i32 = 2;
     const DT_STRTAB32: i32 = 5;
     const DT_SYMTAB32: i32 = 6;
+    const DT_STRSZ32: i32 = 10;
     const DT_REL32: i32 = 17;
     const DT_RELSZ32: i32 = 18;
     const DT_JMPREL32: i32 = 23;
@@ -471,9 +529,6 @@ unsafe extern "C" fn callback(
     if name.is_empty() {
         return 0;
     }
-
-    // v1.0.4：与 64 位同源的入口预过滤 —— 解析 PT_DYNAMIC 之前就筛掉无关库，
-    // 避免对 compat 进程里同样存在的 vDSO / 匿名映射做无谓的动态表解引用。
     if !regs.iter().any(|e| pattern_matches(&e.lib_pattern, &name)) {
         return 0;
     }
@@ -481,31 +536,53 @@ unsafe extern "C" fn callback(
     let base = info.dlpi_addr as usize;
     let phdr = info.dlpi_phdr;
     let phnum = info.dlpi_phnum as usize;
-
-    let mut dynamic: *const u32 = std::ptr::null();
-    for i in 0..phnum {
-        let ph = &*phdr.add(i);
-        if ph.p_type == libc::PT_DYNAMIC {
-            dynamic = (base + ph.p_vaddr as usize) as *const u32;
-            break;
-        }
-    }
-    if dynamic.is_null() {
+    if phdr.is_null() || phnum == 0 {
         return 0;
     }
 
-    let (mut symtab, mut strtab, mut jmprel, mut pltrelsz, mut rel, mut relsz) =
-        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut segs: Vec<(usize, usize)> = Vec::new();
+    let mut dynamic = 0usize;
+    let mut dynamic_sz = 0usize;
+    for i in 0..phnum {
+        let ph = &*phdr.add(i);
+        if ph.p_type == libc::PT_LOAD && ph.p_flags & PF_R != 0 {
+            let start = base.wrapping_add(ph.p_vaddr as usize);
+            if let Some(end) = start.checked_add(ph.p_memsz as usize) {
+                if end > start {
+                    segs.push((start, end));
+                }
+            }
+        }
+        if ph.p_type == libc::PT_DYNAMIC {
+            dynamic = base.wrapping_add(ph.p_vaddr as usize);
+            dynamic_sz = ph.p_memsz as usize;
+        }
+    }
+    let in_loaded_seg = |addr: usize, len: usize| -> bool {
+        let Some(end) = addr.checked_add(len) else { return false };
+        segs.iter().any(|&(s, e)| addr >= s && end <= e)
+    };
+    if dynamic == 0 || dynamic_sz < 8 || !in_loaded_seg(dynamic, 8) {
+        return 0;
+    }
 
-    let mut d = dynamic;
-    loop {
-        let tag = *d as i32;
-        let val = *d.add(1) as usize;
-        d = d.add(2);
+    let (mut symtab, mut strtab, mut jmprel, mut pltrelsz, mut rel, mut relsz, mut strsz) =
+        (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let dyn_entries = dynamic_sz / 8;
+    for i in 0..dyn_entries {
+        let Some(addr) = dynamic.checked_add(i * 8) else { break };
+        if !in_loaded_seg(addr, 8) {
+            break;
+        }
+        let tag = *(addr as *const u32) as i32;
+        let val = *((addr + 4) as *const u32) as usize;
+        if tag == DT_NULL32 {
+            break;
+        }
         match tag {
-            DT_NULL32 => break,
             DT_SYMTAB32 => symtab = val,
             DT_STRTAB32 => strtab = val,
+            DT_STRSZ32 => strsz = val,
             DT_JMPREL32 => jmprel = val,
             DT_PLTRELSZ32 => pltrelsz = val,
             DT_REL32 => rel = val,
@@ -514,8 +591,6 @@ unsafe extern "C" fn callback(
         }
     }
 
-    // v1.0.4：与 64 位同一套归一化。ARM 上 DT_REL/Dt_JMPREL 存相对偏移的情况
-    // 同样存在（bionic 的 linker 在 32 位路径上更保守），不修就是必崩。
     let fix = |v: usize| -> usize {
         if v == 0 {
             0
@@ -529,19 +604,34 @@ unsafe extern "C" fn callback(
     let strtab = fix(strtab);
     let jmprel = fix(jmprel);
     let rel = fix(rel);
-
-    if symtab == 0 || strtab == 0 {
+    let sym_size = std::mem::size_of::<Elf32Sym>();
+    if symtab == 0 || strtab == 0
+        || !in_loaded_seg(symtab, sym_size)
+        || !in_loaded_seg(strtab, 1)
+    {
+        return 0;
+    }
+    let str_remain = segs.iter()
+        .find(|&&(s, e)| strtab >= s && strtab < e)
+        .map(|&(_s, e)| e - strtab)
+        .unwrap_or(0);
+    let str_limit = if strsz != 0 { strsz.min(str_remain) } else { str_remain.min(4096) };
+    if str_limit == 0 {
         return 0;
     }
 
     let mut guard = ProtGuard::new();
     let mut patch_table = |table: usize, size: usize, hooks: &mut usize| {
-        if table == 0 || size == 0 {
+        if table == 0 || size == 0 || !in_loaded_seg(table, size) {
             return;
         }
         let count = size / std::mem::size_of::<Elf32Rel>();
         for i in 0..count {
-            let r = &*((table + i * std::mem::size_of::<Elf32Rel>()) as *const Elf32Rel);
+            let Some(addr) = table.checked_add(i * std::mem::size_of::<Elf32Rel>()) else { break };
+            if !in_loaded_seg(addr, std::mem::size_of::<Elf32Rel>()) {
+                break;
+            }
+            let r = &*(addr as *const Elf32Rel);
             let rtype = r.r_info & 0xff;
             if rtype != R_ARM_JUMP_SLOT && rtype != R_ARM_GLOB_DAT {
                 continue;
@@ -550,23 +640,30 @@ unsafe extern "C" fn callback(
             if sym_idx == 0 {
                 continue;
             }
-            let sym = &*((symtab + sym_idx * std::mem::size_of::<Elf32Sym>()) as *const Elf32Sym);
+            let Some(sym_addr) = sym_idx.checked_mul(sym_size).and_then(|x| symtab.checked_add(x)) else { continue };
+            if !in_loaded_seg(sym_addr, sym_size) {
+                continue;
+            }
+            let sym = &*(sym_addr as *const Elf32Sym);
             if sym.st_name == 0 {
                 continue;
             }
-            let sym_name = CStr::from_ptr((strtab + sym.st_name as usize) as *const c_char);
-            let Ok(sym_name) = sym_name.to_str() else { continue };
-
+            let Some(sym_name) = bounded_strtab(strtab, str_limit, sym.st_name as usize) else {
+                continue;
+            };
             for e in regs.iter() {
                 if e.symbol != sym_name || !pattern_matches(&e.lib_pattern, &name) {
                     continue;
                 }
-                let got = (base + r.r_offset as usize) as *mut u32;
+                let Some(got_addr) = base.checked_add(r.r_offset as usize) else { continue };
+                if !in_loaded_seg(got_addr, 4) {
+                    continue;
+                }
+                let got = got_addr as *mut u32;
                 let original = *got;
                 if e.old_out != 0 {
                     *(e.old_out as *mut usize) = original as usize;
                 }
-                // v1.0.4：同 64 位 —— 按原权限临时放开，写完还原
                 guard.write(got, e.new_fn as u32);
                 *hooks += 1;
 
@@ -602,6 +699,7 @@ struct Elf32Sym {
     st_shndx: u16,
 }
 
+#[cfg(target_pointer_width = "64")]
 #[repr(C)]
 struct Elf64Rela {
     r_offset: u64,
@@ -609,6 +707,7 @@ struct Elf64Rela {
     r_addend: i64,
 }
 
+#[cfg(target_pointer_width = "64")]
 #[repr(C)]
 struct Elf64Sym {
     st_name: u32,
