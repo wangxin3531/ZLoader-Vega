@@ -20,76 +20,13 @@ jingmatrix_lsposed` 的优先级自动识别当前主框架，并把模块名写
 
 ## 核心特性
 
-- **无 XP 框架独立运行**：`post-fs-data.sh`、`reload_zloader.sh`、`service.sh`
-  与 `soft_reboot_prep.sh` 只要求 `liblsposed_loader.so`；缺少
-  `liblsposed.so` 时记录独立模式日志并继续部署，不再中止或循环自愈。
-- **五框架主载荷自动探测**：统一按 `vector_zd → zygisk_vector →
-  zygisk_lsposed → lsposed → jingmatrix_lsposed` 探测，`primary_framework.id`
-  贯通脚本、Rust 状态输出与 WebUI；适配 Vector-ZD、Vector 2.2、LSPosed 2.2。
-- **安装期完整内核硬门禁**：`customize.sh` 在刷入前检查 Android API ≥ 31、
-  arm64、Linux ≥ 5.8（RingBuf / `bpf_send_signal_thread`）、`/sys/fs/bpf`、
-  `CONFIG_BPF` / `CONFIG_BPF_SYSCALL`，以及 `sched_process_fork` +
-  `raw_syscalls/sys_enter` + `raw_syscalls/sys_exit` 或 `uprobe_events`
-  至少一路可用；同时校验 `/system/lib64/libandroid_runtime.so` 可读。
-- **启动方案预制**：安装期识别 KernelSU / SukiSU / APatch / Magisk / 纯临时
-  Root，写出 `$VAR_DIR/boot_plan.conf`（`ROOT_TYPE`、内核版本、BPF/BTF、
-  tracepoint/uprobe 能力、`RECOMMENDED_ENGINE`、`BOOT_STRATEGY`、冲突模块）。
-  `post-fs-data.sh`、`start_standalone.sh` 与 `reload_zloader.sh` 读取该方案；
-  用户手动 `force_uprobe.flag` / `use_uprobe.flag` 始终优先。
-- **临时 Root 解耦**：companion 不再硬编码 `/data/adb/modules`，按
-  `ZLOADER_MODULES_DIR` 优先、默认根回退解析模块与 `lsposed_uids.list`；
-  `start_standalone.sh` 向 zloader/companion 显式导出 `ZLOADER_VARDIR` 与
-  `ZLOADER_MODULES_DIR`。
-- **standalone 运维命令**：`restart` 与 `doctor`；`status` 展示
-  `RECOMMENDED_ENGINE`、`PERSISTENT_WORKERS`、`SCOPE_COUNT`、`CRASH_COUNT`。
-- **私有 ELF 装载器**：默认私有装载路径，可写 `use_system_linker.flag`
-  回退系统 linker；支持 RELR / ANDROID_REL / PT_TLS 与 phdr 快照。
-- **零中断热刷**：作用域与配置变更通过 `SIGUSR1` 同进程刷新；100 条以上
-  白名单批量走 `BPF_MAP_UPDATE_BATCH`，内核不支持时自动逐条回退。
-- **单次开机防砖熔断**：冷启动未完成自动计数，一次失败即写入 `disable`；
-  软重启/开机后手动执行只归零，不误熔断。
-- **覆盖安装保留作用域**：`VAR_DIR` 下既有 `scopes`、`allow.list` 与运行
-  状态不被清空，缺失文件才补齐。
-- **双风格 WebUI**：内置 MIUIX · Monet（默认）与 Material 3，支持简体中文、
-  繁體中文、English、日本語；概览页展示 `runtime_state`、档位、BTF、
-  `crash_count` 与 `batch_map_update` 状态。
-- **第三方模块配置桥接**：对 Seccomp / Generic 类 KSU 模块只读探测
-  `config`、`apps.list`、`targets.txt` 等通用清单；密钥类与 HMA 类仍固定
-  `system_server`。
-- **ZN 原生模块兼容**：扫描 `/data/adb/modules/<id>/zn_modules.txt`，按
-  `name=` / `path=` 选择目标进程，经 `sched_process_exec` 原生注入；目标侧
-  提供 ZN API v4 10 槽函数表（PLT / inline hook、符号解析、companion 连接、
-  runtime 查询），并保持 v3 模块前 8 槽兼容。
-- **ARMv9 BTI 原生合规**：AArch64 的 Rust 标准库、C 依赖与自有 crate 统一
-  `branch-protection=bti`，链接期 `bti-report=error` 校验；不使用
-  `-Wl,-z,force-bti` 伪造。
-- **零 `sepolicy.rule`**：模块包内策略文件只保留注释，0 条有效规则；作用域
-  通道按 `SO_PEERCRED` / `pidfd_getfd` 最小化放行。
-- **5 张 eBPF Map 上限**：严守 aya 0.12 的 5 Map 约束；`ZlbBootCfg` /
-  `BOOT_CFG_SIZE` 锁死 `72 + 4096 = 4168` 字节。
-
-## v0.4.x → v0.5.0 关键演进
-
-- **四级自适应精准触发引擎**：`fexit → kretprobe → tracepoint → uprobe`。
-  量产 Android GKI ARM64 因 kCFI 限制，自动落地
-  `kretprobe/__sys_setresgid` 单钩子，不再重挂全局 `raw_syscalls/sys_exit`，
-  零全局 sys_exit 开销。
-- **安全版白名单精准 Namespace Umount**：`$VARDIR/umount.list` 显式 opt-in，
-  默认关闭，禁止 `*`，并经过 UID 资格、namespace 三路比对、mountinfo 双层
-  白名单与路径深度排序四道护栏；未配置时行为与旧版完全一致。
-- **临时 Root 与软重启加固**：刷入后自动后台热部署；`action.sh` 无参一键拉起；
-  软重启准备脚本与 boot guard 协同，避免误熔断。
-- **热重载与脚本精简**：`inotify` 事件驱动零轮询热重载；`bin/common_lib.sh`
-  收口公共启动方案、进程判活、框架探测、sepolicy、作用域发布与镜像逻辑，
-  五份核心 Shell 保持精简。
-- **测试与性能收口**：302 项 Rust 单测与确定性属性测试；v0.4.9 新增
-  `packages.list` / 模块作用域 / `system_server` PID / 日志 FD 热路径缓存，
-  每次 App 冷启动只做轻量 stat，不再全量读 200KB+ 清单或重复解析作用域。
-- **v0.5.0 终极收口**：1.34 MB `liblsposed_loader.so` 走进程内
-  `PAYLOAD_BLOB_CACHE`，注入热路径命中时只递增 `Arc` 引用计数；删除
-  `TraceProbe` 实验死链路并保持 5 张 BPF Map；`conceal.rs` 严格 W^X；
-  `after_specialize` 所有早退路径统一关闭 `companion_fd`；仓库新增
-  `docs/INVARIANTS.md` 的 10 条形式化不变量与测试映射。
+- **四级精准 eBPF 触发**：自适应 `fexit → kretprobe → tracepoint → uprobe`，零内核修改、零 LKM、零常驻 Zygote 钩子；量产 GKI ARM64 自动落地 `kretprobe/__sys_setresgid` 单钩子，静置功耗极低。
+- **独立运行与多框架兼容**：支持不安装 XP 框架独立运行，仅加载第三方 Zygisk 与 ZN 原生模块（ZN API v3/v4 洁净室兼容层）；已安装时自动识别 Vector-ZD、Vector 2.2 与 LSPosed 2.2。
+- **私有 ELF 装载与热路径缓存**：默认私有 ELF 装载（支持 RELR / PT_TLS 与严格 W^X），内置载荷与 `packages.list` / 作用域热路径缓存，显著降低 App 冷启动注入耗时。
+- **安全版白名单精准 Umount**：默认关闭，按需在 `umount.list` 显式启用（禁止 `*`），经 UID 资格、Mount Namespace 三路比对与双层白名单四道护栏执行异步卸载。
+- **双风格 WebUI 与零中断热刷**：内置 MIUIX · Monet 与 Material 3 四语言面板，作用域与配置变更通过 `inotify` / `SIGUSR1` 热重载，覆盖升级自动保留用户配置。
+- **全场景 Root 与防砖保护**：原生适配 KernelSU / SukiSU / APatch / Magisk 与纯临时 Root；具备安装期内核门禁、单次冷启动熔断与内置 `verify.sha256` 防篡改自校验。
+- **硬件与策略合规**：AArch64 全链路原生 ARMv9 BTI 保护，模块 `sepolicy.rule` 保持 0 条静态规则，严守 5 张 eBPF Map 上限。
 
 ## 已支持设备与环境适配矩阵
 

@@ -25,94 +25,13 @@ Release artifacts and version history:
 
 ## Core features
 
-- **Standalone mode without an XP framework**: `post-fs-data.sh`,
-  `reload_zloader.sh`, `service.sh`, and `soft_reboot_prep.sh` require only
-  `liblsposed_loader.so`. When `liblsposed.so` is absent they log the standalone
-  mode and continue, instead of aborting or looping the late-load self-heal.
-- **Five-framework primary payload detection**: priority order `vector_zd →
-  zygisk_vector → zygisk_lsposed → lsposed → jingmatrix_lsposed`; the active
-  module name is published through `primary_framework.id` to scripts, Rust
-  status output, and WebUI. Vector-ZD, Vector 2.2, and LSPosed 2.2 are supported.
-- **Install-time kernel gate**: `customize.sh` checks Android API ≥ 31, arm64,
-  Linux ≥ 5.8 (RingBuf / `bpf_send_signal_thread`), `/sys/fs/bpf`,
-  `CONFIG_BPF` / `CONFIG_BPF_SYSCALL`, and at least one usable trigger path:
-  `sched_process_fork` + `raw_syscalls/sys_enter` + `raw_syscalls/sys_exit`, or
-  `uprobe_events`. It also verifies that
-  `/system/lib64/libandroid_runtime.so` is readable.
-- **Precomputed boot plan**: installation detects KernelSU / SukiSU / APatch /
-  Magisk / pure temporary root and writes `$VAR_DIR/boot_plan.conf`
-  (`ROOT_TYPE`, kernel version, BPF/BTF, tracepoint/uprobe capability,
-  `RECOMMENDED_ENGINE`, `BOOT_STRATEGY`, conflict modules).
-  `post-fs-data.sh`, `start_standalone.sh`, and `reload_zloader.sh` consume this
-  plan; manual `force_uprobe.flag` / `use_uprobe.flag` always take precedence.
-- **Temporary-root decoupling**: the companion no longer hardcodes
-  `/data/adb/modules`; it resolves modules and `lsposed_uids.list` through
-  `ZLOADER_MODULES_DIR` first and falls back to the default root.
-  `start_standalone.sh` exports `ZLOADER_VARDIR` and `ZLOADER_MODULES_DIR`
-  explicitly.
-- **Standalone operations**: `restart` and `doctor`; `status` reports
-  `RECOMMENDED_ENGINE`, `PERSISTENT_WORKERS`, `SCOPE_COUNT`, and `CRASH_COUNT`.
-- **Private ELF loader**: private loading by default, with
-  `use_system_linker.flag` to fall back to the system linker; supports RELR /
-  ANDROID_REL / PT_TLS and phdr snapshots.
-- **Zero-interruption reload**: scope and configuration changes are applied
-  in-process through `SIGUSR1`; large allowlists use `BPF_MAP_UPDATE_BATCH`,
-  with automatic per-entry fallback when the kernel does not support batching.
-- **One-shot boot-loop guard**: an incomplete cold boot increments the guard;
-  one failure writes `disable`. Manual recovery after a soft reboot or boot
-  only clears the counter and does not trigger a false fuse.
-- **Scope-preserving upgrade**: existing `scopes`, `allow.list`, and runtime
-  state under `VAR_DIR` are preserved; only missing files are filled in.
-- **Dual-style WebUI**: MIUIX · Monet (default) and Material 3, with Simplified
-  Chinese, Traditional Chinese, English, and Japanese. The overview shows
-  `runtime_state`, engine mode, BTF, `crash_count`, and
-  `batch_map_update` status.
-- **Third-party module config bridge**: read-only discovery of `config`,
-  `apps.list`, `targets.txt`, and similar generic lists for Seccomp / Generic
-  KSU modules; key-type and HMA modules remain pinned to `system_server`.
-- **ZN native module compatibility**: scans
-  `/data/adb/modules/<id>/zn_modules.txt`, selects target processes through
-  `name=` / `path=`, and injects through `sched_process_exec`. The target side
-  exposes a ZN API v4 ten-slot table (PLT / inline hook, symbol resolution,
-  companion connection, runtime queries) while remaining compatible with the
-  first eight v3 slots.
-- **ARMv9 BTI compliance**: AArch64 Rust standard library, C dependencies, and
-  local crates use `branch-protection=bti`; link-time `bti-report=error`
-  verification is enabled, without `-Wl,-z,force-bti`.
-- **Zero effective `sepolicy.rule` entries**: the packaged policy file contains
-  comments only; scope channels are minimized through `SO_PEERCRED` /
-  `pidfd_getfd`.
-- **Five eBPF maps**: stays within aya 0.12's five-map limit; `ZlbBootCfg` /
-  `BOOT_CFG_SIZE` is fixed at `72 + 4096 = 4168` bytes.
-
-## v0.4.x → v0.5.0 Evolution
-
-- **Four-level adaptive precise trigger engine**: `fexit → kretprobe → tracepoint
-  → uprobe`. On production Android GKI ARM64, kCFI makes the loader land on the
-  single `kretprobe/__sys_setresgid` hook automatically, with no global
-  `raw_syscalls/sys_exit` re-attach and zero global sys_exit overhead.
-- **Safe whitelist-based precise namespace umount**: `$VARDIR/umount.list` is an
-  explicit opt-in, disabled by default, rejects `*`, and passes four guardrails:
-  UID eligibility, three-way namespace comparison, mountinfo double-layer
-  whitelist, and path-depth ordering. Without the list, behavior is identical
-  to previous releases.
-- **Temporary-root and soft-reboot hardening**: post-install automatic
-  background deployment; parameterless `action.sh` one-shot start; soft-reboot
-  preparation coordinated with the boot guard to avoid false circuit trips.
-- **Hot reload and script consolidation**: `inotify` event-driven reload with
-  zero polling; `bin/common_lib.sh` centralizes boot planning, process liveness,
-  framework detection, sepolicy, UID publication, and mirroring so the core
-  shell scripts stay small.
-- **Testing and performance closure**: 302 Rust unit tests and deterministic
-  property tests. v0.4.9 adds hot-path caches for `packages.list`, module scopes,
-  the `system_server` PID, and log FDs, so every app cold start does only a
-  lightweight stat instead of reading a 200KB+ manifest or parsing scopes again.
-- **v0.5.0 final closure**: the 1.34 MB `liblsposed_loader.so` is served from the
-  in-process `PAYLOAD_BLOB_CACHE`, so a hot-path hit only bumps an `Arc` refcount;
-  the experimental `TraceProbe` dead path is removed while keeping five BPF maps;
-  `conceal.rs` enforces strict W^X; every `after_specialize` early exit closes
-  `companion_fd`; and `docs/INVARIANTS.md` formalizes 10 invariants with test
-  mappings.
+- **Four-level adaptive eBPF trigger**: `fexit → kretprobe → tracepoint → uprobe` with zero kernel modifications, zero LKM, and zero permanent Zygote hooks. Production GKI ARM64 lands automatically on a single `kretprobe/__sys_setresgid` hook with minimal idle overhead.
+- **Standalone & multi-framework support**: Runs standalone without an XP framework to host third-party Zygisk and ZN native modules (clean-room ZN API v3/v4 layer), or auto-detects Vector-ZD, Vector 2.2, and LSPosed 2.2 when installed.
+- **Private ELF loader & hot-path caching**: Private ELF loading by default (RELR / PT_TLS / strict W^X) paired with in-memory payload, `packages.list`, and scope caches to cut app cold-start latency.
+- **Opt-in whitelist namespace umount**: Disabled by default; enabled per app via `umount.list` (rejects `*`) with four safety guardrails (UID eligibility, three-way namespace check, mountinfo whitelist, and async detach).
+- **Dual-style WebUI & zero-downtime reload**: Built-in MIUIX · Monet and Material 3 WebUI in four languages; `inotify` / `SIGUSR1` hot reload for scope and config changes; upgrades preserve existing user configuration.
+- **Broad root support & safety gates**: Works on KernelSU / SukiSU / APatch / Magisk and pure temporary root, with install-time kernel gating, one-shot boot-loop guard, and built-in `verify.sha256` flash-time integrity verification.
+- **Hardware & policy compliance**: Full AArch64 ARMv9 BTI protection, zero effective static `sepolicy.rule` entries, and a strict five-map eBPF budget.
 
 ## Supported devices and environment matrix
 
