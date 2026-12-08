@@ -48,9 +48,24 @@ const BEGIN_MARK: &str =
     "# ---- zl_scope_sync: 以下为自动同步的 Vector 作用域（重新同步时整体替换，勿手改）----";
 const END_MARK: &str = "# ---- zl_scope_sync: 自动同步结束 ----";
 
-const SQL_MODULES: &str = "SELECT module_pkg_name FROM modules WHERE enabled = 1";
-const SQL_SCOPE: &str = "SELECT DISTINCT s.app_pkg_name FROM scope s \
-                         INNER JOIN modules m ON s.mid = m.mid WHERE m.enabled = 1";
+const SQL_MODULES_LEGACY: &str = "SELECT module_pkg_name FROM modules WHERE enabled = 1";
+const SQL_SCOPE_LEGACY: &str = "SELECT DISTINCT s.app_pkg_name FROM scope s \
+                                INNER JOIN modules m ON s.mid = m.mid WHERE m.enabled = 1";
+const SQL_MODULES_V22: &str =
+    "SELECT DISTINCT module_pkg_name FROM modules_state WHERE enabled = 1";
+const SQL_SCOPE_V22: &str = "SELECT DISTINCT s.app_pkg_name FROM scope s \
+                             INNER JOIN modules_state m \
+                             ON s.module_pkg_name = m.module_pkg_name AND s.user_id = m.user_id \
+                             WHERE m.enabled = 1";
+
+fn has_modules_state_table(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='modules_state' LIMIT 1",
+        [],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
 
 fn map_entry(pkg: &str) -> String {
     match pkg {
@@ -507,6 +522,83 @@ fn auto_scope_content(category: common::scope::ModuleCategory, source: &str, ent
     )
 }
 
+/// `oh_my_keymint` 等模块的 injector.toml 声明了
+/// `block_android_package = true` 时，只能按 `system_app_contexts` 的键
+/// 选择目标，绝不能默认写 `system_server`。
+fn keymint_injector_scope(meta: &ModuleMeta) -> Option<Vec<String>> {
+    let dir = meta.dir.as_deref()?;
+    let text = fs::read_to_string(dir.join("injector.toml")).ok()?;
+    if !injector_blocks_android_package(&text) {
+        return None;
+    }
+    Some(injector_system_app_contexts(&text))
+}
+
+fn injector_blocks_android_package(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.split('#').next().unwrap_or("");
+        let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+        compact == "block_android_package=true"
+    })
+}
+
+fn injector_system_app_contexts(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(key_pos) = text.find("system_app_contexts") else {
+        return out;
+    };
+    let after_key = &text[key_pos + "system_app_contexts".len()..];
+    let Some(eq_pos) = after_key.find('=') else {
+        return out;
+    };
+    let after_eq = &after_key[eq_pos + 1..];
+    let Some(open_pos) = after_eq.find('{') else {
+        return out;
+    };
+    let mut depth = 0usize;
+    let mut close_pos = None;
+    for (off, ch) in after_eq[open_pos..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close_pos = Some(open_pos + off);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let body = &after_eq[open_pos + 1..close_pos.unwrap_or(after_eq.len())];
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'"' && bytes[i] != b'\'' {
+            i += 1;
+            continue;
+        }
+        let quote = bytes[i];
+        let start = i + 1;
+        let Some(end_rel) = bytes[start..].iter().position(|b| *b == quote) else {
+            break;
+        };
+        let end = start + end_rel;
+        let candidate = &body[start..end];
+        let mut next = end + 1;
+        while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+            next += 1;
+        }
+        if next < bytes.len() && bytes[next] == b'=' && scope_pkg_is_valid(candidate) {
+            out.push(candidate.to_string());
+        }
+        i = end + 1;
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn ensure_dir_0755(path: &Path) -> Result<()> {
     fs::create_dir_all(path).with_context(|| format!("创建目录失败 {}", path.display()))?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))
@@ -559,8 +651,11 @@ fn classify_and_bridge(
     }
 
     let (entries, source) = match category {
-        common::scope::ModuleCategory::KeymintSystem
-        | common::scope::ModuleCategory::ApplistHide => {
+        common::scope::ModuleCategory::KeymintSystem => match keymint_injector_scope(meta) {
+            Some(entries) => (entries, "bridged:injector.toml".to_string()),
+            None => (vec![SYSTEM_SCOPE_ENTRY.to_string()], "default".to_string()),
+        },
+        common::scope::ModuleCategory::ApplistHide => {
             (vec![SYSTEM_SCOPE_ENTRY.to_string()], "default".to_string())
         }
         common::scope::ModuleCategory::MediaProvider => (
@@ -713,8 +808,13 @@ fn find_db() -> Option<String> {
 fn read_scope(db: &str) -> Result<Vec<String>> {
     let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("打开数据库失败 {db}"))?;
+    let sqls: [&str; 2] = if has_modules_state_table(&conn) {
+        [SQL_MODULES_V22, SQL_SCOPE_V22]
+    } else {
+        [SQL_MODULES_LEGACY, SQL_SCOPE_LEGACY]
+    };
     let mut out = Vec::new();
-    for sql in [SQL_MODULES, SQL_SCOPE] {
+    for sql in sqls {
         let mut stmt = conn.prepare(sql)?;
         for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
             let pkg = row?;
@@ -1031,6 +1131,97 @@ mod tests {
     }
 
     #[test]
+    fn read_scope_supports_lsposed_v22_schema() {
+        let dir = temp_scopes("db_v22");
+        let db = dir.join("modules_config.db");
+        {
+            let conn = Connection::open(&db).expect("open v22 db");
+            conn.execute_batch(
+                "CREATE TABLE modules (
+                     module_pkg_name text PRIMARY KEY NOT NULL,
+                     apk_path text
+                 );
+                 CREATE TABLE modules_state (
+                     module_pkg_name text NOT NULL,
+                     user_id integer NOT NULL,
+                     enabled BOOLEAN DEFAULT 0,
+                     scope_request_blocked BOOLEAN DEFAULT 0,
+                     PRIMARY KEY (module_pkg_name, user_id)
+                 );
+                 CREATE TABLE scope (
+                     module_pkg_name text NOT NULL,
+                     app_pkg_name text NOT NULL,
+                     user_id integer NOT NULL,
+                     PRIMARY KEY (module_pkg_name, app_pkg_name, user_id)
+                 );
+                 INSERT INTO modules VALUES ('com.example.enabled', '/data/app/enabled/base.apk');
+                 INSERT INTO modules VALUES ('com.example.only0', '/data/app/only0/base.apk');
+                 INSERT INTO modules VALUES ('com.example.disabled', '/data/app/disabled/base.apk');
+                 INSERT INTO modules_state VALUES ('com.example.enabled', 0, 1, 0);
+                 INSERT INTO modules_state VALUES ('com.example.enabled', 10, 1, 0);
+                 INSERT INTO modules_state VALUES ('com.example.only0', 0, 1, 0);
+                 INSERT INTO modules_state VALUES ('com.example.disabled', 0, 0, 0);
+                 INSERT INTO scope VALUES ('com.example.enabled', 'com.example.app', 0);
+                 INSERT INTO scope VALUES ('com.example.enabled', 'com.example.user10', 10);
+                 INSERT INTO scope VALUES ('com.example.only0', 'com.example.mismatch', 10);
+                 INSERT INTO scope VALUES ('com.example.disabled', 'com.example.disabledapp', 0);",
+            )
+            .expect("create v22 schema");
+        }
+        let mut got = read_scope(db.to_str().expect("db path")).expect("read v22 scope");
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                "com.example.app".to_string(),
+                "com.example.enabled".to_string(),
+                "com.example.only0".to_string(),
+                "com.example.user10".to_string(),
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_scope_supports_legacy_schema() {
+        let dir = temp_scopes("db_legacy");
+        let db = dir.join("modules_config.db");
+        {
+            let conn = Connection::open(&db).expect("open legacy db");
+            conn.execute_batch(
+                "CREATE TABLE modules (
+                     mid INTEGER PRIMARY KEY,
+                     module_pkg_name TEXT NOT NULL,
+                     apk_path TEXT,
+                     enabled INTEGER NOT NULL
+                 );
+                 CREATE TABLE scope (
+                     mid INTEGER NOT NULL,
+                     app_pkg_name TEXT NOT NULL,
+                     user_id INTEGER NOT NULL
+                 );
+                 INSERT INTO modules VALUES (1, 'com.example.legacy.enabled', '/data/app/legacy/base.apk', 1);
+                 INSERT INTO modules VALUES (2, 'com.example.legacy.disabled', '/data/app/legacy2/base.apk', 0);
+                 INSERT INTO scope VALUES (1, 'com.example.legacy.app', 0);
+                 INSERT INTO scope VALUES (1, 'com.example.legacy.other', 0);
+                 INSERT INTO scope VALUES (2, 'com.example.legacy.disabledapp', 0);",
+            )
+            .expect("create legacy schema");
+        }
+        let mut got = read_scope(db.to_str().expect("db path")).expect("read legacy scope");
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                "com.example.legacy.app".to_string(),
+                "com.example.legacy.enabled".to_string(),
+                "com.example.legacy.other".to_string(),
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn module_scope_entries_respect_global_none_and_targets() {
         let dir = temp_scopes("targets");
         fs::write(dir.join("mod_global.list"), "*\n").expect("global");
@@ -1139,6 +1330,65 @@ mod tests {
         assert!(content.contains("system_server"));
         assert!(!content.contains("com.example.app"));
         assert!(!content.contains("com.example.other"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keymint_injector_block_android_package_uses_contexts_only() {
+        let (root, meta) = write_module("keymint_injector", "oh_my_keymint", None, None);
+        fs::write(
+            meta.dir.as_ref().unwrap().join("injector.toml"),
+            r#"block_android_package = true
+system_app_contexts = { "com.oplus.engineermode" = "u:r:engineermode_app:s0" }
+"#,
+        )
+        .expect("injector.toml");
+        let cfg = root.join("config_scopes");
+        let rt = root.join("runtime_scopes");
+        let state = classify_and_bridge(&meta, &cfg, &rt, false).expect("keymint injector");
+        assert_eq!(state.category, common::scope::ModuleCategory::KeymintSystem);
+        assert_eq!(state.source, "bridged:injector.toml");
+        let content = fs::read_to_string(cfg.join("oh_my_keymint.list")).expect("cfg");
+        assert!(content.contains("com.oplus.engineermode"));
+        assert!(!content.contains("system_server"));
+        assert!(!content.contains("uid:1000"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keymint_injector_empty_contexts_does_not_fallback_to_system_server() {
+        let (root, meta) = write_module("keymint_empty", "oh_my_keymint", None, None);
+        fs::write(
+            meta.dir.as_ref().unwrap().join("injector.toml"),
+            "block_android_package = true\nsystem_app_contexts = {}\n",
+        )
+        .expect("injector.toml");
+        let cfg = root.join("config_scopes");
+        let rt = root.join("runtime_scopes");
+        let state = classify_and_bridge(&meta, &cfg, &rt, false).expect("keymint empty");
+        assert_eq!(state.category, common::scope::ModuleCategory::KeymintSystem);
+        assert_eq!(state.source, "bridged:injector.toml");
+        let content = fs::read_to_string(cfg.join("oh_my_keymint.list")).expect("cfg");
+        assert!(!content.contains("system_server"));
+        assert!(!content.contains("uid:1000"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keymint_injector_without_block_flag_keeps_system_server() {
+        let (root, meta) = write_module("keymint_no_block", "oh_my_keymint", None, None);
+        fs::write(
+            meta.dir.as_ref().unwrap().join("injector.toml"),
+            "block_android_package = false\nsystem_app_contexts = { \"com.oplus.engineermode\" = \"u:r:engineermode_app:s0\" }\n",
+        )
+        .expect("injector.toml");
+        let cfg = root.join("config_scopes");
+        let rt = root.join("runtime_scopes");
+        let state = classify_and_bridge(&meta, &cfg, &rt, false).expect("keymint no block");
+        assert_eq!(state.source, "default");
+        let content = fs::read_to_string(cfg.join("oh_my_keymint.list")).expect("cfg");
+        assert!(content.contains("system_server"));
+        assert!(!content.contains("com.oplus.engineermode"));
         let _ = fs::remove_dir_all(&root);
     }
 

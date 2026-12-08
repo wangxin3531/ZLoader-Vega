@@ -22,8 +22,9 @@ MODDIR=$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd)
 cd "$MODDIR" || exit 0
 
 VARDIR=/data/adb/zloader-vector
+MODULES_DIR=${ZLOADER_MODULES_DIR:-/data/adb/modules}
 LSPDIR=/dev/zloader-lsposed
-[ -f "$LSPDIR/liblsposed.so" ] || LSPDIR=/debug_ramdisk/zloader-lsposed
+[ -f "$LSPDIR/liblsposed_loader.so" ] || LSPDIR=/debug_ramdisk/zloader-lsposed
 LOG="$VARDIR/soft_reboot_prep.log"
 SLEEP=/system/bin/sleep
 REBOOT=0
@@ -120,7 +121,10 @@ apply_with_tool() {
             _rc=0
             while IFS= read -r _line || [ -n "$_line" ]; do
                 case "$_line" in ''|'#'*) continue ;; esac
-                "$2" sepolicy live "$_line" >/dev/null 2>&1 || _rc=1
+                # R6：KSU/SukiSU 现行实时子命令是 sepolicy patch；老版才用 live。
+                "$2" sepolicy patch "$_line" >/dev/null 2>&1 \
+                    || "$2" sepolicy live "$_line" >/dev/null 2>&1 \
+                    || _rc=1
             done < "$3"
             return $_rc
             ;;
@@ -155,6 +159,35 @@ find_vector_dir() {
         [ -f "$_vd/service.sh" ] && { echo "$_vd"; return 0; }
     done
     return 1
+}
+
+# R6：五框架统一探测，按固定优先级返回 框架ID|目录|64位载荷。
+# 临时 Root 下模块可能落在 ZLOADER_MODULES_DIR 或 /data/adb/modules。
+find_primary_framework() {
+    for _pf_id in vector_zd zygisk_vector zygisk_lsposed lsposed jingmatrix_lsposed; do
+        for _pf_root in "$MODULES_DIR" /data/adb/modules "$MODDIR/.."; do
+            [ -n "$_pf_root" ] || continue
+            [ -d "$_pf_root" ] || continue
+            _pf_dir="$_pf_root/$_pf_id"
+            [ -d "$_pf_dir" ] || continue
+            [ -e "$_pf_dir/disable" ] && continue
+            [ -e "$_pf_dir/remove" ] && continue
+            for _pf_so in "$_pf_dir/zygisk/arm64-v8a.so" "$_pf_dir/lib/arm64-v8a/libzygisk.so" "$_pf_dir/extras/lsposed/liblspd.so"; do
+                if [ -f "$_pf_so" ]; then
+                    printf '%s|%s|%s\n' "$_pf_id" "$_pf_dir" "$_pf_so"
+                    return 0
+                fi
+            done
+        done
+    done
+    return 1
+}
+
+primary_daemon() {
+    case "$1" in
+        vector_zd|zygisk_vector) echo vectord ;;
+        *) echo lspd ;;
+    esac
 }
 
 # ---- 0. 先停旧 supervisor，避免 post-fs-data 重启 zloader 时被旧循环竞争拉起 ----
@@ -192,40 +225,54 @@ ZLB_SOFT_PREP=1 sh "$MODDIR/post-fs-data.sh" >> "$LOG" 2>&1
 log "- post-fs-data.sh returned"
 
 # ---- 4. 重建 supervisor ----
+# R6：旧 standalone.active 会让 service.sh 误判并跳过 supervisor，先清掉。
+rm -f "$VARDIR/standalone.active" 2>/dev/null
 log "- running service.sh"
 sh "$MODDIR/service.sh" >> "$LOG" 2>&1
 log "- service.sh returned"
 
-# ---- 5. vector_zd：旧 vectord 存在时安全重拉，未启动时直接拉起 ----
-VEC_DIR=$(find_vector_dir)
-if [ -n "$VEC_DIR" ] && [ ! -e "$VEC_DIR/disable" ]; then
-    _vp=$(vector_pids '^vectord' | head -n 1)
-    if [ -n "$_vp" ]; then
-        log "- old vectord alive pid=$_vp; restarting"
-        kill -TERM "$_vp" 2>/dev/null
+# ---- 5. 五框架守护：旧 vectord/lspd 存在时安全重拉，未启动时直接拉起 ----
+PF=$(find_primary_framework) || PF=""
+PRIMARY_ID=""
+PRIMARY_DIR=""
+if [ -n "$PF" ]; then
+    PRIMARY_ID=${PF%%|*}
+    PF_REST=${PF#*|}
+    PRIMARY_DIR=${PF_REST%%|*}
+    _daemon=$(primary_daemon "$PRIMARY_ID")
+    _dp=$(vector_pids "^$_daemon" | head -n 1)
+    if [ -n "$_dp" ]; then
+        log "- old $_daemon alive pid=$_dp; restarting"
+        kill -TERM "$_dp" 2>/dev/null
         _i=0
-        while [ "$_i" -lt 10 ] && kill -0 "$_vp" 2>/dev/null; do
+        while [ "$_i" -lt 10 ] && kill -0 "$_dp" 2>/dev/null; do
             "$SLEEP" 0.2
             _i=$((_i + 1))
         done
-        kill -9 "$_vp" 2>/dev/null
+        kill -9 "$_dp" 2>/dev/null
     else
-        log "- vectord not running; starting via vector_zd/service.sh"
+        log "- $_daemon not running; starting via $PRIMARY_ID/service.sh"
     fi
-    (cd "$VEC_DIR" && sh "$VEC_DIR/service.sh") </dev/null >> "$VARDIR/vector_service.out" 2>&1 &
-    _i=0
-    _new=""
-    while [ "$_i" -lt 20 ]; do
-        _new=$(vector_pids '^vectord' | head -n 1)
-        [ -n "$_new" ] && break
-        "$SLEEP" 0.2
-        _i=$((_i + 1))
-    done
-    if [ -n "$_new" ]; then
-        log "- vectord ready pid=$_new"
+    if [ -f "$PRIMARY_DIR/service.sh" ]; then
+        (cd "$PRIMARY_DIR" && sh "$PRIMARY_DIR/service.sh") </dev/null >> "$VARDIR/framework_service.out" 2>&1 &
+        _i=0
+        _new=""
+        while [ "$_i" -lt 20 ]; do
+            _new=$(vector_pids "^$_daemon" | head -n 1)
+            [ -n "$_new" ] && break
+            "$SLEEP" 0.2
+            _i=$((_i + 1))
+        done
+        if [ -n "$_new" ]; then
+            log "- $_daemon ready pid=$_new ($PRIMARY_ID)"
+        else
+            log "! $_daemon start timed out (see framework_service.out)"
+        fi
     else
-        log "! vectord start timed out (see vector_service.out)"
+        log "! $PRIMARY_ID/service.sh missing; daemon not started"
     fi
+else
+    log "- no XP framework; standalone mode, framework daemon check skipped"
 fi
 
 # ---- 6. 存活校验 ----
@@ -242,11 +289,12 @@ else
         _ok=0
     fi
 fi
-if [ -n "$VEC_DIR" ] && [ ! -e "$VEC_DIR/disable" ]; then
-    if [ -n "$(vector_pids '^vectord' | head -n 1)" ] || [ -n "$(vector_pids '^lspd' | head -n 1)" ]; then
-        log "- vector daemon alive"
+if [ -n "$PRIMARY_DIR" ]; then
+    _daemon=$(primary_daemon "$PRIMARY_ID")
+    if [ -n "$(vector_pids "^$_daemon" | head -n 1)" ]; then
+        log "- $PRIMARY_ID daemon ($_daemon) alive"
     else
-        log "! vector daemon NOT alive"
+        log "! $PRIMARY_ID daemon ($_daemon) NOT alive"
         _ok=0
     fi
 fi
@@ -257,6 +305,10 @@ if [ "$_ok" != "1" ]; then
 fi
 
 if [ "$REBOOT" = "1" ]; then
+    # R6：主动软重启窗口标记，供 monitor 识别成对 zygote 退出，避免误熔断。
+    date +%s > "$VARDIR/soft_reboot.ts" 2>/dev/null
+    chmod 0644 "$VARDIR/soft_reboot.ts" 2>/dev/null
+    log "- soft_reboot.ts written: $(cat "$VARDIR/soft_reboot.ts" 2>/dev/null)"
     log "- executing setprop ctl.restart zygote"
     setprop ctl.restart zygote 2>/dev/null || log "! ctl.restart zygote failed"
 else

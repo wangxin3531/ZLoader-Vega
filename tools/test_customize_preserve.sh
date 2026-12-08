@@ -134,8 +134,9 @@ grep -q 'source=.*var/scopes' "$case4/out.log" || fail "镜像来源日志错误
 ok "post-fs-data：scopes 单向镜像，VARDIR 不被反向覆盖"
 
 SA="$ROOT/module/zloader/start_standalone.sh"
+SOFT="$ROOT/module/zloader/bin/soft_reboot_prep.sh"
 
-# v0.4.0 启动方案优先级：boot_plan=uprobe 时自动导出；手动 force 开关优先。
+# v0.4.5 启动方案优先级：boot_plan=uprobe 时自动导出；手动 force 开关优先。
 sed -n '/^boot_plan_engine()/,/^}/p' "$SA" > "$TMP/plan_funcs.sh"
 sed -n '/^apply_boot_plan_engine()/,/^}/p' "$SA" >> "$TMP/plan_funcs.sh"
 [ -s "$TMP/plan_funcs.sh" ] || fail "无法截取 start_standalone 启动方案函数"
@@ -163,7 +164,7 @@ printf 'RECOMMENDED_ENGINE=uprobe\n' > "$plan_f/boot_plan.conf"
 ) || fail "手动 force_uprobe.flag 被 boot_plan 覆盖"
 ok "start_standalone：手动 force_uprobe.flag 优先"
 
-# v0.4.0 安装期完整门禁：用完整 customize.sh 在宿主临时目录跑，
+# v0.4.5 安装期完整门禁：用完整 customize.sh 在宿主临时目录跑，
 # 路径按 case 替换，内核版本由 uname() 桩注入，不写宿主 /data。
 run_full_case() {
     _fc=$1
@@ -306,7 +307,7 @@ grep -q 'ABORT:' "$TMP/cfg_old_syscall/out.log" || fail "旧 FTRACE_SYSCALLS 缺
 ok "无 tracefs：仅 CONFIG_FTRACE_SYSCALLS 被正确拒绝"
 
 # 实测返修 C：persistent 默认 VARDIR；temp_root 与显式 VARDIR 语义保持。
-sed -n '/^# v0.4.0 实测返修/,/^fi$/p' "$SA" > "$TMP/vardir_block.sh"
+sed -n '/^# v0.4.5 实测返修/,/^fi$/p' "$SA" > "$TMP/vardir_block.sh"
 [ -s "$TMP/vardir_block.sh" ] || fail "无法截取 VARDIR 默认段"
 (
     unset VARDIR
@@ -330,5 +331,277 @@ sed -n '/^# v0.4.0 实测返修/,/^fi$/p' "$SA" > "$TMP/vardir_block.sh"
     [ "$VARDIR" = "/custom/var" ] || exit 1
 ) || fail "显式 VARDIR 被覆盖"
 ok "start_standalone：persistent/temp_root/显式 VARDIR 正确"
+
+# v0.4.5 用例 1：无 XP 载荷时 post-fs-data 不中止，reload staging 只依赖 loader。
+RL="$ROOT/module/zloader/bin/reload_zloader.sh"
+sed -n '/^PAYLOAD_SRC=""/,/^echo "payload ready:/p' "$PFD" > "$TMP/standalone_postfs.sh"
+[ -s "$TMP/standalone_postfs.sh" ] || fail "无法截取 post-fs-data 独立模式段"
+mkdir -p "$TMP/standalone/mod/lib"
+: > "$TMP/standalone/mod/lib/liblsposed_loader.so"
+sed -e "s#for base in /dev /debug_ramdisk; do#for base in $TMP/standalone/lsp1 $TMP/standalone/lsp2; do#"     "$TMP/standalone_postfs.sh" > "$TMP/standalone_postfs_run.sh"
+(
+    MODDIR="$TMP/standalone/mod"
+    chcon() { :; }
+    set_desc() { :; }
+    . "$TMP/standalone_postfs_run.sh"
+) > "$TMP/standalone_postfs.log" 2>&1 || fail "无 XP 载荷时 post-fs-data 中止"
+grep -Fq '未发现已启用的 XP 框架载荷，以独立模式运行' "$TMP/standalone_postfs.log" || fail "缺少独立模式日志"
+! grep -Fq '[❌ Failed]' "$TMP/standalone_postfs.log" || fail "独立模式仍写 Failed"
+_lsp="$TMP/standalone/lsp1/zloader-lsposed"
+[ -f "$_lsp/liblsposed_loader.so" ] || fail "独立模式未部署 loader"
+[ ! -e "$_lsp/liblsposed.so" ] || fail "无载荷却写了 liblsposed.so"
+[ ! -e "$_lsp/primary_framework.id" ] || fail "独立模式残留 primary_framework.id"
+
+# 旧框架关闭后，staging 里的旧 id / 旧 liblsposed.so 必须被 sync 清掉。
+sed -n '/^sync_primary_identity()/,/^}/p' "$RL" > "$TMP/sync_identity_funcs.sh"
+sed -n '/^find_payload()/,/^}/p' "$RL" >> "$TMP/sync_identity_funcs.sh"
+[ -s "$TMP/sync_identity_funcs.sh" ] || fail "无法截取 sync_primary_identity"
+sed -e "s#/data/adb/modules#$TMP/standalone/modules#g" "$TMP/sync_identity_funcs.sh" > "$TMP/sync_identity_run.sh"
+mkdir -p "$TMP/standalone/modules" "$_lsp"
+printf 'stale\n' > "$_lsp/primary_framework.id"
+printf 'stale\n' > "$_lsp/liblsposed.so"
+(
+    LSPDIR="$_lsp"
+    chcon() { :; }
+    . "$TMP/sync_identity_run.sh"
+    sync_primary_identity || exit 1
+    [ ! -e "$_lsp/primary_framework.id" ] || exit 2
+    [ ! -e "$_lsp/liblsposed.so" ] || exit 3
+) > "$TMP/sync_identity.log" 2>&1 || fail "无载荷时未清除旧 primary_framework.id / liblsposed.so"
+grep -Fq 'standalone mode' "$TMP/sync_identity.log" || fail "sync_primary_identity 未打印独立模式"
+sed -n '/^staging_ready()/,/^}/p' "$RL" > "$TMP/staging_func.sh"
+[ -s "$TMP/staging_func.sh" ] || fail "无法截取 staging_ready"
+(
+    LSPDIR="$_lsp"
+    . "$TMP/staging_func.sh"
+    staging_ready
+) || fail "仅 loader 时 staging_ready 不应失败"
+rm -f "$_lsp/liblsposed_loader.so"
+(
+    LSPDIR="$_lsp"
+    . "$TMP/staging_func.sh"
+    staging_ready && exit 1
+    exit 0
+) || fail "无 loader 时 staging_ready 应失败"
+# 功能级 verify：ensure_staging 在无 liblsposed.so 时只部署 loader 并返回 0。
+sed -n '/^staging_ready()/,/^}/p' "$RL" > "$TMP/staging_rebuild_funcs.sh"
+sed -n '/^find_payload()/,/^}/p' "$RL" >> "$TMP/staging_rebuild_funcs.sh"
+sed -n '/^sync_primary_identity()/,/^}/p' "$RL" >> "$TMP/staging_rebuild_funcs.sh"
+sed -n '/^ensure_staging()/,/^}/p' "$RL" >> "$TMP/staging_rebuild_funcs.sh"
+sed -e "s#for _base in /dev /debug_ramdisk; do#for _base in $TMP/reload_stage/lsp1 $TMP/reload_stage/lsp2; do#"     "$TMP/staging_rebuild_funcs.sh" > "$TMP/staging_rebuild_run.sh"
+mkdir -p "$TMP/reload_stage/mod/lib"
+: > "$TMP/reload_stage/mod/lib/liblsposed_loader.so"
+(
+    LSPDIR=
+    MODDIR="$TMP/reload_stage/mod"
+    VARDIR="$TMP/reload_stage/var"
+    getprop() { echo 1; }
+    late_conflict_check() { return 0; }
+    chcon() { :; }
+    . "$TMP/staging_rebuild_run.sh"
+    ensure_staging || exit 1
+    [ -f "$TMP/reload_stage/lsp1/zloader-lsposed/liblsposed_loader.so" ] || exit 2
+    [ ! -e "$TMP/reload_stage/lsp1/zloader-lsposed/liblsposed.so" ] || exit 3
+) > "$TMP/staging_rebuild.log" 2>&1 || fail "ensure_staging 在无 XP 载荷时中止"
+grep -Fq 'late staging rebuilt' "$TMP/staging_rebuild.log" || fail "ensure_staging 未完成独立模式重建"
+! grep -Fq '_src=$(find_payload) || return 1' "$RL" || fail "reload 仍把 find_payload 当硬失败"
+grep -Fq 'if [ -n "$_spi_src" ]; then' "$RL" || fail "reload 未按载荷存在性条件复制"
+! grep -Fq '[ ! -f "$_lsp/liblsposed.so" ]' "$ROOT/module/zloader/service.sh" || fail "service 仍强依赖 liblsposed.so"
+grep -Fq '[ -f "$LSPDIR/liblsposed_loader.so" ] || LSPDIR=/debug_ramdisk/zloader-lsposed' "$ROOT/module/zloader/bin/soft_reboot_prep.sh" || fail "soft_reboot_prep 未改为 loader 判据"
+ok "无 XP 载荷：post-fs 继续、reload staging 只依赖 loader"
+
+# v0.4.5 用例 2：仅启用 zygisk_lsposed 时，主载荷、id 与第三方排除列表同步正确。
+_pd="$TMP/pf_lsposed"
+mkdir -p "$_pd/mod/lib" "$_pd/modules/zygisk_lsposed/zygisk" \
+    "$_pd/modules/lsposed/zygisk" "$_pd/modules/jingmatrix_lsposed/zygisk" \
+    "$_pd/modules/demo/zygisk"
+: > "$_pd/mod/lib/liblsposed_loader.so"
+printf 'lsposed-payload\n' > "$_pd/modules/zygisk_lsposed/zygisk/arm64-v8a.so"
+printf 'lsposed-payload\n' > "$_pd/modules/lsposed/zygisk/arm64-v8a.so"
+printf 'jingmatrix-payload\n' > "$_pd/modules/jingmatrix_lsposed/zygisk/arm64-v8a.so"
+printf 'third-party\n' > "$_pd/modules/demo/zygisk/arm64-v8a.so"
+sed -n '/^PAYLOAD_SRC=""/,/^echo "payload ready:/p' "$PFD" \
+    | sed -e "s#/data/adb/modules#$_pd/modules#g" \
+          -e "s#for base in /dev /debug_ramdisk; do#for base in $_pd/lsp1 $_pd/lsp2; do#" \
+    > "$TMP/pf_lsposed_run.sh"
+(
+    MODDIR="$_pd/mod"
+    chcon() { :; }
+    set_desc() { :; }
+    . "$TMP/pf_lsposed_run.sh"
+) > "$TMP/pf_lsposed.log" 2>&1 || fail "zygisk_lsposed 主载荷部署失败"
+_lsp="$_pd/lsp1/zloader-lsposed"
+[ -f "$_lsp/liblsposed.so" ] || fail "zygisk_lsposed 未部署 liblsposed.so"
+[ -f "$_lsp/primary_framework.id" ] || fail "zygisk_lsposed 未写 primary_framework.id"
+[ "$(cat "$_lsp/primary_framework.id")" = "zygisk_lsposed" ] || fail "primary_framework.id 不是 zygisk_lsposed"
+grep -Fq "discovered payload: $_pd/modules/zygisk_lsposed/zygisk/arm64-v8a.so" "$TMP/pf_lsposed.log" || fail "主载荷探测日志不正确"
+
+# reload 的 find_payload 必须与 post-fs 使用同一候选顺序。
+sed -n '/^find_payload()/,/^}/p' "$RL" > "$TMP/find_payload_func.sh"
+sed -e "s#/data/adb/modules#$_pd/modules#g" "$TMP/find_payload_func.sh" > "$TMP/find_payload_run.sh"
+(
+    . "$TMP/find_payload_run.sh"
+    _fp=$(find_payload) || exit 1
+    [ "$_fp" = "$_pd/modules/zygisk_lsposed/zygisk/arm64-v8a.so" ] || exit 2
+) || fail "reload find_payload 未按五框架优先级命中 zygisk_lsposed"
+
+# 5.5 第三方扫描必须跳过所有核心框架，只部署 demo。
+sed -n '/^# 5.5 v1.4.0/,/^# 5.6 v1.4.2/p' "$PFD" | sed '$d' > "$TMP/pf_scan.sh"
+sed -e "s#/data/adb/modules#$_pd/modules#g" "$TMP/pf_scan.sh" > "$TMP/pf_scan_run.sh"
+(
+    LSPDIR="$_lsp"
+    chcon() { :; }
+    . "$TMP/pf_scan_run.sh"
+) > "$TMP/pf_scan.log" 2>&1 || fail "第三方模块扫描失败"
+[ -f "$_lsp/modules/demo.so" ] || fail "第三方 demo 模块未被部署"
+[ ! -e "$_lsp/modules/zygisk_lsposed.so" ] || fail "zygisk_lsposed 被当成第三方模块"
+[ ! -e "$_lsp/modules/lsposed.so" ] || fail "lsposed 被当成第三方模块"
+[ ! -e "$_lsp/modules/jingmatrix_lsposed.so" ] || fail "jingmatrix_lsposed 被当成第三方模块"
+ok "zygisk_lsposed：主载荷/id 正确，核心框架不进第三方扫描"
+
+# v0.4.5 用例 3：reload_zloader.sh 读取 boot_plan.conf，手动 force 开关优先。
+sed -n '/^boot_plan_engine()/,/^}/p' "$RL" > "$TMP/reload_plan_funcs.sh"
+sed -n '/^apply_boot_plan_engine()/,/^}/p' "$RL" >> "$TMP/reload_plan_funcs.sh"
+[ -s "$TMP/reload_plan_funcs.sh" ] || fail "无法截取 reload boot_plan 函数"
+_rp="$TMP/reload_plan"
+mkdir -p "$_rp"
+printf 'RECOMMENDED_ENGINE=uprobe
+' > "$_rp/boot_plan.conf"
+(
+    unset ZLOADER_FORCE_UPROBE
+    VARDIR="$_rp"
+    . "$TMP/reload_plan_funcs.sh"
+    apply_boot_plan_engine
+    [ "${ZLOADER_FORCE_UPROBE:-}" = "1" ]
+) || fail "reload boot_plan=uprobe 未导出 ZLOADER_FORCE_UPROBE"
+: > "$_rp/force_uprobe.flag"
+(
+    unset ZLOADER_FORCE_UPROBE
+    VARDIR="$_rp"
+    . "$TMP/reload_plan_funcs.sh"
+    apply_boot_plan_engine
+    [ -z "${ZLOADER_FORCE_UPROBE:-}" ]
+) || fail "reload 手动 force_uprobe.flag 被 boot_plan 覆盖"
+grep -A2 -B2 'apply_boot_plan_engine' "$RL" | grep -Fq 'if [ -f "$LSPDIR/liblsposed_loader.so" ]' || fail "reload 未在拉起 zloader 前应用 boot_plan"
+ok "reload_zloader：boot_plan=uprobe 自动切档，手动 force 优先"
+
+# v0.4.5-R4 用例 19：Vector 系主框架跳过动态 execmem 补丁。
+sed -n '/^apply_sepolicy_compat()/,/^}/p' "$PFD" > "$TMP/sepolicy_compat_func.sh"
+[ -s "$TMP/sepolicy_compat_func.sh" ] || fail "无法截取 apply_sepolicy_compat"
+_sp19="$TMP/sp19"
+mkdir -p "$_sp19/modules/hma_oss_zygisk/zygisk"
+: > "$_sp19/modules/hma_oss_zygisk/zygisk/arm64-v8a.so"
+cat > "$_sp19/stub.sh" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$SP_LOG"
+EOF
+chmod +x "$_sp19/stub.sh"
+(
+    PRIMARY_ID=vector_zd
+    ZLOADER_MODULES_DIR="$_sp19/modules"
+    ZLOADER_SEPOLICY_TOOL="$_sp19/stub.sh"
+    SP_LOG="$_sp19/calls.log"
+    export ZLOADER_MODULES_DIR ZLOADER_SEPOLICY_TOOL SP_LOG
+    . "$TMP/sepolicy_compat_func.sh"
+    apply_sepolicy_compat
+) > "$_sp19/out.log" 2>&1 || fail "vector_zd 动态补丁分支执行失败"
+[ ! -e "$_sp19/calls.log" ] || fail "vector_zd 不应调用 sepolicy 工具"
+grep -Fq 'sepolicy compat: skipped (primary=vector_zd)' "$_sp19/out.log" || fail "vector_zd 缺少跳过日志"
+ok "vector_zd：跳过动态 execmem 补丁"
+
+# v0.4.5-R4 用例 20：LSPosed 2.2.2 且有 HMA-OSS 时动态补齐 execmem。
+_sp20="$TMP/sp20"
+mkdir -p "$_sp20/modules/hma_oss_zygisk/zygisk"
+: > "$_sp20/modules/hma_oss_zygisk/zygisk/arm64-v8a.so"
+cp "$_sp19/stub.sh" "$_sp20/stub.sh"
+chmod +x "$_sp20/stub.sh"
+(
+    PRIMARY_ID=zygisk_lsposed
+    ZLOADER_MODULES_DIR="$_sp20/modules"
+    ZLOADER_SEPOLICY_TOOL="$_sp20/stub.sh"
+    SP_LOG="$_sp20/calls.log"
+    export ZLOADER_MODULES_DIR ZLOADER_SEPOLICY_TOOL SP_LOG
+    . "$TMP/sepolicy_compat_func.sh"
+    apply_sepolicy_compat
+) > "$_sp20/out.log" 2>&1 || fail "lsposed 动态补丁分支执行失败"
+[ -f "$_sp20/calls.log" ] || fail "lsposed 未调用 sepolicy 工具"
+grep -Fq 'sepolicy patch allow system_server system_server process execmem' "$_sp20/calls.log" || fail "动态补丁规则不正确"
+grep -Fq 'sepolicy compat: need execmem for hma_oss_zygisk' "$_sp20/out.log" || fail "缺少 HMA 命中日志"
+ok "zygisk_lsposed：按需补齐 system_server execmem"
+
+# v0.4.5-R6 用例 21：ksud patch 优先、live 回退，软重启标记与 standalone.active 清理。
+grep -Fq 'sepolicy patch "$_line"' "$SOFT" || fail "soft_reboot_prep 未优先 ksud sepolicy patch"
+grep -Fq 'sepolicy live "$_line"' "$SOFT" || fail "soft_reboot_prep 缺少 live 回退"
+grep -Fq 'sepolicy patch "$_awt_line"' "$SA" || fail "start_standalone 未优先 ksud sepolicy patch"
+grep -Fq 'sepolicy live "$_awt_line"' "$SA" || fail "start_standalone 缺少 live 回退"
+grep -Fq 'date +%s > "$VARDIR/soft_reboot.ts"' "$SOFT" || fail "soft_reboot_prep 未写 soft_reboot.ts"
+grep -Fq 'chmod 0644 "$VARDIR/soft_reboot.ts"' "$SOFT" || fail "soft_reboot.ts 未设 0644"
+grep -Fq 'rm -f "$VARDIR/standalone.active"' "$SOFT" || fail "soft_reboot_prep 未清理 standalone.active"
+ok "临时 Root：ksud patch 优先 + soft_reboot.ts + standalone.active 清理"
+
+# v0.4.5-R6 用例 22：五框架主载荷探测、LSPosed 2.2 与无 XP 独立模式的 id 同步。
+# 截取纯函数，在宿主临时目录跑真实优先级与清除逻辑。
+{
+    sed -n '/^find_vector_dir()/,/^}/p' "$SA"
+    sed -n '/^find_primary_framework()/,/^}/p' "$SA"
+    sed -n '/^find_framework_32_payload()/,/^}/p' "$SA"
+    sed -n '/^vector_payload_64()/,/^}/p' "$SA"
+    sed -n '/^vector_payload_32()/,/^}/p' "$SA"
+    sed -n '/^detect_primary_framework()/,/^}/p' "$SA"
+    sed -n '/^sync_primary_framework()/,/^}/p' "$SA"
+    sed -n '/^clear_primary_framework()/,/^}/p' "$SA"
+} > "$TMP/r6_framework_funcs.sh"
+[ -s "$TMP/r6_framework_funcs.sh" ] || fail "无法截取五框架探测函数"
+grep -Fq 'PRIMARY_ID=${_dpf%%|*}' "$TMP/r6_framework_funcs.sh" || fail "主框架返回值未拆出 PRIMARY_ID"
+grep -Fq 'primary_framework.id' "$TMP/r6_framework_funcs.sh" || fail "未同步 primary_framework.id"
+
+_r6="$TMP/r6_framework"
+mkdir -p "$_r6/modules" "$_r6/compat" "$_r6/moddir" "$_r6/mirror"
+for _id in vector_zd zygisk_vector zygisk_lsposed lsposed jingmatrix_lsposed; do
+    mkdir -p "$_r6/modules/$_id/zygisk"
+    : > "$_r6/modules/$_id/zygisk/arm64-v8a.so"
+done
+(
+    MODULES_DIR="$_r6/modules"
+    MODULES_COMPAT_DIR="$_r6/compat"
+    MODDIR="$_r6/moddir"
+    export MODULES_DIR MODULES_COMPAT_DIR MODDIR
+    . "$TMP/r6_framework_funcs.sh"
+    detect_primary_framework || exit 1
+    [ "$PRIMARY_ID" = "vector_zd" ] || exit 1
+    sync_primary_framework "$_r6/mirror" || exit 1
+    [ "$(cat "$_r6/mirror/primary_framework.id")" = "vector_zd" ] || exit 1
+) || fail "五框架优先级未落在 vector_zd 或 primary_framework.id 未同步"
+
+rm -rf "$_r6/modules/vector_zd" "$_r6/modules/zygisk_vector" "$_r6/modules/zygisk_lsposed" "$_r6/modules/jingmatrix_lsposed"
+mkdir -p "$_r6/modules/lsposed/zygisk"
+: > "$_r6/modules/lsposed/zygisk/arm64-v8a.so"
+(
+    MODULES_DIR="$_r6/modules"
+    MODULES_COMPAT_DIR="$_r6/compat"
+    MODDIR="$_r6/moddir"
+    export MODULES_DIR MODULES_COMPAT_DIR MODDIR
+    . "$TMP/r6_framework_funcs.sh"
+    detect_primary_framework || exit 1
+    [ "$PRIMARY_ID" = "lsposed" ] || exit 1
+    sync_primary_framework "$_r6/mirror" || exit 1
+    [ "$(cat "$_r6/mirror/primary_framework.id")" = "lsposed" ] || exit 1
+) || fail "LSPosed 2.2 主框架未正确探测/同步"
+
+rm -rf "$_r6/modules/lsposed"
+: > "$_r6/mirror/liblsposed.so"
+printf 'stale\n' > "$_r6/mirror/primary_framework.id"
+(
+    MODULES_DIR="$_r6/modules"
+    MODULES_COMPAT_DIR="$_r6/compat"
+    MODDIR="$_r6/moddir"
+    export MODULES_DIR MODULES_COMPAT_DIR MODDIR
+    . "$TMP/r6_framework_funcs.sh"
+    detect_primary_framework && exit 1
+    clear_primary_framework "$_r6/mirror"
+    [ ! -e "$_r6/mirror/liblsposed.so" ] || exit 1
+    [ ! -e "$_r6/mirror/primary_framework.id" ] || exit 1
+) || fail "无 XP 独立模式未探测为空或未清旧主载荷/id"
+ok "五框架探测：vector_zd 优先、LSPosed 2.2、无 XP 独立模式均正确"
 
 echo "ALL PASS ($pass cases)"

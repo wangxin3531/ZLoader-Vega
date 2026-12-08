@@ -62,11 +62,13 @@ impl ModuleCategory {
 }
 
 /// XP / 主载荷模块不由自动分类接管；这些 ID 永远跳过。
-pub const FRAMEWORK_MODULE_IDS: [&str; 6] = [
+pub const FRAMEWORK_MODULE_IDS: [&str; 8] = [
     "vector_zd",
     "zloader_core",
     "zygisk_vector",
     "zygisk_lsposed",
+    "lsposed",
+    "jingmatrix_lsposed",
     "rezygisk",
     "zygisksu",
 ];
@@ -411,7 +413,7 @@ mod tests {
 
     #[test]
     fn external_classifier_never_takes_framework_modules() {
-        for id in ["vector_zd", "zloader_core", "zygisk_vector", "zygisk_lsposed", "rezygisk", "zygisksu"] {
+        for id in ["vector_zd", "zloader_core", "zygisk_vector", "zygisk_lsposed", "lsposed", "jingmatrix_lsposed", "rezygisk", "zygisksu"] {
             assert_eq!(classify_external_module(id, "Keymint", "attest"), None, "{id}");
         }
         assert!(is_framework_module("ZLoader_Core"));

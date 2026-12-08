@@ -2571,6 +2571,12 @@ pub fn tlog(msg: impl AsRef<str>) {
     }
 }
 
+/// v0.4.5：主框架状态 ID 跟随 `primary_framework.id`；无文件时保留旧版
+/// `vector_zd` 兜底，兼容尚未写入 id 的滚动升级窗口。
+fn active_primary_framework_id() -> Option<String> {
+    crate::monitor::active_primary_framework_id()
+}
+
 /// v0.2.6：把目标进程 `ZLB_TRACE_BUF` 里的模块加载结果汇总到 root 侧
 /// `/data/adb/zloader-vector/module_status.state`。
 ///
@@ -2582,6 +2588,7 @@ fn update_module_status(text: &str) {
 
     static STATUS_LOCK: Mutex<()> = Mutex::new(());
     let _guard = STATUS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let primary_framework = active_primary_framework_id().unwrap_or_else(|| "vector_zd".to_string());
 
     #[derive(Default)]
     struct Entry {
@@ -2601,7 +2608,7 @@ fn update_module_status(text: &str) {
             if id.is_empty() {
                 continue;
             }
-            let id = if id == "LSPosed" { "vector_zd" } else { id };
+            let id = if id == "LSPosed" { primary_framework.as_str() } else { id };
             let entry = map.entry(id.to_string()).or_default();
             if state == "ok" {
                 entry.ok = true;
@@ -2622,7 +2629,7 @@ fn update_module_status(text: &str) {
         if id.is_empty() {
             continue;
         }
-        let id = if id == "LSPosed" { "vector_zd" } else { id };
+        let id = if id == "LSPosed" { primary_framework.as_str() } else { id };
         let msg = rest[end + 2..].trim().trim_start_matches(':').trim();
         let entry = map.entry(id.to_string()).or_default();
         if msg.starts_with("dlopen ok") {

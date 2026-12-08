@@ -10,7 +10,7 @@ if [ -f "$MODDIR/bin/env_detect.sh" ]; then
     . "$MODDIR/bin/env_detect.sh"
 fi
 
-# v0.4.0：读取安装期预制的 boot_plan.conf。优先级：
+# v0.4.5：读取安装期预制的 boot_plan.conf。优先级：
 # 用户手动 force_uprobe.flag / use_uprobe.flag > boot_plan RECOMMENDED_ENGINE。
 # 只在用户没有手动开关、且预制方案为 uprobe 时，通过环境变量通知注入器；
 # 绝不创建或修改用户手动开关文件。文件缺失默认 tracepoint。
@@ -181,23 +181,116 @@ root_pids() {
     done
 }
 
-# 4. 自动发现已启用的 XP 框架载荷（v1.3.2：优先 vector_zd，回退 zygisk_vector / zygisk_lsposed）
+# 4. 自动发现已启用的 XP 框架载荷。
+#    v0.4.5：统一按 vector_zd -> zygisk_vector -> zygisk_lsposed -> lsposed
+#    -> jingmatrix_lsposed 的优先级探测，主载荷目录名同时写入 primary_framework.id。
 PAYLOAD_SRC=""
-for cand in     /data/adb/modules/vector_zd/zygisk/arm64-v8a.so     /data/adb/modules/zygisk_vector/zygisk/arm64-v8a.so     /data/adb/modules/zygisk_vector/extras/lsposed/liblspd.so     /data/adb/modules/zygisk_lsposed/zygisk/arm64-v8a.so     /data/adb/modules/zygisk_lsposed/extras/lsposed/liblspd.so; do
+PRIMARY_ID=""
+for cand in \
+    /data/adb/modules/vector_zd/zygisk/arm64-v8a.so \
+    /data/adb/modules/zygisk_vector/zygisk/arm64-v8a.so \
+    /data/adb/modules/zygisk_vector/extras/lsposed/liblspd.so \
+    /data/adb/modules/zygisk_lsposed/zygisk/arm64-v8a.so \
+    /data/adb/modules/zygisk_lsposed/extras/lsposed/liblspd.so \
+    /data/adb/modules/lsposed/zygisk/arm64-v8a.so \
+    /data/adb/modules/lsposed/extras/lsposed/liblspd.so \
+    /data/adb/modules/jingmatrix_lsposed/zygisk/arm64-v8a.so \
+    /data/adb/modules/jingmatrix_lsposed/extras/lsposed/liblspd.so; do
     mod_root=${cand%/zygisk/*}
     mod_root=${mod_root%/extras/*}
-    if [ -f "$cand" ] && [ ! -e "$mod_root/disable" ]; then
+    if [ -f "$cand" ] && [ ! -e "$mod_root/disable" ] && [ ! -e "$mod_root/remove" ]; then
         PAYLOAD_SRC="$cand"
+        PRIMARY_ID=${mod_root##*/}
         break
     fi
 done
 
 if [ -z "$PAYLOAD_SRC" ]; then
-    echo "! 未发现已启用的框架载荷（请先安装并启用 Vector 2.2 模块），退出"
-    set_desc "[❌ Failed] Runtime payload missing; injection inactive. Supports Android 12–17 (ARM64/ARM32, Kernel 5.10–6.x)."
-    exit 0
+    echo "- 未发现已启用的 XP 框架载荷，以独立模式运行（仅宿主第三方 Zygisk / ZN 原生模块）"
 fi
-echo "discovered payload: $PAYLOAD_SRC"
+[ -n "$PAYLOAD_SRC" ] && echo "discovered payload: $PAYLOAD_SRC"
+
+# 4.5 v0.4.5-R4：HMA-OSS 在 LSPosed 2.2.2 下需要 system_server execmem。
+# 仅按当前主框架与已启用模块按需热补丁，sepolicy.rule 保持 0 静态规则。
+apply_sepolicy_compat() {
+    _sp_primary=${PRIMARY_ID:-}
+    case "$_sp_primary" in
+        vector_zd|zygisk_vector)
+            echo "sepolicy compat: skipped (primary=$_sp_primary)"
+            return 0
+            ;;
+    esac
+
+    _sp_modules=${ZLOADER_MODULES_DIR:-/data/adb/modules}
+    _sp_need=0
+    for _sp_dir in "$_sp_modules"/*; do
+        [ -d "$_sp_dir" ] || continue
+        [ ! -e "$_sp_dir/disable" ] && [ ! -e "$_sp_dir/remove" ] || continue
+        [ -d "$_sp_dir/zygisk" ] || continue
+        _sp_base=${_sp_dir##*/}
+        _sp_hma=0
+        _sp_lower=$(printf '%s' "$_sp_base" | tr 'A-Z' 'a-z')
+        case "$_sp_lower" in
+            *hma*) _sp_hma=1 ;;
+        esac
+        if [ "$_sp_hma" -eq 0 ] && [ -f "$_sp_dir/module.prop" ] \
+            && grep -Eiq 'ZygoteLoader|hma_oss|hide_my_applist' "$_sp_dir/module.prop" 2>/dev/null; then
+            _sp_hma=1
+        fi
+        [ "$_sp_hma" -eq 1 ] || continue
+        if [ -f "$_sp_dir/sepolicy.rule" ] \
+            && grep -q 'execmem' "$_sp_dir/sepolicy.rule" 2>/dev/null; then
+            continue
+        fi
+        _sp_need=1
+        echo "sepolicy compat: need execmem for $_sp_base"
+        break
+    done
+
+    if [ "$_sp_need" -eq 0 ]; then
+        echo "sepolicy compat: no enabled HMA module needs execmem"
+        return 0
+    fi
+
+    _sp_rule='allow system_server system_server process execmem'
+    if [ -n "${ZLOADER_SEPOLICY_TOOL:-}" ]; then
+        if "$ZLOADER_SEPOLICY_TOOL" sepolicy patch "$_sp_rule"; then
+            echo "sepolicy compat: patched via ZLOADER_SEPOLICY_TOOL"
+        else
+            echo "! sepolicy compat: ZLOADER_SEPOLICY_TOOL failed"
+        fi
+        return 0
+    fi
+
+    if [ -x /data/adb/ksu/bin/ksud ]; then
+        _sp_tool=/data/adb/ksu/bin/ksud
+    elif command -v ksud >/dev/null 2>&1; then
+        _sp_tool=ksud
+    elif [ -x /data/adb/ap/bin/apd ]; then
+        _sp_tool=/data/adb/ap/bin/apd
+    elif command -v apd >/dev/null 2>&1; then
+        _sp_tool=apd
+    elif command -v magiskpolicy >/dev/null 2>&1; then
+        _sp_tool=magiskpolicy
+    else
+        echo "! sepolicy compat: no ksud/apd/magiskpolicy, skip"
+        return 0
+    fi
+
+    case "$_sp_tool" in
+        magiskpolicy)
+            magiskpolicy --live "$_sp_rule" \
+                && echo "sepolicy compat: patched via magiskpolicy" \
+                || echo "! sepolicy compat: magiskpolicy failed"
+            ;;
+        *)
+            "$_sp_tool" sepolicy patch "$_sp_rule" \
+                && echo "sepolicy compat: patched via $_sp_tool" \
+                || echo "! sepolicy compat: $_sp_tool failed"
+            ;;
+    esac
+}
+apply_sepolicy_compat || true
 
 # 5. 部署载荷到 App 可读 tmpfs
 export ZLB_NOLOAD=1
@@ -216,9 +309,16 @@ if [ -z "$LSPDIR" ]; then
     exit 0
 fi
 
-cp -f "$PAYLOAD_SRC" "$LSPDIR/liblsposed.so"
+if [ -n "$PAYLOAD_SRC" ]; then
+    cp -f "$PAYLOAD_SRC" "$LSPDIR/liblsposed.so"
+    chmod 0644 "$LSPDIR/liblsposed.so"
+    printf '%s\n' "$PRIMARY_ID" > "$LSPDIR/primary_framework.id"
+    chmod 0644 "$LSPDIR/primary_framework.id"
+else
+    rm -f "$LSPDIR/primary_framework.id" "$LSPDIR/liblsposed.so" 2>/dev/null
+fi
 chmod 0755 "$LSPDIR"
-chmod 0644 "$LSPDIR/liblsposed_loader.so" "$LSPDIR/liblsposed.so"
+chmod 0644 "$LSPDIR/liblsposed_loader.so"
 chcon -R u:object_r:system_file:s0 "$LSPDIR" 2>/dev/null
 echo "payload ready: $LSPDIR"
 
@@ -252,9 +352,14 @@ if [ -f /system/lib/libandroid_runtime.so ]; then
     fi
 
     P32=""
-    for cand in /data/adb/modules/vector_zd/zygisk/armeabi-v7a.so /data/adb/modules/zygisk_vector/zygisk/armeabi-v7a.so /data/adb/modules/zygisk_lsposed/zygisk/armeabi-v7a.so; do
+    for cand in \
+        /data/adb/modules/vector_zd/zygisk/armeabi-v7a.so \
+        /data/adb/modules/zygisk_vector/zygisk/armeabi-v7a.so \
+        /data/adb/modules/zygisk_lsposed/zygisk/armeabi-v7a.so \
+        /data/adb/modules/lsposed/zygisk/armeabi-v7a.so \
+        /data/adb/modules/jingmatrix_lsposed/zygisk/armeabi-v7a.so; do
         r=${cand%/zygisk/*}
-        if [ -f "$cand" ] && [ ! -e "$r/disable" ]; then
+        if [ -f "$cand" ] && [ ! -e "$r/disable" ] && [ ! -e "$r/remove" ]; then
             P32="$cand"
             break
         fi
@@ -275,7 +380,7 @@ if [ -f /system/lib/libandroid_runtime.so ]; then
         [ -d "$mod" ] || continue
         mid=${mod##*/}
         case "$mid" in
-            vector_zd|zloader_core|zygisk_vector|zygisk_lsposed|rezygisk|zygisksu) continue ;;
+            vector_zd|zloader_core|zygisk_vector|zygisk_lsposed|lsposed|jingmatrix_lsposed|rezygisk|zygisksu) continue ;;
         esac
         [ -e "$mod/disable" ] && continue
         [ -e "$mod/remove" ] && continue
@@ -290,7 +395,7 @@ else
 fi
 
 # 5.5 v1.4.0：通用 Zygisk API v4 多模块宿主 —— 扫描所有已启用模块的 arm64-v8a.so，
-#     集中部署到 $LSPDIR/modules/<module_id>.so（0644）。vector_zd 已作为主载荷部署，跳过。
+#     集中部署到 $LSPDIR/modules/<module_id>.so（0644）。主框架载荷已跳过。
 MODDIRS="$LSPDIR/modules"
 rm -rf "$MODDIRS" 2>/dev/null
 mkdir -p "$MODDIRS" 2>/dev/null
@@ -299,7 +404,7 @@ for mod in /data/adb/modules/*; do
     [ -d "$mod" ] || continue
     mod_id=${mod##*/}
     case "$mod_id" in
-        vector_zd|zloader_core|zygisk_vector|zygisk_lsposed|rezygisk|zygisksu) continue ;;
+        vector_zd|zloader_core|zygisk_vector|zygisk_lsposed|lsposed|jingmatrix_lsposed|rezygisk|zygisksu) continue ;;
     esac
     [ -e "$mod/disable" ] && continue
     [ -e "$mod/remove" ] && continue
@@ -401,7 +506,7 @@ for mod in /data/adb/modules/*; do
     [ "$MIRROR_TOTAL" -lt 67108864 ] || break
     mod_id=${mod##*/}
     case "$mod_id" in
-        vector_zd|zloader_core|zygisk_vector|zygisk_lsposed|rezygisk|zygisksu) continue ;;
+        vector_zd|zloader_core|zygisk_vector|zygisk_lsposed|lsposed|jingmatrix_lsposed|rezygisk|zygisksu) continue ;;
     esac
     [ -e "$mod/disable" ] && continue
     [ -e "$mod/remove" ] && continue

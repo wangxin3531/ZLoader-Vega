@@ -31,12 +31,29 @@ const PER_USER_RANGE: libc::uid_t = 100000;
 
 const DATABASE: &str = "/data/adb/lspd/config/modules_config.db";
 
-const SQL: &str = "
+const SQL_LEGACY: &str = "
 SELECT DISTINCT s.app_pkg_name, s.user_id
 FROM scope s
 INNER JOIN modules m ON s.mid = m.mid
 WHERE m.enabled = 1
 ";
+
+const SQL_V22: &str = "
+SELECT DISTINCT s.app_pkg_name, s.user_id
+FROM scope s
+INNER JOIN modules_state m
+  ON s.module_pkg_name = m.module_pkg_name AND s.user_id = m.user_id
+WHERE m.enabled = 1
+";
+
+fn has_modules_state_table(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='modules_state' LIMIT 1",
+        [],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
 
 #[derive(Debug, Eq, PartialEq, Hash)]
 struct ScopeInfo {
@@ -118,7 +135,12 @@ impl ScopeMonitor {
 
             let conn = self.conn.as_ref().unwrap();
 
-            let mut cursor = conn.prepare(SQL)?;
+            let sql = if has_modules_state_table(conn) {
+                SQL_V22
+            } else {
+                SQL_LEGACY
+            };
+            let mut cursor = conn.prepare(sql)?;
             let scope = cursor.query_map([], |row| {
                 Ok(ScopeInfo { pkg: row.get(0)?, user: row.get(1)? })
             })?;
@@ -193,4 +215,115 @@ pub extern "C" fn check_process(uid: libc::uid_t, pkg: *const c_char, _name: *co
     }
 
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn temp_db(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "zloader_filter_{tag}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir.join("modules_config.db")
+    }
+
+    fn sorted(mut scope: Vec<ScopeInfo>) -> Vec<(String, libc::uid_t)> {
+        scope.sort_by(|a, b| (a.pkg.as_str(), a.user).cmp(&(b.pkg.as_str(), b.user)));
+        scope.into_iter().map(|s| (s.pkg, s.user)).collect()
+    }
+
+    #[test]
+    fn read_scope_supports_lsposed_v22_schema() {
+        let db = temp_db("v22");
+        {
+            let conn = Connection::open(&db).expect("open v22 db");
+            conn.execute_batch(
+                "CREATE TABLE modules (
+                     module_pkg_name text PRIMARY KEY NOT NULL,
+                     apk_path text
+                 );
+                 CREATE TABLE modules_state (
+                     module_pkg_name text NOT NULL,
+                     user_id integer NOT NULL,
+                     enabled BOOLEAN DEFAULT 0,
+                     scope_request_blocked BOOLEAN DEFAULT 0,
+                     PRIMARY KEY (module_pkg_name, user_id)
+                 );
+                 CREATE TABLE scope (
+                     module_pkg_name text NOT NULL,
+                     app_pkg_name text NOT NULL,
+                     user_id integer NOT NULL,
+                     PRIMARY KEY (module_pkg_name, app_pkg_name, user_id)
+                 );
+                 INSERT INTO modules VALUES ('com.example.enabled', '/data/app/enabled/base.apk');
+                 INSERT INTO modules VALUES ('com.example.only0', '/data/app/only0/base.apk');
+                 INSERT INTO modules VALUES ('com.example.disabled', '/data/app/disabled/base.apk');
+                 INSERT INTO modules_state VALUES ('com.example.enabled', 0, 1, 0);
+                 INSERT INTO modules_state VALUES ('com.example.enabled', 10, 1, 0);
+                 INSERT INTO modules_state VALUES ('com.example.only0', 0, 1, 0);
+                 INSERT INTO modules_state VALUES ('com.example.disabled', 0, 0, 0);
+                 INSERT INTO scope VALUES ('com.example.enabled', 'com.example.app', 0);
+                 INSERT INTO scope VALUES ('com.example.enabled', 'com.example.user10', 10);
+                 INSERT INTO scope VALUES ('com.example.only0', 'com.example.mismatch', 10);
+                 INSERT INTO scope VALUES ('com.example.disabled', 'com.example.disabledapp', 0);",
+            )
+            .expect("create v22 schema");
+        }
+        let mut monitor = ScopeMonitor::new(db.to_str().expect("db path"));
+        let got = sorted(monitor.read_scope().expect("read v22 scope"));
+        assert_eq!(
+            got,
+            vec![
+                ("com.example.app".to_string(), 0),
+                ("com.example.user10".to_string(), 10),
+            ]
+        );
+        let _ = fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[test]
+    fn read_scope_supports_legacy_schema() {
+        let db = temp_db("legacy");
+        {
+            let conn = Connection::open(&db).expect("open legacy db");
+            conn.execute_batch(
+                "CREATE TABLE modules (
+                     mid INTEGER PRIMARY KEY,
+                     module_pkg_name TEXT NOT NULL,
+                     apk_path TEXT,
+                     enabled INTEGER NOT NULL
+                 );
+                 CREATE TABLE scope (
+                     mid INTEGER NOT NULL,
+                     app_pkg_name TEXT NOT NULL,
+                     user_id INTEGER NOT NULL
+                 );
+                 INSERT INTO modules VALUES (1, 'com.example.legacy.enabled', '/data/app/legacy/base.apk', 1);
+                 INSERT INTO modules VALUES (2, 'com.example.legacy.disabled', '/data/app/legacy2/base.apk', 0);
+                 INSERT INTO scope VALUES (1, 'com.example.legacy.app', 0);
+                 INSERT INTO scope VALUES (1, 'com.example.legacy.other', 10);
+                 INSERT INTO scope VALUES (2, 'com.example.legacy.disabledapp', 0);",
+            )
+            .expect("create legacy schema");
+        }
+        let mut monitor = ScopeMonitor::new(db.to_str().expect("db path"));
+        let got = sorted(monitor.read_scope().expect("read legacy scope"));
+        assert_eq!(
+            got,
+            vec![
+                ("com.example.legacy.app".to_string(), 0),
+                ("com.example.legacy.other".to_string(), 10),
+            ]
+        );
+        let _ = fs::remove_dir_all(db.parent().unwrap());
+    }
 }

@@ -622,6 +622,46 @@ fn is_valid_module_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// 当前激活的主框架模块目录名。
+///
+/// `post-fs-data.sh` / `reload_zloader.sh` 会把实际命中的框架模块名写进
+/// tmpfs 的 `primary_framework.id`。这里只接受语法合法的模块名，避免把
+/// `.`、`/` 等路径穿越字符带进 `/data/adb/modules/<id>` 的拼装。
+fn active_primary_module_id() -> Option<String> {
+    for path in [
+        "/dev/zloader-lsposed/primary_framework.id",
+        "/debug_ramdisk/zloader-lsposed/primary_framework.id",
+    ] {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            let id = raw.trim();
+            if is_valid_module_id(id) {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 是否走 companion 的主框架通道。
+///
+/// 空 ID 与旧版框架名始终视为 primary；五个受支持的框架目录名也直接视为
+/// primary，避免 `primary_framework.id` 未落盘时误走 REQ_COMPANION；其余
+/// 情况以当前激活的 `primary_framework.id` 为准。
+fn is_primary_framework_id(id: &str, active_primary: Option<&str>) -> bool {
+    id.is_empty()
+        || matches!(
+            id,
+            "LSPosed"
+                | "Vector-ZD"
+                | "vector_zd"
+                | "zygisk_vector"
+                | "zygisk_lsposed"
+                | "lsposed"
+                | "jingmatrix_lsposed"
+        )
+        || active_primary == Some(id)
+}
+
 /// 连一个 AF_UNIX 流式 socket；失败返回 None（不 panic、不泄漏 fd）。
 fn connect_unix(path: &str) -> Option<c_int> {
     let c_path = std::ffi::CString::new(path).ok()?;
@@ -839,7 +879,8 @@ pub fn connect_companion_for_id(id: &str) -> c_int {
 }
 
 fn connect_companion_impl(id: &str) -> c_int {
-    let primary = id.is_empty() || id == "LSPosed" || id == "Vector-ZD";
+    let active_primary = active_primary_module_id();
+    let primary = is_primary_framework_id(id, active_primary.as_deref());
 
     if !primary && !is_valid_module_id(id) {
         trace_api(&format!("API connectCompanion: 模块 ID 非法 {id:?}，拒绝"));
@@ -955,10 +996,10 @@ extern "C" fn api_set_option(ctx: *mut ModuleContext, opt: c_int) {
 extern "C" fn api_noop() {}
 
 /// 模块 ID → `/data/adb/modules/<dir>` 里的目录名。
-/// 主载荷（LSPosed）落在 Vector-ZD 的模块目录 `vector_zd`。
+/// 主载荷的 API 名称仍是 `LSPosed` / `Vector-ZD`，目录名跟随当前激活框架。
 fn module_dir_name(id: &str) -> String {
     if id.is_empty() || id == "LSPosed" || id == "Vector-ZD" {
-        "vector_zd".to_string()
+        active_primary_module_id().unwrap_or_else(|| "vector_zd".to_string())
     } else {
         id.to_string()
     }
@@ -1025,6 +1066,8 @@ extern "C" fn api_get_module_dir(ctx: *mut ModuleContext) -> c_int {
     candidates.push("/data/adb/modules/vector_zd".to_string());
     candidates.push("/data/adb/modules/zygisk_vector".to_string());
     candidates.push("/data/adb/modules/zygisk_lsposed".to_string());
+    candidates.push("/data/adb/modules/lsposed".to_string());
+    candidates.push("/data/adb/modules/jingmatrix_lsposed".to_string());
 
     for dir in candidates {
         let fd = open_dir(&dir);
@@ -1406,6 +1449,26 @@ mod hook_jni_tests {
         assert_eq!(super::process_flags_from_boot_cfg(false), 0);
         assert_eq!(super::PROCESS_GRANTED_ROOT, 0x1);
         assert_eq!(super::PROCESS_ON_DENYLIST, 0x2);
+    }
+
+    #[test]
+    fn primary_framework_ids_use_primary_companion_channel() {
+        for id in [
+            "",
+            "LSPosed",
+            "Vector-ZD",
+            "vector_zd",
+            "zygisk_vector",
+            "zygisk_lsposed",
+            "lsposed",
+            "jingmatrix_lsposed",
+        ] {
+            assert!(is_primary_framework_id(id, None), "id {id:?} 应走 primary");
+        }
+        assert!(is_primary_framework_id("custom_lsp", Some("custom_lsp")));
+        assert!(!is_primary_framework_id("custom_lsp", Some("zygisk_lsposed")));
+        assert!(!is_primary_framework_id("hma_oss_zygisk", None));
+        assert!(!is_primary_framework_id("zygisk_fusehide", Some("zygisk_lsposed")));
     }
 
 }

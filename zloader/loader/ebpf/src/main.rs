@@ -570,7 +570,6 @@ pub fn handle_raw_syscalls_sys_exit(ctx: TracePointContext) -> u32 {
 /// 函数名保留 `handle_sys_exit_setresuid`，与 monitor.rs 的挂载名一致。
 #[tracepoint]
 pub fn handle_sys_exit_setresuid(ctx: TracePointContext) -> u32 {
-    let probe_start = unsafe { helpers::bpf_ktime_get_ns() };
     let event: &SyscallExitEvent = ctx.as_event();
 
     // setresgid: arm64 149 / arm32 210(NR_setresgid32) / x86_64 119
@@ -592,6 +591,10 @@ pub fn handle_sys_exit_setresuid(ctx: TracePointContext) -> u32 {
     if cur_uid != 0 || gid <= 0 {
         return 0;
     }
+
+    // 只有命中 zygote 子进程之后才读高精度时钟；全系统的 read/write/futex
+    // 等无关 sys_exit 在整型快退处直接返回，不再调用 bpf_ktime_get_ns()。
+    let probe_start = unsafe { helpers::bpf_ktime_get_ns() };
 
     // Android isolated_app (99000..99999) 与 app_zygote/webview_zygote (90000..98999)
     // 处于受限域，不参与注入；webview_zygote 自身在 AID 1053 下，也必须放行。

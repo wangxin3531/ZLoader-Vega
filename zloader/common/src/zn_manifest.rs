@@ -162,17 +162,26 @@ pub fn parse_text(module_id: &str, module_dir: &Path, text: &str) -> (Vec<ZnEntr
             continue;
         };
 
-        let Some(library) = expand_library(module_id, module_dir, parts[1]) else {
-            errors.push(format!("{}:{}: library 非法: {:?}", module_id, lineno + 1, parts[1]));
-            continue;
+        let (library_raw, companion) = match parts.len() {
+            2 => (parts[1], false),
+            3 => match (parts[1] == "companion", parts[2] == "companion") {
+                (true, false) => (parts[2], true),
+                (false, true) => (parts[1], true),
+                _ => {
+                    errors.push(format!(
+                        "{}:{}: 三字段必须包含且仅包含一个 companion，实际 {:?}",
+                        module_id,
+                        lineno + 1,
+                        parts
+                    ));
+                    continue;
+                }
+            },
+            _ => unreachable!(),
         };
-        let companion = match parts.get(2).copied() {
-            None => false,
-            Some("companion") => true,
-            Some(other) => {
-                errors.push(format!("{}:{}: 第三字段只能为 companion，实际 {other:?}", module_id, lineno + 1));
-                continue;
-            }
+        let Some(library) = expand_library(module_id, module_dir, library_raw) else {
+            errors.push(format!("{}:{}: library 非法: {:?}", module_id, lineno + 1, library_raw));
+            continue;
         };
         out.push(ZnEntry {
             module_id: module_id.to_string(),
@@ -398,7 +407,35 @@ name=tool lib.so other
         assert!(errors.iter().any(|e| e.contains("name 非法")));
         assert!(errors.iter().any(|e| e.contains("绝对路径")));
         assert!(errors.iter().any(|e| e.contains("library 非法")));
-        assert!(errors.iter().any(|e| e.contains("第三字段")));
+        assert!(errors.iter().any(|e| e.contains("三字段必须包含且仅包含一个 companion")));
+    }
+
+    #[test]
+    fn parse_zn_modules_v22_companion_second_field() {
+        let dir = Path::new("/data/adb/modules/zygisk_lsposed");
+        let text = r#"path=/system_ext/bin/hyos_spawner companion zygisk/arm64-v8a.so
+name=artd companion zygisk/arm64-v8a.so
+name=installd companion zygisk/arm64-v8a.so
+name=artd foo bar
+name=artd companion companion
+name=artd zygisk/arm64-v8a.so companion
+name=artd zygisk/arm64-v8a.so
+"#;
+        let (entries, errors) = parse_text("zygisk_lsposed", dir, text);
+        let expected = format!("{}/zygisk/arm64-v8a.so", dir.display());
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0].selector, ZnSelector::Path("/system_ext/bin/hyos_spawner".into()));
+        assert_eq!(entries[1].selector, ZnSelector::Name("artd".into()));
+        assert_eq!(entries[2].selector, ZnSelector::Name("installd".into()));
+        for entry in &entries[..4] {
+            assert_eq!(entry.library, PathBuf::from(&expected));
+            assert!(entry.companion);
+        }
+        assert!(entries[3].library.ends_with("zygisk/arm64-v8a.so"));
+        assert!(entries[3].companion);
+        assert!(!entries[4].companion);
+        assert_eq!(errors.len(), 2);
+        assert!(errors.iter().all(|e| e.contains("三字段必须包含且仅包含一个 companion")));
     }
 
     #[test]

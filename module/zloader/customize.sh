@@ -1,4 +1,4 @@
-# v0.4.0 安装期完整内核 / Root / 启动方案体检
+# v0.4.5 安装期完整内核 / Root / 启动方案体检
 # 硬性前置：Android 12+（API >= 31）且 arm64；任一必需能力不满足直接 abort。
 
 PLAN_DIR=/data/adb/zloader-vector

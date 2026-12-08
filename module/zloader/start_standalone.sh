@@ -19,7 +19,7 @@ if [ -f "$MODDIR/bin/env_detect.sh" ]; then
 fi
 RUNTIME_MODE=${RUNTIME_MODE:-persistent}
 ZLOADER_MODE_TRIGGER=${ZLOADER_MODE_TRIGGER:-unknown}
-# v0.4.0 实测返修：persistent 档必须沿用常驻目录；只有临时档才回退模块内 var。
+# v0.4.5 实测返修：persistent 档必须沿用常驻目录；只有临时档才回退模块内 var。
 if [ "$RUNTIME_MODE" = "persistent" ]; then
     VARDIR=${VARDIR:-/data/adb/zloader-vector}
 else
@@ -47,7 +47,7 @@ log() {
     return 0
 }
 
-# v0.4.0：安装期预制方案。用户手动 force_uprobe.flag / use_uprobe.flag
+# v0.4.5：安装期预制方案。用户手动 force_uprobe.flag / use_uprobe.flag
 # 优先级高于 boot_plan.conf；缺失方案默认 tracepoint。
 boot_plan_engine() {
     _bpe=tracepoint
@@ -120,6 +120,130 @@ find_vector_dir() {
     return 1
 }
 
+# R6：五框架主载荷探测。优先级 vector_zd → zygisk_vector → zygisk_lsposed →
+# lsposed → jingmatrix_lsposed；同时扫临时模块目录与 /data/adb/modules。
+find_primary_framework() {
+    for _pf_id in vector_zd zygisk_vector zygisk_lsposed lsposed jingmatrix_lsposed; do
+        for _pf_root in "$MODULES_DIR" "$MODULES_COMPAT_DIR" /data/adb/modules; do
+            [ -n "$_pf_root" ] || continue
+            [ -d "$_pf_root" ] || continue
+            _pf_dir="$_pf_root/$_pf_id"
+            [ -d "$_pf_dir" ] || continue
+            [ -e "$_pf_dir/disable" ] && continue
+            [ -e "$_pf_dir/remove" ] && continue
+            for _pf_so in "$_pf_dir/zygisk/arm64-v8a.so" "$_pf_dir/lib/arm64-v8a/libzygisk.so" "$_pf_dir/extras/lsposed/liblspd.so"; do
+                if [ -f "$_pf_so" ]; then
+                    printf '%s|%s|%s\n' "$_pf_id" "$_pf_dir" "$_pf_so"
+                    return 0
+                fi
+            done
+        done
+    done
+    return 1
+}
+
+find_framework_32_payload() {
+    for _f32 in "$1/zygisk/armeabi-v7a.so" "$1/lib/armeabi-v7a/libzygisk.so" "$1/extras/lsposed/liblspd32.so"; do
+        if [ -f "$_f32" ]; then
+            echo "$_f32"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# 保留 v0.3.0 的 Vector 载荷兼容路径：zygisk/<abi>.so 优先，lib/<abi>/libzygisk.so 回退。
+vector_payload_64() {
+    VEC_DIR=$(find_vector_dir)
+    for _cand in "$VEC_DIR/zygisk/arm64-v8a.so" "$VEC_DIR/lib/arm64-v8a/libzygisk.so"; do
+        if [ -f "$_cand" ]; then
+            echo "$_cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+vector_payload_32() {
+    VEC_DIR=$(find_vector_dir)
+    for _cand in "$VEC_DIR/zygisk/armeabi-v7a.so" "$VEC_DIR/lib/armeabi-v7a/libzygisk.so"; do
+        if [ -f "$_cand" ]; then
+            echo "$_cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# 把 find_primary_framework 的返回值拆到全局变量，便于 cmd_start / hot_apply 共用。
+detect_primary_framework() {
+    _dpf=$(find_primary_framework) || _dpf=""
+    PRIMARY_ID=""
+    PRIMARY_DIR=""
+    PRIMARY_PAYLOAD=""
+    PRIMARY_PAYLOAD32=""
+    [ -n "$_dpf" ] || return 1
+    PRIMARY_ID=${_dpf%%|*}
+    _dpf_rest=${_dpf#*|}
+    PRIMARY_DIR=${_dpf_rest%%|*}
+    PRIMARY_PAYLOAD=${_dpf_rest#*|}
+    PRIMARY_PAYLOAD32=$(find_framework_32_payload "$PRIMARY_DIR")
+    # Vector 系仍保留 zygisk/<abi>.so 优先、lib/<abi>/libzygisk.so 回退的旧探测口径。
+    case "$PRIMARY_ID" in
+        vector_zd|zygisk_vector)
+            _vp64=$(vector_payload_64) || _vp64=""
+            [ -n "$_vp64" ] && PRIMARY_PAYLOAD=$_vp64
+            _vp32=$(vector_payload_32) || _vp32=""
+            [ -n "$_vp32" ] && PRIMARY_PAYLOAD32=$_vp32
+            ;;
+    esac
+    return 0
+}
+
+# 只写当前真实主框架的载荷与 id；无载荷时由 clear_primary_framework 清旧值。
+sync_primary_framework() {
+    _spf_lsp=$1
+    [ -n "$PRIMARY_PAYLOAD" ] || return 1
+    cp -f "$PRIMARY_PAYLOAD" "$_spf_lsp/liblsposed.so" 2>/dev/null || return 1
+    chmod 0644 "$_spf_lsp/liblsposed.so" 2>/dev/null
+    chcon u:object_r:system_file:s0 "$_spf_lsp/liblsposed.so" 2>/dev/null
+    printf '%s\n' "$PRIMARY_ID" > "$_spf_lsp/primary_framework.id" 2>/dev/null || return 1
+    chmod 0644 "$_spf_lsp/primary_framework.id" 2>/dev/null
+    chcon u:object_r:system_file:s0 "$_spf_lsp/primary_framework.id" 2>/dev/null
+    if [ -n "$PRIMARY_PAYLOAD32" ] && [ -f /system/lib/libandroid_runtime.so ]; then
+        cp -f "$PRIMARY_PAYLOAD32" "$_spf_lsp/liblsposed32.so" 2>/dev/null
+        chmod 0644 "$_spf_lsp/liblsposed32.so" 2>/dev/null
+        chcon u:object_r:system_file:s0 "$_spf_lsp/liblsposed32.so" 2>/dev/null
+    else
+        rm -f "$_spf_lsp/liblsposed32.so" 2>/dev/null
+    fi
+    return 0
+}
+
+clear_primary_framework() {
+    rm -f "$1/liblsposed.so" "$1/primary_framework.id" "$1/liblsposed32.so" 2>/dev/null
+    return 0
+}
+
+primary_daemon() {
+    case "$1" in
+        vector_zd|zygisk_vector) echo vectord ;;
+        *) echo lspd ;;
+    esac
+}
+
+# 只按 0/1000 取框架守护 pid，拒绝普通 App。
+framework_pid_from() {
+    for _fp in $(pgrep -f "$1" 2>/dev/null); do
+        _fu=$(stat -c %u "/proc/$_fp" 2>/dev/null)
+        if [ "$_fu" = "0" ] || [ "$_fu" = "1000" ]; then
+            echo "$_fp"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # 只有真正含策略行的文件才算需要热加载（beta9 的 ZLoader sepolicy.rule 仍保留
 # companion/scope socket 与 lsposed_uids.list 的最小必要集，不是空策略）。
 has_policy() {
@@ -172,7 +296,10 @@ apply_with_tool() {
                 case "$_awt_line" in
                     ''|'#'*) continue ;;
                 esac
-                "$2" sepolicy live "$_awt_line" >/dev/null 2>&1 || _awt_rc=1
+                # R6：KSU/SukiSU 用 sepolicy patch；老版才回退 sepolicy live。
+                "$2" sepolicy patch "$_awt_line" >/dev/null 2>&1 \
+                    || "$2" sepolicy live "$_awt_line" >/dev/null 2>&1 \
+                    || _awt_rc=1
             done < "$3"
             return $_awt_rc
             ;;
@@ -184,6 +311,30 @@ apply_with_tool() {
             ;;
         *) "$2" --live "$3" >/dev/null 2>&1 ;;
     esac
+}
+
+apply_single_rule() {
+    _asr_rule=$1
+    for _asr_kind in ksud apd magiskpolicy supolicy; do
+        _asr_path=$(find_tool_path "$_asr_kind") || continue
+        [ -n "$_asr_path" ] || continue
+        case "$_asr_kind" in
+            ksud)
+                "$_asr_path" sepolicy patch "$_asr_rule" >/dev/null 2>&1 && return 0
+                "$_asr_path" sepolicy live "$_asr_rule" >/dev/null 2>&1 && return 0
+                ;;
+            apd)
+                "$_asr_path" sepolicy patch "$_asr_rule" >/dev/null 2>&1 && return 0
+                "$_asr_path" policy patch "$_asr_rule" >/dev/null 2>&1 && return 0
+                "$_asr_path" policy apply "$_asr_rule" >/dev/null 2>&1 && return 0
+                "$_asr_path" sepolicy live "$_asr_rule" >/dev/null 2>&1 && return 0
+                ;;
+            *)
+                "$_asr_path" --live "$_asr_rule" >/dev/null 2>&1 && return 0
+                ;;
+        esac
+    done
+    return 1
 }
 
 hot_apply_sepolicy() {
@@ -199,37 +350,132 @@ hot_apply_sepolicy() {
     fi
     [ "$_enf" = "1" ] || return 0
 
-    VEC_DIR=$(find_vector_dir)
+    # R6：主框架五选一，不再只找 vector_zd。
+    detect_primary_framework >/dev/null 2>&1 || true
     _rules=""
     if has_policy "$MODDIR/sepolicy.rule"; then
         _rules="$_rules $MODDIR/sepolicy.rule"
     fi
-    if [ -n "$VEC_DIR" ] && has_policy "$VEC_DIR/sepolicy.rule"; then
-        _rules="$_rules $VEC_DIR/sepolicy.rule"
-    fi
-    if [ -z "$_rules" ]; then
-        log "- Live sepolicy: no non-empty rule to apply (zero-policy build)"
-        return 0
+    if [ -n "$PRIMARY_DIR" ] && has_policy "$PRIMARY_DIR/sepolicy.rule"; then
+        _rules="$_rules $PRIMARY_DIR/sepolicy.rule"
     fi
 
-    _done=0
-    for _kind in ksud apd magiskpolicy supolicy; do
-        _path=$(find_tool_path "$_kind") || continue
-        [ -n "$_path" ] || continue
-        _ok=1
-        for _rule in $_rules; do
-            apply_with_tool "$_kind" "$_path" "$_rule" || _ok=0
-        done
-        if [ "$_ok" = "1" ]; then
-            : > "$VARDIR/standalone_sepolicy.applied"
-            log "- Live sepolicy applied via $_kind"
-            _done=1
-            break
+    # R6：与 post-fs-data.sh apply_sepolicy_compat 对齐的按需 execmem。
+    # 非 Vector 主框架 + 已启用 HMA-OSS/ZygoteLoader（自带规则无 execmem）时补一条。
+    _need_execmem=0
+    case "$PRIMARY_ID" in
+        vector_zd|zygisk_vector) : ;;
+        *)
+            for _he_root in "$MODULES_DIR" "$MODULES_COMPAT_DIR" /data/adb/modules; do
+                [ -n "$_he_root" ] || continue
+                [ -d "$_he_root" ] || continue
+                for _he_dir in "$_he_root"/*; do
+                    [ -d "$_he_dir" ] || continue
+                    [ -e "$_he_dir/disable" ] && continue
+                    [ -e "$_he_dir/remove" ] && continue
+                    [ -d "$_he_dir/zygisk" ] || continue
+                    _he_base=$(basename "$_he_dir")
+                    _he_lc=$(printf '%s' "$_he_base" | tr 'A-Z' 'a-z')
+                    _he_match=0
+                    case "$_he_lc" in *hma*) _he_match=1 ;; esac
+                    if [ "$_he_match" = "0" ] && [ -f "$_he_dir/module.prop" ] \
+                        && grep -Eqi 'ZygoteLoader|hma_oss|hide_my_applist' "$_he_dir/module.prop" 2>/dev/null; then
+                        _he_match=1
+                    fi
+                    [ "$_he_match" = "1" ] || continue
+                    if [ -f "$_he_dir/sepolicy.rule" ] && grep -q 'execmem' "$_he_dir/sepolicy.rule" 2>/dev/null; then
+                        continue
+                    fi
+                    _need_execmem=1
+                    log "- Live sepolicy: execmem needed for $_he_base"
+                    break
+                done
+                [ "$_need_execmem" = "1" ] && break
+            done
+            ;;
+    esac
+
+    if [ -z "$_rules" ]; then
+        if [ "$_need_execmem" != "1" ]; then
+            log "- Live sepolicy: no non-empty rule to apply (zero-policy build)"
+            return 0
         fi
-    done
-    if [ "$_done" = "0" ]; then
-        log "WARN: live sepolicy tool unavailable under Enforcing"
     fi
+
+    _static_ok=1
+    if [ -n "$_rules" ]; then
+        _done=0
+        for _kind in ksud apd magiskpolicy supolicy; do
+            _path=$(find_tool_path "$_kind") || continue
+            [ -n "$_path" ] || continue
+            _ok=1
+            for _rule in $_rules; do
+                apply_with_tool "$_kind" "$_path" "$_rule" || _ok=0
+            done
+            if [ "$_ok" = "1" ]; then
+                log "- Live sepolicy applied via $_kind"
+                _done=1
+                break
+            fi
+        done
+        if [ "$_done" = "0" ]; then
+            log "WARN: live sepolicy tool unavailable under Enforcing"
+            _static_ok=0
+        fi
+    fi
+
+    _dynamic_ok=1
+    if [ "$_need_execmem" = "1" ]; then
+        if apply_single_rule 'allow system_server system_server process execmem'; then
+            log "- Live sepolicy: dynamic execmem patch applied"
+        else
+            log "WARN: dynamic execmem patch failed under Enforcing"
+            _dynamic_ok=0
+        fi
+    fi
+
+    if [ "$_static_ok" = "1" ] && [ "$_dynamic_ok" = "1" ]; then
+        : > "$VARDIR/standalone_sepolicy.applied"
+        log "- Live sepolicy marked applied"
+    fi
+    return 0
+}
+
+# R6：独立模式镜像也要有 lsposed_uids.list，口径与 post-fs-data.sh 一致：
+# 1000 首行；allow.list 含 * 时取 packages.list 全部 uid；否则收 uid: 行并按包名查 uid。
+generate_standalone_lsposed_uids() {
+    _gl_lsp=$1
+    _gl_pkg=/data/system/packages.list
+    _gl_tmp="$_gl_lsp/.lsposed_uids.list.tmp"
+    echo 1000 > "$_gl_tmp" 2>/dev/null || return 1
+    if [ -f "$VARDIR/allow.list" ]; then
+        if grep -qx '\*' "$VARDIR/allow.list" 2>/dev/null; then
+            if [ -f "$_gl_pkg" ]; then
+                while read -r _gl_name _gl_uid _gl_rest; do
+                    [ -n "$_gl_name" ] || continue
+                    [ -n "$_gl_uid" ] || continue
+                    echo "$_gl_uid" >> "$_gl_tmp"
+                done < "$_gl_pkg"
+            fi
+        else
+            while read -r _gl_line; do
+                case "$_gl_line" in
+                    uid:*) echo "${_gl_line#uid:}" >> "$_gl_tmp" ;;
+                esac
+            done < "$VARDIR/allow.list"
+            while read -r _gl_line; do
+                case "$_gl_line" in
+                    ''|'#'*|uid:*|'*') continue ;;
+                esac
+                _gl_u=$(grep -m1 "^$_gl_line " "$_gl_pkg" 2>/dev/null | tr -s ' ' | cut -d' ' -f2 | tr -d '\r')
+                [ -n "$_gl_u" ] && echo "$_gl_u" >> "$_gl_tmp"
+            done < "$VARDIR/allow.list"
+        fi
+    fi
+    sort -n -u "$_gl_tmp" > "$_gl_lsp/lsposed_uids.list" 2>/dev/null || return 1
+    rm -f "$_gl_tmp" 2>/dev/null
+    chmod 0644 "$_gl_lsp/lsposed_uids.list" 2>/dev/null
+    chcon u:object_r:system_file:s0 "$_gl_lsp/lsposed_uids.list" 2>/dev/null
     return 0
 }
 
@@ -302,38 +548,35 @@ prepare_standalone_mirror() {
         chcon u:object_r:system_file:s0 "$_lsp/liblsposed_loader32.so" 2>/dev/null
     fi
 
-    # 2) Vector-ZD 主载荷：zygisk/<abi>.so 优先，lib/<abi>/libzygisk.so 回退。
-    VEC_DIR=$(find_vector_dir)
-    _p64=""
-    if [ -n "$VEC_DIR" ]; then
-        for _cand in "$VEC_DIR/zygisk/arm64-v8a.so" "$VEC_DIR/lib/arm64-v8a/libzygisk.so" "$VEC_DIR/extras/lsposed/liblspd.so"; do
-            if [ -f "$_cand" ]; then _p64="$_cand"; break; fi
-        done
-    fi
-    if [ -n "$_p64" ]; then
-        cp -f "$_p64" "$_lsp/liblsposed.so" 2>/dev/null
-        chmod 0644 "$_lsp/liblsposed.so" 2>/dev/null
-        chcon u:object_r:system_file:s0 "$_lsp/liblsposed.so" 2>/dev/null
-        log "- liblsposed.so deployed from $_p64"
+    # 2) 五框架主载荷：按优先级探测，部署真实主载荷并写 primary_framework.id。
+    #    无 XP 框架时清掉旧 liblsposed.so / primary_framework.id，以独立模式运行。
+    if detect_primary_framework; then
+        if sync_primary_framework "$_lsp"; then
+            log "- liblsposed.so deployed from $PRIMARY_PAYLOAD (id=$PRIMARY_ID)"
+        else
+            log "! $_lsp/liblsposed.so deploy failed (id=$PRIMARY_ID)"
+        fi
+        if [ -f "$_lsp/liblsposed32.so" ]; then
+            log "- liblsposed32.so deployed from $PRIMARY_PAYLOAD32 (id=$PRIMARY_ID)"
+        else
+            log "- 32-bit payload not found for $PRIMARY_ID (64-bit only module or no 32-bit runtime)"
+        fi
     else
-        log "! Vector-ZD 64 位载荷未找到（zygisk/arm64-v8a.so 与 lib/arm64-v8a/libzygisk.so 均缺失）"
+        clear_primary_framework "$_lsp"
+        log "- standalone mode: no XP framework payload; cleared old liblsposed.so / primary_framework.id"
     fi
 
-    if [ -f /system/lib/libandroid_runtime.so ]; then
-        _p32=""
-        if [ -n "$VEC_DIR" ]; then
-            for _cand in "$VEC_DIR/zygisk/armeabi-v7a.so" "$VEC_DIR/lib/armeabi-v7a/libzygisk.so"; do
-                if [ -f "$_cand" ]; then _p32="$_cand"; break; fi
-            done
-        fi
-        if [ -n "$_p32" ]; then
-            cp -f "$_p32" "$_lsp/liblsposed32.so" 2>/dev/null
-            chmod 0644 "$_lsp/liblsposed32.so" 2>/dev/null
-            chcon u:object_r:system_file:s0 "$_lsp/liblsposed32.so" 2>/dev/null
-            log "- liblsposed32.so deployed from $_p32"
-        else
-            log "- 32-bit payload not found (64-bit only module)"
-        fi
+    # 2.5) ZN 清单目录：独立模式也要初始化，避免模块扫描与 WebUI 读到空路径。
+    mkdir -p "$_lsp/zn_modules" 2>/dev/null
+    chmod 0755 "$_lsp/zn_modules" 2>/dev/null
+    chcon u:object_r:system_file:s0 "$_lsp/zn_modules" 2>/dev/null
+    log "- zn_modules initialized: $_lsp/zn_modules"
+
+    # 2.6) lsposed_uids.list：口径与 post-fs-data.sh 一致，先播种一次。
+    if generate_standalone_lsposed_uids "$_lsp"; then
+        log "- lsposed_uids.list generated: $_lsp/lsposed_uids.list"
+    else
+        log "! lsposed_uids.list generation failed: $_lsp/lsposed_uids.list"
     fi
 
     # 3) 第三方 Zygisk 模块镜像 + enabled_modules.list。
@@ -352,7 +595,7 @@ prepare_standalone_mirror() {
                 *[!A-Za-z0-9._-]*|*..*) continue ;;
             esac
             case "$_mid" in
-                vector_zd|zloader_core|zygisk_vector|zygisk_lsposed|rezygisk|zygisksu|zloader_probe) continue ;;
+                vector_zd|zloader_core|zygisk_vector|zygisk_lsposed|lsposed|jingmatrix_lsposed|rezygisk|zygisksu|zloader_probe) continue ;;
             esac
             [ -e "$_mod/disable" ] && continue
             [ -e "$_mod/remove" ] && continue
@@ -454,7 +697,7 @@ cmd_start() {
     # v0.2.1：ZLOADER_VARDIR 必须透传给 zloader / zl_companion，
     # 否则独立目录模式下二者仍会退回 /data/adb。
     export ZLOADER_VARDIR="$VARDIR"
-    # v0.4.0：临时 Root / 独立目录的模块根必须同步透传，companion 的
+    # v0.4.5：临时 Root / 独立目录的模块根必须同步透传，companion 的
     # modules_roots() 才能收敛到 $MODULES_DIR。
     export ZLOADER_MODULES_DIR="$MODULES_DIR"
     apply_boot_plan_engine
@@ -472,6 +715,10 @@ cmd_start() {
     prepare_standalone_mirror
     hot_apply_sepolicy
     run_standalone_scope_sync
+    if [ -n "${MIRROR_DIR:-}" ]; then
+        generate_standalone_lsposed_uids "$MIRROR_DIR" 2>/dev/null \
+            && log "- lsposed_uids.list refreshed after scope sync: $MIRROR_DIR/lsposed_uids.list"
+    fi
 
     # 4) v0.3.1 单守护：不再单独拉起 zl_companion，也不跨进程轮询 broker。
     #    broker / module dir / fork worker 由 zloader 自身启动；这里只清理升级遗留。
@@ -483,38 +730,46 @@ cmd_start() {
     rm -f "$VARDIR/companion_broker.sock" 2>/dev/null
     rm -f /dev/zloader-lsposed/companion.sock /debug_ramdisk/zloader-lsposed/companion.sock 2>/dev/null
 
-    # 5) 先拉起 Vector-ZD，等 vectord / lspd（uid 0）存活，最多 4 秒。
+    # 5) 五框架统一拉起：探测到任一主框架就拉其 service.sh，等 vectord 或 lspd 存活。
     VEC_DIR=$(find_vector_dir)
-    if [ -n "$VEC_DIR" ]; then
+    if detect_primary_framework; then
+        _daemon=$(primary_daemon "$PRIMARY_ID")
         export VECTOR_VARDIR
-        mkdir -p "$VECTOR_VARDIR" 2>/dev/null
-        : > "$VECTOR_VARDIR/late_inject"
-        (cd "$VEC_DIR" && sh "$VEC_DIR/service.sh") </dev/null >>"$VARDIR/vector_service.out" 2>&1 &
+        case "$PRIMARY_ID" in
+            vector_zd|zygisk_vector)
+                mkdir -p "$VECTOR_VARDIR" 2>/dev/null
+                : > "$VECTOR_VARDIR/late_inject"
+                ;;
+        esac
+        (cd "$PRIMARY_DIR" && sh "$PRIMARY_DIR/service.sh") </dev/null >>"$VARDIR/framework_service.out" 2>&1 &
         _sp=$!
         echo "$_sp" > "$VARDIR/standalone_vectorsup.pid"
         _i=0
-        _vp=""
-        _lp=""
+        _dp=""
         while [ "$_i" -lt 20 ]; do
-            _vp=$(root_pid_from '^vectord')
-            _lp=$(root_pid_from '^lspd')
-            if [ -n "$_vp" ] || [ -n "$_lp" ]; then break; fi
+            _dp=$(framework_pid_from "^$_daemon")
+            [ -n "$_dp" ] && break
             "$SLEEP" 0.2
             _i=$((_i + 1))
         done
-        [ -n "$_vp" ] && echo "$_vp" > "$VARDIR/standalone_vectord.pid"
-        if [ -n "$_vp" ]; then
-            log "- vectord alive pid=$_vp"
-        elif [ -n "$_lp" ]; then
-            log "- lspd alive pid=$_lp (vectord not found)"
+        if [ -n "$_dp" ]; then
+            case "$PRIMARY_ID" in
+                vector_zd|zygisk_vector)
+                    echo "$_dp" > "$VARDIR/standalone_vectord.pid"
+                    ;;
+                *)
+                    echo "$_dp" > "$VARDIR/standalone_${_daemon}.pid"
+                    ;;
+            esac
+            log "- $_daemon alive pid=$_dp (primary=$PRIMARY_ID)"
         else
-            log "! vectord/lspd not alive after 4s"
+            log "! $_daemon not alive after 4s (primary=$PRIMARY_ID)"
         fi
     else
-        log "- vector_zd not found; late-inject skipped"
+        log "- no XP framework; standalone mode: framework daemon skipped"
     fi
 
-    # 6) 最后启动 zloader：此时 Vector-ZD / broker 均已就绪。
+    # 6) 最后启动 zloader：此时主框架守护 / broker 均已就绪。
     if alive_pid "$VARDIR/standalone_zloader.pid" "bin/zloader"; then
         log "- zloader already running"
     elif [ -x "$MODDIR/bin/zloader" ]; then
@@ -542,12 +797,13 @@ cmd_start() {
 }
 
 cmd_stop() {
-    for _e in vectord vectorsup zloader; do
+    for _e in vectord lspd vectorsup zloader; do
         _pf="$VARDIR/standalone_$_e.pid"
         [ -f "$_pf" ] || continue
         case "$_e" in
             zloader)   _pat='bin/zloader' ;;
             vectord)   _pat='vectord' ;;
+            lspd)      _pat='lspd' ;;
             vectorsup) _pat='vector_zd/service.sh' ;;
         esac
         if alive_pid "$_pf" "$_pat"; then

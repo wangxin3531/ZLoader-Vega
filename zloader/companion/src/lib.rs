@@ -127,9 +127,16 @@ fn enabled_lists() -> Vec<String> {
 const PACKAGES_LIST: &str = "/data/system/packages.list";
 /// 已启用模块名单的候选路径（tmpfs 镜像优先，/debug_ramdisk 兜底）。
 
-/// 框架核心模块：名单还没落盘时也要放行，否则 Vector-ZD 自己的
+/// 框架核心模块：名单还没落盘时也要放行，否则框架自己的
 /// getModuleDir / companion 会在开机早期被误杀。
-const CORE_MODULES: [&str; 1] = ["vector_zd"];
+/// v0.4.5：覆盖 Vector-ZD、Vector 2.2 与 LSPosed 2.2 的主模块目录名。
+const CORE_MODULES: [&str; 5] = [
+    "vector_zd",
+    "zygisk_vector",
+    "zygisk_lsposed",
+    "lsposed",
+    "jingmatrix_lsposed",
+];
 /// 本模块自己：其目录含模块脚本与运行期文件，永远不交给外部请求方。
 const SELF_MODULE: &str = "zloader_core";
 
@@ -298,6 +305,8 @@ fn peer_allowed(cred: &libc::ucred) -> bool {
 // ---------------------------------------------------------------------------
 const UID_RADIO: u32 = 1001;
 const UID_SHELL: u32 = 2000;
+/// AOSP `AID_ARTD`（Android 14+ ART Service 守护进程，LSPosed 2.2+ 经 zn_modules.txt 注入并连 companion）。
+const UID_ARTD: u32 = 1082;
 const UID_FIRST_APP: u32 = 10000;
 
 /// 准入判定的纯函数部分（可单测，不碰磁盘）。
@@ -330,7 +339,7 @@ fn peer_allowed_by(uid: u32, wildcard: bool, uids: &[u32]) -> bool {
 // 继续校验模块级权限。
 // ---------------------------------------------------------------------------
 fn broker_peer_allowed(uid: u32) -> bool {
-    if uid == 0 || uid == 1000 {
+    if uid == 0 || uid == 1000 || uid == UID_ARTD {
         return true;
     }
     if uid == UID_RADIO || uid == UID_SHELL || uid < UID_FIRST_APP {
@@ -339,9 +348,33 @@ fn broker_peer_allowed(uid: u32) -> bool {
     true
 }
 
+/// 是否允许建立 broker 控制会话。
+///
+/// `broker_peer_allowed` 守的是模块级/第三方能力；寄生管理器（如
+/// `com.android.shell`，uid=2000）需要先建立控制会话才能请求主框架
+/// companion。zloader 只在注入期把 ctrl_fd 交给目标进程，因此这里对
+/// `< UID_FIRST_APP` 的系统/寄生身份放行会话，但具体命令仍由
+/// `broker_cmd_allowed` 二次闸门限制。
+fn broker_can_open_session(uid: u32) -> bool {
+    broker_peer_allowed(uid) || uid < UID_FIRST_APP
+}
+
+/// broker 控制命令级闸门。
+///
+/// 主框架 companion 仅需控制会话；模块目录与第三方 companion 仍必须
+/// 通过原 `broker_peer_allowed` 红线，防止 uid=1001/2000 等系统身份借
+/// 寄生宿主读取模块目录或连接任意第三方 companion。
+fn broker_cmd_allowed(uid: u32, cmd: u8) -> bool {
+    match cmd {
+        REQ_PRIMARY_COMPANION => broker_can_open_session(uid),
+        REQ_MODULE_DIR | REQ_COMPANION => broker_peer_allowed(uid),
+        _ => false,
+    }
+}
+
 /// 请求的模块是否允许。语法合法之外，还必须在启用名单内或是核心模块。
 ///
-/// 带上请求方 uid：核心模块（vector_zd）对普通 App 还要求它落在 LSPosed 作用域内。
+/// 带上请求方 uid：核心框架（五个主模块）对普通 App 还要求它落在 LSPosed 作用域内。
 fn module_allowed(id: &str, uid: u32) -> bool {
     // v0.1-beta9 §3.4：只在普通 App 请求时读可选作用域文件；root/system_server 走
     // 核心/第三方分支的既有逻辑，不受该文件影响。
@@ -362,7 +395,7 @@ fn module_allowed(id: &str, uid: u32) -> bool {
 /// 白名单判定的纯函数部分（可单测）。
 ///
 /// v0.1-beta6 P2-C：以前只要 id 命中 CORE_MODULES 就直接放行，与请求方无关 ——
-/// 结果**任何**注入白名单里的 App 都能拿到 vector_zd 的目录 FD。vector_zd 的目录里
+/// 结果**任何**注入白名单里的 App 都能拿到核心框架目录的 FD。框架目录里
 /// 有 daemon.apk / manager.apk / framework 的 dex，属于框架自己的载荷面。现在普通 App
 /// 必须同时在 lsposed_uids.list 里（即 ZLoader 真的会在这个 uid 里加载 LSPosed）才放行；
 /// root 与 system_server 保持放行（它们本来就是载荷宿主）。
@@ -377,7 +410,7 @@ fn module_allowed_by(
         return false;
     }
     if CORE_MODULES.iter().any(|m| *m == id) {
-        if uid == 0 || uid == 1000 {
+        if uid == 0 || uid == 1000 || uid == UID_ARTD {
             return true;
         }
         return lsposed_uids.binary_search(&uid).is_ok();
@@ -398,7 +431,7 @@ fn module_allowed_by(
 
 /// 当前 LSPosed 作用域 uid 清单（与 monitor.rs 发布的那份完全同源）。
 /// 文件很小（几十行），按 mtime+长度缓存，读失败就当空表 —— 空表的语义是
-/// "除 root/system_server 外都不给 vector_zd"，即更严格的一侧，可以安全兜底。
+/// "除 root/system_server 外都不给核心框架目录"，即更严格的一侧，可以安全兜底。
 fn lsposed_uids_paths() -> Vec<String> {
     let mut paths = vec![format!("{}/lsposed_uids.list", vardir())];
     for p in [
@@ -1324,7 +1357,7 @@ fn wait_for_worker(worker_pid: c_int) {
     }
 }
 
-/// v0.4.0：模块根目录。纯临时 Root 通过 `ZLOADER_MODULES_DIR` 指向独立
+/// v0.4.5：模块根目录。纯临时 Root 通过 `ZLOADER_MODULES_DIR` 指向独立
 /// `modules/` 目录；常驻 Root 未设置时保持 `/data/adb/modules` 单一根，
 /// 行为 100% 不变。配置必须是绝对路径、去尾部 `/`、不含 `..` 组件。
 fn modules_roots() -> Vec<String> {
@@ -1756,7 +1789,7 @@ fn task_count() -> usize {
 /// 解析子进程入口参数。返回 None 表示不是内部 worker 调用。
 fn worker_module_id(path: &str) -> Option<&str> {
     // v0.3.4：允许 <modules_root>/<id>/<任意相对路径>.so。
-    // v0.4.0：模块根由 modules_roots() 决定，纯临时 Root 也能解析。
+    // v0.4.5：模块根由 modules_roots() 决定，纯临时 Root 也能解析。
     // 仍严格拒绝 ..、空组件与非法 module_id。
     for root in modules_roots() {
         let prefix = format!("{root}/");
@@ -2026,7 +2059,7 @@ fn serve_persistent_worker(path: &str, ctrl_fd: c_int) -> i32 {
 // ---------------------------------------------------------------------------
 
 pub fn start() {
-    log("=== zloader companion start (v0.4.0 内置 broker + 临时 Root 单守护) ===");
+    log("=== zloader companion start (v0.4.5 内置 broker + 临时 Root 单守护) ===");
     // 记下自己的域：万一 sockcreate 失败，排查 sepolicy 时需要知道 socket 实际落在哪个域
     if let Ok(ctx) = fs::read_to_string("/proc/self/context") {
         log(&format!("self context: {}", ctx.trim()));
@@ -2419,6 +2452,85 @@ mod tests {
         // 即便 allow.list 里有它（enabled 名单命中）也无济于事：核心模块走的是作用域表
         let enabled = ids(&["vector_zd"]);
         assert!(!module_allowed_by("vector_zd", 10456, &enabled, &lsp, None));
+    }
+
+    // ---- v0.4.5：五框架主模块都必须受同一条 LSPosed 作用域闸门约束 ----
+
+    #[test]
+    fn all_core_framework_modules_require_lsposed_scope() {
+        let lsp: Vec<u32> = vec![1000, 10123];
+        for id in [
+            "vector_zd",
+            "zygisk_vector",
+            "zygisk_lsposed",
+            "lsposed",
+            "jingmatrix_lsposed",
+        ] {
+            assert!(module_allowed_by(id, 0, &[], &[], None), "{id} root 应放行");
+            assert!(module_allowed_by(id, 1000, &[], &[], None), "{id} system_server 应放行");
+            assert!(
+                module_allowed_by(id, 10123, &[], &lsp, None),
+                "{id} 在 LSPosed 作用域内应放行"
+            );
+            assert!(
+                !module_allowed_by(id, 10456, &[], &lsp, None),
+                "{id} 作用域外 App 不能拿核心目录"
+            );
+            // 即便 enabled 名单命中，也不能绕过作用域闸门。
+            let enabled = ids(&[id]);
+            assert!(
+                !module_allowed_by(id, 10456, &enabled, &lsp, None),
+                "{id} 不能靠 enabled 名单绕过作用域"
+            );
+        }
+    }
+
+    #[test]
+    fn broker_primary_companion_allows_shell_but_not_module_requests() {
+        assert!(broker_can_open_session(UID_SHELL));
+        assert!(broker_can_open_session(UID_RADIO));
+        assert!(broker_cmd_allowed(UID_SHELL, REQ_PRIMARY_COMPANION));
+        assert!(broker_cmd_allowed(UID_RADIO, REQ_PRIMARY_COMPANION));
+
+        assert!(!broker_cmd_allowed(UID_SHELL, REQ_COMPANION));
+        assert!(!broker_cmd_allowed(UID_SHELL, REQ_MODULE_DIR));
+        assert!(!broker_cmd_allowed(UID_RADIO, REQ_COMPANION));
+
+        // 原 P2-A 语义不变：模块级能力仍拒绝系统公共身份。
+        assert!(!broker_peer_allowed(UID_SHELL));
+        assert!(!broker_peer_allowed(UID_RADIO));
+        assert!(!broker_cmd_allowed(UID_SHELL, 0xff));
+    }
+
+    #[test]
+    fn artd_allowed_for_core_broker_but_not_other_system_uids() {
+        assert!(broker_peer_allowed(UID_ARTD));
+        assert!(module_allowed_by(
+            "zygisk_lsposed",
+            UID_ARTD,
+            &[],
+            &[],
+            None
+        ));
+
+        for uid in [UID_RADIO, UID_SHELL, 1083] {
+            assert!(!broker_peer_allowed(uid), "uid {uid} 不应通过 broker 准入");
+            assert!(
+                !module_allowed_by("zygisk_lsposed", uid, &[], &[], None),
+                "uid {uid} 不应通过核心框架模块闸门"
+            );
+        }
+
+        // ARTD 只豁免核心框架的作用域查询，不豁免非核心模块的 enabled 校验。
+        assert!(!module_allowed_by("third_party", UID_ARTD, &[], &[], None));
+        let enabled = ids(&["third_party"]);
+        assert!(module_allowed_by(
+            "third_party",
+            UID_ARTD,
+            &enabled,
+            &[],
+            None
+        ));
     }
 
     #[test]
@@ -2970,8 +3082,9 @@ fn recv_msg_with_fd(sock: c_int, buf: &mut [u8]) -> (isize, Option<c_int>) {
 /// 目标进程退出或桥接库自卸载关闭对端时立即 EOF 退出，零线程/fd 泄漏。
 fn serve_brokered_client(ctrl_fd: c_int, cred: libc::ucred, payload_entry: Option<usize>) {
     set_recv_timeout_ms(ctrl_fd, 0);
-    // v0.2.0：broker 路径改用专用准入，不再查不含扩白条目的 allow.list
-    if !broker_peer_allowed(cred.uid) {
+    // v0.2.0：broker 路径改用专用准入，不再查不含扩白条目的 allow.list。
+    // R4：会话准入与命令准入分离，寄生管理器可建立会话后再走主框架命令闸门。
+    if !broker_can_open_session(cred.uid) {
         log_err(&format!(
             "[broker] 拒绝连接: uid={} pid={} 系统公共身份拒绝",
             cred.uid, cred.pid
@@ -3016,6 +3129,18 @@ fn serve_brokered_client(ctrl_fd: c_int, cred: libc::ucred, payload_entry: Optio
                 continue;
             }
         };
+
+        if !broker_cmd_allowed(cred.uid, cmd) {
+            if let Some(fd) = pass_fd {
+                unsafe { libc::close(fd) };
+            }
+            log_err(&format!(
+                "[broker] 命令拒绝: uid={} cmd={cmd:#04x} pid={}",
+                cred.uid, cred.pid
+            ));
+            let _ = write_all(ctrl_fd, &[REPL_FAIL]);
+            continue;
+        }
 
         match cmd {
             REQ_MODULE_DIR => {

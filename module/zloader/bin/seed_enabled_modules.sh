@@ -34,7 +34,7 @@ for mod in "$MODROOT"/*; do
     esac
     # 自身、Vega 主载荷与已知冲突注入器不进第三方白名单。
     case "$mid" in
-        vector_zd|zloader_core|zygisk_vector|zygisk_lsposed|rezygisk|zygisksu|zloader_probe) continue ;;
+        vector_zd|zloader_core|zygisk_vector|zygisk_lsposed|lsposed|jingmatrix_lsposed|rezygisk|zygisksu|zloader_probe) continue ;;
     esac
     [ -e "$mod/disable" ] && continue
     [ -e "$mod/remove" ] && continue

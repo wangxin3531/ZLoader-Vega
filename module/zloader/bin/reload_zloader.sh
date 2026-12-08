@@ -46,7 +46,7 @@ zloader_pid() {
 # ---- v0.2.8 late-load staging 幂等重建 -------------------------------------
 # 只补缺失文件，绝不 rm -rf 整个 staging，避免把已有 modules/ 与缓存清空。
 staging_ready() {
-    [ -f "$LSPDIR/liblsposed_loader.so" ] && [ -f "$LSPDIR/liblsposed.so" ]
+    [ -f "$LSPDIR/liblsposed_loader.so" ]
 }
 
 find_payload() {
@@ -55,10 +55,14 @@ find_payload() {
         /data/adb/modules/zygisk_vector/zygisk/arm64-v8a.so \
         /data/adb/modules/zygisk_vector/extras/lsposed/liblspd.so \
         /data/adb/modules/zygisk_lsposed/zygisk/arm64-v8a.so \
-        /data/adb/modules/zygisk_lsposed/extras/lsposed/liblspd.so; do
+        /data/adb/modules/zygisk_lsposed/extras/lsposed/liblspd.so \
+        /data/adb/modules/lsposed/zygisk/arm64-v8a.so \
+        /data/adb/modules/lsposed/extras/lsposed/liblspd.so \
+        /data/adb/modules/jingmatrix_lsposed/zygisk/arm64-v8a.so \
+        /data/adb/modules/jingmatrix_lsposed/extras/lsposed/liblspd.so; do
         _root=${_cand%/zygisk/*}
         _root=${_root%/extras/*}
-        if [ -f "$_cand" ] && [ ! -e "$_root/disable" ]; then
+        if [ -f "$_cand" ] && [ ! -e "$_root/disable" ] && [ ! -e "$_root/remove" ]; then
             echo "$_cand"
             return 0
         fi
@@ -94,10 +98,31 @@ late_conflict_check() {
     return 0
 }
 
+# 主框架标识只跟随当前实际载荷；无载荷时同时清掉旧 id 与旧 liblsposed.so，
+# 防止关闭 XP 框架后仍沿用上一次的 primary_framework.id。
+sync_primary_identity() {
+    _spi_src=$(find_payload)
+    if [ -n "$_spi_src" ]; then
+        _spi_root=${_spi_src%/zygisk/*}
+        _spi_root=${_spi_root%/extras/*}
+        _spi_id=${_spi_root##*/}
+        cp -f "$_spi_src" "$LSPDIR/liblsposed.so" 2>/dev/null || return 1
+        printf '%s\n' "$_spi_id" > "$LSPDIR/primary_framework.id" 2>/dev/null
+        chmod 0644 "$LSPDIR/liblsposed.so" "$LSPDIR/primary_framework.id" 2>/dev/null
+    else
+        rm -f "$LSPDIR/primary_framework.id" "$LSPDIR/liblsposed.so" 2>/dev/null
+        echo "late staging: no XP framework payload, standalone mode"
+    fi
+    chcon u:object_r:system_file:s0 "$LSPDIR/liblsposed.so" 2>/dev/null
+    chcon u:object_r:system_file:s0 "$LSPDIR/primary_framework.id" 2>/dev/null
+    return 0
+}
+
 ensure_staging() {
     [ "$(getprop sys.boot_completed)" = "1" ] || return 1
     late_conflict_check || return 1
-    if staging_ready; then
+    if [ -f "$LSPDIR/liblsposed_loader.so" ]; then
+        sync_primary_identity || return 1
         return 0
     fi
 
@@ -113,10 +138,7 @@ ensure_staging() {
     fi
     [ -f "$LSPDIR/liblsposed_loader.so" ] || return 1
 
-    if [ ! -f "$LSPDIR/liblsposed.so" ]; then
-        _src=$(find_payload) || return 1
-        cp -f "$_src" "$LSPDIR/liblsposed.so" 2>/dev/null || return 1
-    fi
+    sync_primary_identity || return 1
 
     if [ -f /system/lib/libandroid_runtime.so ]; then
         if [ -f "$MODDIR/lib/liblsposed_loader32.so" ] && [ ! -f "$LSPDIR/liblsposed_loader32.so" ]; then
@@ -125,9 +147,11 @@ ensure_staging() {
         if [ ! -f "$LSPDIR/liblsposed32.so" ]; then
             for _c32 in /data/adb/modules/vector_zd/zygisk/armeabi-v7a.so \
                 /data/adb/modules/zygisk_vector/zygisk/armeabi-v7a.so \
-                /data/adb/modules/zygisk_lsposed/zygisk/armeabi-v7a.so; do
+                /data/adb/modules/zygisk_lsposed/zygisk/armeabi-v7a.so \
+                /data/adb/modules/lsposed/zygisk/armeabi-v7a.so \
+                /data/adb/modules/jingmatrix_lsposed/zygisk/armeabi-v7a.so; do
                 _r32=${_c32%/zygisk/*}
-                if [ -f "$_c32" ] && [ ! -e "$_r32/disable" ]; then
+                if [ -f "$_c32" ] && [ ! -e "$_r32/disable" ] && [ ! -e "$_r32/remove" ]; then
                     cp -f "$_c32" "$LSPDIR/liblsposed32.so" 2>/dev/null
                     break
                 fi
@@ -142,7 +166,9 @@ ensure_staging() {
         rm -f "$LSPDIR/enabled_modules.list" 2>/dev/null
     fi
     chmod 0755 "$LSPDIR" 2>/dev/null
-    chmod 0644 "$LSPDIR/liblsposed_loader.so" "$LSPDIR/liblsposed.so" 2>/dev/null
+    chmod 0644 "$LSPDIR/liblsposed_loader.so" 2>/dev/null
+    [ -f "$LSPDIR/liblsposed.so" ] && chmod 0644 "$LSPDIR/liblsposed.so" 2>/dev/null
+    [ -f "$LSPDIR/primary_framework.id" ] && chmod 0644 "$LSPDIR/primary_framework.id" 2>/dev/null
     [ -f "$LSPDIR/liblsposed_loader32.so" ] && chmod 0644 "$LSPDIR/liblsposed_loader32.so" 2>/dev/null
     [ -f "$LSPDIR/liblsposed32.so" ] && chmod 0644 "$LSPDIR/liblsposed32.so" 2>/dev/null
     chcon -R u:object_r:system_file:s0 "$LSPDIR" 2>/dev/null
@@ -258,28 +284,37 @@ if [ "$LATE_MODE" = "1" ]; then
     rm -f "$VARDIR/trying" 2>/dev/null
 fi
 
+# v0.4.5：与 post-fs-data.sh 同构读取安装期 boot_plan.conf。
+# 用户手动 force_uprobe.flag / use_uprobe.flag 始终优先；缺失方案默认 tracepoint。
+boot_plan_engine() {
+    _bpe=tracepoint
+    if [ -f "$VARDIR/boot_plan.conf" ]; then
+        _bpe=$(grep -m1 '^RECOMMENDED_ENGINE=' "$VARDIR/boot_plan.conf" 2>/dev/null | cut -d= -f2- | tr -d ' \r')
+    fi
+    case "$_bpe" in
+        uprobe) echo uprobe ;;
+        *) echo tracepoint ;;
+    esac
+}
+
+apply_boot_plan_engine() {
+    _bpe=$(boot_plan_engine)
+    unset ZLOADER_FORCE_UPROBE
+    if [ ! -f "$VARDIR/force_uprobe.flag" ] && [ ! -f "$VARDIR/use_uprobe.flag" ] && [ "$_bpe" = "uprobe" ]; then
+        export ZLOADER_FORCE_UPROBE=1
+    fi
+}
+
 # v0.3.1：首次安装/升级后 enabled_modules.list 缺失时，在 staging 重建完成后
 # 自动播种；已存在（含用户清空后的空文件）严格保留。
 if [ -x "$MODDIR/bin/seed_enabled_modules.sh" ]; then
     ZLOADER_VARDIR="$VARDIR" ZLOADER_LSPDIR="$LSPDIR" "$MODDIR/bin/seed_enabled_modules.sh" >> "$VARDIR/seed.log" 2>&1 || true
 fi
 
+apply_boot_plan_engine
+
 if [ -f "$LSPDIR/liblsposed_loader.so" ] && ! zloader_pid; then
     export ZLB_NOLOAD=1
-    # v0.4.0：与 post-fs-data / start_standalone 对齐读取 boot_plan.conf；
-    # 用户手动 force_uprobe.flag / use_uprobe.flag 优先级始终更高。
-    _RL_BPE=tracepoint
-    if [ -f "$VARDIR/boot_plan.conf" ]; then
-        _rl_bpv=$(grep -m1 '^RECOMMENDED_ENGINE=' "$VARDIR/boot_plan.conf" 2>/dev/null | cut -d= -f2- | tr -d ' \r')
-        case "$_rl_bpv" in
-            uprobe) _RL_BPE=uprobe ;;
-            tracepoint) _RL_BPE=tracepoint ;;
-        esac
-    fi
-    unset ZLOADER_FORCE_UPROBE
-    if [ ! -f "$VARDIR/force_uprobe.flag" ] && [ ! -f "$VARDIR/use_uprobe.flag" ] && [ "$_RL_BPE" = "uprobe" ]; then
-        export ZLOADER_FORCE_UPROBE=1
-    fi
     if [ "$LATE_MODE" = "1" ]; then
         export ZLB_LATE_LOAD=1
         export ZLB_LIFECYCLE=late_load

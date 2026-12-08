@@ -1,13 +1,13 @@
 use std::{env, mem, process};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{c_char, CString};
 use std::mem::size_of;
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::os::unix::fs::MetadataExt;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -48,7 +48,11 @@ use crate::symbols::ArgCounter;
 
 const BOOTLOOP_DETECT_DURATION: Duration = Duration::from_mins(5);
 const BOOTLOOP_DETECT_THRESHOLD: usize = 3;
-const RUNTIME_VERSION: &str = "v0.4.0";
+// R6：主动软重启后 zygote 会成对退出（旧 zygote + zygote64），20 秒内不累计熔断；
+// 非主动软重启的同批成对退出另用 3 秒防抖，避免一次重启被算成两次崩溃。
+const SOFT_REBOOT_GRACE_SECS: u64 = 20;
+const ZYGOTE_CRASH_PAIR_DEBOUNCE: Duration = Duration::from_secs(3);
+const RUNTIME_VERSION: &str = "v0.4.5";
 
 // v0.2.2 三端统一状态源（runtime_state，key=value）。
 static RUNTIME_MODE: OnceLock<String> = OnceLock::new();
@@ -453,6 +457,48 @@ pub(crate) fn state_dir() -> &'static str {
         CANDIDATES[1].to_string()
     })
     .as_str()
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// R6：主动软重启窗口。`soft_reboot_prep.sh --reboot` 在 `ctl.restart zygote`
+/// 前写入 unix 秒；20 秒内zygote 成对退出属于预期，不累计熔断。
+pub(crate) fn is_recent_soft_reboot(state_dir: &str, now_secs: u64) -> bool {
+    let path = format!("{}/soft_reboot.ts", state_dir.trim_end_matches('/'));
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(ts) = raw.trim().parse::<u64>() else {
+        return false;
+    };
+    now_secs >= ts && now_secs - ts <= SOFT_REBOOT_GRACE_SECS
+}
+
+/// 非主动软重启下，距上一次真正计数的崩溃不足 3 秒视为同一批成对退出。
+fn is_same_zygote_crash_batch(last: Option<Instant>, now: Instant) -> bool {
+    last.and_then(|t| now.checked_duration_since(t))
+        .map(|d| d < ZYGOTE_CRASH_PAIR_DEBOUNCE)
+        .unwrap_or(false)
+}
+/// 无 XP 框架时返回 None，调用方不得再硬塞 `vector_zd`。
+pub(crate) fn active_primary_framework_id() -> Option<String> {
+    for path in [
+        "/dev/zloader-lsposed/primary_framework.id",
+        "/debug_ramdisk/zloader-lsposed/primary_framework.id",
+    ] {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            let id = raw.trim();
+            if !id.is_empty() {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
 }
 
 // ============================================================================
@@ -884,6 +930,7 @@ fn scope_plan_with_extras(
 /// 格式固定为 `pkg|uid|origin|modules`；每一行都只来自 root 侧的 policy 计算，
 /// 不在目标 App 里读 packages.list，也不把 allow.list 原文暴露给 WebView。
 fn write_scope_detail(plan: &ScopePlan, packages_text: &str) {
+    let primary = active_primary_framework_id();
     let mut packages: HashMap<&str, i32> = HashMap::new();
     for line in packages_text.lines() {
         let mut it = line.split_whitespace();
@@ -897,11 +944,14 @@ fn write_scope_detail(plan: &ScopePlan, packages_text: &str) {
     let mut body = String::new();
     for entry in &plan.merged {
         if entry == "*" {
-            body.push_str("*|*|lsposed|vector_zd\n");
+            match primary.as_deref() {
+                Some(id) => body.push_str(&format!("*|*|lsposed|{id}\n")),
+                None => body.push_str("*|*|lsposed|-\n"),
+            }
             continue;
         }
         let mut origin = "lsposed";
-        let mut modules: Vec<String> = vec!["vector_zd".to_string()];
+        let mut modules: Vec<String> = primary.iter().cloned().collect();
         if let Some(extra) = plan.extras.iter().find(|e| &e.entry == entry) {
             origin = extra.origin.label();
             for id in &extra.modules {
@@ -1650,8 +1700,8 @@ fn file_stamp(path: &str) -> Option<FileStamp> {
     Some(FileStamp { len: md.len(), mtime: md.modified().ok() })
 }
 
-/// v0.2.6：1.5s 轮询的轻量元数据防抖。
-/// 首次循环必须读盘；之后只有 `(len, mtime)` 变化才允许 `read_to_string`。
+/// v0.2.6：轻量元数据防抖；R5 起由 inotify/30s 兜底事件触发，不再 1.5s 轮询。
+/// 首次触发必须读盘；之后只有 `(len, mtime)` 变化才允许 `read_to_string`。
 struct HotreloadWatch {
     paths: Vec<String>,
     last: Vec<Option<FileStamp>>,
@@ -1690,10 +1740,14 @@ impl HotreloadWatch {
 /// `scopes/` 目录、分类状态与每个已启用模块的独立作用域文件。
 /// 目录 mtime 覆盖文件创建/删除，单文件 mtime 覆盖 WebUI 原地改写。
 fn module_scope_watch_paths(modules: &[String]) -> Vec<String> {
-    let scopes_dir = format!("{}/scopes", state_dir());
+    module_scope_watch_paths_for(state_dir(), modules)
+}
+
+fn module_scope_watch_paths_for(state: &str, modules: &[String]) -> Vec<String> {
+    let scopes_dir = format!("{state}/scopes");
     let mut out = vec![
         scopes_dir.clone(),
-        format!("{}/module_categories.state", state_dir()),
+        format!("{state}/module_categories.state"),
     ];
     for id in modules {
         let id = id.trim();
@@ -1702,6 +1756,92 @@ fn module_scope_watch_paths(modules: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+/// inotify 需要监听的是父目录，而不是单个文件：WebUI/包管理器常用
+/// `rename` 原子替换，只有父目录的 IN_MOVED_TO/IN_CREATE 才能 100% 捕获。
+fn hotreload_watch_dirs(state: &str, modules: &[String]) -> Vec<String> {
+    let mut dirs = BTreeSet::new();
+    if std::path::Path::new(state).is_dir() {
+        dirs.insert(state.to_string());
+    }
+    let scopes = format!("{state}/scopes");
+    if std::path::Path::new(&scopes).is_dir() {
+        dirs.insert(scopes.clone());
+    }
+    if let Some(parent) = std::path::Path::new(PACKAGES_LIST).parent() {
+        let p = parent.to_string_lossy().to_string();
+        if parent.is_dir() {
+            dirs.insert(p);
+        }
+    }
+    for path in module_scope_watch_paths_for(state, modules) {
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            let p = parent.to_string_lossy().to_string();
+            if parent.is_dir() {
+                dirs.insert(p);
+            }
+        }
+    }
+    dirs.into_iter().collect()
+}
+
+/// inotify 事件掩码：文件写完、原子移动落地、新建、删除、属性变化。
+const INOTIFY_MASK: libc::c_uint = libc::IN_CLOSE_WRITE
+    | libc::IN_MOVED_TO
+    | libc::IN_CREATE
+    | libc::IN_DELETE
+    | libc::IN_ATTRIB;
+
+/// RAII inotify fd：`OwnedFd` 在 drop 时自动 close，避免热重载任务退出时泄漏。
+struct InotifyFd {
+    inner: OwnedFd,
+}
+
+impl InotifyFd {
+    fn new() -> std::io::Result<Self> {
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self {
+            inner: unsafe { OwnedFd::from_raw_fd(fd) },
+        })
+    }
+}
+
+impl AsRawFd for InotifyFd {
+    fn as_raw_fd(&self) -> RawFd {
+        self.inner.as_raw_fd()
+    }
+}
+
+fn add_inotify_watch(fd: RawFd, dir: &str) -> bool {
+    let Ok(c_dir) = CString::new(dir) else {
+        return false;
+    };
+    let wd = unsafe { libc::inotify_add_watch(fd, c_dir.as_ptr(), INOTIFY_MASK) };
+    wd >= 0
+}
+
+/// 非阻塞排空 inotify 缓冲区。返回本批读到的总字节数。
+fn drain_inotify(fd: RawFd) -> usize {
+    let mut total = 0usize;
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = unsafe {
+            libc::read(
+                fd,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+            )
+        };
+        if n <= 0 {
+            break;
+        }
+        total += n as usize;
+    }
+    total
 }
 
 
@@ -1796,7 +1936,8 @@ fn handle_sigterm() {
 }
 
 async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap>>) {
-    const INTERVAL: Duration = Duration::from_millis(1500); // 防抖 1~2 秒
+    const DEBOUNCE: Duration = Duration::from_millis(300);
+    const FALLBACK_INTERVAL: Duration = Duration::from_secs(30);
 
     let state = state_dir().to_string();
     let allow_path = format!("{state}/allow.list");
@@ -1815,7 +1956,8 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
     };
 
     // 只在这些文件元数据变化时才读盘：packages.list 在真机上 200KB+，
-    // 每 1.5s 无条件重读会白烧 I/O 与堆分配。
+    // 每 1.5s 无条件重读会白烧 I/O 与堆分配。R5 改为事件驱动后，这里只
+    // 在 inotify 唤醒/30s 兜底后做一次元数据比对。
     let mut watch_paths = vec![
         allow_path.clone(),
         deny_path.clone(),
@@ -1829,6 +1971,41 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
     watch_paths.extend(module_scope_watch_paths(&initial_modules));
     let mut watch = HotreloadWatch::new(watch_paths.clone());
 
+    // R5：inotify 监听父目录。IN_NONBLOCK + AsyncFd 让空闲期直接睡眠，
+    // 不再每 1.5 秒空转；目录集合按每次事件重算并补挂新目录。
+    let mut watched_dirs: BTreeSet<String> = BTreeSet::new();
+    let inotify = match InotifyFd::new() {
+        Ok(fd) => {
+            for dir in hotreload_watch_dirs(&state, &initial_modules) {
+                if add_inotify_watch(fd.as_raw_fd(), &dir) {
+                    watched_dirs.insert(dir);
+                }
+            }
+            if watched_dirs.is_empty() {
+                log("backend: (poll-30s fallback); no watchable directory".to_string());
+                None
+            } else {
+                match AsyncFd::new(fd) {
+                    Ok(async_fd) => Some(async_fd),
+                    Err(err) => {
+                        log(format!("backend: (poll-30s fallback); AsyncFd init failed: {err}"));
+                        None
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            log(format!("backend: (poll-30s fallback); inotify_init1 failed: {err}"));
+            None
+        }
+    };
+    let backend = if inotify.is_some() {
+        "inotify backend"
+    } else {
+        "poll-30s fallback"
+    };
+    log(format!("backend: ({backend})"));
+
     // 记录上一次已经应用的 (allow, packages, enabled, deny, expand_external, omk_expand, allow_all_flag)。
     // 内容签名仍保留：WebUI 原子替换文件时 mtime 可能不变，签名能防抖去重。
     let mut last_sig: Option<(String, String, String, String, bool, bool, bool)> = None;
@@ -1836,14 +2013,46 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
     let mut last_loader_mode = loader::use_elf_loader_enabled();
 
     loop {
-        tokio::time::sleep(INTERVAL).await;
+        if let Some(async_fd) = inotify.as_ref() {
+            let mut guard = match async_fd.readable().await {
+                Ok(g) => g,
+                Err(err) => {
+                    log(format!("inotify readable failed: {err}; retry in 30s"));
+                    tokio::time::sleep(FALLBACK_INTERVAL).await;
+                    continue;
+                }
+            };
+            let n = drain_inotify(async_fd.as_raw_fd());
+            guard.clear_ready();
+            if n == 0 {
+                continue; // 虚假可读，继续深度等待
+            }
+            // 300ms 防抖合并：WebUI 连续写多个文件时只做一次 scope 重建。
+            tokio::time::sleep(DEBOUNCE).await;
+            let _ = drain_inotify(async_fd.as_raw_fd());
+        } else {
+            // 降级兜底：30s 低频轮询，较原 1.5s 减少 95% 唤醒。
+            tokio::time::sleep(FALLBACK_INTERVAL).await;
+        }
 
-        // enabled_modules.list 变化会带来新的 scopes/<id>.list；每轮重建路径
-        // 集合的成本只是若干次 metadata，远低于漏掉一次作用域变更。
+        // enabled_modules.list 变化会带来新的 scopes/<id>.list；事件后重建
+        // 文件监听集合，并把新出现的目录补挂到 inotify。
         let modules = enabled_module_ids();
         let mut paths = watch_paths.clone();
         paths.extend(module_scope_watch_paths(&modules));
         watch.replace_paths(paths);
+
+        if let Some(async_fd) = inotify.as_ref() {
+            // 目录被删/重建后旧 watch 已随 IN_IGNORED 消失，先剔除失效项再补挂。
+            watched_dirs.retain(|d| std::path::Path::new(d).is_dir());
+            for dir in hotreload_watch_dirs(&state, &modules) {
+                if !watched_dirs.contains(&dir)
+                    && add_inotify_watch(async_fd.as_raw_fd(), &dir)
+                {
+                    watched_dirs.insert(dir);
+                }
+            }
+        }
 
         if !watch.changed() {
             continue; // 元数据没变，连 read_to_string 都不做
@@ -1894,7 +2103,7 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
 
         last_sig = Some(sig);
         log(format!(
-            "applied: added={added} removed={removed} total={total} allow_all={want_allow_all} uids={} denied={} expand_external={} (poll backend)",
+            "applied: added={added} removed={removed} total={total} allow_all={want_allow_all} uids={} denied={} expand_external={} ({backend})",
             wanted_keys.len(), plan.denied.len(), plan.expand_external
         ));
         for d in &plan.denied {
@@ -2338,15 +2547,14 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
 
     // v0.2.1 审计尾项：前置 tracepoint 挂载不再用 `?` 直接退出。
     // 任一挂载失败都记录到 pre_tp_errors，稍后与 start_tracepoint_engine 统一归因：
-    // 只要前置链路不完整，就强制走 uprobe 回退并落盘 trigger_mode / fallback_reason，
-    // 避免"内核不支持 raw_syscalls/sys_exit 时进程在回退分支前就退出"。
+    // 只要前置链路不完整，就强制走 uprobe 回退并落盘 trigger_mode / fallback_reason。
+    // R5：raw_syscalls/sys_exit 的 setresuid 采集已由 start_tracepoint_engine 独立挂载，
+    // 这里不再重复挂第二份，避免同一 tracepoint 被两个程序重复消费。
     let mut pre_tp_errors: Vec<String> = Vec::new();
     for (category, name) in [
         ("task", "task_rename"),
         ("task", "task_newtask"),
         ("sched", "sched_process_exit"),
-        ("raw_syscalls", "sys_enter"),
-        ("raw_syscalls", "sys_exit"),
     ] {
         match attach_tracepoint(&mut ebpf, category, name) {
             Ok(id) => {
@@ -2802,6 +3010,8 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
     // v0.3.4：遥测分桶只在状态发布时汇总，最多每 5s 落一次盘；注入热路径
     // 只做原子加，不写 runtime_state。
     let mut last_telem_publish = Instant::now();
+    // R6：同批 zygote 成对退出防抖，只记录上次真正计入熔断的崩溃。
+    let mut last_zygote_crash: Option<Instant> = None;
     let mut sigusr1 = tokio::signal::unix::signal(
         tokio::signal::unix::SignalKind::user_defined1()
     ).context("SIGUSR1 handler")?;
@@ -2823,8 +3033,8 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
         // v0.2.1：RingBuf / PerfEventArray 统一由 EventSource 读取。
         // 这里仍是唯一"真正不可恢复"的面：事件 fd 已不可用（程序被卸载、fd 被关、
         // 或内核返回硬错误）；瞬时 EINTR / EWOULDBLOCK 由 AsyncFd 内部消化。
-        // 2s 超时只为让“删除 circuit_open.state 后恢复”不必等下一次内核事件；
-        // 超时不是错误，回到循环顶部重新检查状态并继续等待。
+        // R4：正常注入态直接阻塞等待内核事件，不再每 2 秒空醒；
+        // 仅熔断态保留 2s 超时，以便删除 circuit_open.state 后自动恢复。
         let event = tokio::select! {
             _ = sigterm.recv() => {
                 handle_sigterm();
@@ -2839,7 +3049,13 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                 handle_soft_reload();
                 continue;
             }
-            res = tokio::time::timeout(Duration::from_secs(2), events.next_event()) => {
+            res = async {
+                if circuit.is_open() {
+                    tokio::time::timeout(Duration::from_secs(2), events.next_event()).await
+                } else {
+                    Ok(events.next_event().await)
+                }
+            } => {
                 match res {
                     Ok(Ok(e)) => e,
                     Ok(Err(err)) => {
@@ -2848,7 +3064,7 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                         });
                     }
                     Err(_) => {
-                        // 周期发布遥测；事件热路径本身仍然零磁盘 I/O。
+                        // 仅在熔断态发生 2s 超时；周期发布遥测后继续检查状态。
                         if last_telem_publish.elapsed() >= Duration::from_secs(5) {
                             publish_runtime_state();
                             last_telem_publish = Instant::now();
@@ -2873,34 +3089,50 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                     debug!("zygote forked: {pid}");
                 }
                 EbpfEvent::ZygoteCrashed(pid) => {
-                    let was_open = circuit.is_open();
-                    let crashes = circuit.observe_crash();
-
-                    // 【不要在这里退出】zygote 崩溃由 init 负责重启，而 uprobe 是
-                    // 全局挂在库文件上的（attach(None, ...)），新一代 zygote 起来照样命中。
-                    // 但窗口内达到阈值后必须熔断：停止一切注入，避免继续把 zygote 弄崩。
-                    crate::loader::tlog(format!(
-                        "[zygote-event] CRASHED pid={pid} count={crashes}/{} window={}s（守护继续监听）",
-                        circuit.threshold(),
-                        circuit.window_secs()
-                    ));
-
-                    if circuit.is_open() {
-                        if !was_open {
-                            error!(
-                                "zygote 在 {}s 内退出 {crashes} 次（阈值 {}）：熔断开启，停止注入并 SIGCONT 放行暂停进程",
-                                circuit.window_secs(),
-                                circuit.threshold()
-                            );
-                        } else {
-                            warn!("zygote crashed: {pid}（{crashes}/{} 次，熔断已开启）",
-                                  circuit.threshold());
-                        }
-                        write_circuit_state(crashes);
-                        set_lifecycle(LIFECYCLE_CIRCUIT_OPEN);
-                        publish_runtime_state();
+                    let now = Instant::now();
+                    if is_recent_soft_reboot(state_dir(), unix_now_secs()) {
+                        // R6：主动软重启后 20 秒窗口内旧/新 zygote 成对退出，不累计熔断。
+                        crate::loader::tlog(format!(
+                            "[zygote-event] CRASHED pid={pid} ignored: recent soft reboot (<= {}s)",
+                            SOFT_REBOOT_GRACE_SECS
+                        ));
+                    } else if is_same_zygote_crash_batch(last_zygote_crash, now) {
+                        // 非主动软重启：zygote/zygote64 同批成对退出只算一次。
+                        crate::loader::tlog(format!(
+                            "[zygote-event] CRASHED pid={pid} ignored: same zygote crash batch (< {}s)",
+                            ZYGOTE_CRASH_PAIR_DEBOUNCE.as_secs()
+                        ));
                     } else {
-                        warn!("zygote crashed: {pid}（{crashes}/{} 次）", circuit.threshold());
+                        last_zygote_crash = Some(now);
+                        let was_open = circuit.is_open();
+                        let crashes = circuit.observe_crash();
+
+                        // 【不要在这里退出】zygote 崩溃由 init 负责重启，而 uprobe 是
+                        // 全局挂在库文件上的（attach(None, ...)），新一代 zygote 起来照样命中。
+                        // 但窗口内达到阈值后必须熔断：停止一切注入，避免继续把 zygote 弄崩。
+                        crate::loader::tlog(format!(
+                            "[zygote-event] CRASHED pid={pid} count={crashes}/{} window={}s（守护继续监听）",
+                            circuit.threshold(),
+                            circuit.window_secs()
+                        ));
+
+                        if circuit.is_open() {
+                            if !was_open {
+                                error!(
+                                    "zygote 在 {}s 内退出 {crashes} 次（阈值 {}）：熔断开启，停止注入并 SIGCONT 放行暂停进程",
+                                    circuit.window_secs(),
+                                    circuit.threshold()
+                                );
+                            } else {
+                                warn!("zygote crashed: {pid}（{crashes}/{} 次，熔断已开启）",
+                                      circuit.threshold());
+                            }
+                            write_circuit_state(crashes);
+                            set_lifecycle(LIFECYCLE_CIRCUIT_OPEN);
+                            publish_runtime_state();
+                        } else {
+                            warn!("zygote crashed: {pid}（{crashes}/{} 次）", circuit.threshold());
+                        }
                     }
                 }
                 EbpfEvent::RequireUprobeAttach(pid) => {
@@ -3083,6 +3315,14 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
             error!("error while handling event: {err}");
         }
 
+        // R5：正常事件路径也要按 5 秒节流发布遥测。R4 只在熔断超时分支发布，
+        // 导致有事件但空闲时 WebUI 计数长期不刷新；这里不改变空醒次数，
+        // 只有真正收到 eBPF 事件并处理完才检查一次 elapsed。
+        if last_telem_publish.elapsed() >= Duration::from_secs(5) {
+            publish_runtime_state();
+            last_telem_publish = Instant::now();
+        }
+
     }
 }
 
@@ -3182,6 +3422,93 @@ system_server
         assert!(watch.changed(), "new enabled module scope path must trigger");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn wait_inotify(fd: RawFd) -> bool {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 2000) };
+        if rc <= 0 {
+            return false;
+        }
+        assert_ne!(pfd.revents & libc::POLLIN, 0, "poll 未报告可读");
+        drain_inotify(fd) > 0
+    }
+
+    #[test]
+    fn inotify_directory_watches_create_write_and_atomic_rename() {
+        let dir = temp_scope_dir("inotify");
+        let fd = InotifyFd::new().expect("inotify_init1");
+        assert!(
+            add_inotify_watch(fd.as_raw_fd(), &dir.to_string_lossy()),
+            "临时目录必须能挂上 inotify watch"
+        );
+        let target = dir.join("scope.list");
+
+        // 新建（IN_CREATE / IN_CLOSE_WRITE）
+        std::fs::write(&target, "com.example.a\n").expect("create");
+        assert!(wait_inotify(fd.as_raw_fd()), "新建文件必须触发唤醒");
+
+        // 原地修改（IN_CLOSE_WRITE）
+        std::fs::write(&target, "com.example.a\ncom.example.b\n").expect("modify");
+        assert!(wait_inotify(fd.as_raw_fd()), "修改文件必须触发唤醒");
+
+        // 原子替换（IN_MOVED_TO）：WebUI 常见写法，不能只盯单文件 mtime。
+        let tmp = dir.join("scope.list.tmp");
+        std::fs::write(&tmp, "com.example.c\n").expect("tmp");
+        std::fs::rename(&tmp, &target).expect("rename");
+        assert!(wait_inotify(fd.as_raw_fd()), "原子改名必须触发唤醒");
+
+        // RAII 回收：drop 后原 fd 必须已 close（fcntl 返回 EBADF）。
+        let raw = fd.as_raw_fd();
+        drop(fd);
+        assert_eq!(unsafe { libc::fcntl(raw, libc::F_GETFD) }, -1, "inotify fd 泄漏");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn soft_reboot_marker_window_20s_and_invalid_file() {
+        let dir = temp_scope_dir("soft_reboot_marker");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let marker = dir.join("soft_reboot.ts");
+        let dir_s = dir.to_str().expect("utf8 path");
+
+        assert!(!is_recent_soft_reboot(dir_s, 1000), "缺失文件不能误判主动软重启");
+        std::fs::write(&marker, "1000\n").expect("write marker");
+        assert!(is_recent_soft_reboot(dir_s, 1000), "同一秒必须命中");
+        assert!(is_recent_soft_reboot(dir_s, 1020), "20 秒边界必须命中");
+        assert!(!is_recent_soft_reboot(dir_s, 1021), "21 秒必须失效");
+        assert!(!is_recent_soft_reboot(dir_s, 999), "时间倒退不能命中");
+
+        std::fs::write(&marker, "not-a-number\n").expect("write invalid");
+        assert!(!is_recent_soft_reboot(dir_s, 1000), "非法内容不能误判");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zygote_crash_pair_debounce_still_trips_on_third_counted_batch() {
+        let t0 = Instant::now();
+        assert!(!is_same_zygote_crash_batch(None, t0));
+        assert!(is_same_zygote_crash_batch(Some(t0), t0 + Duration::from_secs(2)));
+        assert!(!is_same_zygote_crash_batch(Some(t0), t0 + Duration::from_secs(3)));
+
+        let mut circuit = CircuitBreaker::new(Duration::from_secs(300), 3);
+        let mut last_counted: Option<Instant> = None;
+        let mut counted = 0usize;
+        for offset in [0u64, 2, 4, 7] {
+            let now = t0 + Duration::from_secs(offset);
+            if is_same_zygote_crash_batch(last_counted, now) {
+                continue;
+            }
+            last_counted = Some(now);
+            counted += 1;
+            assert_eq!(circuit.observe_crash_at(now), counted);
+        }
+        assert_eq!(counted, 3, "成对退出只应计 3 次");
+        assert!(circuit.is_open(), "第 3 次计数仍必须触发熔断");
+    }
 }
 
 #[cfg(test)]
@@ -3194,7 +3521,7 @@ mod runtime_state_tests {
             "tracepoint", "elf_loader", false, 2, 7, LIFECYCLE_LATE_LOAD, 3, 4, 1, true,
         );
         for line in [
-            "version=v0.4.0", "mode=tracepoint", "loader_mode=elf_loader", "btf=1",
+            "version=v0.4.5", "mode=tracepoint", "loader_mode=elf_loader", "btf=1",
             "circuit_open=0", "scope_count=7", "zn_modules=1", "crash_count=2",
             "lifecycle=late_load", "nested_zygote_skipped=3", "reload_count=4",
         ] {

@@ -556,7 +556,7 @@ html[data-ui="m3"] .switch.on::after{transform:translateX(22px);width:24px;heigh
       </div>
     </div>
     <div class="top-actions">
-      <span class="ver-pill" id="ver-pill">v0.4.0</span>
+      <span class="ver-pill" id="ver-pill">v0.4.5</span>
       <button class="icon-btn" id="btn-refresh" aria-label="Refresh" title="Refresh">
         <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
       </button>
@@ -842,6 +842,7 @@ var LIST = VARDIR + "/enabled_modules.list";
 var REPO_VEGA = "https://github.com/wangxin3531/ZLoader-Vega";
 var REPO_VECTOR = "https://github.com/wangxin3531/Vector-ZD";
 var MOD_ID_RE = /^(?!\.)(?!.*\.\.)[A-Za-z0-9._-]+$/;
+var PRIMARY_XP_IDS = ["vector_zd", "zygisk_vector", "zygisk_lsposed", "lsposed", "jingmatrix_lsposed"];
 var POLICY_CONF = VARDIR + "/log_policy.conf";
 var EXPAND_EXTERNAL_FLAG = VARDIR + "/expand_external_scope.flag";
 
@@ -892,7 +893,7 @@ var I18N = {
     telemUprobe:"Uprobe 命中", telemNative:"原生命中", telemEmitFail:"通道满兜底", telemHit:"命中总数", telemSkip:"跳过总数",
     telemKernelLatency:"内核探针耗时", telemE2eLatency:"端到端注入耗时", telemEmpty:"等待首轮遥测数据",
     mainPayload:"主载荷", mainTag:"主载荷", thirdPartyMods:"第三方 Zygisk 模块", ksuScan:"KSU 模块目录扫描",
-    modCountUnit:"个模块", noThirdMods:"暂未发现第三方 Zygisk 模块",
+    modCountUnit:"个模块", noThirdMods:"暂未发现第三方 Zygisk 模块", noMainFramework:"独立运行模式（未启用 XP 框架）",
     statusOk:"作用中", statusFail:"加载失败", statusPending:"待触发",
     enabled:"已启用", modDisabled:"已停用", failReason:"失败原因",
     moduleOn:"模块已启用", moduleOff:"模块已停用", needReload:"重启注入器或目标应用生效",
@@ -957,7 +958,7 @@ var I18N = {
     telemUprobe:"Uprobe 命中", telemNative:"原生命中", telemEmitFail:"通道滿兜底", telemHit:"命中總數", telemSkip:"跳過總數",
     telemKernelLatency:"核心探針耗時", telemE2eLatency:"端到端注入耗時", telemEmpty:"等待首輪遙測資料",
     mainPayload:"主載荷", mainTag:"主載荷", thirdPartyMods:"第三方 Zygisk 模組", ksuScan:"KSU 模組目錄掃描",
-    modCountUnit:"個模組", noThirdMods:"暫未發現第三方 Zygisk 模組",
+    modCountUnit:"個模組", noThirdMods:"暫未發現第三方 Zygisk 模組", noMainFramework:"獨立運行模式（未啟用 XP 框架）",
     statusOk:"作用中", statusFail:"載入失敗", statusPending:"待觸發",
     enabled:"已啟用", modDisabled:"已停用", failReason:"失敗原因",
     moduleOn:"模組已啟用", moduleOff:"模組已停用", needReload:"重啟注入器或目標應用生效",
@@ -1022,7 +1023,7 @@ var I18N = {
     telemUprobe:"Uprobe hit", telemNative:"Native hit", telemEmitFail:"Channel full fallback", telemHit:"Total hits", telemSkip:"Total skips",
     telemKernelLatency:"Kernel probe latency", telemE2eLatency:"End-to-end injection latency", telemEmpty:"Waiting for first telemetry sample",
     mainPayload:"Primary Payload", mainTag:"Primary", thirdPartyMods:"Third-Party Zygisk Modules", ksuScan:"KSU modules directory",
-    modCountUnit:"modules", noThirdMods:"No third-party Zygisk modules found",
+    modCountUnit:"modules", noThirdMods:"No third-party Zygisk modules found", noMainFramework:"Standalone mode (no XP framework)",
     statusOk:"Active", statusFail:"Failed", statusPending:"Pending",
     enabled:"Enabled", modDisabled:"Disabled", failReason:"Failure detail",
     moduleOn:"Module enabled", moduleOff:"Module disabled", needReload:"Reload injector or target app",
@@ -1087,7 +1088,7 @@ var I18N = {
     telemUprobe:"Uprobe 命中", telemNative:"ネイティブ命中", telemEmitFail:"チャネル満杯フォールバック", telemHit:"命中合計", telemSkip:"スキップ合計",
     telemKernelLatency:"カーネルプローブ遅延", telemE2eLatency:"エンドツーエンド注入遅延", telemEmpty:"最初のテレメトリを待機中",
     mainPayload:"メインペイロード", mainTag:"メイン", thirdPartyMods:"サードパーティ Zygisk モジュール", ksuScan:"KSU モジュール走査",
-    modCountUnit:"個", noThirdMods:"サードパーティ Zygisk モジュールはありません",
+    modCountUnit:"個", noThirdMods:"サードパーティ Zygisk モジュールはありません", noMainFramework:"スタンドアロンモード（XP フレームワーク未使用）",
     statusOk:"動作中", statusFail:"読込失敗", statusPending:"待機中",
     enabled:"有効", modDisabled:"無効", failReason:"失敗理由",
     moduleOn:"モジュールを有効化", moduleOff:"モジュールを無効化", needReload:"再起動または対象アプリ再起動で反映",
@@ -1392,7 +1393,7 @@ function parseHome(out){
     running:false, disabled:false, watchdog:false, trying:false,
     bootGuard:0, bootTrip:false, conflict:false, conflictMods:"",
     useSysFlag:false, mode:"unknown", circuit:false, scopeCount:0,
-    crashCount:0, loaderMode:"elf_loader", version:"v0.4.0", uprobe:false, arch:"64",
+    crashCount:0, loaderMode:"elf_loader", version:"v0.4.5", uprobe:false, arch:"64",
     lifecycle:"unknown", reloadCount:0, nestedSkipped:0,
     telemRaw:"", telem:parseTelem(""),
     forceUprobe:false, forceUprobeReason:""
@@ -1414,7 +1415,7 @@ function parseHome(out){
     d.scopeCount = parseInt(f[11], 10) || 0;
     d.crashCount = parseInt(f[12], 10) || 0;
     d.loaderMode = f[13] || "elf_loader";
-    d.version = f[14] || "v0.4.0";
+    d.version = f[14] || "v0.4.5";
     d.uprobe = f[15] === "1";
     d.arch = f[16] === "32" ? "64+32-bit" : "64-bit";
     d.lifecycle = f[17] || "unknown";
@@ -1511,7 +1512,7 @@ function renderHome(d){
   }
   document.getElementById("hero-orb").innerHTML = orbSvg;
   document.getElementById("hero-title").textContent = title;
-  document.getElementById("hero-meta").textContent = (d.version || "v0.4.0") + " · " + d.arch + " · " + (d.mode || "tracepoint")
+  document.getElementById("hero-meta").textContent = (d.version || "v0.4.5") + " · " + d.arch + " · " + (d.mode || "tracepoint")
       + " · " + (d.lifecycle || "unknown") + " · reload=" + (d.reloadCount || 0) + " · nested=" + (d.nestedSkipped || 0);
 
   document.getElementById("home-mode").textContent = d.mode || "tracepoint";
@@ -1566,7 +1567,7 @@ function loadManagerStatus(){
 function loadHome(){
   return sh(homeCmd()).then(function(r){
     if (r.errno === 127) {
-      STATE.home = { running:true, disabled:false, watchdog:false, trying:false, bootGuard:0, bootTrip:false, conflict:false, conflictMods:"", useSysFlag:false, mode:"tracepoint", circuit:false, scopeCount:28, crashCount:0, loaderMode:"elf_loader", version:"v0.4.0", uprobe:false, arch:"64+32-bit",
+      STATE.home = { running:true, disabled:false, watchdog:false, trying:false, bootGuard:0, bootTrip:false, conflict:false, conflictMods:"", useSysFlag:false, mode:"tracepoint", circuit:false, scopeCount:28, crashCount:0, loaderMode:"elf_loader", version:"v0.4.5", uprobe:false, arch:"64+32-bit",
         lifecycle:"unknown", reloadCount:0, nestedSkipped:0, telemRaw:"", telem:parseTelem(""), forceUprobe:false, forceUprobeReason:"" };
       renderHome(STATE.home);
       loadManagerStatus();
@@ -1617,13 +1618,16 @@ function modulesCmd(){
   return "V=" + VARDIR + "; " +
     "if [ -f $V/module_status.state ]; then while IFS= read -r _l; do [ -n \"$_l\" ] && echo \"ST|$_l\"; done < $V/module_status.state; fi; " +
     "if [ -f $V/enabled_modules.list ]; then while IFS= read -r _l; do case \"$_l\" in ''|'#'*) continue ;; esac; echo \"EL|$_l\"; done < $V/enabled_modules.list; fi; " +
+    "pf=; [ -f /dev/zloader-lsposed/primary_framework.id ] && pf=$(cat /dev/zloader-lsposed/primary_framework.id 2>/dev/null); " +
+    "[ -z \"$pf\" ] && [ -f /debug_ramdisk/zloader-lsposed/primary_framework.id ] && pf=$(cat /debug_ramdisk/zloader-lsposed/primary_framework.id 2>/dev/null); " +
+    "[ -n \"$pf\" ] && echo \"PF|$pf\"; " +
     "for m in /data/adb/modules/*; do " +
       "[ -d \"$m\" ] || continue; id=${m##*/}; [ \"$id\" = zloader_core ] && continue; " +
       "case \"$id\" in *[!A-Za-z0-9._-]*|*..*) continue ;; esac; " +
       "nm=$(grep -m1 \"^name=\" \"$m/module.prop\" 2>/dev/null | cut -d= -f2-); " +
       "vr=$(grep -m1 \"^version=\" \"$m/module.prop\" 2>/dev/null | cut -d= -f2-); " +
-      "h64=0; h32=0; [ -f \"$m/zygisk/arm64-v8a.so\" ] && h64=1; [ -f \"$m/zygisk/armeabi-v7a.so\" ] && h32=1; " +
-      "[ \"$h64\" = 0 ] && [ \"$h32\" = 0 ] && [ \"$id\" != vector_zd ] && continue; " +
+      "h64=0; h32=0; [ -f \"$m/zygisk/arm64-v8a.so\" ] || [ -f \"$m/extras/lsposed/liblspd.so\" ] && h64=1; [ -f \"$m/zygisk/armeabi-v7a.so\" ] && h32=1; " +
+      "case \"$id\" in " + PRIMARY_XP_IDS.join("|") + ") : ;; *) [ \"$h64\" = 0 ] && [ \"$h32\" = 0 ] && continue ;; esac; " +
       "ds=0; [ -e \"$m/disable\" ] && ds=1; " +
       "echo \"M|$id|$nm|$vr|$h64|$h32|$ds\"; " +
       "sc=\"$V/scopes/$id.list\"; sm=global; sn=0; " +
@@ -1645,11 +1649,13 @@ function modulesCmd(){
 }
 
 function parseModules(out){
-  var status = {}, mods = [], enabled = {}, hasList = false, scopes = {};
+  var status = {}, mods = [], enabled = {}, hasList = false, scopes = {}, primaryId = "";
   (out || "").split("\n").forEach(function(l){
     if (l.indexOf("ST|") === 0) {
       var p = l.slice(3).split("|");
       if (p[0]) status[p[0]] = { state: p[1] || "", detail: p.slice(2).join("|") };
+    } else if (l.indexOf("PF|") === 0) {
+      primaryId = l.slice(3).trim();
     } else if (l.indexOf("EL|") === 0) {
       var e = l.slice(3).trim();
       if (e) { enabled[e] = true; hasList = true; }
@@ -1663,14 +1669,14 @@ function parseModules(out){
     }
   });
   mods.forEach(function(m){
-    m.enabled = !m.disableFile && (!hasList || !!enabled[m.id] || m.id === "vector_zd");
+    m.enabled = !m.disableFile && (!hasList || !!enabled[m.id] || PRIMARY_XP_IDS.indexOf(m.id) >= 0);
     var sc = scopes[m.id] || { mode:"global", count:0, origin:"", category:"" };
     m.scopeMode = sc.mode;
     m.scopeCount = sc.count;
     m.scopeOrigin = sc.origin;
     m.category = sc.category;
   });
-  return { status: status, mods: mods };
+  return { status: status, mods: mods, primaryId: primaryId };
 }
 
 function scopeModeLabel(mode, count){
@@ -1745,12 +1751,17 @@ function modCardHtml(m, isMain, st){
 function renderModules(d){
   var main = [], third = [];
   (d.mods || []).forEach(function(m){
-    if (m.id === "vector_zd") main.push(m); else third.push(m);
+    if (PRIMARY_XP_IDS.indexOf(m.id) >= 0) main.push(m); else third.push(m);
   });
+  if (d.primaryId) {
+    main.sort(function(a, b){
+      return (a.id === d.primaryId ? 0 : 1) - (b.id === d.primaryId ? 0 : 1);
+    });
+  }
   document.getElementById("mod-count").textContent = (d.mods.length) + " " + t("modCountUnit");
   document.getElementById("mod-main-list").innerHTML = main.length
     ? main.map(function(m){ return modCardHtml(m, true, d.status[m.id]); }).join("")
-    : '<div class="card"><div class="empty">Vector-ZD (vector_zd)</div></div>';
+    : '<div class="card"><div class="empty">' + esc(t("noMainFramework")) + '</div></div>';
   document.getElementById("mod-third-list").innerHTML = third.length
     ? third.map(function(m){ return modCardHtml(m, false, d.status[m.id]); }).join("")
     : '<div class="card"><div class="empty">' + esc(t("noThirdMods")) + '</div></div>';

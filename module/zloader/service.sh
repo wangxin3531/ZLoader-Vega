@@ -288,7 +288,7 @@ if [ "$1" = "--supervise" ]; then
         _boot_ready=0
         [ -f "$VARDIR/boot_stage_ok" ] && _boot_ready=1
         [ -f "$VARDIR/late_stage_ok" ] && _boot_ready=1
-        if { [ ! -f "$_lsp/liblsposed_loader.so" ] || [ ! -f "$_lsp/liblsposed.so" ] || [ "$_boot_ready" = "0" ]; } && [ ! -d "$VARDIR/reload.lock" ]; then
+        if { [ ! -f "$_lsp/liblsposed_loader.so" ] || [ "$_boot_ready" = "0" ]; } && [ ! -d "$VARDIR/reload.lock" ]; then
             _now=$(date +%s)
             _last=$(cat "$VARDIR/late_stage_last" 2>/dev/null || echo 0)
             if [ $((_now - _last)) -ge 30 ]; then

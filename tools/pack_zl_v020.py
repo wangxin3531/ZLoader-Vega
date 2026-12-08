@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""pack_zl_v020.py — ZLoader-Vega v0.4.0 打包 + 静态验收（Linux 构建机）
+"""pack_zl_v020.py — ZLoader-Vega v0.4.5 打包 + 静态验收（Linux 构建机）
 
 用法：
     python3 tools/pack_zl_v020.py <源码根> <基线模块包.zip> <输出.zip>
@@ -25,9 +25,9 @@ MOD = os.path.join(SRC_ROOT, "module/zloader")
 RUST = os.path.join(SRC_ROOT, "zloader")
 A64 = os.path.join(RUST, "target/aarch64-linux-android/release")
 ARM32 = os.path.join(RUST, "target/armv7-linux-androideabi/release")
-VER = "v0.4.0"
-PKG_VER = "v0.4.0"
-VCODE = "400"
+VER = "v0.4.5"
+PKG_VER = "v0.4.5"
+VCODE = "405"
 
 BINS = {
     "bin/zloader": f"{A64}/zloader",
@@ -1328,7 +1328,7 @@ check("v0.3.8 任务1：late-trace 只保留 system_server，普通 App 首次�
       and "trace read once in first injection window" in ldr_src
       and "trace_buf_addr: Option<usize>" in ldr_src
       and "Some(addr) => addr" in ldr_src
-      and 'id == "LSPosed" { "vector_zd" }' in ldr_src)
+      and 'if id == "LSPosed" { primary_framework.as_str() } else { id }' in ldr_src)
 check("v0.2.6 热修：monitor 监控 enabled_modules.list",
       "enabled_modules.list" in monitor_src and "enabled_path.clone()" in monitor_src)
 check("v0.3.0 E：版本统一 v0.3.0 / 300",
@@ -1420,7 +1420,7 @@ check("v0.3.0 H：WebUI 版本串、零中断热刷按钮与 lifecycle/reload/ne
       and "btn-soft" in web and "softReload" in web and "--soft" in web
       and "lifecycle" in web and "reload_count" in web and "nested_zygote_skipped" in web
       and "reload=" in web and "nested=" in web)
-check("v0.4.0 H：module.prop 版本/作者与正式发布 updateJson 指向正确",
+check("v0.4.5 H：module.prop 版本/作者正确，updateJson 指向稳定更新清单",
       f"version={PKG_VER}" in mp and f"versionCode={VCODE}" in mp
       and "author=wangxin3531 / Mufanc" in mp
       and "updateJson=https://raw.githubusercontent.com/wangxin3531/ZLoader-Vega/main/update.json" in mp
@@ -1876,6 +1876,59 @@ check("v0.4.0 任务1：安装期硬门禁 / Root 识别 / boot_plan.conf",
       and "compat_fallback.flag" not in custom2
       and "sleep 1" not in custom2
       and "exit 0" not in custom2)
+check("v0.4.5 任务1：无 XP 载荷独立运行，post-fs/reload/service/soft-reboot 不再强依赖 liblsposed.so",
+      "未发现已启用的 XP 框架载荷，以独立模式运行" in pfd_src
+      and "[❌ Failed] Runtime payload missing" not in pfd_src
+      and 'if [ -n "$PAYLOAD_SRC" ]; then\n    cp -f "$PAYLOAD_SRC" "$LSPDIR/liblsposed.so"' in pfd_src
+      and 'printf \'%s\\n\' "$PRIMARY_ID" > "$LSPDIR/primary_framework.id"' in pfd_src
+      and 'staging_ready() {\n    [ -f "$LSPDIR/liblsposed_loader.so" ]\n}' in reload_sh
+      and 'sync_primary_identity() {' in reload_sh
+      and '_spi_src=$(find_payload)' in reload_sh
+      and '[ ! -f "$_lsp/liblsposed.so" ]' not in service_sh
+      and '[ -f "$LSPDIR/liblsposed_loader.so" ] || LSPDIR=/debug_ramdisk/zloader-lsposed' in soft_src
+      and 'boot_plan_engine()' in reload_sh
+      and 'apply_boot_plan_engine' in reload_sh)
+
+check("v0.4.5 任务1/2：五框架探测、primary_framework.id 与核心框架作用域门禁",
+      all(x in pfd_src for x in (
+          "/data/adb/modules/lsposed/zygisk/arm64-v8a.so",
+          "/data/adb/modules/lsposed/extras/lsposed/liblspd.so",
+          "/data/adb/modules/jingmatrix_lsposed/zygisk/arm64-v8a.so",
+          "/data/adb/modules/jingmatrix_lsposed/extras/lsposed/liblspd.so",
+          "/data/adb/modules/lsposed/zygisk/armeabi-v7a.so",
+          "/data/adb/modules/jingmatrix_lsposed/zygisk/armeabi-v7a.so",
+      ))
+      and 'PRIMARY_ID=${mod_root##*/}' in pfd_src
+      and 'rm -f "$LSPDIR/primary_framework.id" "$LSPDIR/liblsposed.so"' in pfd_src
+      and all(x in reload_sh for x in (
+          "/data/adb/modules/lsposed/zygisk/arm64-v8a.so",
+          "/data/adb/modules/jingmatrix_lsposed/zygisk/arm64-v8a.so",
+          "/data/adb/modules/lsposed/zygisk/armeabi-v7a.so",
+          "/data/adb/modules/jingmatrix_lsposed/zygisk/armeabi-v7a.so",
+      ))
+      and 'sync_primary_identity' in reload_sh
+      and 'fn active_primary_module_id() -> Option<String>' in abi_src
+      and 'active_primary_module_id().unwrap_or_else(|| "vector_zd".to_string())' in abi_src
+      and 'const CORE_MODULES: [&str; 5]' in zc
+      and all(f'"{x}"' in zc for x in (
+          "vector_zd", "zygisk_vector", "zygisk_lsposed", "lsposed", "jingmatrix_lsposed"))
+      and 'fn all_core_framework_modules_require_lsposed_scope()' in zc
+      and 'pub(crate) fn active_primary_framework_id() -> Option<String>' in monitor_src
+      and 'fn active_primary_framework_id() -> Option<String>' in ldr_src
+      and 'primary_framework.as_str()' in ldr_src
+      and 'let primary = active_primary_framework_id();' in monitor_src
+      and 'pub const FRAMEWORK_MODULE_IDS: [&str; 8]' in scope_src
+      and all(f'"{x}"' in scope_src for x in ("lsposed", "jingmatrix_lsposed"))
+      and 'var PRIMARY_XP_IDS = ["vector_zd", "zygisk_vector", "zygisk_lsposed", "lsposed", "jingmatrix_lsposed"];' in web
+      and 'PRIMARY_XP_IDS.indexOf(m.id) >= 0' in web
+      and 'esc(t("noMainFramework"))' in web)
+
+check("v0.4.5-R1：AID_ARTD 仅放行 broker 与核心框架握手",
+      "const UID_ARTD: u32 = 1082;" in zc
+      and zc.count("if uid == 0 || uid == 1000 || uid == UID_ARTD") == 2
+      and "fn artd_allowed_for_core_broker_but_not_other_system_uids" in zc
+      and "if uid == UID_RADIO || uid == UID_SHELL || uid < UID_FIRST_APP" in zc)
+
 check("v0.4.0 任务2：companion 临时 Root 路径解耦与 lsposed 清单跟随 VARDIR",
       "ZLOADER_MODULES_DIR" in zc
       and "fn modules_roots()" in zc
@@ -2062,7 +2115,7 @@ check("v0.3.4：WebUI 遥测面板与版本 0.3.4",
       b"telem-stats" in new["webroot/index.html"]
       and b"parseTelem" in new["webroot/index.html"]
       and b"telemTitle" in new["webroot/index.html"]
-      and b"v0.4.0" in new["webroot/index.html"]
+      and b"v0.4.5" in new["webroot/index.html"]
       and b"telem=" in new["webroot/index.html"])
 check("v0.3.5：覆盖安装保留 VAR_DIR，旧 config 仅缺失时补齐",
       "Preserved existing scope" in custom2
