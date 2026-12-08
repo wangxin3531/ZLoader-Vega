@@ -9,6 +9,7 @@ use common::utils::dump_tombstone_on_panic;
 mod macros;
 mod compat;
 mod monitor;
+mod umount;
 mod symbols;
 mod loader;
 

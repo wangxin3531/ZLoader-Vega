@@ -9,9 +9,6 @@ specialize 阶段完成载荷装载；**它不是 Zygisk 实现**，但提供
 `zn_modules.txt` 清单加载并注入原生模块。仓库内 `zygisk*` 命名指“兼容宿主
 第三方 Zygisk 模块”的桥接层，不代表本框架自身是 Zygisk。
 
-> **v0.4.5 新能力**：现已完整支持最新 **LSPosed 2.2** 框架（含寄生管理器、Dex 优化包装与 `modules_state` 作用域同步）以及**无 XP 框架独立运行模式**；同步修复了临时 Root 软重启链路与误熔断问题、第三方模块共存兼容问题（含 HMA-OSS Zygisk 按需无损运行、密钥类模块作用域误注入与 ZN 原生模块清单解析），并重构热重载与 eBPF 路径大幅降低待机功耗。
-
-
 ZLoader-Vega 支持**不安装 Vector-ZD / LSPosed，独立刷入运行**；此时只加载
 宿主第三方 Zygisk 模块与 ZN 原生模块，安装期不再把 XP 框架载荷作为硬前置。
 安装 XP 框架时按 `vector_zd → zygisk_vector → zygisk_lsposed → lsposed →
@@ -70,6 +67,29 @@ jingmatrix_lsposed` 的优先级自动识别当前主框架，并把模块名写
   通道按 `SO_PEERCRED` / `pidfd_getfd` 最小化放行。
 - **5 张 eBPF Map 上限**：严守 aya 0.12 的 5 Map 约束；`ZlbBootCfg` /
   `BOOT_CFG_SIZE` 锁死 `72 + 4096 = 4168` 字节。
+
+## v0.4.x → v0.5.0 关键演进
+
+- **四级自适应精准触发引擎**：`fexit → kretprobe → tracepoint → uprobe`。
+  量产 Android GKI ARM64 因 kCFI 限制，自动落地
+  `kretprobe/__sys_setresgid` 单钩子，不再重挂全局 `raw_syscalls/sys_exit`，
+  零全局 sys_exit 开销。
+- **安全版白名单精准 Namespace Umount**：`$VARDIR/umount.list` 显式 opt-in，
+  默认关闭，禁止 `*`，并经过 UID 资格、namespace 三路比对、mountinfo 双层
+  白名单与路径深度排序四道护栏；未配置时行为与旧版完全一致。
+- **临时 Root 与软重启加固**：刷入后自动后台热部署；`action.sh` 无参一键拉起；
+  软重启准备脚本与 boot guard 协同，避免误熔断。
+- **热重载与脚本精简**：`inotify` 事件驱动零轮询热重载；`bin/common_lib.sh`
+  收口公共启动方案、进程判活、框架探测、sepolicy、作用域发布与镜像逻辑，
+  五份核心 Shell 保持精简。
+- **测试与性能收口**：302 项 Rust 单测与确定性属性测试；v0.4.9 新增
+  `packages.list` / 模块作用域 / `system_server` PID / 日志 FD 热路径缓存，
+  每次 App 冷启动只做轻量 stat，不再全量读 200KB+ 清单或重复解析作用域。
+- **v0.5.0 终极收口**：1.34 MB `liblsposed_loader.so` 走进程内
+  `PAYLOAD_BLOB_CACHE`，注入热路径命中时只递增 `Arc` 引用计数；删除
+  `TraceProbe` 实验死链路并保持 5 张 BPF Map；`conceal.rs` 严格 W^X；
+  `after_specialize` 所有早退路径统一关闭 `companion_fd`；仓库新增
+  `docs/INVARIANTS.md` 的 10 条形式化不变量与测试映射。
 
 ## 已支持设备与环境适配矩阵
 

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::ffi::{c_char, CString};
 use std::io::IoSlice;
 use std::{mem, ptr};
@@ -1465,11 +1466,78 @@ fn remote_file_back_page(
     result
 }
 
-/// 桥接库在 zloader 进程内缓存：58 个目标进程共享同一份 1.36 MB 文件与 ELF 解析结果。
-/// 缓存键为路径，文件长度或 mtime 变化时重新读盘解析；Arc 克隆只增加引用计数。
-struct CachedBridge {
+/// v0.5.0：1.34 MB 载荷的进程内零拷贝缓存。
+/// 缓存键为路径；指纹用 `(mtime_ns, len)`，命中时只做 Arc 引用计数递增。
+struct CachedPayload {
+    mtime_ns: i128,
     len: u64,
-    modified: Option<std::time::SystemTime>,
+    bytes: Arc<Vec<u8>>,
+}
+
+static PAYLOAD_BLOB_CACHE: OnceLock<RwLock<HashMap<String, CachedPayload>>> =
+    OnceLock::new();
+
+fn payload_stamp(path: &str) -> std::io::Result<(i128, u64)> {
+    let md = std::fs::metadata(path)?;
+    let mtime_ns = match md.modified()?.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    };
+    Ok((mtime_ns, md.len()))
+}
+
+/// 读取载荷字节并缓存。文件缺失时清掉旧条目并返回原始 `io::Error`；
+/// 指纹变化时重读并原子替换缓存。读取期间文件被替换则不写入新缓存，
+/// 避免把半新半旧的内容绑定到旧指纹。
+fn load_payload_bytes_cached(path: &str) -> Result<Arc<Vec<u8>>> {
+    let cache = PAYLOAD_BLOB_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let (mtime_ns, len) = match payload_stamp(path) {
+        Ok(stamp) => stamp,
+        Err(err) => {
+            cache.write().unwrap_or_else(|e| e.into_inner()).remove(path);
+            return Err(err.into());
+        }
+    };
+
+    {
+        let guard = cache.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(path) {
+            if entry.mtime_ns == mtime_ns && entry.len == len {
+                return Ok(Arc::clone(&entry.bytes));
+            }
+        }
+    }
+
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => Arc::new(bytes),
+        Err(err) => {
+            cache.write().unwrap_or_else(|e| e.into_inner()).remove(path);
+            return Err(err.into());
+        }
+    };
+
+    // 读后再核对一次指纹；文件在 stat/read 之间被替换时不缓存本轮数据。
+    if bytes.len() as u64 == len
+        && payload_stamp(path)
+            .map(|(now, now_len)| now == mtime_ns && now_len == len)
+            .unwrap_or(false)
+    {
+        let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            path.to_string(),
+            CachedPayload {
+                mtime_ns,
+                len,
+                bytes: Arc::clone(&bytes),
+            },
+        );
+    }
+    Ok(bytes)
+}
+
+/// 同一份 ELF 的解析结果缓存。只有 `PAYLOAD_BLOB_CACHE` 返回同一个 Arc 时
+/// 才复用 `RemoteImage`；载荷缓存因文件变化重建后，Arc 指针不同，解析结果自动重算。
+struct CachedBridge {
     data: Arc<Vec<u8>>,
     image: Arc<RemoteImage>,
 }
@@ -1477,32 +1545,29 @@ struct CachedBridge {
 static BRIDGE_CACHE: OnceLock<Mutex<HashMap<String, CachedBridge>>> = OnceLock::new();
 
 fn cached_bridge(path: &str) -> Result<(Arc<Vec<u8>>, Arc<RemoteImage>)> {
-    let meta = std::fs::metadata(path).ok();
-    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-    let modified = meta.and_then(|m| m.modified().ok());
+    let data = load_payload_bytes_cached(path)?;
+    if data.len() < 64 || &data[0..4] != b"\x7fELF" {
+        bail!("remote-elf: not an ELF");
+    }
     let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     {
         let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.get(path) {
-            if entry.len == len && entry.modified == modified {
-                return Ok((entry.data.clone(), entry.image.clone()));
+            if Arc::ptr_eq(&entry.data, &data) {
+                return Ok((Arc::clone(&entry.data), Arc::clone(&entry.image)));
             }
         }
     }
 
-    let data = std::fs::read(path)?;
-    if data.len() < 64 || &data[0..4] != b"\x7fELF" {
-        bail!("remote-elf: not an ELF");
-    }
     let image = Arc::new(RemoteImage::parse(&data)?);
-    let data = Arc::new(data);
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    guard.insert(path.to_string(), CachedBridge {
-        len: data.len() as u64,
-        modified,
-        data: data.clone(),
-        image: image.clone(),
-    });
+    guard.insert(
+        path.to_string(),
+        CachedBridge {
+            data: Arc::clone(&data),
+            image: Arc::clone(&image),
+        },
+    );
     Ok((data, image))
 }
 
@@ -2372,7 +2437,7 @@ fn remote_dlopen(wrapper: &mut TraceeWrapper, bridge: &str) -> Result<()> {
 ///
 /// 任何一步失败都返回 Err 并清理已经拿到的资源，由调用方回退到路径 dlopen。
 fn remote_dlopen_memfd(wrapper: &mut TraceeWrapper, path: &str) -> Result<u64> {
-    let data = std::fs::read(path)?;
+    let data = load_payload_bytes_cached(path)?;
     if data.is_empty() {
         bail!("{path} 为空");
     }
@@ -2427,7 +2492,7 @@ fn remote_dlopen_memfd(wrapper: &mut TraceeWrapper, path: &str) -> Result<u64> {
     // 3. 整块写进目标进程的匿名缓冲区（root 对已 ptrace 的目标可写）
     if let Err(err) = process_vm_writev(
         wrapper.pid(),
-        &[IoSlice::new(&data)],
+        &[IoSlice::new(data.as_slice())],
         &[RemoteIoVec { base: untag(buf as usize), len: data.len() }],
     ) {
         cleanup(wrapper);
@@ -2554,21 +2619,114 @@ fn unmap_uprobes(wrapper: &TraceeWrapper) -> Result<()> {
 /// android_logger 写出去的东西直接丢（这解释了为什么之前"注入成功"却一条日志都没有）。
 /// 文件日志是唯一可靠的证据。
 ///
-/// 目录只建一次：以前每次 tlog 都跑一遍 `create_dir_all`，注入一个进程要打好几次
-/// syscall；目录在模块安装和 post-fs-data 阶段都已建好，这一次 `Once` 纯属兜底。
+/// 目录只建一次：文件句柄由 `TlogWriter` 长期复用，目录仅在首次打开或日志轮转
+/// 后重开时兜底创建，不再每次注入都 `create_dir_all`。
 pub fn tlog(msg: impl AsRef<str>) {
-    use std::io::Write;
-    use std::sync::Once;
+    use std::sync::OnceLock;
 
-    static DIR: Once = Once::new();
-    DIR.call_once(|| {
-        let _ = std::fs::create_dir_all("/data/adb/zloader-vector");
-    });
+    const TLOG_PATH: &str = "/data/adb/zloader-vector/inject.log";
+    static WRITER: OnceLock<Mutex<TlogWriter>> = OnceLock::new();
+    let writer = WRITER.get_or_init(|| Mutex::new(TlogWriter::new(TLOG_PATH)));
+    // 锁中毒时仍写一次：日志不能因为一次 panic 永久失声。
+    let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = w.write_line(&format!("[{}] {}", std::process::id(), msg.as_ref()));
+}
 
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true).append(true).open("/data/adb/zloader-vector/inject.log") {
-        let _ = writeln!(f, "[{}] {}", std::process::id(), msg.as_ref());
+/// v0.4.9：`tlog` 的持久 O_APPEND 文件句柄。
+///
+/// 单次 App 注入会调用 `tlog()` 8~10 次。旧实现每次都 open/write/close，
+/// 热路径上白白多出 8~10 组 `openat/close`。这里复用同一个句柄，并每 64 次
+/// 或写入失败时用 `stat` 核对 dev/ino，兼容 `service.sh` 的日志轮转。
+pub(crate) struct TlogWriter {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+    dev_ino: Option<(u64, u64)>,
+    writes: u64,
+}
+
+impl TlogWriter {
+    pub(crate) fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into(), file: None, dev_ino: None, writes: 0 }
     }
+
+    fn open(&mut self) -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        let dev_ino = file.metadata().ok().map(|m| (m.dev(), m.ino()));
+        self.file = Some(file);
+        self.dev_ino = dev_ino;
+        Ok(())
+    }
+
+    fn reopen(&mut self) -> std::io::Result<()> {
+        self.file = None;
+        self.dev_ino = None;
+        self.open()
+    }
+
+    fn inode_matches(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let Some(expected) = self.dev_ino else { return false };
+        let Ok(md) = std::fs::metadata(&self.path) else { return false };
+        (md.dev(), md.ino()) == expected
+    }
+
+    pub(crate) fn write_line(&mut self, line: &str) -> std::io::Result<()> {
+        use std::io::Write;
+
+        if self.file.is_none() {
+            self.open()?;
+        }
+        // 日志轮转由 service.sh 在外部完成；每 64 次做一次轻量 inode 核对。
+        if self.writes % 64 == 0 && !self.inode_matches() {
+            self.reopen()?;
+        }
+        let write_result = {
+            let file = self.file.as_mut().expect("opened above");
+            file.write_all(line.as_bytes()).and_then(|_| file.write_all(b"\n"))
+        };
+        match write_result {
+            Ok(()) => {
+                self.writes = self.writes.wrapping_add(1);
+                Ok(())
+            }
+            Err(first) => {
+                // 句柄可能已被外部轮转成孤儿 inode；重开后再试一次。
+                self.reopen()?;
+                let file = self.file.as_mut().expect("reopened above");
+                file.write_all(line.as_bytes()).and_then(|_| file.write_all(b"\n"))?;
+                self.writes = self.writes.wrapping_add(1);
+                let _ = first;
+                Ok(())
+            }
+        }
+    }
+}
+
+/// v0.4.9：缓存失效用的轻量文件指纹（mtime 纳秒 + 长度）。
+///
+/// 只 stat、不读文件；App 冷启动热路径上用它判断 packages.list / scopes 是否变化。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    pub(crate) mtime_ns: u128,
+    pub(crate) len: u64,
+}
+
+pub(crate) fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let md = std::fs::metadata(path).ok()?;
+    let mtime_ns = md
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(FileStamp { mtime_ns, len: md.len() })
 }
 
 /// v0.4.5：主框架状态 ID 跟随 `primary_framework.id`；无文件时保留旧版
@@ -3289,20 +3447,219 @@ pub(crate) fn module_scopes_dir() -> PathBuf {
     PathBuf::from(format!("{}/scopes", crate::monitor::state_dir()))
 }
 
-/// 读取已启用模块清单，按与 `enabled_modules_configured` 相同的三级路径回退。
-fn read_enabled_modules() -> String {
-    let mut paths = vec![format!(
-        "{}/enabled_modules.list",
-        crate::monitor::state_dir()
-    )];
-    paths.push("/dev/zloader-lsposed/enabled_modules.list".to_string());
-    paths.push("/debug_ramdisk/zloader-lsposed/enabled_modules.list".to_string());
-    for path in paths {
+fn enabled_modules_candidates() -> [PathBuf; 3] {
+    [
+        PathBuf::from(format!("{}/enabled_modules.list", crate::monitor::state_dir())),
+        PathBuf::from("/dev/zloader-lsposed/enabled_modules.list"),
+        PathBuf::from("/debug_ramdisk/zloader-lsposed/enabled_modules.list"),
+    ]
+}
+
+/// 返回清单文本与真正读到的路径；缓存用路径做 stat 指纹，避免每次重读。
+fn read_enabled_modules_with_path() -> (String, Option<PathBuf>) {
+    for path in enabled_modules_candidates() {
         if let Ok(text) = std::fs::read_to_string(&path) {
-            return text;
+            return (text, Some(path));
         }
     }
-    String::new()
+    (String::new(), None)
+}
+
+fn pick_enabled_modules_path() -> Option<PathBuf> {
+    enabled_modules_candidates()
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+/// 单个模块作用域文件的解析结果。解析规则与旧 `filter_modules_for_process`
+/// 完全一致，缓存只是把“读文件 + 逐行解析”搬到文件变化时做一次。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ScopeRule {
+    Wildcard,
+    None,
+    SystemOnly,
+    Match {
+        packages: HashSet<String>,
+        uids: HashSet<u32>,
+    },
+}
+
+impl ScopeRule {
+    fn matches(&self, pkg: &str, uid: u32, is_server: bool) -> bool {
+        match self {
+            Self::Wildcard => true,
+            Self::None => false,
+            Self::SystemOnly => is_server,
+            Self::Match { packages, uids } => packages.contains(pkg) || uids.contains(&uid),
+        }
+    }
+}
+
+fn parse_scope_rule(text: &str) -> ScopeRule {
+    let mut has_rule = false;
+    let mut wildcard = false;
+    let mut none = false;
+    let mut system_only = false;
+    let mut packages = HashSet::new();
+    let mut uids = HashSet::new();
+
+    for raw in text.lines() {
+        let token = raw.trim();
+        if token.is_empty() || token.starts_with('#') {
+            continue;
+        }
+        has_rule = true;
+        match token {
+            "*" => wildcard = true,
+            "@none" => none = true,
+            "system_server" | "uid:1000" => system_only = true,
+            _ => {
+                if scope_pkg_is_valid(token) {
+                    packages.insert(token.to_string());
+                }
+                if let Some(uid) = scope_uid_value(token) {
+                    uids.insert(uid);
+                }
+            }
+        }
+    }
+
+    if none {
+        ScopeRule::None
+    } else if wildcard || !has_rule {
+        ScopeRule::Wildcard
+    } else if packages.is_empty() && uids.is_empty() {
+        if system_only { ScopeRule::SystemOnly } else { ScopeRule::None }
+    } else {
+        ScopeRule::Match { packages, uids }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CachedModuleLine {
+    raw: String,
+    rule: ScopeRule,
+}
+
+/// v0.4.9：已解析模块作用域缓存。
+///
+/// 指纹由 enabled_modules.list 的 stat、scopes 目录 mtime，以及每个已加载
+/// `<module>.list` 的 stat 组成。热路径每次只 stat 少量文件，不读文件、不重复
+/// 解析字符串；任一文件增删改、模块开关或作用域变更都会使缓存失效。
+#[derive(Default, Debug)]
+pub(crate) struct ModuleScopesCache {
+    enabled_path: Option<PathBuf>,
+    enabled_stamp: Option<FileStamp>,
+    scopes_dir: PathBuf,
+    scopes_dir_stamp: Option<FileStamp>,
+    file_stamps: Vec<(PathBuf, Option<FileStamp>)>,
+    lines: Vec<CachedModuleLine>,
+}
+
+/// v0.4.9：已解析模块作用域全局缓存。
+static MODULE_SCOPES_CACHE: OnceLock<RwLock<ModuleScopesCache>> = OnceLock::new();
+
+impl ModuleScopesCache {
+    fn is_valid_for(&self, picked_enabled: Option<&Path>) -> bool {
+        if picked_enabled != self.enabled_path.as_deref() {
+            return false;
+        }
+        let enabled_ok = match (&self.enabled_path, &self.enabled_stamp) {
+            (Some(path), Some(stamp)) => file_stamp(path).as_ref() == Some(stamp),
+            (None, None) => true,
+            _ => false,
+        };
+        if !enabled_ok {
+            return false;
+        }
+        if file_stamp(&self.scopes_dir) != self.scopes_dir_stamp {
+            return false;
+        }
+        self.file_stamps
+            .iter()
+            .all(|(path, stamp)| file_stamp(path) == *stamp)
+    }
+
+    fn is_valid_for_current_files(&self) -> bool {
+        self.is_valid_for(pick_enabled_modules_path().as_deref())
+    }
+
+    fn filter(&self, pkg: &str, uid: u32, is_server: bool) -> String {
+        let mut out = String::new();
+        for line in &self.lines {
+            if line.rule.matches(pkg, uid, is_server) {
+                out.push_str(&line.raw);
+                out.push('\n');
+            }
+        }
+        out
+    }
+}
+
+fn build_module_scopes_cache(
+    enabled_text: &str,
+    enabled_path: Option<PathBuf>,
+    scopes_dir: &Path,
+) -> ModuleScopesCache {
+    let mut cache = ModuleScopesCache {
+        enabled_path: enabled_path.clone(),
+        enabled_stamp: enabled_path.as_deref().and_then(file_stamp),
+        scopes_dir: scopes_dir.to_path_buf(),
+        scopes_dir_stamp: file_stamp(scopes_dir),
+        ..Default::default()
+    };
+
+    for line in enabled_text.lines() {
+        let module_id = line.trim();
+        let always_keep = module_id.is_empty()
+            || module_id.starts_with('#')
+            || !module_id_is_safe(module_id);
+        if always_keep {
+            cache.lines.push(CachedModuleLine {
+                raw: line.to_string(),
+                rule: ScopeRule::Wildcard,
+            });
+            continue;
+        }
+
+        let path = scopes_dir.join(format!("{module_id}.list"));
+        let stamp = file_stamp(&path);
+        let rule = std::fs::read_to_string(&path)
+            .map(|text| parse_scope_rule(&text))
+            .unwrap_or(ScopeRule::Wildcard);
+        cache.file_stamps.push((path, stamp));
+        cache.lines.push(CachedModuleLine { raw: line.to_string(), rule });
+    }
+    cache
+}
+
+/// 生产热路径：模块作用域缓存。首次或文件变化时重建，其余时间纯内存过滤。
+pub(crate) fn filter_modules_for_process_cached(pkg: &str, uid: u32, is_server: bool) -> String {
+    let valid = {
+        let guard = MODULE_SCOPES_CACHE
+            .get_or_init(|| RwLock::new(ModuleScopesCache::default()))
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.is_valid_for_current_files()
+    };
+    if valid {
+        let guard = MODULE_SCOPES_CACHE
+            .get()
+            .expect("initialized above")
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        return guard.filter(pkg, uid, is_server);
+    }
+
+    let (enabled_text, enabled_path) = read_enabled_modules_with_path();
+    let built = build_module_scopes_cache(&enabled_text, enabled_path, &module_scopes_dir());
+    let output = built.filter(pkg, uid, is_server);
+    *MODULE_SCOPES_CACHE
+        .get()
+        .expect("initialized above")
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = built;
+    output
 }
 
 fn module_id_is_safe(id: &str) -> bool {
@@ -3343,6 +3700,7 @@ fn scope_uid_value(token: &str) -> Option<u32> {
 ///   * 仅 `system_server` / `uid:1000` → 只给 `is_server`；
 ///   * 具体包名 / `uid:XXXX` → 只给命中的 `pkg` / `uid`；
 ///   * 注释、空行、原清单顺序与换行原样保留；不合法模块 ID 不读作用域文件。
+#[cfg(test)]
 pub(crate) fn filter_modules_for_process(
     enabled_modules: &str,
     scopes_dir: &Path,
@@ -3361,39 +3719,7 @@ pub(crate) fn filter_modules_for_process(
             let path = scopes_dir.join(format!("{module_id}.list"));
             match std::fs::read_to_string(&path) {
                 Err(_) => true,
-                Ok(text) => {
-                    let mut has_rule = false;
-                    let mut wildcard = false;
-                    let mut none = false;
-                    let mut system_only = false;
-                    let mut matched = false;
-                    for raw in text.lines() {
-                        let token = raw.trim();
-                        if token.is_empty() || token.starts_with('#') {
-                            continue;
-                        }
-                        has_rule = true;
-                        match token {
-                            "*" => wildcard = true,
-                            "@none" => none = true,
-                            "system_server" | "uid:1000" => system_only = true,
-                            _ => {
-                                if scope_pkg_is_valid(token) && token == pkg {
-                                    matched = true;
-                                } else if scope_uid_value(token) == Some(uid) {
-                                    matched = true;
-                                }
-                            }
-                        }
-                    }
-                    if none {
-                        false
-                    } else if wildcard || !has_rule {
-                        true
-                    } else {
-                        matched || (system_only && is_server)
-                    }
-                }
+                Ok(text) => parse_scope_rule(&text).matches(pkg, uid, is_server),
             }
         };
         if keep {
@@ -3622,14 +3948,7 @@ fn write_boot_cfg(
 
     let want: i32 = if is_server || crate::monitor::is_lsposed_uid(target_uid as i32) { 1 } else { 0 };
 
-    let enabled = read_enabled_modules();
-    let filtered = filter_modules_for_process(
-        &enabled,
-        &module_scopes_dir(),
-        pkg,
-        target_uid,
-        is_server,
-    );
+    let filtered = filter_modules_for_process_cached(pkg, target_uid, is_server);
     let mods_count = non_comment_lines(&filtered);
     let mods_summary = module_ids_summary(&filtered);
     let mut mods = filtered.into_bytes();
@@ -3749,14 +4068,7 @@ fn inject_bridge_runtime_config(
         wrapper.find_symbol_addr(library, "ZLB_ENABLED_MODS_BUF"),
         wrapper.find_symbol_addr(library, "ZLB_ENABLED_MODS_SET"),
     ) {
-        let enabled = read_enabled_modules();
-        let filtered = filter_modules_for_process(
-            &enabled,
-            &module_scopes_dir(),
-            pkg,
-            target_uid,
-            is_server,
-        );
+        let filtered = filter_modules_for_process_cached(pkg, target_uid, is_server);
         let mods_count = non_comment_lines(&filtered);
         let mods_summary = module_ids_summary(&filtered);
         let mut bytes = filtered.into_bytes();
@@ -4184,6 +4496,39 @@ impl Drop for ResumeGuard {
     }
 }
 
+/// v0.4.8：uprobe / tracepoint 空派发路径的纯判定入口。
+/// 只有非 system_server、普通 App UID 且命中 umount.list 才允许卸载。
+#[allow(dead_code)] // 供属性测试与后续路径复用；生产由 is_umount_uid 直接判集合。
+pub(crate) fn should_umount_on_skip(
+    uid: u32,
+    is_server: bool,
+    umount_uids: &HashSet<i32>,
+) -> bool {
+    !is_server
+        && ebpf_common::is_umount_eligible_uid(uid)
+        && umount_uids.contains(&(uid as i32))
+}
+
+/// v0.4.8：注入成功或空派发放行前的统一 umount 收口。
+/// 失败只记日志，绝不影响已经完成的注入 / 放行。
+fn maybe_umount_for_uid(pid: i32, uid: u32, is_server: bool, tag: &str) {
+    if is_server || !crate::monitor::is_umount_uid(uid as i32) {
+        return;
+    }
+    match crate::umount::umount_process_mounts(pid, uid) {
+        Ok(outcome) => {
+            let ok = outcome.succeeded();
+            if ok > 0 {
+                crate::monitor::note_umount_success(ok);
+            }
+            tlog(format!("[{pid}] umount ({tag}): uid={uid} outcome={outcome:?}"));
+        }
+        Err(err) => {
+            tlog(format!("[{pid}] umount ({tag}) failed: uid={uid} {err:#}"));
+        }
+    }
+}
+
 pub fn handle_proc(pid: i32, config: &BridgeConfig, stop_ms: u32) -> Result<()> {
     // 先挂兜底，再干任何事
     let _guard = ResumeGuard::new(pid);
@@ -4211,6 +4556,7 @@ pub fn handle_proc(pid: i32, config: &BridgeConfig, stop_ms: u32) -> Result<()> 
     let pkg = boot_cfg_pkg(real_uid, is_server);
     if uprobe_should_skip_empty_dispatch(real_uid, is_server, &pkg) {
         let _ = tracee.set_regs(&backup);
+        maybe_umount_for_uid(pid, real_uid, is_server, "uprobe_empty_dispatch");
         tlog(format!(
             "[{pid}] skip empty_dispatch: uid={real_uid} pkg={pkg} path=uprobe (post-attach x1/r1)"
         ));
@@ -4238,13 +4584,7 @@ pub fn handle_proc(pid: i32, config: &BridgeConfig, stop_ms: u32) -> Result<()> 
 /// 参数（x1 / r1），绝不是 attach 前 `/proc/<pid>/status` 的 real uid。
 fn uprobe_should_skip_empty_dispatch(uid: u32, is_server: bool, pkg: &str) -> bool {
     let want_lsposed = crate::monitor::is_lsposed_uid(uid as i32);
-    let filtered = filter_modules_for_process(
-        &read_enabled_modules(),
-        &module_scopes_dir(),
-        pkg,
-        uid,
-        is_server,
-    );
+    let filtered = filter_modules_for_process_cached(pkg, uid, is_server);
     uprobe_empty_dispatch_from(uid, is_server, want_lsposed, &filtered)
 }
 
@@ -4259,150 +4599,27 @@ fn uprobe_empty_dispatch_from(
     !(is_server || want_lsposed) && non_comment_lines(filtered) == 0
 }
 
-/// v0.2.0（任务 1 只读探针）：对目标进程做一次**纯只读**采样。
-///
-/// 用于在真机上验证 tracepoint 档位的可行性：在 setresuid 返回瞬间，
-/// PTRACE_SEIZE + INTERRUPT 停住线程，GETREGS 读 pc/sp/lr，再从 sp 起
-/// 扫 2 KB 栈找落在 `libandroid_runtime.so` 可执行段内的返回地址候选。
-///
-/// 契约（与正式注入路径严格区分）：
-///   * 不 POKE 任何寄存器或内存；
-///   * 不 SIGSTOP、不改 pc、不劫持返回地址；
-///   * 采样结束立即 DETACH，目标进程继续原样执行。
-///
-/// 说明：这里直接用 libc::ptrace 而不走 nix 的封装——当前锁定的 nix 0.28
-/// 没有导出 `seize`/`interrupt`，而 PTRACE_GETREGSET 的 iovec 布局又要与
-/// `Tracee::regs()` 完全一致，手写反而更可控。
-#[cfg(target_arch = "aarch64")]
-pub fn probe_trace_snapshot(pid: i32) -> Result<String> {
-    // android 的 libc crate 没导出这两个请求号（内核 UAPI 里是 0x4206/0x4207）
-    const PTRACE_SEIZE: libc::c_int = 0x4206;
-    const PTRACE_INTERRUPT: libc::c_int = 0x4207;
-
-    fn ptrace_req(req: libc::c_int, pid: i32, addr: usize, data: usize) -> Result<()> {
-        let rc = unsafe { libc::ptrace(req, pid, addr as *mut libc::c_void, data as *mut libc::c_void) };
-        if rc == -1 {
-            return Err(anyhow!("ptrace({req}) 失败: {}", Errno::last()));
-        }
-        Ok(())
-    }
-
-    // PTRACE_SEIZE 的 data 是 options 位掩码，0 = 只在显式 INTERRUPT 时停
-    ptrace_req(PTRACE_SEIZE, pid, 0, 0)
-        .with_context(|| format!("PTRACE_SEIZE {pid} 失败"))?;
-
-    let out = (|| -> Result<String> {
-        ptrace_req(PTRACE_INTERRUPT, pid, 0, 0)
-            .with_context(|| "PTRACE_INTERRUPT 失败")?;
-        match waitpid(Pid::from_raw(pid), None).with_context(|| "waitpid 失败")? {
-            WaitStatus::Stopped(..) | WaitStatus::PtraceEvent(..) => {}
-            other => bail!("等待停止时收到非预期状态: {other:?}"),
-        }
-
-        // GETREGSET(NT_PRSTATUS)：与 Tracee::regs() 同一套 iovec 布局
-        let mut regs: user_regs_struct = unsafe { mem::zeroed() };
-        let mut iov = libc::iovec {
-            iov_base: &mut regs as *mut _ as *mut _,
-            iov_len: mem::size_of::<user_regs_struct>(),
-        };
-        let rc = unsafe {
-            libc::ptrace(
-                libc::PTRACE_GETREGSET,
-                pid,
-                1usize as *mut libc::c_void,
-                &mut iov as *mut libc::iovec as *mut libc::c_void,
-            )
-        };
-        if rc == -1 {
-            bail!("PTRACE_GETREGSET 失败: {}", Errno::last());
-        }
-
-        #[cfg(target_arch = "aarch64")]
-        let (pc, sp, lr) = (regs.pc as usize, regs.sp as usize, regs.regs[30] as usize);
-        #[cfg(target_arch = "arm")]
-        let (pc, sp, lr) = (
-            regs.uregs[15] as usize,
-            regs.uregs[13] as usize,
-            regs.uregs[14] as usize,
-        );
-
-        let maps = std::fs::read_to_string(format!("/proc/{pid}/maps"))?;
-        let mut art: Option<(usize, usize)> = None;
-        for line in maps.lines() {
-            if !line.contains("libandroid_runtime.so") {
-                continue;
-            }
-            let mut it = line.split_whitespace();
-            let (Some(range), Some(perms)) = (it.next(), it.next()) else { continue };
-            if !perms.contains('x') {
-                continue;
-            }
-            if let Some((s, e)) = range.split_once('-') {
-                art = Some((
-                    usize::from_str_radix(s, 16).unwrap_or(0),
-                    usize::from_str_radix(e, 16).unwrap_or(0),
-                ));
-                break;
-            }
-        }
-
-        let Some((base, end)) = art else {
-            return Ok(format!(
-                "pid={pid} pc={pc:#x} sp={sp:#x} lr={lr:#x} art=<not mapped>"
-            ));
-        };
-
-        // 一次 readv 把栈顶 2 KB 拉回来，再逐字扫描；比 256 次单字读少 255 次系统调用。
-        let len = 2048usize;
-        let mut buf = vec![0u8; len];
-        let local = libc::iovec { iov_base: buf.as_mut_ptr() as *mut _, iov_len: len };
-        let remote = libc::iovec { iov_base: sp as *mut _, iov_len: len };
-        let n = unsafe { libc::process_vm_readv(pid, &local, 1, &remote, 1, 0) };
-        let mut hits: Vec<usize> = Vec::new();
-        if n > 0 {
-            let words = n as usize / 8;
-            for i in 0..words {
-                let v = u64::from_le_bytes(buf[i * 8..i * 8 + 8].try_into().unwrap()) as usize;
-                if v >= base && v < end {
-                    hits.push(v);
-                }
-            }
-        }
-        let hits_txt = hits
-            .iter()
-            .take(16)
-            .map(|v| format!("{v:#x}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        Ok(format!(
-            "pid={pid} pc={pc:#x} sp={sp:#x} lr={lr:#x} art=[{base:#x},{end:#x}) hits={} [{hits_txt}]",
-            hits.len()
-        ))
-    })();
-
-    // 只读采样结束：恢复目标进程，未修改任何寄存器
-    let _ = ptrace_req(libc::PTRACE_DETACH, pid, 0, 0);
-    out
-}
-
-#[cfg(not(target_arch = "aarch64"))]
-pub fn probe_trace_snapshot(_pid: i32) -> Result<String> {
-    bail!("probe_trace_snapshot 仅支持 aarch64")
-}
-
 /// 读取 `/proc/<pid>/comm`，保留原始字节，避免 `app_zygote\0` 之类被 trim 误判。
 fn proc_comm(pid: i32) -> Vec<u8> {
     std::fs::read(format!("/proc/{pid}/comm")).unwrap_or_default()
 }
 
-/// 从 `/proc/<pid>/stat` 取 ppid。comm 里可能包含空格/括号，必须从最后一个 ')' 后切。
-#[cfg(target_arch = "aarch64")]
-fn proc_ppid(pid: i32) -> Option<i32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let tail = stat.rsplit_once(')')?.1;
-    let mut it = tail.split_whitespace();
-    let _state = it.next()?;
-    it.next()?.parse().ok()
+/// v0.4.9：从一次 `/proc/<pid>/status` 读取中同时取出 `Name:` 与 `PPid:`。
+///
+/// 旧 tracepoint 路径连续读 comm、stat、status 三次；`status` 本身已经包含
+/// 这两个字段，合并后省掉两次 `/proc` open/read/close。`Name` 按原始字节保留，
+/// 支持空格与特殊字符；任何字段缺失都返回空/None，不 panic。
+pub(crate) fn parse_proc_status_meta(status: &str) -> (Vec<u8>, Option<i32>) {
+    let mut comm = Vec::new();
+    let mut ppid = None;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Name:") {
+            comm = rest.trim_start_matches([' ', '\t']).as_bytes().to_vec();
+        } else if let Some(rest) = line.strip_prefix("PPid:") {
+            ppid = rest.trim().parse::<i32>().ok();
+        }
+    }
+    (comm, ppid)
 }
 
 /// 从 `/proc/<pid>/status` 识别 child zygote（app_zygote / webview_zygote）。
@@ -4443,15 +4660,15 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
     // v0.2.8：在 resolve_tp_target / attach 之前安全放行嵌套 Zygote 与隔离 App。
     // tracepoint 路径 eBPF 已经 SIGSTOP 目标，任何提前 return 都必须 SIGCONT，
     // 否则目标会永久停在 T 状态（ANR / 僵尸）。
-    let comm = proc_comm(pid);
-    let parent = proc_ppid(pid);
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    // v0.4.9：Name/PPid 都从这一份 status 里取，不再额外读 comm 与 stat。
+    let (comm, parent) = parse_proc_status_meta(&status);
     let parent_comm = parent.map(proc_comm).unwrap_or_default();
     let nested = common::zygote::is_nested_zygote_comm(&comm)
         || common::zygote::is_nested_zygote_comm(&parent_comm);
     // app_zygote 运行在宿主 App 的普通 UID 下（如 10335 / 10400），
     // 不能靠 is_isolated_app 识别；停点处 Groups 为空是 child zygote 的
     // SpecializeCommon 指纹。webview_zygote 的 AID 1053 直接兜底。
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
     let child_zygote = is_child_zygote_status(&status, uid) || (uid % 100_000 == 1053);
     if nested || child_zygote || common::zygote::is_isolated_app(uid) {
         if nested || child_zygote {
@@ -4481,15 +4698,9 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
     // 若两边都为空，这单派发就是纯空转：立刻 SIGCONT 放行，不 ptrace、不 attach、
     // 不 dlopen，避免再给 libandroid_runtime.so 添匿名可执行页。
     let want = is_server || crate::monitor::is_lsposed_uid(uid as i32);
-    let enabled = read_enabled_modules();
-    let filtered_mods = filter_modules_for_process(
-        &enabled,
-        &module_scopes_dir(),
-        &pkg,
-        uid,
-        is_server,
-    );
+    let filtered_mods = filter_modules_for_process_cached(&pkg, uid, is_server);
     if !want && non_comment_lines(&filtered_mods) == 0 {
+        maybe_umount_for_uid(pid, uid, is_server, "empty_dispatch");
         if let Err(err) = kill(Pid::from_raw(pid), Signal::SIGCONT) {
             tlog(format!("[{pid}] skip empty_dispatch: SIGCONT failed: {err}"));
         }
@@ -4668,7 +4879,15 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
         Ok(())
     })();
 
+    let injected_ok = res.is_ok();
     let _ = tracee.set_regs(&backup);
+
+    // v0.4.8：同一 UID 同时带 BIT_INJECT|BIT_UMOUNT 时，注入成功后、
+    // Tracee::drop 发 SIGCONT 之前，统一走 maybe_umount_for_uid。
+    // 失败只记日志，绝不影响已经完成的注入。
+    if injected_ok {
+        maybe_umount_for_uid(pid, uid, is_server, "post_inject");
+    }
     res
 }
 
@@ -4872,6 +5091,10 @@ fn arm_trampoline(
     Ok(true)
 }
 
+/// v0.4.9：最近一次确认存活的 system_server PID。
+/// 0 表示未缓存；命中缓存时只需读 `/proc/<pid>/comm` 一次，避免全 `/proc` 扫描。
+static SYSTEM_SERVER_PID: AtomicI32 = AtomicI32::new(0);
+
 /// tracepoint 档的目标身份解析。
 ///
 /// uid==1000 必须按进程上下文区分：system_server 由 zygote 直接 fork，
@@ -4888,6 +5111,9 @@ fn resolve_tp_target(pid: i32, uid: u32) -> (String, String, String, bool) {
             || cmdline.contains("system_server")
             || !other_system_server_alive(pid)
         {
+            // 当前进程已确认是 system_server：同步缓存，供随后频繁启动的
+            // uid=1000 伴随服务快速判定，避免重复扫描 /proc。
+            SYSTEM_SERVER_PID.store(pid, Ordering::Relaxed);
             return ("system_server".to_string(), String::new(), String::new(), true);
         }
     }
@@ -4903,6 +5129,17 @@ fn resolve_tp_target(pid: i32, uid: u32) -> (String, String, String, bool) {
 /// /proc 里是否已有**别的**存活进程叫 system_server（已改名的那种）。
 /// 注入停点在 setresuid 刚返回时，当前进程还没改名，所以要排除自己。
 fn other_system_server_alive(self_pid: i32) -> bool {
+    // 快速路径：ColorOS/MIUI 的 uid=1000 伴随服务会频繁进这里。缓存里的
+    // system_server 仍存活时，只读一次 comm 即可确认，不再遍历 /proc。
+    let cached = SYSTEM_SERVER_PID.load(Ordering::Relaxed);
+    if cached > 0 && cached != self_pid && proc_text(&format!("/proc/{cached}/comm")) == "system_server" {
+        return true;
+    }
+    if cached > 0 && cached != self_pid {
+        // 缓存已失效（system_server 重启/退出），清掉后再扫描。
+        SYSTEM_SERVER_PID.store(0, Ordering::Relaxed);
+    }
+
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return true; // 读不到就按"已存在"处理，宁可走 packages.list，不误判 system_server
     };
@@ -4913,10 +5150,12 @@ fn other_system_server_alive(self_pid: i32) -> bool {
         }
         let comm = proc_text(&format!("/proc/{p}/comm"));
         if comm == "system_server" {
+            SYSTEM_SERVER_PID.store(p, Ordering::Relaxed);
             return true;
         }
         let cmd = proc_text(&format!("/proc/{p}/cmdline")).replace('\0', " ");
         if cmd.contains("system_server") {
+            SYSTEM_SERVER_PID.store(p, Ordering::Relaxed);
             return true;
         }
     }
@@ -4932,34 +5171,111 @@ fn proc_text(path: &str) -> String {
         .unwrap_or_default()
 }
 
-/// 读 /data/system/packages.list 反查 uid：返回 `(pkg, datadir, seinfo)`。
-///
-/// 列序：`pkg uid debuggable dataDir seInfo`（Android 11+）。`dataDir` 为
-/// `@null`/空时回退 `/data/user/0/{pkg}`；`seInfo` 缺失或 `@null` 时给空串。
-fn package_of_uid(uid: u32) -> Option<(String, String, String)> {
-    let text = std::fs::read_to_string("/data/system/packages.list").ok()?;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PackageMeta {
+    pub(crate) pkg: String,
+    pub(crate) datadir: String,
+    pub(crate) seinfo: String,
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct PackagesCache {
+    pub(crate) stamp: Option<FileStamp>,
+    pub(crate) by_uid: HashMap<u32, PackageMeta>,
+    /// 按 Android app_id（uid % 100_000）索引，供多用户/分身 UID 兜底。
+    pub(crate) by_app: HashMap<u32, PackageMeta>,
+}
+
+/// v0.4.9：packages.list 的 `(mtime_ns, len)` 指纹 + 内存索引。
+/// 每次 App 启动先 stat；不变时 O(1) 读锁查表，不再读 200KB+ 文件和线性扫描。
+static PACKAGES_CACHE: OnceLock<RwLock<PackagesCache>> = OnceLock::new();
+
+const PACKAGES_LIST_PATH: &str = "/data/system/packages.list";
+
+fn package_meta_from_line(line: &str) -> Option<(u32, PackageMeta)> {
+    let mut it = line.split_whitespace();
+    let (Some(pkg), Some(uid_text)) = (it.next(), it.next()) else { return None };
+    let uid = uid_text.parse::<u32>().ok()?;
+    let _debuggable = it.next();
+    let data = it.next().unwrap_or("");
+    let se = it.next().unwrap_or("");
+    let datadir = if data.starts_with('/') {
+        data.to_string()
+    } else {
+        format!("/data/user/0/{pkg}")
+    };
+    let seinfo = if se.is_empty() || se.starts_with('@') {
+        String::new()
+    } else {
+        se.to_string()
+    };
+    Some((uid, PackageMeta { pkg: pkg.to_string(), datadir, seinfo }))
+}
+
+pub(crate) fn parse_packages_list(text: &str) -> PackagesCache {
+    let mut cache = PackagesCache::default();
     for line in text.lines() {
-        let mut it = line.split_whitespace();
-        let (Some(pkg), Some(u)) = (it.next(), it.next()) else { continue };
-        if u.parse::<u32>().ok() != Some(uid) {
-            continue;
+        let Some((uid, meta)) = package_meta_from_line(line) else { continue };
+        cache.by_app.entry(uid % 100_000).or_insert_with(|| meta.clone());
+        cache.by_uid.entry(uid).or_insert(meta);
+    }
+    cache
+}
+
+/// 纯查表：先精确 UID；`uid >= 100_000` 未命中时按 app_id 兜底，并按
+/// `user_id = uid / 100_000` 构造该用户的数据目录。
+pub(crate) fn lookup_package(cache: &PackagesCache, uid: u32) -> Option<PackageMeta> {
+    if let Some(meta) = cache.by_uid.get(&uid) {
+        return Some(meta.clone());
+    }
+    if uid >= 100_000 {
+        let app_id = uid % 100_000;
+        if let Some(meta) = cache.by_app.get(&app_id) {
+            let user_id = uid / 100_000;
+            let mut out = meta.clone();
+            out.datadir = format!("/data/user/{user_id}/{}", meta.pkg);
+            return Some(out);
         }
-        let _debuggable = it.next();
-        let data = it.next().unwrap_or("");
-        let se = it.next().unwrap_or("");
-        let datadir = if data.starts_with('/') {
-            data.to_string()
-        } else {
-            format!("/data/user/0/{pkg}")
-        };
-        let seinfo = if se.is_empty() || se.starts_with('@') {
-            String::new()
-        } else {
-            se.to_string()
-        };
-        return Some((pkg.to_string(), datadir, seinfo));
     }
     None
+}
+
+/// 读 /data/system/packages.list 反查 uid：返回 `(pkg, datadir, seinfo)`。
+///
+/// 列序：`pkg uid debuggable dataDir seInfo`（Android 11+）。缓存失效检测只
+/// stat `(mtime_ns, len)`；文件删除时清空缓存并返回 None，绝不返回陈旧包名。
+fn package_of_uid(uid: u32) -> Option<(String, String, String)> {
+    let cache = PACKAGES_CACHE.get_or_init(|| RwLock::new(PackagesCache::default()));
+    package_lookup_cached(Path::new(PACKAGES_LIST_PATH), cache, uid)
+}
+
+/// 带显式路径/缓存的查表实现：生产走全局缓存，宿主机测试用临时文件验证
+/// “命中 → 文件变更 → 自动失效重读”的完整链路。
+fn package_lookup_cached(
+    path: &Path,
+    cache: &RwLock<PackagesCache>,
+    uid: u32,
+) -> Option<(String, String, String)> {
+    let Some(stamp) = file_stamp(path) else {
+        *cache.write().unwrap_or_else(|e| e.into_inner()) = PackagesCache::default();
+        return None;
+    };
+
+    {
+        let guard = cache.read().unwrap_or_else(|e| e.into_inner());
+        if guard.stamp == Some(stamp) {
+            return lookup_package(&guard, uid)
+                .map(|meta| (meta.pkg, meta.datadir, meta.seinfo));
+        }
+    }
+
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut fresh = parse_packages_list(&text);
+    fresh.stamp = Some(stamp);
+    let result = lookup_package(&fresh, uid)
+        .map(|meta| (meta.pkg, meta.datadir, meta.seinfo));
+    *cache.write().unwrap_or_else(|e| e.into_inner()) = fresh;
+    result
 }
 
 #[cfg(test)]
@@ -5255,6 +5571,159 @@ mod remote_image_tests {
 }
 
 #[cfg(test)]
+mod payload_cache_tests {
+    use super::*;
+    use std::io::Write;
+
+    const PAYLOAD_SIZE: usize = 1_344_952;
+
+    fn temp_payload(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "zl_payload_{tag}_{}_{}",
+            std::process::id(),
+            nanos
+        ))
+    }
+
+    #[test]
+    fn load_payload_cache_hit_returns_same_arc() {
+        let path = temp_payload("hit");
+        std::fs::write(&path, vec![0x5a; PAYLOAD_SIZE]).expect("write payload");
+        let first = load_payload_bytes_cached(path.to_str().unwrap()).expect("first load");
+        let second = load_payload_bytes_cached(path.to_str().unwrap()).expect("second load");
+        assert_eq!(first.len(), PAYLOAD_SIZE);
+        assert!(Arc::ptr_eq(&first, &second), "命中必须返回同一个 Arc，零重读零拷贝");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn load_payload_cache_invalidates_on_length_or_mtime_change() {
+        let path = temp_payload("invalidate");
+        std::fs::write(&path, vec![0x11; PAYLOAD_SIZE]).expect("write payload");
+        let first = load_payload_bytes_cached(path.to_str().unwrap()).expect("first load");
+
+        std::fs::write(&path, vec![0x22; PAYLOAD_SIZE + 64]).expect("grow payload");
+        let grown = load_payload_bytes_cached(path.to_str().unwrap()).expect("grown load");
+        assert!(!Arc::ptr_eq(&first, &grown), "长度变化必须换新 Arc");
+        assert_eq!(grown.len(), PAYLOAD_SIZE + 64);
+
+        // 同长度重写 + 显式推后 mtime：不能因长度相同而返回旧内容。
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .expect("open rewrite");
+        file.write_all(&vec![0x33; PAYLOAD_SIZE]).expect("rewrite same length");
+        let bumped = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+        file.set_modified(bumped).expect("bump mtime");
+        drop(file);
+        let rewritten = load_payload_bytes_cached(path.to_str().unwrap()).expect("rewrite load");
+        assert!(!Arc::ptr_eq(&grown, &rewritten), "mtime 变化必须换新 Arc");
+        assert!(rewritten.iter().all(|b| *b == 0x33));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn load_payload_cache_clears_on_delete_then_recovers() {
+        let path = temp_payload("delete");
+        std::fs::write(&path, vec![0x44; 32]).expect("write payload");
+        let first = load_payload_bytes_cached(path.to_str().unwrap()).expect("first load");
+        std::fs::remove_file(&path).expect("remove payload");
+        assert!(
+            load_payload_bytes_cached(path.to_str().unwrap()).is_err(),
+            "文件删除后必须返回 Err，不能命中旧缓存"
+        );
+        std::fs::write(&path, vec![0x55; 48]).expect("recreate payload");
+        let again = load_payload_bytes_cached(path.to_str().unwrap()).expect("reload");
+        assert!(!Arc::ptr_eq(&first, &again));
+        assert_eq!(again.len(), 48);
+        assert!(again.iter().all(|b| *b == 0x55));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v050_payload_and_packages_microbench() {
+        let path = temp_payload("bench");
+        std::fs::write(&path, vec![0x7e; PAYLOAD_SIZE]).expect("write bench payload");
+
+        let iterations = 100u32;
+        let naive_start = std::time::Instant::now();
+        for _ in 0..iterations {
+            let bytes = std::fs::read(&path).expect("bench read");
+            std::hint::black_box(bytes.len());
+        }
+        let naive_ns = naive_start.elapsed().as_nanos();
+
+        let _warm = load_payload_bytes_cached(path.to_str().unwrap()).expect("warm payload");
+        let cached_start = std::time::Instant::now();
+        for _ in 0..iterations {
+            let bytes = load_payload_bytes_cached(path.to_str().unwrap()).expect("cached read");
+            std::hint::black_box(bytes.len());
+        }
+        let cached_ns = cached_start.elapsed().as_nanos();
+
+        // packages.list：2000 行、约 200 KB，模拟真机规模。
+        let list_path = temp_payload("packages");
+        let mut text = String::new();
+        for i in 0..2000u32 {
+            text.push_str(&format!(
+                "com.example.app{i} {} 0 /data/user/0/com.example.app{i} default\n",
+                10_000 + i
+            ));
+        }
+        std::fs::write(&list_path, &text).expect("write packages.list");
+        let cache = RwLock::new(PackagesCache::default());
+        let list_path_buf = list_path.clone();
+        let _ = package_lookup_cached(&list_path_buf, &cache, 10_345).expect("warm lookup");
+
+        let lookups = 1000u32;
+        let packages_naive_start = std::time::Instant::now();
+        for _ in 0..lookups {
+            // v0.4.8 的真实基线：每次 read_to_string + 线性扫描 UID，而不是重建全索引。
+            let text = std::fs::read_to_string(&list_path_buf).expect("bench list read");
+            let mut hit = 0usize;
+            for line in text.lines() {
+                let mut it = line.split_whitespace();
+                let (Some(pkg), Some(uid_text)) = (it.next(), it.next()) else { continue };
+                if uid_text.parse::<u32>().ok() == Some(10_345) {
+                    hit = pkg.len();
+                    break;
+                }
+            }
+            std::hint::black_box(hit);
+        }
+        let packages_naive_ns = packages_naive_start.elapsed().as_nanos();
+
+        let packages_cached_start = std::time::Instant::now();
+        for _ in 0..lookups {
+            let meta = package_lookup_cached(&list_path_buf, &cache, 10_345)
+                .expect("cached lookup");
+            std::hint::black_box(meta.0.len());
+        }
+        let packages_cached_ns = packages_cached_start.elapsed().as_nanos();
+
+        let payload_ratio = naive_ns as f64 / cached_ns.max(1) as f64;
+        let packages_ratio = packages_naive_ns as f64 / packages_cached_ns.max(1) as f64;
+        eprintln!(
+            "BENCH v0.5.0 payload fs::read={naive_ns}ns cached={cached_ns}ns \
+             ratio={payload_ratio:.2}x iterations={iterations} bytes={PAYLOAD_SIZE}"
+        );
+        eprintln!(
+            "BENCH v0.5.0 packages naive={packages_naive_ns}ns cached={packages_cached_ns}ns \
+             ratio={packages_ratio:.2}x iterations={lookups} entries=2000 bytes={}",
+            text.len()
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&list_path);
+    }
+}
+
+#[cfg(test)]
 mod module_scope_filter_tests {
     use super::*;
 
@@ -5472,5 +5941,191 @@ mod late_inject_safety_tests {
         assert!(uprobe_empty_dispatch_from(10400, false, false, ""));
         // system_server 永不空派发。
         assert!(!uprobe_empty_dispatch_from(1000, true, false, ""));
+    }
+}
+
+#[cfg(test)]
+mod v049_hotpath_tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "zlv049_{tag}_{}_{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn write(path: &Path, text: &str) {
+        std::fs::write(path, text).expect("write temp file");
+    }
+
+    // ---- 1. parse_proc_status_meta ----
+    #[test]
+    fn parse_proc_status_meta_reads_name_with_spaces_and_ppid() {
+        let (comm, ppid) = parse_proc_status_meta(
+            "Name:\tcom.example app (x)\nState:\tS\nPPid:\t4242\nGroups:\t\n",
+        );
+        assert_eq!(comm, b"com.example app (x)".to_vec());
+        assert_eq!(ppid, Some(4242));
+    }
+
+    #[test]
+    fn parse_proc_status_meta_handles_empty_and_malformed_input() {
+        assert_eq!(parse_proc_status_meta(""), (Vec::new(), None));
+        let (comm, ppid) = parse_proc_status_meta("Name:\nPPid:\tabc\nGroups:\t\n");
+        assert!(comm.is_empty());
+        assert_eq!(ppid, None);
+        let (comm, ppid) = parse_proc_status_meta("PPid:\t-1\nName:\tapp_zygote\n");
+        assert_eq!(comm, b"app_zygote".to_vec());
+        assert_eq!(ppid, Some(-1));
+    }
+
+    // ---- 2. packages.list 缓存与多用户兜底 ----
+    fn packages_fixture() -> PackagesCache {
+        parse_packages_list(
+            "com.example.app 10345 0 /data/user/0/com.example.app default\n\
+             com.example.other 10346 1 /data/user/0/com.example.other @null\n\
+             com.example.app 1010345 0 /data/user/10/com.example.app default\n",
+        )
+    }
+
+    #[test]
+    fn packages_cache_hits_and_multi_user_fallback_use_app_id_datadir() {
+        let cache = packages_fixture();
+        let exact = lookup_package(&cache, 10345).expect("exact uid");
+        assert_eq!(exact.pkg, "com.example.app");
+        assert_eq!(exact.datadir, "/data/user/0/com.example.app");
+
+        // 1010345 在 fixture 里也有精确行；删除后走 app_id 兜底验证路径构造。
+        let mut fallback_only = packages_fixture();
+        fallback_only.by_uid.remove(&1_010_345);
+        let fallback = lookup_package(&fallback_only, 1_010_345).expect("app_id fallback");
+        assert_eq!(fallback.pkg, "com.example.app");
+        assert_eq!(fallback.datadir, "/data/user/10/com.example.app");
+        assert!(lookup_package(&cache, 999_999).is_none());
+    }
+
+    #[test]
+    fn packages_cache_stamp_changes_when_file_mtime_or_len_changes() {
+        let dir = temp_dir("packages_stamp");
+        let path = dir.join("packages.list");
+        write(&path, "com.example.app 10345 0 /data/user/0/com.example.app default\n");
+        let cache = RwLock::new(PackagesCache::default());
+        assert_eq!(
+            package_lookup_cached(&path, &cache, 10345).expect("first lookup").0,
+            "com.example.app"
+        );
+        let old = file_stamp(&path).expect("first stamp");
+
+        // 再查一次走缓存命中；随后改写文件，stat 变化必须让下一次查表重读。
+        assert_eq!(
+            package_lookup_cached(&path, &cache, 10345).expect("cached lookup").0,
+            "com.example.app"
+        );
+        write(&path, "com.example.app 10345 0 /data/user/0/com.example.app default\n\
+                       com.example.new 10400 0 /data/user/0/com.example.new default\n");
+        let new = file_stamp(&path).expect("second stamp");
+        assert_ne!(old, new, "len/ mtime must change after packages.list rewrite");
+        assert_eq!(
+            package_lookup_cached(&path, &cache, 10400).expect("refresh lookup").0,
+            "com.example.new"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- 3. 模块作用域缓存等价性与失效 ----
+    fn scope_fixture() -> (PathBuf, String, PathBuf) {
+        let dir = temp_dir("module_scopes");
+        let scopes = dir.join("scopes");
+        std::fs::create_dir_all(&scopes).unwrap();
+        let enabled = "# head\nmod_wild\nmod_none\nmod_system\nmod_pkg\nmod_uid\nmod_missing\nbad/id\n\n";
+        let enabled_path = dir.join("enabled_modules.list");
+        write(&enabled_path, enabled);
+        write(&scopes.join("mod_wild.list"), "*\n");
+        write(&scopes.join("mod_none.list"), "@none\n");
+        write(&scopes.join("mod_system.list"), "system_server\n");
+        write(&scopes.join("mod_pkg.list"), "com.example.app\n");
+        write(&scopes.join("mod_uid.list"), "uid:10345\n");
+        (dir, enabled.to_string(), scopes)
+    }
+
+    struct SplitMix64(u64);
+    impl SplitMix64 {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+    }
+
+    #[test]
+    fn module_scopes_cache_matches_legacy_for_256_random_inputs() {
+        let (dir, enabled, scopes) = scope_fixture();
+        let enabled_path = dir.join("enabled_modules.list");
+        let cache = build_module_scopes_cache(&enabled, Some(enabled_path), &scopes);
+        let packages = ["com.example.app", "com.example.other", "com.third.party"];
+        let uids = [1000u32, 2000, 10300, 10345, 10346, 99999];
+        let mut rng = SplitMix64(0x5EED_0A49);
+        for i in 0..256 {
+            let pkg = packages[(rng.next() as usize) % packages.len()];
+            let uid = uids[(rng.next() as usize) % uids.len()];
+            let is_server = rng.next() & 1 == 1;
+            let expected = filter_modules_for_process(&enabled, &scopes, pkg, uid, is_server);
+            let actual = cache.filter(pkg, uid, is_server);
+            assert_eq!(actual, expected, "case {i}: pkg={pkg} uid={uid} server={is_server}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn module_scopes_cache_invalidates_after_scope_file_change() {
+        let (dir, enabled, scopes) = scope_fixture();
+        let enabled_path = dir.join("enabled_modules.list");
+        let cache = build_module_scopes_cache(&enabled, Some(enabled_path.clone()), &scopes);
+        assert!(cache.is_valid_for(Some(enabled_path.as_path())));
+        // mod_pkg 从具体包名改成 @none：必须失效，且重建后输出不再包含它。
+        write(&scopes.join("mod_pkg.list"), "@none\n");
+        assert!(!cache.is_valid_for(Some(enabled_path.as_path())));
+        let refreshed = build_module_scopes_cache(
+            &std::fs::read_to_string(&enabled_path).unwrap(),
+            Some(enabled_path),
+            &scopes,
+        );
+        assert!(!refreshed.filter("com.example.app", 10345, false).contains("mod_pkg"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- 4. tlog 持久 FD 与日志轮转 ----
+    #[test]
+    fn tlog_writer_reuses_fd_and_reopens_after_rename_rotation() {
+        let dir = temp_dir("tlog");
+        let path = dir.join("inject.log");
+        let mut writer = TlogWriter::new(&path);
+        writer.write_line("[1] first").unwrap();
+        writer.write_line("[1] second").unwrap();
+        let first_inode = std::fs::metadata(&path).unwrap().ino();
+        for i in 2..64 {
+            writer.write_line(&format!("[1] line-{i}")).unwrap();
+        }
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), first_inode);
+
+        // 模拟 service.sh 的 rename 轮转：旧文件保留，新路径由持久 writer 自动重开。
+        std::fs::rename(&path, dir.join("inject.log.1")).unwrap();
+        writer.write_line("[1] after-rotate").unwrap();
+        let new_text = std::fs::read_to_string(&path).unwrap();
+        let old_text = std::fs::read_to_string(dir.join("inject.log.1")).unwrap();
+        assert!(new_text.contains("after-rotate"));
+        assert!(!old_text.contains("after-rotate"));
+        assert_eq!(old_text.lines().count(), 64);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

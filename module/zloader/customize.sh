@@ -244,6 +244,43 @@ VAR_DIR=/data/adb/zloader-vector
 if [ "${ROOT_TYPE:-}" = "temp_root" ] && [ "${PLAN_DIR:-/data/adb/zloader-vector}" != "/data/adb/zloader-vector" ]; then
     VAR_DIR=$PLAN_DIR
 fi
+
+# v0.5.0-R3：刷入期强制校验包内载荷；纯 mksh/toybox，零 local / [[ / 数组。
+# 安装器解压时会丢弃 META-INF，所以 verify.sha256 只覆盖 22 个载荷文件。
+verify_package_integrity() {
+    if [ "${ZLOADER_SKIP_VERIFY:-0}" = "1" ]; then
+        ui_print "- Integrity check skipped (ZLOADER_SKIP_VERIFY=1)"
+        return 0
+    fi
+    command -v sha256sum >/dev/null 2>&1 || abort "! sha256sum unavailable: cannot verify package"
+    [ -s "$MODPATH/verify.sha256" ] || abort "! Integrity manifest missing: verify.sha256"
+
+    _zl_verify_count=0
+    while IFS= read -r _zl_line; do
+        [ -n "$_zl_line" ] || continue
+        case "$_zl_line" in
+            \#*) continue ;;
+        esac
+        _zl_hash=${_zl_line%%  *}
+        _zl_rel=${_zl_line#*  }
+        [ "$_zl_hash" != "$_zl_line" ] && [ -n "$_zl_hash" ] && [ -n "$_zl_rel" ] \
+            || abort "! Integrity manifest malformed: $_zl_line"
+        [ -f "$MODPATH/$_zl_rel" ] \
+            || abort "! Integrity check FAILED: $_zl_rel"
+        _zl_actual=$(sha256sum "$MODPATH/$_zl_rel" 2>/dev/null)
+        _zl_actual=${_zl_actual%% *}
+        [ "$_zl_actual" = "$_zl_hash" ] \
+            || abort "! Integrity check FAILED: $_zl_rel"
+        _zl_verify_count=$((_zl_verify_count + 1))
+    done < "$MODPATH/verify.sha256"
+
+    [ "$_zl_verify_count" -gt 0 ] \
+        || abort "! Integrity check FAILED: no files verified"
+    ui_print "- Integrity check passed ($_zl_verify_count files verified)"
+}
+
+verify_package_integrity
+
 # v0.3.1：只有 tripped 存在（上次确实触发了熔断）才联动移除自动写入的 disable；
 # 用户手动关闭模块留下的 disable 不在此列，绝不能被一次刷机顺手打开。
 if [ -f "$VAR_DIR/boot_guard.tripped" ]; then
@@ -293,7 +330,7 @@ if [ -d "$VAR_DIR" ] || [ -d "$OLD_CONFIG/scopes" ]; then
 fi
 
 # 固定配置文件：VAR_DIR 已有就原样保留；只有缺失时才从旧模块目录补。
-for _base in allow.list deny.list enabled_modules.list use_system_linker.flag no_self_unload.flag legacy_sock.flag force_uprobe.flag zn_modules.list; do
+for _base in allow.list deny.list umount.list enabled_modules.list use_system_linker.flag no_self_unload.flag legacy_sock.flag force_uprobe.flag zn_modules.list; do
     if [ -f "$VAR_DIR/$_base" ]; then
         _zl_preserved=$((_zl_preserved + 1))
     else
@@ -331,7 +368,7 @@ done
 
 if [ "$_zl_overlay" = "1" ]; then
     ui_print "- Preserved existing scope: $_zl_preserved file(s), migrated $_zl_migrated"
-    for _base in allow.list deny.list enabled_modules.list zn_modules.list; do
+    for _base in allow.list deny.list umount.list enabled_modules.list zn_modules.list; do
         if [ -f "$VAR_DIR/$_base" ]; then
             ui_print "  $_base: $(_zl_count_lines "$VAR_DIR/$_base") entries"
         else

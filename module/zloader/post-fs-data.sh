@@ -1,6 +1,7 @@
 #!/system/bin/sh
 MODDIR=${0%/*}
 cd "$MODDIR" || exit 0
+. "$MODDIR/bin/common_lib.sh"
 
 LOG=/data/adb/zloader-vector.log
 VARDIR=${ZLOADER_VARDIR:-/data/adb/zloader-vector}
@@ -71,14 +72,6 @@ fi
 exec >>"$LOG" 2>&1
 # 版本号不再写死：从 module.prop 读，避免升级后日志还标着旧版
 VERSION=$(grep -m1 '^version=' "$MODDIR/module.prop" 2>/dev/null | cut -d= -f2-)
-set_desc() {
-    _cur=$(grep -m1 '^description=' "$MODDIR/module.prop" 2>/dev/null | cut -d= -f2-)
-    [ "$_cur" = "$1" ] && return 0
-    grep -v '^description=' "$MODDIR/module.prop" > "$MODDIR/.module.prop.tmp" 2>/dev/null || return 0
-    printf 'description=%s\n' "$1" >> "$MODDIR/.module.prop.tmp"
-    chmod 0644 "$MODDIR/.module.prop.tmp" 2>/dev/null
-    mv -f "$MODDIR/.module.prop.tmp" "$MODDIR/module.prop" 2>/dev/null
-}
 echo "===== $(date '+%m-%d %H:%M:%S') zloader_core post-fs-data (${VERSION:-unknown}) ====="
 
 # 1. v0.2.6 单次开机失败自动终止（boot guard）
@@ -175,12 +168,6 @@ chmod 0755 "$MODDIR/bin/zloader" "$MODDIR/bin/zl_scope_sync" "$MODDIR/bin/on_sco
 #     造出一个"看起来是守护"的进程。清理阶段若把它算进来会误杀；判活阶段若把它
 #     算进来就是"假活"——守护早就死了，supervisor 却永远不拉起。这里统一复核
 #     /proc/<pid> 的属主（内核填，App 改不了）。本模块的守护一律由 root 拉起。
-root_pids() {
-    for _rp in $(pgrep -f "$1" 2>/dev/null); do
-        [ "$(stat -c %u "/proc/$_rp" 2>/dev/null)" = "0" ] && echo "$_rp"
-    done
-}
-
 # 4. 自动发现已启用的 XP 框架载荷。
 #    v0.4.5：统一按 vector_zd -> zygisk_vector -> zygisk_lsposed -> lsposed
 #    -> jingmatrix_lsposed 的优先级探测，主载荷目录名同时写入 primary_framework.id。
@@ -212,84 +199,6 @@ fi
 
 # 4.5 v0.4.5-R4：HMA-OSS 在 LSPosed 2.2.2 下需要 system_server execmem。
 # 仅按当前主框架与已启用模块按需热补丁，sepolicy.rule 保持 0 静态规则。
-apply_sepolicy_compat() {
-    _sp_primary=${PRIMARY_ID:-}
-    case "$_sp_primary" in
-        vector_zd|zygisk_vector)
-            echo "sepolicy compat: skipped (primary=$_sp_primary)"
-            return 0
-            ;;
-    esac
-
-    _sp_modules=${ZLOADER_MODULES_DIR:-/data/adb/modules}
-    _sp_need=0
-    for _sp_dir in "$_sp_modules"/*; do
-        [ -d "$_sp_dir" ] || continue
-        [ ! -e "$_sp_dir/disable" ] && [ ! -e "$_sp_dir/remove" ] || continue
-        [ -d "$_sp_dir/zygisk" ] || continue
-        _sp_base=${_sp_dir##*/}
-        _sp_hma=0
-        _sp_lower=$(printf '%s' "$_sp_base" | tr 'A-Z' 'a-z')
-        case "$_sp_lower" in
-            *hma*) _sp_hma=1 ;;
-        esac
-        if [ "$_sp_hma" -eq 0 ] && [ -f "$_sp_dir/module.prop" ] \
-            && grep -Eiq 'ZygoteLoader|hma_oss|hide_my_applist' "$_sp_dir/module.prop" 2>/dev/null; then
-            _sp_hma=1
-        fi
-        [ "$_sp_hma" -eq 1 ] || continue
-        if [ -f "$_sp_dir/sepolicy.rule" ] \
-            && grep -q 'execmem' "$_sp_dir/sepolicy.rule" 2>/dev/null; then
-            continue
-        fi
-        _sp_need=1
-        echo "sepolicy compat: need execmem for $_sp_base"
-        break
-    done
-
-    if [ "$_sp_need" -eq 0 ]; then
-        echo "sepolicy compat: no enabled HMA module needs execmem"
-        return 0
-    fi
-
-    _sp_rule='allow system_server system_server process execmem'
-    if [ -n "${ZLOADER_SEPOLICY_TOOL:-}" ]; then
-        if "$ZLOADER_SEPOLICY_TOOL" sepolicy patch "$_sp_rule"; then
-            echo "sepolicy compat: patched via ZLOADER_SEPOLICY_TOOL"
-        else
-            echo "! sepolicy compat: ZLOADER_SEPOLICY_TOOL failed"
-        fi
-        return 0
-    fi
-
-    if [ -x /data/adb/ksu/bin/ksud ]; then
-        _sp_tool=/data/adb/ksu/bin/ksud
-    elif command -v ksud >/dev/null 2>&1; then
-        _sp_tool=ksud
-    elif [ -x /data/adb/ap/bin/apd ]; then
-        _sp_tool=/data/adb/ap/bin/apd
-    elif command -v apd >/dev/null 2>&1; then
-        _sp_tool=apd
-    elif command -v magiskpolicy >/dev/null 2>&1; then
-        _sp_tool=magiskpolicy
-    else
-        echo "! sepolicy compat: no ksud/apd/magiskpolicy, skip"
-        return 0
-    fi
-
-    case "$_sp_tool" in
-        magiskpolicy)
-            magiskpolicy --live "$_sp_rule" \
-                && echo "sepolicy compat: patched via magiskpolicy" \
-                || echo "! sepolicy compat: magiskpolicy failed"
-            ;;
-        *)
-            "$_sp_tool" sepolicy patch "$_sp_rule" \
-                && echo "sepolicy compat: patched via $_sp_tool" \
-                || echo "! sepolicy compat: $_sp_tool failed"
-            ;;
-    esac
-}
 apply_sepolicy_compat || true
 
 # 5. 部署载荷到 App 可读 tmpfs

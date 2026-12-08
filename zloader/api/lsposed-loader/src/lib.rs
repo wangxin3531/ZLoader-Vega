@@ -332,6 +332,16 @@ impl ZygiskCompat {
     }
 }
 
+/// v0.5.0：after_specialize 所有返回路径统一关闭 companion_fd。
+/// 早退（空参数/空模块）与 panic 展开也必须生效，避免历史 FD 泄漏复发。
+struct CompanionFdCloseGuard;
+
+impl Drop for CompanionFdCloseGuard {
+    fn drop(&mut self) {
+        abi::close_companion_fd();
+    }
+}
+
 impl ApiBridge for ZygiskCompat {
     fn on_dlopen(&self) {
         // v0.1-beta10：将第三方模块加载统一推迟到 on_specialize，
@@ -462,6 +472,8 @@ impl ApiBridge for ZygiskCompat {
         // v0.2.8 debug/test：注入回调结束后统计 /proc/self/fd 净增；
         // 正常路径必须为 0，任何 non-CLOEXEC 泄漏都会在 trace 中留下证据。
         let _fd_probe = abi::FdLeakProbe::new("after_specialize");
+        // v0.5.0：FD 关闭守卫晚于探针声明，Drop 时先关闭 companion_fd，再由探针核验净增。
+        let _companion_guard = CompanionFdCloseGuard;
         let mut lock = self.ctx.lock().unwrap_or_else(|e| e.into_inner());
 
         if lock.args.is_empty() {
@@ -713,6 +725,71 @@ mod boot_cfg_tests {
 #[cfg(test)]
 mod fd_leak_tests {
     use super::*;
+
+    static FD_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn install_fd(fd: i32) {
+        unsafe {
+            bridge::ZLB_BOOT_CFG
+                .companion_fd
+                .store(fd, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn close_and_assert_no_leak(before: usize) {
+        abi::close_companion_fd();
+        assert_eq!(bridge::companion_fd_value(), -1, "companion_fd 必须归零");
+        assert_eq!(abi::open_fd_count(), before, "companion_fd 关闭后 fd 净增必须为 0");
+    }
+
+    #[test]
+    fn after_specialize_empty_args_closes_companion_fd() {
+        let _g = FD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = abi::open_fd_count();
+        let fd = unsafe { libc::dup(0) };
+        assert!(fd >= 0, "dup 必须成功");
+        install_fd(fd);
+        let compat = ZygiskCompat::new();
+        assert!(!compat.after_specialize(), "空参数必须早退 false");
+        assert_eq!(bridge::companion_fd_value(), -1, "空参数早退也必须关闭 companion_fd");
+        assert_eq!(abi::open_fd_count(), before, "空参数路径 fd 净增必须为 0");
+    }
+
+    #[test]
+    fn after_specialize_empty_modules_closes_companion_fd() {
+        let _g = FD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = abi::open_fd_count();
+        let fd = unsafe { libc::dup(0) };
+        assert!(fd >= 0, "dup 必须成功");
+        install_fd(fd);
+        let compat = ZygiskCompat::new();
+        {
+            let mut ctx = compat.ctx.lock().unwrap_or_else(|e| e.into_inner());
+            // 非空参数 + 空模块：走 after_specialize 的空模块早退分支。
+            ctx.args = vec![0u64; 64];
+        }
+        let _ = compat.after_specialize();
+        assert_eq!(bridge::companion_fd_value(), -1, "空模块早退也必须关闭 companion_fd");
+        assert_eq!(abi::open_fd_count(), before, "空模块路径 fd 净增必须为 0");
+    }
+
+    #[test]
+    fn after_specialize_invalid_and_repeated_close_is_idempotent() {
+        let _g = FD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = abi::open_fd_count();
+        install_fd(i32::MAX);
+        close_and_assert_no_leak(before);
+        // 再次关闭必须安全幂等，且不误关其他 fd。
+        close_and_assert_no_leak(before);
+
+        let fd = unsafe { libc::dup(0) };
+        assert!(fd >= 0, "dup 必须成功");
+        install_fd(fd);
+        abi::close_companion_fd();
+        abi::close_companion_fd();
+        assert_eq!(bridge::companion_fd_value(), -1);
+        assert_eq!(abi::open_fd_count(), before, "重复关闭后 fd 净增必须为 0");
+    }
 
     #[test]
     fn after_specialize_leaves_zero_leaked_fds() {

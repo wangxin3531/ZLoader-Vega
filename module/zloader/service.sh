@@ -15,6 +15,10 @@ if [ -f "$MODDIR/bin/env_detect.sh" ]; then
 fi
 RUNTIME_MODE=${RUNTIME_MODE:-persistent}
 
+# v0.5.0：与 post-fs-data/start_standalone/reload/soft_reboot 共用公共 helper。
+# 重复的 set_desc / alive_pid / root_pid_from 已删除，减少维护面。
+. "$MODDIR/bin/common_lib.sh"
+
 # v0.3.5：持久化真源是 VARDIR/scopes，service 只向 App 可读 tmpfs 单向镜像。
 # v0.3.4 及更早从模块目录 config/scopes 反向重建 VARDIR 的逻辑已删除。
 sync_scope_mirror() {
@@ -89,65 +93,11 @@ rotate_log() {
     fi
 }
 
-set_desc() {
-    _cur=$(grep -m1 '^description=' "$MODDIR/module.prop" 2>/dev/null | cut -d= -f2-)
-    [ "$_cur" = "$1" ] && return 0
-    grep -v '^description=' "$MODDIR/module.prop" > "$MODDIR/.module.prop.tmp" 2>/dev/null || return 0
-    printf 'description=%s\n' "$1" >> "$MODDIR/.module.prop.tmp"
-    chmod 0644 "$MODDIR/.module.prop.tmp" 2>/dev/null
-    mv -f "$MODDIR/.module.prop.tmp" "$MODDIR/module.prop" 2>/dev/null
-}
 
-# ---- 存活判断 ----------------------------------------------------------------
-# 三段式：kill -0 确认 pid 存在（内建，零 fork）→ /proc/<pid> 属主必须是 root →
-# /proc/<pid>/cmdline 核对身份。
-# 只看 kill -0 会被 PID 复用骗过去 —— 上一个实例退出后 pid 被系统分给别的进程，
-# pidfile 里的旧号仍"活着"，supervisor 于是永远不再拉起真正的守护。
-# v0.1-beta5 红队 P1：这正是"守护挂了却显示运行中"的根因。
-# v0.1-beta6 红队 P2-D：cmdline 本身也是可伪造的。App（uid >= 10000）fork 一个子进程、
-# 把 argv[0] 改成 "zl_companion" / "bin/zloader"，kill -0 与 cmdline 两道全过 ——
-# supervisor 于是认为守护还活着，永远不再拉起真的那个（一次开机即失注入，纯 DoS）。
-# /proc/<pid> 目录的属主就是进程真实 uid，由内核填，App 改不了；而本模块的守护
-# 一律由 root 拉起，uid 必然是 0。这一条把伪造面直接封死。
-# 正常路径每轮 3 个 fork（stat + tr + grep），仍然没有 pgrep 全表扫描。
-alive_pid() {
-    [ -f "$1" ] || return 1
-    _ap=""
-    read -r _ap < "$1" 2>/dev/null
-    [ -n "$_ap" ] || return 1
-    [ "$_ap" -gt 1 ] 2>/dev/null || return 1
-    kill -0 "$_ap" 2>/dev/null || return 1
-    [ "$(stat -c %u "/proc/$_ap" 2>/dev/null)" = "0" ] || return 1
-    _ast=$(cat "/proc/$_ap/stat" 2>/dev/null)
-    _ast=${_ast##*) }
-    _ast=${_ast%% *}
-    [ "$_ast" = "Z" ] && return 1
-    [ -z "$2" ] && return 0
-    if tr '\000' ' ' < "/proc/$_ap/cmdline" 2>/dev/null | grep -q "$2"; then
-        return 0
-    fi
-    _aexe=$(readlink "/proc/$_ap/exe" 2>/dev/null)
-    case "$_aexe" in
-        *"$2"*) return 0 ;;
-    esac
-    _acomm=$(cat "/proc/$_ap/comm" 2>/dev/null)
-    case "$_acomm" in
-        *"$2"*) return 0 ;;
-    esac
-    return 1
-}
 
 # pgrep 兜底捞 PID 时同样只认 root（P2-D）。pgrep 自己只看命令行，一条
 # `exec -a zl_companion sleep 9999` 就能骗到它；这里逐 pid 复核属主。
-root_pid_from() {
-    for _rp in $(pgrep -f "$1" 2>/dev/null); do
-        if [ "$(stat -c %u "/proc/$_rp" 2>/dev/null)" = "0" ]; then
-            echo "$_rp"
-            return 0
-        fi
-    done
-    return 1
-}
+
 
 # v0.3.1：supervisor 原子互斥锁。mkdir 本身是原子操作，抢占失败者必须
 # 复核锁内 pid 是否真的是存活的 root supervisor（uid 0 + cmdline），

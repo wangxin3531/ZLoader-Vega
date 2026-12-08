@@ -1,5 +1,39 @@
 # Changelog
 
+## v0.5.0 (versionCode=500)
+
+- **终极收口里程碑**：汇总自 v0.4.6 以来的四级精准触发引擎、v0.4.7 安全版白名单精准 Umount、v0.4.8 Shell `common_lib.sh` 大瘦身与确定性属性测试、v0.4.9 六项热路径缓存与 WebUI/双语 README，完成 v0.5.0 最后四项用户态收口。
+- **1.34 MB 载荷零盘缓存**：新增 `PAYLOAD_BLOB_CACHE` / `CachedPayload` / `load_payload_bytes_cached()`，以 `(mtime_ns, len)` 指纹缓存 `Arc<Vec<u8>>`；`remote_elf_load` 与 memfd 注入路径共用同一份载荷，命中时零重读、零大块拷贝，ELF 解析结果按 Arc 指针复用。
+- **TraceProbe 死链路清理**：删除 `EbpfEvent::TraceProbe`、`handle_sys_exit_setresuid_probe`、`probe_trace_snapshot`、monitor 的 `probe_tp.flag` 加载段与事件分支；不恢复 `raw_syscalls/sys_exit`，eBPF 仍为 4 张显式 `#[map]` + aya-log 共 5 张。
+- **严格 W^X**：`conceal.rs::perms_to_prot()` 对异常 `rwxp` 保守剥离 `PROT_WRITE`，任何输入都不会同时返回写与执行权限；新增 6^4 全排列测试。
+- **FD 零泄漏加固**：`after_specialize` 以 `CompanionFdCloseGuard` 覆盖空参数、空模块、非法 FD、重复调用与 panic 展开等全部早退路径，`companion_fd` 必须归零。
+- **形式化不变量**：新增 `docs/INVARIANTS.md`，固化六键空间不相交、5 Map 上限、SIGCONT 必达、W^X、ELF 缓存页对齐、Umount 四护栏、熔断窗口、作用域双轨、缓存指纹单调性与升级零破坏 10 条不变量，并映射到测试/门禁。
+- **验证与版本**：新增载荷缓存 3 项单测、W^X 全排列、`after_specialize` 3 项 FD 回归与微基准；全量 Rust 单测 302 passed / 0 failed，脚本回归 29/29，打包门禁 483 OK / 0 FAILED；A64/ARM32 双架构重编，5 份 ARM64 产物 BTI `MISSING=0`。版本推进到 `v0.5.0` / `500`。
+
+## v0.4.9 (versionCode=410)
+
+- App 冷启动 `SIGSTOP` 热路径 6 项提速：`PACKAGES_CACHE` 用 `(mtime_ns,len)` + app_id 索引替代每次全量读 200KB+ `packages.list`；`handle_proc_tp` 从一份 `/proc/<pid>/status` 同时提取 `Name`/`PPid`；`SYSTEM_SERVER_PID` 缓存避免 uid=1000 伴随服务全 `/proc` 扫描；`MODULE_SCOPES_CACHE` 缓存已解析模块作用域并逐文件 stat 失效；`is_umount_uid()` 去整表 `HashSet` clone；`tlog()` 复用持久 O_APPEND FD 并每 64 次/失败时核对 inode。
+- 去冗余：删除 `proc_ppid()`；`NativeExec` 只克隆命中条目，ZN 暂存发布改用只读借用；`service.sh` 统一 source `bin/common_lib.sh`，删除重复的 `set_desc` / `alive_pid` / `root_pid_from`。
+- WebUI 概览新增精准卸载卡片：读取 `umount_scope` / `umount_ok`，默认关闭与白名单计数文案随状态切换；双语 README 同步 v0.4.x → v0.5.0 四级引擎、白名单 umount、临时 Root、inotify 与 `common_lib.sh` 演进。
+- 新增 8 项宿主机单测（含 256 组模块作用域缓存与旧纯函数等价属性测试、packages 多用户兜底、日志 rename 轮转自动重开）；版本推进到 `v0.4.9` / `410`。
+
+## v0.4.8 (versionCode=409)
+
+- 修复两处 `empty_dispatch` 漏卸：uprobe 与 tracepoint 在判定“无模块可注入”时，若目标 UID 同时命中 `umount.list`，先执行白名单 umount 再 `SIGCONT`；`system_server` / 系统 UID 永不卸载。
+- `RequireUmount` 从主事件循环改为 `task::spawn` 异步派发，内部 `spawn_blocking` 执行 500ms 上限卸载；结束前无条件 `SIGCONT`，成功卸载立即刷新一次 `runtime_state`，不再等 5 秒节流。
+- 新增 `bin/common_lib.sh` 统一四脚本公共逻辑（启动方案、进程判活、五框架探测、sepolicy、late-load 冲突、UID 发布、ZN/第三方镜像）；四脚本统一 `source`，五份 Shell 总行数降至 1355（≤1650），兼容 mksh/toybox。
+- 新增 7 组确定性 SplitMix64 属性测试：键空间/位标志、mountinfo 双层黑名单、空派发判定、ELF `exec_cache_ranges`、熔断软重启窗口、`block_android_package`、`scope_plan` deny/extras、`umount.list` 解析。
+- 脚本回归从 25 扩到 27：新增“四脚本统一 source common_lib”和“五脚本总行数 ≤1650”；版本推进到 `v0.4.8` / `409`，打包清单 22 项（新增 `bin/common_lib.sh`）。
+
+## v0.4.7 (versionCode=408)
+
+- 新增安全版白名单精准 Mount Namespace Umount：复用 v0.4.6 的四级精准 `setresgid` 钩子，普通 App 经 `umount.list` 显式 opt-in 后，在独立 mount namespace 中执行模块挂载卸载；默认全关，清单不存在或有效条目为 0 时行为与 v0.4.6 完全等价。
+- 新增 `BIT_UMOUNT=0x40` 与 `is_umount_eligible_uid()`：只接受 app id 10,000–89,999 的普通 App；同一 UID 的 `BIT_INJECT` / `BIT_UMOUNT` 正交并存，热更新差分移除互不影响。
+- `umount.rs` 四道护栏：UID 资格、目标/init/父进程 namespace 三路比对、mountinfo 双层黑白名单过滤与路径深度排序、`fork + setns + umount2(MNT_DETACH)` 子进程执行；父进程 500ms 超时 SIGKILL 回收，任何路径最终 SIGCONT。
+- 未新增第二张全局 `raw_syscalls/sys_exit` 监听，umount 完全复用既有四级 `setresgid` 钩子；零新增 BPF Map，继续维持 5 张 Map；`RequireUmount` 事件升级为 `(pid, uid)`；`runtime_state` 追加 `umount_scope=` / `umount_ok=`。
+- `customize.sh` 覆盖安装保留 `umount.list`，脚本回归同步；版本推进到 `v0.4.7` / `408`。
+- 验证：Rust 单测 278 passed / 0 failed（umount 模块 13 项 + UID 资格 1 项 + 位合并 1 项，共新增 15 项），脚本回归 25/25，打包门禁 464 OK / 0 FAILED，五份 ARM64 ELF BTI `MISSING=0`。
+
 ## v0.4.6 (versionCode=407)
 
 - eBPF 新增精准 `setresgid` 返回钩子：`fexit` 挂钩 `__sys_setresgid`（同时覆盖 64 位与 32 位 compat），`kretprobe` 作为次选，均复用共享的 `handle_setresgid_hit` 白名单/停驻/派发逻辑；tracepoint 与 uprobe 保留为三级/四级回退。

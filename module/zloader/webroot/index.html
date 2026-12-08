@@ -271,6 +271,7 @@ body::after{
 
 /* Metric Grid */
 .metric-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-bottom:14px}
+.metric-wide{grid-column:1/-1}
 .metric{
   background:var(--card);border:1px solid var(--card-border);border-radius:20px;padding:14px 15px;
   box-shadow:var(--card-rim),var(--shadow-card);
@@ -556,7 +557,7 @@ html[data-ui="m3"] .switch.on::after{transform:translateX(22px);width:24px;heigh
       </div>
     </div>
     <div class="top-actions">
-      <span class="ver-pill" id="ver-pill">v0.4.6</span>
+      <span class="ver-pill" id="ver-pill">v0.5.0</span>
       <button class="icon-btn" id="btn-refresh" aria-label="Refresh" title="Refresh">
         <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
       </button>
@@ -618,6 +619,11 @@ html[data-ui="m3"] .switch.on::after{transform:translateX(22px);width:24px;heigh
         <div class="metric-k" data-i18n="bootGuardShort">开机保护</div>
         <div class="metric-v" id="home-boot">0</div>
         <div class="metric-sub" id="home-circuit">--</div>
+      </div>
+      <div class="metric metric-wide">
+        <div class="metric-k" data-i18n="umountTitle">精准卸载</div>
+        <div class="metric-v" id="home-umount">精准卸载：默认关闭</div>
+        <div class="metric-sub" id="home-umount-sub">umount.list 未生效</div>
       </div>
     </div>
 
@@ -915,7 +921,7 @@ var I18N = {
     scopeAutoBadge:"自动", scopeManualBadge:"手工",
     scopeRestoreAuto:"恢复自动归类", scopeRestoreHint:"删除当前手工作用域，按分类规则重新生成。", scopeRestoreDone:"已恢复自动归类并热刷", scopeRestoreFail:"恢复自动归类失败：",
     catKeymint:"密钥/系统", catApplist:"隐藏列表", catSeccomp:"Seccomp 过滤", catMedia:"存储路径 / MediaProvider", catGeneric:"通用模块",
-    scopeEntriesHint:"点击只读查看当前生效作用域", scopeActiveUnit:"条生效", noMatch:"没有匹配结果", emptyList:"列表为空",
+    scopeEntriesHint:"点击只读查看当前生效作用域", umountTitle:"精准卸载", umountDefault:"精准卸载：默认关闭", umountWhitelist:"精准卸载：白名单 ", umountCount:" · 已卸载 ", umountTimes:" 次", umountHintOff:"umount.list 未生效", umountHintOn:"白名单卸载已生效", scopeActiveUnit:"条生效", noMatch:"没有匹配结果", emptyList:"列表为空",
     scopeReadonly:"只读", scopeReadonlyHint:"数据来自 root 侧 scope_detail.state，仅供查看，不支持增删改。", scopeUid:"UID",
     scopeSyncTitle:"作用域同步", expandExternal:"自动同步外部模块作用域", expandExternalHint:"开启后同步第三方模块配置的普通 App；关闭时仅同步 Vector 作用域", expandExternalSaved:"已切换并触发零中断热刷", expandExternalFail:"切换失败：",
     syncScope:"一键同步并热刷", syncing:"正在同步作用域...", syncDone:"作用域已同步并热刷", syncFail:"同步失败：",
@@ -980,7 +986,7 @@ var I18N = {
     scopeAutoBadge:"自動", scopeManualBadge:"手動",
     scopeRestoreAuto:"恢復自動歸類", scopeRestoreHint:"刪除目前手動作用域，依分類規則重新產生。", scopeRestoreDone:"已恢復自動歸類並熱刷", scopeRestoreFail:"恢復自動歸類失敗：",
     catKeymint:"密鑰/系統", catApplist:"隱藏清單", catSeccomp:"Seccomp 過濾", catMedia:"儲存路徑 / MediaProvider", catGeneric:"通用模組",
-    scopeEntriesHint:"點擊以唯讀方式查看目前生效作用域", scopeActiveUnit:"條生效", noMatch:"沒有符合的結果", emptyList:"清單為空",
+    scopeEntriesHint:"點擊以唯讀方式查看目前生效作用域", umountTitle:"精準卸載", umountDefault:"精準卸載：預設關閉", umountWhitelist:"精準卸載：白名單 ", umountCount:" · 已卸載 ", umountTimes:" 次", umountHintOff:"umount.list 未生效", umountHintOn:"白名單卸載已生效", scopeActiveUnit:"條生效", noMatch:"沒有符合的結果", emptyList:"清單為空",
     scopeReadonly:"唯讀", scopeReadonlyHint:"資料來自 root 側 scope_detail.state，僅供檢視，不支援增刪改。", scopeUid:"UID",
     scopeSyncTitle:"作用域同步", expandExternal:"自動同步外部模組作用域", expandExternalHint:"開啟後同步第三方模組設定的普通 App；關閉時僅同步 Vector 作用域", expandExternalSaved:"已切換並觸發零中斷熱刷", expandExternalFail:"切換失敗：",
     syncScope:"一鍵同步並熱刷", syncing:"正在同步作用域...", syncDone:"作用域已同步並熱刷", syncFail:"同步失敗：",
@@ -1045,7 +1051,7 @@ var I18N = {
     scopeAutoBadge:"Auto", scopeManualBadge:"Manual",
     scopeRestoreAuto:"Restore auto-classification", scopeRestoreHint:"Delete the manual scope file and regenerate it from classification rules.", scopeRestoreDone:"Auto-classification restored and hot-applied", scopeRestoreFail:"Restore auto-classification failed: ",
     catKeymint:"Keymint/System", catApplist:"App list hide", catSeccomp:"Seccomp filter", catMedia:"Storage / MediaProvider", catGeneric:"Generic module",
-    scopeEntriesHint:"Tap to view the active scope (read-only)", scopeActiveUnit:"active", noMatch:"No matching entries", emptyList:"List is empty",
+    scopeEntriesHint:"Tap to view the active scope (read-only)", umountTitle:"Precise umount", umountDefault:"Precise umount: disabled by default", umountWhitelist:"Precise umount: whitelist ", umountCount:" · unmounted ", umountTimes:" times", umountHintOff:"umount.list is not active", umountHintOn:"Whitelist umount is active", scopeActiveUnit:"active", noMatch:"No matching entries", emptyList:"List is empty",
     scopeReadonly:"Read-only", scopeReadonlyHint:"Sourced from root-side scope_detail.state. View only; no add, edit, or delete.", scopeUid:"UID",
     scopeSyncTitle:"Scope Sync", expandExternal:"Auto-sync external module scopes", expandExternalHint:"When on, sync ordinary apps configured by third-party modules; when off, sync Vector scopes only", expandExternalSaved:"Toggled; zero-downtime reload triggered", expandExternalFail:"Toggle failed: ",
     syncScope:"Sync & Hot Reload", syncing:"Synchronizing scope...", syncDone:"Scope synced and hot-reloaded", syncFail:"Sync failed: ",
@@ -1110,7 +1116,7 @@ var I18N = {
     scopeAutoBadge:"自動", scopeManualBadge:"手動",
     scopeRestoreAuto:"自動分類に戻す", scopeRestoreHint:"現在の手動スコープを削除し、分類ルールで再生成します。", scopeRestoreDone:"自動分類に戻し、反映しました", scopeRestoreFail:"自動分類への復元失敗: ",
     catKeymint:"鍵/システム", catApplist:"アプリ非表示", catSeccomp:"Seccomp フィルタ", catMedia:"ストレージ / MediaProvider", catGeneric:"汎用モジュール",
-    scopeEntriesHint:"タップして現在の有効スコープを読み取り専用で表示", scopeActiveUnit:"件有効", noMatch:"一致する項目がありません", emptyList:"リストは空です",
+    scopeEntriesHint:"タップして現在の有効スコープを読み取り専用で表示", umountTitle:"精密アンマウント", umountDefault:"精密アンマウント：既定で無効", umountWhitelist:"精密アンマウント：ホワイトリスト ", umountCount:" · アンマウント ", umountTimes:" 回", umountHintOff:"umount.list は未適用", umountHintOn:"ホワイトリストアンマウント有効", scopeActiveUnit:"件有効", noMatch:"一致する項目がありません", emptyList:"リストは空です",
     scopeReadonly:"読み取り専用", scopeReadonlyHint:"root 側の scope_detail.state を参照。閲覧のみで、追加・編集・削除はできません。", scopeUid:"UID",
     scopeSyncTitle:"スコープ同期", expandExternal:"外部モジュールのスコープを自動同期", expandExternalHint:"有効時はサードパーティモジュールが設定した通常アプリも同期し、無効時は Vector スコープのみ同期します", expandExternalSaved:"切替済み。無停止リロードを実行しました", expandExternalFail:"切替失敗: ",
     syncScope:"同期してホットリロード", syncing:"スコープを同期中...", syncDone:"スコープを同期しホットリロードしました", syncFail:"同期失敗: ",
@@ -1368,7 +1374,7 @@ function homeCmd(){
     "BGT=0; [ -e $V/boot_guard.tripped ] && BGT=1; " +
     "C=0; CM=; if [ -f $V/conflict.state ]; then CM=$(grep -m1 \"^modules=\" $V/conflict.state 2>/dev/null | cut -d= -f2-); if [ -n \"$CM\" ]; then C=1; fi; fi; " +
     "LM=0; if [ -f $V/use_system_linker.flag ]; then LM=1; fi; " +
-    "TM=unknown; CS=0; SC=0; CC=0; LMD=elf_loader; LF=unknown; RC=0; NZ=0; " +
+    "TM=unknown; CS=0; SC=0; CC=0; LMD=elf_loader; LF=unknown; RC=0; NZ=0; US=0; UO=0; " +
     "if [ -f $V/runtime_state ]; then " +
       "TM=$(grep -m1 \"^mode=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
       "CS=$(grep -m1 \"^circuit_open=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
@@ -1379,13 +1385,15 @@ function homeCmd(){
       "RC=$(grep -m1 \"^reload_count=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
       "NZ=$(grep -m1 \"^nested_zygote_skipped=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
       "TL=$(grep -m1 \"^telem=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
+      "US=$(grep -m1 \"^umount_scope=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
+      "UO=$(grep -m1 \"^umount_ok=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
     "fi; " +
-    "VE=$(grep -m1 \"^version=\" $M/module.prop 2>/dev/null | cut -d= -f2-); " +
+   "VE=$(grep -m1 \"^version=\" $M/module.prop 2>/dev/null | cut -d= -f2-); " +
     "UP=0; [ -f /dev/zloader-lsposed/use_uprobe.flag ] && UP=1; " +
     "FU=0; [ -f $V/force_uprobe.flag ] && FU=1; " +
     "FR=\"\"; [ -f $V/force_uprobe_fallback.reason ] && FR=$(head -n 1 $V/force_uprobe_fallback.reason 2>/dev/null | tr '|' '/'); " +
     "AR=64; [ -f /system/lib/libandroid_runtime.so ] && AR=32; " +
-    "echo \"OV|$P|$D|$W|$T|$BG|$BGT|$C|$CM|$LM|$TM|$CS|$SC|$CC|$LMD|$VE|$UP|$AR|$LF|$RC|$NZ|$TL|$FU|$FR\"";
+    "echo \"OV|$P|$D|$W|$T|$BG|$BGT|$C|$CM|$LM|$TM|$CS|$SC|$CC|$LMD|$VE|$UP|$AR|$LF|$RC|$NZ|$TL|$US|$UO|$FU|$FR\"";
 }
 
 function parseHome(out){
@@ -1393,9 +1401,10 @@ function parseHome(out){
     running:false, disabled:false, watchdog:false, trying:false,
     bootGuard:0, bootTrip:false, conflict:false, conflictMods:"",
     useSysFlag:false, mode:"unknown", circuit:false, scopeCount:0,
-    crashCount:0, loaderMode:"elf_loader", version:"v0.4.6", uprobe:false, arch:"64",
+    crashCount:0, loaderMode:"elf_loader", version:"v0.5.0", uprobe:false, arch:"64",
     lifecycle:"unknown", reloadCount:0, nestedSkipped:0,
     telemRaw:"", telem:parseTelem(""),
+    umountScope:0, umountOk:0,
     forceUprobe:false, forceUprobeReason:""
   };
   (out || "").split("\n").forEach(function(l){
@@ -1415,7 +1424,7 @@ function parseHome(out){
     d.scopeCount = parseInt(f[11], 10) || 0;
     d.crashCount = parseInt(f[12], 10) || 0;
     d.loaderMode = f[13] || "elf_loader";
-    d.version = f[14] || "v0.4.6";
+    d.version = f[14] || "v0.5.0";
     d.uprobe = f[15] === "1";
     d.arch = f[16] === "32" ? "64+32-bit" : "64-bit";
     d.lifecycle = f[17] || "unknown";
@@ -1423,8 +1432,10 @@ function parseHome(out){
     d.nestedSkipped = parseInt(f[19], 10) || 0;
     d.telemRaw = f[20] || "";
     d.telem = parseTelem(d.telemRaw);
-    d.forceUprobe = f[21] === "1";
-    d.forceUprobeReason = f[22] || "";
+    d.umountScope = parseInt(f[21], 10) || 0;
+    d.umountOk = parseInt(f[22], 10) || 0;
+    d.forceUprobe = f[23] === "1";
+    d.forceUprobeReason = f[24] || "";
   });
   return d;
 }
@@ -1512,7 +1523,7 @@ function renderHome(d){
   }
   document.getElementById("hero-orb").innerHTML = orbSvg;
   document.getElementById("hero-title").textContent = title;
-  document.getElementById("hero-meta").textContent = (d.version || "v0.4.6") + " · " + d.arch + " · " + (d.mode || "tracepoint")
+  document.getElementById("hero-meta").textContent = (d.version || "v0.5.0") + " · " + d.arch + " · " + (d.mode || "tracepoint")
       + " · " + (d.lifecycle || "unknown") + " · reload=" + (d.reloadCount || 0) + " · nested=" + (d.nestedSkipped || 0);
 
   var modeText = d.mode || "tracepoint";
@@ -1537,6 +1548,16 @@ function renderHome(d){
   document.getElementById("home-scope").textContent = String(d.scopeCount);
   var scopeSub = document.getElementById("home-scope-sub");
   if (scopeSub) scopeSub.textContent = t("scopeEntriesHint") + " · " + t("crashCount") + ": " + d.crashCount;
+
+  var umount = document.getElementById("home-umount");
+  var umountSub = document.getElementById("home-umount-sub");
+  if (d.umountScope === 0) {
+    if (umount) umount.textContent = t("umountDefault");
+    if (umountSub) umountSub.textContent = t("umountHintOff");
+  } else {
+    if (umount) umount.textContent = t("umountWhitelist") + d.umountScope + t("umountCount") + d.umountOk + t("umountTimes");
+    if (umountSub) umountSub.textContent = t("umountHintOn");
+  }
 
   document.getElementById("home-boot").textContent = d.bootTrip ? t("bootTripped") : t("bootOk");
   document.getElementById("home-circuit").textContent = d.circuit ? t("circuitOpen") : (t("circuitOk") + " · cnt=" + d.bootGuard);
@@ -1570,7 +1591,7 @@ function loadManagerStatus(){
 function loadHome(){
   return sh(homeCmd()).then(function(r){
     if (r.errno === 127) {
-      STATE.home = { running:true, disabled:false, watchdog:false, trying:false, bootGuard:0, bootTrip:false, conflict:false, conflictMods:"", useSysFlag:false, mode:"tracepoint", circuit:false, scopeCount:28, crashCount:0, loaderMode:"elf_loader", version:"v0.4.6", uprobe:false, arch:"64+32-bit",
+      STATE.home = { running:true, disabled:false, watchdog:false, trying:false, bootGuard:0, bootTrip:false, conflict:false, conflictMods:"", useSysFlag:false, mode:"tracepoint", circuit:false, scopeCount:28, crashCount:0, loaderMode:"elf_loader", version:"v0.5.0", uprobe:false, arch:"64+32-bit",
         lifecycle:"unknown", reloadCount:0, nestedSkipped:0, telemRaw:"", telem:parseTelem(""), forceUprobe:false, forceUprobeReason:"" };
       renderHome(STATE.home);
       loadManagerStatus();

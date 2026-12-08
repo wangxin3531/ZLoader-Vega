@@ -71,7 +71,6 @@ pub fn align_up(len: usize, ps: usize) -> usize {
 #[cfg(test)]
 mod page_align_tests {
     use super::align_up;
-
     #[test]
     fn align_up_4k() {
         assert_eq!(align_up(1, 4096), 4096);
@@ -94,6 +93,46 @@ mod page_align_tests {
     }
 }
 
+#[cfg(test)]
+mod wx_strict_tests {
+    use super::perms_to_prot;
+
+    #[test]
+    fn perms_to_prot_never_returns_wx_for_all_permutation_combinations() {
+        let alphabet = [b'r', b'w', b'x', b'-', b'p', b's'];
+        let mut checked = 0usize;
+        for a in alphabet {
+            for b in alphabet {
+                for c in alphabet {
+                    for d in alphabet {
+                        let s = String::from_utf8(vec![a, b, c, d]).unwrap();
+                        if let Some(prot) = perms_to_prot(&s) {
+                            assert!(
+                                (prot & libc::PROT_WRITE == 0)
+                                    || (prot & libc::PROT_EXEC == 0),
+                                "W^X violated for perms={s:?} prot={prot:#x}"
+                            );
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 6usize.pow(4));
+    }
+
+    #[test]
+    fn perms_to_prot_strips_write_on_rwxp_and_keeps_expected_bits() {
+        assert_eq!(perms_to_prot("r-xp"), Some(libc::PROT_READ | libc::PROT_EXEC));
+        assert_eq!(perms_to_prot("rw-p"), Some(libc::PROT_READ | libc::PROT_WRITE));
+        assert_eq!(perms_to_prot("rwxp"), Some(libc::PROT_READ | libc::PROT_EXEC));
+        assert_eq!(perms_to_prot("--xp"), Some(libc::PROT_EXEC));
+        assert_eq!(perms_to_prot("---p"), None);
+        assert_eq!(perms_to_prot("r"), None);
+        assert_eq!(perms_to_prot("bad!!"), None);
+    }
+}
+
 /// maps 的 perms 字段（如 "r-xp" / "rw-p" / "r--p"）→ mprotect 的 prot
 fn perms_to_prot(perms: &str) -> Option<libc::c_int> {
     let b = perms.as_bytes();
@@ -109,6 +148,11 @@ fn perms_to_prot(perms: &str) -> Option<libc::c_int> {
     }
     if b[2] == b'x' {
         prot |= libc::PROT_EXEC;
+    }
+    // v0.5.0 严格 W^X：极端 maps（rwxp）也绝不把 W 和 X 同时交给 mprotect。
+    // 代码页只需要可执行；保守剥离写权限，避免任何瞬时 RWX 窗口。
+    if prot & libc::PROT_WRITE != 0 && prot & libc::PROT_EXEC != 0 {
+        prot &= !libc::PROT_WRITE;
     }
     // 全无权限的段（---p）跳过，替换它没有意义
     if prot == 0 {

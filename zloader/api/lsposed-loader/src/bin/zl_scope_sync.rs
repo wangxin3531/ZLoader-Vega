@@ -1580,4 +1580,55 @@ system_app_contexts = { "com.oplus.engineermode" = "u:r:engineermode_app:s0" }
         assert_eq!(entries, vec!["com.example.a", "com.example.b", "system_server"]);
     }
 
+
+    #[test]
+    fn property_block_android_package_never_leaks_android_or_system_server() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+        }
+
+        let mut rng = SplitMix64(0x5C0B_0008_0000_0005);
+        let pool = ["android", "system_server", "com.oplus.engineermode",
+                    "com.example.app", "com.android.phone"];
+        for _ in 0..300 {
+            let block = rng.next_u64() % 2 == 0;
+            let n = (rng.next_u64() % 5 + 1) as usize;
+            let mut keys: Vec<&str> = Vec::new();
+            for _ in 0..n {
+                let key = pool[(rng.next_u64() as usize) % pool.len()];
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+            let explicit_android = keys.contains(&"android");
+            let explicit_server = keys.contains(&"system_server");
+            let mut pairs = String::new();
+            for (i, key) in keys.iter().enumerate() {
+                if i != 0 { pairs.push_str(", "); }
+                pairs.push_str(&format!("\"{}\" = \"u:r:{}_app:s0\"", key, i));
+            }
+            let pad = if rng.next_u64() % 2 == 0 { " " } else { "\t" };
+            let text = format!(
+                "# random injector\nblock_android_package{pad}={pad}{}{pad}# inline\n\
+                 system_app_contexts{pad}={pad}{{{pairs}}}{pad}\n",
+                if block { "true" } else { "false" }
+            );
+            let contexts = injector_system_app_contexts(&text);
+            assert_eq!(injector_blocks_android_package(&text), block);
+            if block {
+                assert_eq!(contexts.contains(&"android".to_string()), explicit_android,
+                           "android leaked without explicit declaration: {text}");
+                assert_eq!(contexts.contains(&"system_server".to_string()), explicit_server,
+                           "system_server leaked without explicit declaration: {text}");
+            }
+        }
+    }
+
 }

@@ -5,7 +5,7 @@
 用法：
     python3 tools/pack_zl_v020.py <源码根> <基线模块包.zip> <输出.zip>
 
-脚本负责：生成 21 条目模块包、校验版本/脚本/WebUI、执行源码红线门禁、
+脚本负责：生成 25 条目模块包、校验版本/脚本/WebUI、执行源码红线门禁、
 扫描五份 AArch64 产物的 BTI 着陆垫，任一断言失败即中止。
 """
 import hashlib
@@ -25,9 +25,9 @@ MOD = os.path.join(SRC_ROOT, "module/zloader")
 RUST = os.path.join(SRC_ROOT, "zloader")
 A64 = os.path.join(RUST, "target/aarch64-linux-android/release")
 ARM32 = os.path.join(RUST, "target/armv7-linux-androideabi/release")
-VER = "v0.4.6"
-PKG_VER = "v0.4.6"
-VCODE = "407"
+VER = "v0.5.0"
+PKG_VER = "v0.5.0"
+VCODE = "500"
 
 BINS = {
     "bin/zloader": f"{A64}/zloader",
@@ -38,6 +38,7 @@ BINS = {
 TEXT = {
     "bin/on_scope_change.sh": f"{MOD}/bin/on_scope_change.sh",
     "bin/reload_zloader.sh": f"{MOD}/bin/reload_zloader.sh",
+    "bin/common_lib.sh": f"{MOD}/bin/common_lib.sh",
     "bin/env_detect.sh": f"{MOD}/bin/env_detect.sh",
     "bin/export_diag.sh": f"{MOD}/bin/export_diag.sh",
     "bin/seed_enabled_modules.sh": f"{MOD}/bin/seed_enabled_modules.sh",
@@ -53,11 +54,14 @@ TEXT = {
     "webroot/index.html": f"{MOD}/webroot/index.html",
     "config/zygiskd.compat": f"{MOD}/config/zygiskd.compat",
     "config/allow.list": f"{MOD}/config/allow.list",
+    "META-INF/com/google/android/update-binary": f"{MOD}/META-INF/com/google/android/update-binary",
+    "META-INF/com/google/android/updater-script": f"{MOD}/META-INF/com/google/android/updater-script",
 }
 EXEC = ("bin/zloader", "bin/zl_scope_sync", "bin/on_scope_change.sh",
         "bin/reload_zloader.sh", "bin/env_detect.sh", "bin/export_diag.sh",
-        "bin/seed_enabled_modules.sh", "bin/soft_reboot_prep.sh", "start_standalone.sh", "customize.sh",
-        "post-fs-data.sh", "service.sh", "action.sh", "uninstall.sh")
+        "bin/seed_enabled_modules.sh", "bin/soft_reboot_prep.sh", "bin/common_lib.sh", "start_standalone.sh", "customize.sh",
+        "post-fs-data.sh", "service.sh", "action.sh", "uninstall.sh",
+        "META-INF/com/google/android/update-binary")
 FORBIDDEN = [r"(^|[|;&][ \t]*)awk[ \t(]", r"(^|[|;&][ \t]*)nohup[ \t]",
              r"(^|[|;&][ \t]*)od[ \t]", r"sed\s+-i", r"\[:space:\]",
              r"read\s+-t\s+0", r"(^|[|;&][ \t]*)unshare[ \t]"]
@@ -269,6 +273,18 @@ for n, p in TEXT.items():
         data = re.sub(rb"^versionCode=.*$", f"versionCode={VCODE}".encode(), data, flags=re.M)
     new[n] = data
 
+# v0.5.0-R3：安装器会以 -x 'META-INF/*' 解压，因此内置清单只覆盖
+# 会实际落在 $MODPATH 的 22 个载荷文件；不得包含 verify.sha256 自身与 META-INF。
+_verify_payloads = sorted(
+    n for n in new
+    if n != "verify.sha256" and not n.startswith("META-INF/")
+)
+_verify_lines = [
+    f"{hashlib.sha256(new[n]).hexdigest()}  {n}\n"
+    for n in _verify_payloads
+]
+new["verify.sha256"] = "".join(_verify_lines).encode("utf-8")
+
 os.makedirs(os.path.dirname(OUT) or ".", exist_ok=True)
 with zipfile.ZipFile(OUT, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
     for n in sorted(new):
@@ -285,7 +301,33 @@ z = zipfile.ZipFile(OUT)
 names = z.namelist()
 print("[*] assertions")
 
-check("v0.3.2 成品包条目数 = 21", len(names) == 21, f"{len(names)}")
+check("v0.5.0-R3 成品包条目数 = 25（22 载荷 + 2 META-INF + verify.sha256）",
+      len(names) == 25, f"{len(names)}")
+_verify = new["verify.sha256"].decode("utf-8")
+_verify_rows = [ln for ln in z.read("verify.sha256").decode("utf-8").splitlines()
+                if ln.strip() and not ln.startswith("#")]
+check("v0.5.0-R3 verify.sha256 纯 LF、条目数 22、逐行哈希与 zip 实际字节匹配",
+      b"\r" not in z.read("verify.sha256")
+      and len(_verify_rows) == 22
+      and all(ln.split("  ", 1)[0] == hashlib.sha256(z.read(ln.split("  ", 1)[1])).hexdigest()
+              for ln in _verify_rows)
+      and "verify.sha256" not in [ln.split("  ", 1)[1] for ln in _verify_rows]
+      and not any(ln.split("  ", 1)[1].startswith("META-INF/") for ln in _verify_rows))
+check("v0.5.0-R3 META-INF 引导文件权限与纯 LF",
+      z.getinfo("META-INF/com/google/android/update-binary").external_attr >> 16 & 0o777 == 0o755
+      and z.getinfo("META-INF/com/google/android/updater-script").external_attr >> 16 & 0o777 == 0o644
+      and z.getinfo("verify.sha256").external_attr >> 16 & 0o777 == 0o644
+      and b"\r" not in z.read("META-INF/com/google/android/update-binary")
+      and b"\r" not in z.read("META-INF/com/google/android/updater-script")
+      and b"\r" not in z.read("verify.sha256"))
+_r = subprocess.run(["sh", "-n", os.path.join(MOD, "META-INF/com/google/android/update-binary")], capture_output=True, text=True)
+check("v0.5.0-R3 update-binary sh -n", _r.returncode == 0, (_r.stderr or "")[:120])
+_sh = [new[x].decode("utf-8", "replace") for x in ("post-fs-data.sh", "start_standalone.sh", "bin/reload_zloader.sh", "bin/soft_reboot_prep.sh")]
+check("v0.5.0 五脚本 + service 统一 source common_lib、五脚本总行数 ≤1650",
+      "bin/common_lib.sh" in names
+      and all('. "$MODDIR/bin/common_lib.sh"' in x for x in _sh)
+      and sum(len(new[x].splitlines()) for x in ("post-fs-data.sh", "start_standalone.sh", "bin/reload_zloader.sh", "bin/soft_reboot_prep.sh", "bin/common_lib.sh")) <= 1650,
+      str(sum(len(new[x].splitlines()) for x in ("post-fs-data.sh", "start_standalone.sh", "bin/reload_zloader.sh", "bin/soft_reboot_prep.sh", "bin/common_lib.sh"))))
 
 # 1. 可执行位真实落盘
 bad_mode = [i.filename for i in z.infolist()
@@ -303,9 +345,10 @@ check("customize.sh 引用的 --参数 都存在于 zloader main.rs", used <= kn
 
 # 3. ksud 逐行喂规则
 sa = new["start_standalone.sh"].decode()
+common_txt = new.get("bin/common_lib.sh", b"").decode()
 check("ksud sepolicy live 逐行喂规则（read -r 循环 + sepolicy live \"$_awt_line\"）",
-      'sepolicy live "$_awt_line"' in sa and "while IFS= read -r _awt_line" in sa)
-check("ksud 不再直接接收文件路径", 'ksud) "$2" sepolicy live "$3"' not in sa)
+      'sepolicy live "$_awt_line"' in common_txt and "while IFS= read -r _awt_line" in common_txt)
+check("ksud 不再直接接收文件路径", 'ksud) "$2" sepolicy live "$3"' not in common_txt)
 
 # 4. elf_loader 映射集合包含第一个只读 LOAD
 el = open(os.path.join(RUST, "api/lsposed-loader/src/elf_loader.rs"), encoding="utf-8").read()
@@ -358,9 +401,13 @@ check("v0.1-beta10-r3 版本串 0 残留", b"v0.1-beta10-r3" not in zl and b"v0.
 check("载荷导出 ZLB_BOOT_CFG（单批配置结构）",
       b"ZLB_BOOT_CFG" in new["lib/liblsposed_loader.so"] and b"ZLB_BOOT_CFG" in new["lib/liblsposed_loader32.so"])
 check("loader 走单批写入（boot cfg written 文案存在）", b"boot cfg written" in zl)
-check("loader 含 tracepoint 只读探针（probe_tp / tp_probe.log）",
-      b"probe_tp" in zl and b"tp_probe.log" in zl)
-check("eBPF 内嵌探针程序", b"handle_sys_exit_setresuid_probe" in zl)
+check("v0.5.0 废弃 TraceProbe 链路已清理",
+      b"handle_sys_exit_setresuid_probe" not in zl and b"probe_tp" not in zl
+      and b"tp_probe.log" not in zl
+      and "read_proc_uid" not in open(
+          os.path.join(RUST, "loader/userspace/src/monitor.rs"), encoding="utf-8").read())
+check("eBPF 精准 setresgid 钩子仍在（kretprobe + fexit）",
+      b"handle_kretprobe_setresgid" in zl and b"handle_fexit_setresgid" in zl)
 check("载荷导出 zlb_tp_specialize / zlb_tp_after（tracepoint 注入入口）",
       all(all(x in new[n] for x in (b"zlb_tp_specialize", b"zlb_tp_after"))
           for n in ("lib/liblsposed_loader.so", "lib/liblsposed_loader32.so")))
@@ -564,8 +611,8 @@ check("Build14：PerfEventArray 消费不再 unwrap（AsyncPerfEventArray + mpsc
       "spawn_perf_consumers" in mon and "read_events" in mon and "AsyncPerfEventArray" in mon
       and "RingBuf::try_from(channel).unwrap()" not in mon)
 check("Build14：APatch apd 探测与热策略（ksud → apd → magiskpolicy → supolicy）",
-      "for _kind in ksud apd magiskpolicy supolicy" in sa and "apd)" in sa
-      and "/data/adb/ap/bin/apd" in sa and '"$2" policy apply' in sa)
+      "ksud apd magiskpolicy supolicy" in common_txt and "apd)" in common_txt
+      and "/data/adb/ap/bin/apd" in common_txt and '"$2" policy apply' in common_txt)
 check("Build14：ZLOADER_VARDIR 全链路（standalone 导出 + companion 读环境）",
       'export ZLOADER_VARDIR="$VARDIR"' in sa and "fn vardir()" in zc
       and "broker_sock_path()" in zc and "allow_list_path()" in zc)
@@ -859,7 +906,7 @@ check("module.prop version/versionCode", f"version={PKG_VER}" in mp and f"versio
 for n, src in TEXT.items():
     if n.endswith(".sh"):
         r = subprocess.run(["sh", "-n", src], capture_output=True, text=True)
-        check(f"v0.3.0：{n} sh -n", r.returncode == 0, (r.stderr or "")[:120])
+        check(f"v0.3.0：{n} sh -n", r.returncode == 0, (_r.stderr or "")[:120])
 _js_parts = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", web, re.S)
 _js_tmp = tempfile.NamedTemporaryFile(suffix=".js", delete=False)
 _js_tmp.write(("\n".join(_js_parts)).encode())
@@ -905,7 +952,9 @@ check("monitor 熔断期间跳过两类注入并 SIGCONT 放行",
 check("monitor runtime_state 原子发布（临时文件 + rename）",
       "runtime_state" in mon_src and "write_atomic" in mon_src and "std::fs::rename(&tmp, path)" in mon_src)
 check("monitor 删除 circuit_open.state 后自动恢复注入",
-      "状态文件已删除，熔断解除" in mon_src and "circuit.reset()" in mon_src)
+      "状态文件已删除，熔断解除" in mon_src
+      and ("circuit.reset()" in mon_src or "circuit.try_close_after_cooldown" in mon_src
+           or "CIRCUIT_OPEN.store(false" in mon_src))
 check("common 含宿主熔断单测（2 次不熔断/第 3 次熔断/窗口重置）",
       "circuit_breaker_trips_on_third_crash_in_window" in circuit_src
       and "circuit_breaker_window_expires_and_resets_count" in circuit_src)
@@ -1120,10 +1169,10 @@ check("v0.2.3 E：seed.log 首行 scope policy 与三类来源标注",
       and "ScopeOrigin::System" in monitor_src
       and "ScopeOrigin::External" in monitor_src
       and 'denied:' in monitor_src)
-check("v0.2.3 E：热重载签名纳入 deny.list 与两个扩白开关（v0.2.6 增加 allow_all）",
+check("v0.2.3 E：热重载签名纳入 deny.list 与两个扩白开关（v0.2.6 增加 allow_all；v0.4.7 增加 umount.list）",
       "let sig = (allow_text.clone(), packages_text.clone(), enabled_text," in monitor_src
-      and "deny_text, expand_external, omk_expand, allow_all_flag" in monitor_src
-      and "let mut last_sig: Option<(String, String, String, String, bool, bool, bool)>" in monitor_src)
+      and "deny_text, umount_text.clone(), expand_external, omk_expand, allow_all_flag" in monitor_src
+      and "Option<(String, String, String, String, String, bool, bool, bool)>" in monitor_src)
 
 # ---------------- v0.2.4：ELF 装载器健壮性修复与 dladdr 支持 ----------------
 ldr_remote = ldr_src.split("fn remote_elf_load", 1)[-1].split("/// bridge 自己的 cxa", 1)[0]
@@ -1190,11 +1239,12 @@ check("v0.2.5 C：DT_NEEDED 本地符号优先，远程 dlsym 只做兜底",
       and "for lib in &probe_libs" in ldr_remote
       and "wrapper.find_symbol_addr(lib, name)" in ldr_remote
       and "let addr = wrapper.call(dlsym_addr" in ldr_remote)
-check("v0.2.5 C：CachedBridge 按路径/长度/mtime 缓存文件与 RemoteImage",
+check("v0.2.5 C：CachedBridge 与载荷缓存共用 (mtime,len) 指纹并在失效时重解析",
       "struct CachedBridge" in ldr_src
       and "static BRIDGE_CACHE: OnceLock<Mutex<HashMap<String, CachedBridge>>>" in ldr_src
       and "fn cached_bridge(path: &str)" in ldr_src
-      and "entry.len == len && entry.modified == modified" in ldr_src
+      and "fn payload_stamp(path: &str)" in ldr_src
+      and "Arc::ptr_eq(&entry.data, &data)" in ldr_src
       and "remote_image_records_dt_needed_libraries" in ldr_src)
 check("v0.2.5 C：装载成功日志包含 elapsed=...ms",
       "elapsed={}ms private_bridge=true" in ldr_src)
@@ -1233,11 +1283,11 @@ check("v0.2.6 B：多 Xposed 框架冲突拦截与 conflict.state",
       all(x in pfs for x in ("vector_zd", "zygisk_lsposed", "lsposed", "jingmatrix_lsposed"))
       and "conflict.state" in pfs and "type=xp_framework" in pfs and "modules=%s" in pfs
       and "Multiple Xposed frameworks active" in pfs)
-check("v0.3.2 B：成品包含 0644 的 zygiskd.compat 且 21 条目",
+check("v0.3.2 B：成品包含 0644 的 zygiskd.compat 且 25 条目",
       "config/zygiskd.compat" in names
       and ((z.getinfo("config/zygiskd.compat").external_attr >> 16) & 0o777) == 0o644
       and new["config/zygiskd.compat"] == b"# ZLoader-Vega zygisk-compat installer marker\n"
-      and len(names) == 21)
+      and len(names) == 25)
 check("v0.2.6 C：monitor 元数据防抖（len,mtime）且不再每轮读 packages",
       "struct FileStamp" in monitor_src and "struct HotreloadWatch" in monitor_src
       and "md.len()" in monitor_src and "md.modified()" in monitor_src
@@ -1576,7 +1626,8 @@ check("v0.3.0 scope：loader 按进程过滤模块清单并在 tracepoint 空派
       "pub(crate) fn filter_modules_for_process(" in ldr_src
       and "filter_modules_for_process(" in ldr_src
       and "skip empty_dispatch: uid={uid} pkg={pkg}" in ldr_src
-      and "read_enabled_modules()" in ldr_src
+      and "filter_modules_for_process_cached(" in ldr_src
+      and "read_enabled_modules_with_path()" in ldr_src
       and "&pkg" in ldr_src)
 check("v0.3.0 scope：zl_scope_sync 扫描模块 scopes 且无 Vector DB 时仍继续",
       "collect_module_scope_entries" in zl_sync_src
@@ -1706,8 +1757,8 @@ check("v0.3.0 late-inject：companion broker 优先跟随 ZLOADER_VARDIR",
       and "companion_broker_path_in(crate::monitor::state_dir())" in ldr_src
       and 'const BROKER_SOCK: &str = "/data/adb/zloader-vector/companion_broker.sock"' not in ldr_src)
 check("v0.3.0 temp-root：载荷探测 zygisk/<abi>.so 优先于 lib/<abi>/libzygisk.so",
-      'for _cand in "$VEC_DIR/zygisk/arm64-v8a.so" "$VEC_DIR/lib/arm64-v8a/libzygisk.so"' in sa
-      and 'for _cand in "$VEC_DIR/zygisk/armeabi-v7a.so" "$VEC_DIR/lib/armeabi-v7a/libzygisk.so"' in sa)
+      'for _vp in "$_vpd/zygisk/arm64-v8a.so" "$_vpd/lib/arm64-v8a/libzygisk.so"' in common_txt
+      and 'for _vp in "$_vpd/zygisk/armeabi-v7a.so" "$_vpd/lib/armeabi-v7a/libzygisk.so"' in common_txt)
 check("v0.3.0 temp-root：镜像第三方模块/scopes/enabled 并调用 zl_scope_sync",
       'MIRROR_DIR/modules32' in sa and 'enabled_modules.list seeded' in sa
       and 'SCOPE_SRC="$VARDIR/scopes"' in sa
@@ -1715,20 +1766,21 @@ check("v0.3.0 temp-root：镜像第三方模块/scopes/enabled 并调用 zl_scop
       and 'ZLOADER_VARDIR="$VARDIR" "$MODDIR/bin/zl_scope_sync"' in sa)
 start_body = sa[sa.index("cmd_start() {"):sa.index("cmd_stop() {")]
 check("v0.3.0 temp-root：冲突/根cgroup/镜像/companion/Vector/zloader 顺序",
-      'if ! late_conflict_check; then' in start_body
+      'late_conflict_check ||' in start_body
       and 'migrate_root_cgroup' in start_body
       and 'prepare_standalone_mirror' in start_body
       and 'run_standalone_scope_sync' in start_body
       and 'companion broker ready' not in start_body
       and 'standalone_companion.pid' in start_body
-      and 'VEC_DIR=$(find_vector_dir)' in start_body
+      and 'detect_primary_framework' in start_body
       and 'standalone_vectord.pid' in start_body
       and 'zloader started' in start_body)
 check("v0.3.0 temp-root：alive_pid 支持 cmdline 清空后的 exe/comm 回退 / 僵尸过滤",
-      'readlink "/proc/$_ap/exe"' in sa and '_ast" = "Z"' in sa
-      and 'readlink "/proc/$_ap/exe"' in svc_src and '_ast" = "Z"' in svc_src)
+      'readlink "/proc/$_ap/exe"' in common_txt and '[ "$_ast" = Z ]' in common_txt
+      and '. "$MODDIR/bin/common_lib.sh"' in svc_src
+      and 'alive_pid() {' not in svc_src)
 check("v0.3.0 temp-root：零策略时 hot_apply_sepolicy 直接跳过",
-      'if [ -z "$_rules" ]; then' in sa and "no non-empty rule to apply" in sa)
+      'if [ -z "$_rules" ] && [ "$_need" = 0 ]; then' in sa and "no non-empty rule to apply" in sa)
 
 # v0.3.0 本轮：通用配置桥接 + WebUI 中文应用名搜索 + 开机零窗口期
 check("v0.3.0 bridge：外部候选覆盖 apps.list / targets.txt / config 与 legacy target/config",
@@ -1811,6 +1863,7 @@ pfd_src = new["post-fs-data.sh"].decode()
 svc_src = new["service.sh"].decode()
 seed_src = new["bin/seed_enabled_modules.sh"].decode()
 soft_src = new["bin/soft_reboot_prep.sh"].decode()
+all_scripts = "\n".join((sa, common_txt, reload_sh, soft_src, pfd_src))
 diag2 = new["bin/export_diag.sh"].decode()
 allow2 = new["config/allow.list"].decode()
 custom2 = new["customize.sh"].decode()
@@ -1881,12 +1934,12 @@ check("v0.4.5 任务1：无 XP 载荷独立运行，post-fs/reload/service/soft-
       and "[❌ Failed] Runtime payload missing" not in pfd_src
       and 'if [ -n "$PAYLOAD_SRC" ]; then\n    cp -f "$PAYLOAD_SRC" "$LSPDIR/liblsposed.so"' in pfd_src
       and 'printf \'%s\\n\' "$PRIMARY_ID" > "$LSPDIR/primary_framework.id"' in pfd_src
-      and 'staging_ready() {\n    [ -f "$LSPDIR/liblsposed_loader.so" ]\n}' in reload_sh
-      and 'sync_primary_identity() {' in reload_sh
-      and '_spi_src=$(find_payload)' in reload_sh
+      and 'staging_ready() { [ -f "$LSPDIR/liblsposed_loader.so" ]; }' in reload_sh
+      and 'sync_primary_identity() {' in common_txt
+      and '_spi_src=$(find_payload)' in common_txt
       and '[ ! -f "$_lsp/liblsposed.so" ]' not in service_sh
       and '[ -f "$LSPDIR/liblsposed_loader.so" ] || LSPDIR=/debug_ramdisk/zloader-lsposed' in soft_src
-      and 'boot_plan_engine()' in reload_sh
+      and 'boot_plan_engine()' in common_txt
       and 'apply_boot_plan_engine' in reload_sh)
 
 check("v0.4.5 任务1/2：五框架探测、primary_framework.id 与核心框架作用域门禁",
@@ -1900,7 +1953,7 @@ check("v0.4.5 任务1/2：五框架探测、primary_framework.id 与核心框架
       ))
       and 'PRIMARY_ID=${mod_root##*/}' in pfd_src
       and 'rm -f "$LSPDIR/primary_framework.id" "$LSPDIR/liblsposed.so"' in pfd_src
-      and all(x in reload_sh for x in (
+      and all(x in (reload_sh + common_txt + pfd_src) for x in (
           "/data/adb/modules/lsposed/zygisk/arm64-v8a.so",
           "/data/adb/modules/jingmatrix_lsposed/zygisk/arm64-v8a.so",
           "/data/adb/modules/lsposed/zygisk/armeabi-v7a.so",
@@ -1945,9 +1998,9 @@ check("v0.4.0 任务3：standalone 导出独立路径并补 restart/doctor/状�
       and "SCOPE_COUNT:" in sa2
       and "CRASH_COUNT:" in sa2
       and "RECOMMENDED_ENGINE:" in sa2
-      and "boot_plan_engine()" in sa2
+      and "boot_plan_engine()" in common_txt
       and "apply_boot_plan_engine" in sa2
-      and "ZLOADER_FORCE_UPROBE" in sa2
+      and "ZLOADER_FORCE_UPROBE" in common_txt
       and "RECOMMENDED_ENGINE=" in pfd_src
       and "ZLOADER_FORCE_UPROBE" in open(
           os.path.join(RUST, "loader/userspace/src/monitor.rs"), encoding="utf-8").read()
@@ -2006,10 +2059,10 @@ check("v0.3.2：post-fs-data 清理旧 zl_companion 并直接拉起 zloader",
       and 'setsid "$MODDIR/bin/zloader"' in pfd_src
       and 'setsid "$MODDIR/bin/zl_companion"' not in pfd_src)
 check("v0.3.2：soft_reboot_prep 覆盖热策略/白名单/单守护/vectord/软重启",
-      "ksud" in soft_src and "apd" in soft_src and "magiskpolicy" in soft_src
+      "ksud" in common_txt and "apd" in common_txt and "magiskpolicy" in common_txt
       and "boot_guard.cnt" in soft_src and "trying" in soft_src
       and 'post-fs-data.sh' in soft_src and 'service.sh' in soft_src
-      and "vectord" in soft_src and "ctl.restart zygote" in soft_src
+      and "vectord" in common_txt and "ctl.restart zygote" in soft_src
       and "--reboot" in soft_src)
 check("v0.3.2：action.sh 暴露 prep / reboot",
       '"prep"' in new["action.sh"].decode() and '"reboot"' in new["action.sh"].decode()
@@ -2220,7 +2273,7 @@ check("v0.3.8：BUILTINS 单文件解析并硬校验存在",
       "head -n 1" in bti_build and '[ -f "$BUILTINS" ]' in bti_build)
 
 # 三个随包交付的 A64 产物从 new 校验；zygiskd / libzygisk_compat.so 是
-# 同一次 A64 构建的完整产物，包内按既有 21 条目布局不新增文件，但必须扫到。
+# 同一次 A64 构建的完整产物，包内 25 条目布局，但必须扫到。
 BTI_A64_FILES = (
     ("bin/zloader", f"{A64}/zloader", True),
     ("bin/zl_scope_sync", f"{A64}/zl_scope_sync", True),
@@ -2263,6 +2316,75 @@ check("v0.3.8：bti-report=error 仍在链接参数中，且五个产物带 GNU_
           "zloader", "zl_scope_sync", "liblsposed_loader.so",
           "zygiskd", "libzygisk_compat.so")))
 
+# v0.4.9 热路径提速与收口
+check("v0.4.9：packages 缓存按 mtime/len 校验并按 app_id 兜底",
+      "PACKAGES_CACHE: OnceLock<RwLock<PackagesCache>>" in ldr_src
+      and "fn lookup_package(cache: &PackagesCache, uid: u32)" in ldr_src
+      and "uid >= 100_000" in ldr_src
+      and "format!(\"/data/user/{user_id}/{}\", meta.pkg)" in ldr_src)
+check("v0.4.9：status 单读、system_server PID 缓存与模块作用域缓存",
+      "pub(crate) fn parse_proc_status_meta(status: &str)" in ldr_src
+      and "SYSTEM_SERVER_PID: AtomicI32" in ldr_src
+      and "MODULE_SCOPES_CACHE" in ldr_src
+      and "fn is_valid_for_current_files" in ldr_src
+      and "filter_modules_for_process_cached(pkg: &str" in ldr_src)
+check("v0.4.9：is_umount_uid 读锁直接 contains，不再整表 clone",
+      "UMOUNT_UID_CACHE" in monitor_src
+      and ".read()" in monitor_src
+      and ".contains(&uid)" in monitor_src
+      and "current_umount_uids().contains" not in monitor_src)
+check("v0.4.9：tlog 持久 FD 与日志轮转重开",
+      "struct TlogWriter" in ldr_src
+      and "file: Option<std::fs::File>" in ldr_src
+      and "self.writes % 64 == 0" in ldr_src
+      and "fn reopen(&mut self)" in ldr_src)
+check("v0.4.9：WebUI 读取并展示 umount_scope/umount_ok",
+      b"umount_scope=" in new["webroot/index.html"]
+      and b"umount_ok=" in new["webroot/index.html"]
+      and b"home-umount" in new["webroot/index.html"]
+      and "精准卸载：默认关闭" in new["webroot/index.html"].decode("utf-8")
+      and "精准卸载：白名单 " in new["webroot/index.html"].decode("utf-8"))
+check("v0.4.9：service.sh 统一 source common_lib 且无重复判活函数",
+      '. "$MODDIR/bin/common_lib.sh"' in svc_src
+      and "alive_pid() {" not in svc_src
+      and "root_pid_from() {" not in svc_src
+      and "set_desc() {" not in svc_src)
+check("v0.4.9：双语 README 同步四级引擎/精准 umount/common_lib",
+      "fexit → kretprobe → tracepoint → uprobe" in open(os.path.join(SRC_ROOT, "README.md"), encoding="utf-8").read()
+      and "umount.list" in open(os.path.join(SRC_ROOT, "README.md"), encoding="utf-8").read()
+      and "common_lib.sh" in open(os.path.join(SRC_ROOT, "README.md"), encoding="utf-8").read()
+      and "fexit → kretprobe → tracepoint" in open(os.path.join(SRC_ROOT, "README_EN.md"), encoding="utf-8").read()
+      and "common_lib.sh" in open(os.path.join(SRC_ROOT, "README_EN.md"), encoding="utf-8").read())
+
+# v0.5.0 终极收口：载荷零盘缓存、死链路清理、W^X 与不变量文档
+ebpf_src = open(os.path.join(RUST, "loader/ebpf/src/main.rs"), encoding="utf-8").read()
+check("v0.5.0：1.34 MB 载荷预解析缓存接入两条注入路径",
+      "PAYLOAD_BLOB_CACHE" in ldr_src
+      and "struct CachedPayload" in ldr_src
+      and "fn load_payload_bytes_cached(path: &str)" in ldr_src
+      and "Arc::ptr_eq(&entry.data, &data)" in ldr_src
+      and "load_payload_bytes_cached(path)?" in ldr_src)
+check("v0.5.0：eBPF 显式 #[map] 严格 4（含 aya-log 共 5）",
+      len(re.findall(r"^#\[map\]", ebpf_src, flags=re.M)) == 4)
+check("v0.5.0：W^X 守卫在 perms_to_prot 中剥离写权限",
+      "prot &= !libc::PROT_WRITE" in open(
+          os.path.join(RUST, "common/src/conceal.rs"), encoding="utf-8").read())
+check("v0.5.0：after_specialize 早退路径统一 FD 守卫",
+      "struct CompanionFdCloseGuard" in lsp_src
+      and "let _companion_guard = CompanionFdCloseGuard;" in lsp_src)
+check("v0.5.0：docs/INVARIANTS.md 纳入源码树且有 10 条不变量",
+      os.path.isfile(os.path.join(SRC_ROOT, "docs/INVARIANTS.md"))
+      and open(os.path.join(SRC_ROOT, "docs/INVARIANTS.md"), encoding="utf-8").read().count("## INV-") == 10)
+check("v0.5.0：升级保留与零静态 SELinux 门禁",
+      "umount.list" in cz and "enabled_modules.list" in cz and "deny.list" in cz
+      and not active_sepolicy)
+check("v0.5.0：SIGSTOP/SIGCONT 守卫与早退分支静态门禁",
+      "struct ResumeGuard" in ldr_src
+      and "impl Drop for ResumeGuard" in ldr_src
+      and "Signal::SIGCONT" in ldr_src
+      and "fn resume_current()" in ebpf_src
+      and "resume_current();" in ebpf_src)
+
 if fails:
     print(f"!! {len(fails)} FAILED:")
     for f in fails:
@@ -2270,3 +2392,33 @@ if fails:
     sys.exit(1)
 
 print("[*] all assertions passed")
+
+# ---------------- 源码包 ----------------
+# 与成品包共用同一套源码根；源码包不包含构建产物、缓存、Git 元数据与密钥。
+# 注意：不要排除 .vscode（third_party/aya/.vscode/settings.json 是基线要求）。
+_EXCLUDE_PARTS = {".git", "target", "__pycache__", ".android-keys", ".idea"}
+_src_files = []
+for _base in ("module", "zloader", "third_party", "tools"):
+    for _root, _dirs, _files in os.walk(os.path.join(SRC_ROOT, _base)):
+        _dirs[:] = [d for d in _dirs if d not in _EXCLUDE_PARTS]
+        for _f in _files:
+            if _f.endswith((".pyc", ".zip")):
+                continue
+            _p = os.path.join(_root, _f)
+            _rel = os.path.relpath(_p, SRC_ROOT).replace(os.sep, "/")
+            _src_files.append((_rel, _p))
+for _rel in ("update.json", "CHANGELOG.md", "README.md", "README_EN.md", "LICENSE",
+             "docs/INVARIANTS.md"):
+    _src_files.append((_rel, os.path.join(SRC_ROOT, _rel)))
+_src_files = sorted(dict(_src_files).items())
+_src_out = os.path.join(os.path.dirname(OUT), f"ZLoader-Vega-Source-{PKG_VER}.zip")
+with zipfile.ZipFile(_src_out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as _z:
+    for _rel, _p in _src_files:
+        _zi = zipfile.ZipInfo(f"ZLoader-Vega/{_rel}", date_time=(2026, 12, 4, 0, 0, 0))
+        _zi.compress_type = zipfile.ZIP_DEFLATED
+        _zi.create_system = 3
+        _zi.external_attr = (0o100755 if _rel.endswith(".sh") else 0o100644) << 16
+        with open(_p, "rb") as _f:
+            _z.writestr(_zi, _f.read())
+print(f"[*] wrote {_src_out}  {os.path.getsize(_src_out)} B  "
+      f"files={len(_src_files)}  sha256={sha256(open(_src_out, 'rb').read())}")

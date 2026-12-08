@@ -3151,7 +3151,20 @@ fn exec_cache_ranges(loads: &[Segment], bias: usize, ps: usize) -> Vec<(usize, u
         let end = bias + align_up(s.vaddr + s.memsz.max(s.filesz), ps);
         if end > start { out.push((start, end)); }
     }
-    out
+    // v0.4.8：随机/真实段表都可能出现重叠的 PF_X 段。先按起点排序并合并
+    // 相邻/重叠区间，保证刷新区间严格递增、互不重叠，也不会重复刷同一页。
+    out.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(out.len());
+    for (start, end) in out {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                if end > last.1 { last.1 = end; }
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
 }
 
 unsafe fn clear_cache(start: usize, end: usize) {
@@ -4597,4 +4610,56 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn property_exec_cache_ranges_are_aligned_monotonic_and_cover_only_x_pages() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+        }
+
+        let mut rng = SplitMix64(0xE1F0_0008_0000_0003);
+        for _ in 0..500 {
+            let ps = if rng.next_u64() % 2 == 0 { 4096usize } else { 16384usize };
+            let bias = ((rng.next_u64() % 0x1000) as usize) * ps;
+            let count = (rng.next_u64() % 8 + 1) as usize;
+            let mut loads = Vec::with_capacity(count);
+            for _ in 0..count {
+                let vaddr = (rng.next_u64() % 0x40_0000) as usize;
+                let memsz = (rng.next_u64() % 0x10_000 + 1) as usize;
+                let filesz = (rng.next_u64() as usize) % memsz.max(1);
+                let flags = 4 | if rng.next_u64() % 2 == 0 { PF_X } else { 2 };
+                loads.push(Segment { offset: 0, vaddr, filesz, memsz, flags, align: ps });
+            }
+            let ranges = exec_cache_ranges(&loads, bias, ps);
+            for &(start, end) in &ranges {
+                assert_eq!(start % ps, 0, "range start must be page aligned");
+                assert_eq!(end % ps, 0, "range end must be page aligned");
+                assert!(start < end, "empty range must be filtered");
+            }
+            for pair in ranges.windows(2) {
+                assert!(pair[0].1 <= pair[1].0, "ranges overlap: {ranges:?}");
+            }
+            for &(start, end) in &ranges {
+                let mut page = start;
+                while page < end {
+                    let page_end = page + ps;
+                    let covered = loads.iter().any(|s| {
+                        if s.flags & PF_X == 0 { return false; }
+                        let s_start = bias + align_down(s.vaddr, ps);
+                        let s_end = bias + align_up(s.vaddr + s.memsz.max(s.filesz), ps);
+                        s_start < page_end && page < s_end
+                    });
+                    assert!(covered, "page [{page:#x},{page_end:#x}) not covered by PF_X segment");
+                    page = page_end;
+                }
+            }
+        }
+    }
 }

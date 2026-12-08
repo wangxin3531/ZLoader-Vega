@@ -8,7 +8,12 @@ ROOT=${1:-$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)}
 SRC="$ROOT/module/zloader/customize.sh"
 ZLOADER_NO_AUTOSTART=1
 export ZLOADER_NO_AUTOSTART
+# 旧 29 项安装保留回归不准备 verify.sha256；只在本测试进程显式跳过。
+ZLOADER_SKIP_VERIFY=1
+export ZLOADER_SKIP_VERIFY
 PFD="$ROOT/module/zloader/post-fs-data.sh"
+COMMON="$ROOT/module/zloader/bin/common_lib.sh"
+SERVICE="$ROOT/module/zloader/service.sh"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/zl_preserve.XXXXXX") || exit 1
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 
@@ -29,6 +34,7 @@ sed -n '/^VAR_DIR=/,/^# p10 收口/p' "$SRC" | sed '$d' > "$TMP/block.sh"
 
 ui_print() { echo "$*" >&2; }
 set_perm() { :; }
+abort() { echo "ABORT: $*" >&2; exit 1; }
 
 run_case() {
     _case=$1
@@ -49,6 +55,8 @@ run_case() {
 case1="$TMP/upgrade"
 mkdir -p "$case1/var/scopes" "$case1/old/scopes"
 printf '# keep me\ncom.example.app\nuid:10086\n' > "$case1/var/allow.list"
+printf 'uid:10234\n' > "$case1/var/umount.list"
+printf 'uid:10000\n' > "$case1/old/umount.list"
 printf 'com.example.deny\n' > "$case1/var/deny.list"
 printf 'com.example.mod\n' > "$case1/var/enabled_modules.list"
 printf 'demo.scope\n' > "$case1/var/scopes/demo.list"
@@ -68,6 +76,8 @@ allow_after=$(sha256sum "$case1/var/allow.list" | cut -d' ' -f1)
 printf 'com.example.deny\n' > "$TMP/expect_deny"
 printf 'com.example.mod\n' > "$TMP/expect_enabled"
 printf 'demo.scope\n' > "$TMP/expect_demo"
+printf 'uid:10234\n' > "$TMP/expect_umount"
+cmp -s "$case1/var/umount.list" "$TMP/expect_umount" || fail "umount.list 被改写或未保留"
 cmp -s "$case1/var/deny.list" "$TMP/expect_deny" || fail "deny.list 被改写"
 cmp -s "$case1/var/enabled_modules.list" "$TMP/expect_enabled" || fail "enabled_modules.list 被改写"
 cmp -s "$case1/var/scopes/demo.list" "$TMP/expect_demo" || fail "scopes/demo.list 被改写"
@@ -80,6 +90,7 @@ grep -qx 'old-only' "$case1/var/zn_modules.list" || fail "zn_modules.list 内容
 [ ! -e "$case1/var/trying" ] || fail "trying 未清理"
 grep -Fq 'Preserved existing scope:' "$case1/out.log" || fail "缺少保留回显"
 grep -Fq 'allow.list: 3 entries' "$case1/out.log" || fail "allow.list 行数回显错误"
+grep -Fq 'umount.list: 1 entries' "$case1/out.log" || fail "umount.list 行数回显错误"
 grep -Fq 'scopes/*.list: 2 file(s)' "$case1/out.log" || fail "scopes 数量回显错误"
 ok "覆盖安装：已有配置零改写，缺失项迁移，boot_guard 清理"
 
@@ -96,17 +107,19 @@ ok "全新安装：不写脏数据，Fresh install 回显正确"
 case3="$TMP/migrate"
 mkdir -p "$case3/old/scopes"
 printf 'com.example.old\n' > "$case3/old/allow.list"
+printf 'uid:10234\n' > "$case3/old/umount.list"
 printf 'com.example.mod\n' > "$case3/old/enabled_modules.list"
 : > "$case3/old/no_self_unload.flag"
 printf 'legacy.scope\n' > "$case3/old/scopes/legacy.list"
 run_case migrate "$case3/var" "$case3/old"
 [ -f "$case3/var/allow.list" ] || fail "allow.list 未迁移"
 [ -f "$case3/var/enabled_modules.list" ] || fail "enabled_modules.list 未迁移"
+[ -f "$case3/var/umount.list" ] || fail "umount.list 未迁移"
 [ -f "$case3/var/no_self_unload.flag" ] || fail "no_self_unload.flag 未迁移"
 [ -f "$case3/var/scopes/legacy.list" ] || fail "legacy scopes 未迁移"
 cmp -s "$case3/var/allow.list" "$case3/old/allow.list" || fail "迁移后 allow.list 内容不符"
-grep -Fq 'migrated 4' "$case3/out.log" || fail "迁移计数错误"
-ok "旧目录迁移：4 个缺失文件按不覆盖原则补齐"
+grep -Fq 'migrated 5' "$case3/out.log" || fail "迁移计数错误"
+ok "旧目录迁移：5 个缺失文件按不覆盖原则补齐"
 
 # 场景 4：post-fs-data 的 scopes 镜像只允许 VARDIR -> tmpfs，绝不允许把
 # 模块目录 config/scopes 反向写回 VARDIR。
@@ -139,8 +152,8 @@ SA="$ROOT/module/zloader/start_standalone.sh"
 SOFT="$ROOT/module/zloader/bin/soft_reboot_prep.sh"
 
 # v0.4.5 启动方案优先级：boot_plan=uprobe 时自动导出；手动 force 开关优先。
-sed -n '/^boot_plan_engine()/,/^}/p' "$SA" > "$TMP/plan_funcs.sh"
-sed -n '/^apply_boot_plan_engine()/,/^}/p' "$SA" >> "$TMP/plan_funcs.sh"
+sed -n '/^boot_plan_engine()/,/^}/p' "$COMMON" > "$TMP/plan_funcs.sh"
+sed -n '/^apply_boot_plan_engine()/,/^}/p' "$COMMON" >> "$TMP/plan_funcs.sh"
 [ -s "$TMP/plan_funcs.sh" ] || fail "无法截取 start_standalone 启动方案函数"
 
 plan_u="$TMP/plan_uprobe"
@@ -355,8 +368,8 @@ _lsp="$TMP/standalone/lsp1/zloader-lsposed"
 [ ! -e "$_lsp/primary_framework.id" ] || fail "独立模式残留 primary_framework.id"
 
 # 旧框架关闭后，staging 里的旧 id / 旧 liblsposed.so 必须被 sync 清掉。
-sed -n '/^sync_primary_identity()/,/^}/p' "$RL" > "$TMP/sync_identity_funcs.sh"
-sed -n '/^find_payload()/,/^}/p' "$RL" >> "$TMP/sync_identity_funcs.sh"
+sed -n '/^sync_primary_identity()/,/^}/p' "$COMMON" > "$TMP/sync_identity_funcs.sh"
+sed -n '/^find_payload()/,/^}/p' "$COMMON" >> "$TMP/sync_identity_funcs.sh"
 [ -s "$TMP/sync_identity_funcs.sh" ] || fail "无法截取 sync_primary_identity"
 sed -e "s#/data/adb/modules#$TMP/standalone/modules#g" "$TMP/sync_identity_funcs.sh" > "$TMP/sync_identity_run.sh"
 mkdir -p "$TMP/standalone/modules" "$_lsp"
@@ -387,12 +400,7 @@ rm -f "$_lsp/liblsposed_loader.so"
 ) || fail "无 loader 时 staging_ready 应失败"
 # 功能级 verify：ensure_staging 在无 liblsposed.so 时只部署 loader 并返回 0。
 sed -n '/^staging_ready()/,/^}/p' "$RL" > "$TMP/staging_rebuild_funcs.sh"
-sed -n '/^find_payload()/,/^}/p' "$RL" >> "$TMP/staging_rebuild_funcs.sh"
-sed -n '/^sync_primary_identity()/,/^}/p' "$RL" >> "$TMP/staging_rebuild_funcs.sh"
-sed -n '/^ensure_thirdparty_modules()/,/^}/p' "$RL" >> "$TMP/staging_rebuild_funcs.sh"
-sed -n '/^ensure_zn_modules()/,/^}/p' "$RL" >> "$TMP/staging_rebuild_funcs.sh"
-sed -n '/^publish_lsposed_uids()/,/^}/p' "$RL" >> "$TMP/staging_rebuild_funcs.sh"
-sed -n '/^ensure_dynamic_execmem()/,/^}/p' "$RL" >> "$TMP/staging_rebuild_funcs.sh"
+for fn in find_payload sync_primary_identity ensure_thirdparty_modules ensure_zn_modules _zl_pkg_uid _zl_publish_uids publish_lsposed_uids _is_hma_module ensure_dynamic_execmem apply_single_rule find_tool_path; do sed -n "/^${fn}()/,/^}/p" "$COMMON" >> "$TMP/staging_rebuild_funcs.sh"; done
 sed -n '/^ensure_staging()/,/^}/p' "$RL" >> "$TMP/staging_rebuild_funcs.sh"
 sed -e "s#for _base in /dev /debug_ramdisk; do#for _base in $TMP/reload_stage/lsp1 $TMP/reload_stage/lsp2; do#"     "$TMP/staging_rebuild_funcs.sh" > "$TMP/staging_rebuild_run.sh"
 mkdir -p "$TMP/reload_stage/mod/lib"
@@ -411,8 +419,8 @@ mkdir -p "$TMP/reload_stage/mod/lib"
     [ ! -e "$TMP/reload_stage/lsp1/zloader-lsposed/liblsposed.so" ] || exit 3
 ) > "$TMP/staging_rebuild.log" 2>&1 || fail "ensure_staging 在无 XP 载荷时中止"
 grep -Fq 'late staging rebuilt' "$TMP/staging_rebuild.log" || fail "ensure_staging 未完成独立模式重建"
-! grep -Fq '_src=$(find_payload) || return 1' "$RL" || fail "reload 仍把 find_payload 当硬失败"
-grep -Fq 'if [ -n "$_spi_src" ]; then' "$RL" || fail "reload 未按载荷存在性条件复制"
+! grep -Fq '_spi_src=$(find_payload) || return 1' "$RL" || fail "reload 仍把 find_payload 当硬失败"
+grep -Fq 'if [ -n "$_spi_src" ]; then' "$COMMON" || fail "reload 未按载荷存在性条件复制"
 ! grep -Fq '[ ! -f "$_lsp/liblsposed.so" ]' "$ROOT/module/zloader/service.sh" || fail "service 仍强依赖 liblsposed.so"
 grep -Fq '[ -f "$LSPDIR/liblsposed_loader.so" ] || LSPDIR=/debug_ramdisk/zloader-lsposed' "$ROOT/module/zloader/bin/soft_reboot_prep.sh" || fail "soft_reboot_prep 未改为 loader 判据"
 ok "无 XP 载荷：post-fs 继续、reload staging 只依赖 loader"
@@ -444,7 +452,7 @@ _lsp="$_pd/lsp1/zloader-lsposed"
 grep -Fq "discovered payload: $_pd/modules/zygisk_lsposed/zygisk/arm64-v8a.so" "$TMP/pf_lsposed.log" || fail "主载荷探测日志不正确"
 
 # reload 的 find_payload 必须与 post-fs 使用同一候选顺序。
-sed -n '/^find_payload()/,/^}/p' "$RL" > "$TMP/find_payload_func.sh"
+sed -n '/^find_payload()/,/^}/p' "$COMMON" > "$TMP/find_payload_func.sh"
 sed -e "s#/data/adb/modules#$_pd/modules#g" "$TMP/find_payload_func.sh" > "$TMP/find_payload_run.sh"
 (
     . "$TMP/find_payload_run.sh"
@@ -467,8 +475,8 @@ sed -e "s#/data/adb/modules#$_pd/modules#g" "$TMP/pf_scan.sh" > "$TMP/pf_scan_ru
 ok "zygisk_lsposed：主载荷/id 正确，核心框架不进第三方扫描"
 
 # v0.4.5 用例 3：reload_zloader.sh 读取 boot_plan.conf，手动 force 开关优先。
-sed -n '/^boot_plan_engine()/,/^}/p' "$RL" > "$TMP/reload_plan_funcs.sh"
-sed -n '/^apply_boot_plan_engine()/,/^}/p' "$RL" >> "$TMP/reload_plan_funcs.sh"
+sed -n '/^boot_plan_engine()/,/^}/p' "$COMMON" > "$TMP/reload_plan_funcs.sh"
+sed -n '/^apply_boot_plan_engine()/,/^}/p' "$COMMON" >> "$TMP/reload_plan_funcs.sh"
 [ -s "$TMP/reload_plan_funcs.sh" ] || fail "无法截取 reload boot_plan 函数"
 _rp="$TMP/reload_plan"
 mkdir -p "$_rp"
@@ -493,7 +501,7 @@ grep -A2 -B2 'apply_boot_plan_engine' "$RL" | grep -Fq 'if [ -f "$LSPDIR/liblspo
 ok "reload_zloader：boot_plan=uprobe 自动切档，手动 force 优先"
 
 # v0.4.5-R4 用例 19：Vector 系主框架跳过动态 execmem 补丁。
-sed -n '/^apply_sepolicy_compat()/,/^}/p' "$PFD" > "$TMP/sepolicy_compat_func.sh"
+sed -n '/^apply_sepolicy_compat()/,/^}/p' "$COMMON" > "$TMP/sepolicy_compat_func.sh"
 [ -s "$TMP/sepolicy_compat_func.sh" ] || fail "无法截取 apply_sepolicy_compat"
 _sp19="$TMP/sp19"
 mkdir -p "$_sp19/modules/hma_oss_zygisk/zygisk"
@@ -537,10 +545,10 @@ grep -Fq 'sepolicy compat: need execmem for hma_oss_zygisk' "$_sp20/out.log" || 
 ok "zygisk_lsposed：按需补齐 system_server execmem"
 
 # v0.4.5-R6 用例 21：ksud patch 优先、live 回退，软重启标记与 standalone.active 清理。
-grep -Fq 'sepolicy patch "$_line"' "$SOFT" || fail "soft_reboot_prep 未优先 ksud sepolicy patch"
-grep -Fq 'sepolicy live "$_line"' "$SOFT" || fail "soft_reboot_prep 缺少 live 回退"
-grep -Fq 'sepolicy patch "$_awt_line"' "$SA" || fail "start_standalone 未优先 ksud sepolicy patch"
-grep -Fq 'sepolicy live "$_awt_line"' "$SA" || fail "start_standalone 缺少 live 回退"
+grep -Fq 'sepolicy patch "$_awt_line"' "$COMMON" || fail "soft_reboot_prep 未优先 ksud sepolicy patch"
+grep -Fq 'sepolicy live "$_awt_line"' "$COMMON" || fail "soft_reboot_prep 缺少 live 回退"
+grep -Fq 'sepolicy patch "$_awt_line"' "$COMMON" || fail "start_standalone 未优先 ksud sepolicy patch"
+grep -Fq 'sepolicy live "$_awt_line"' "$COMMON" || fail "start_standalone 缺少 live 回退"
 grep -Fq 'date +%s > "$VARDIR/soft_reboot.ts"' "$SOFT" || fail "soft_reboot_prep 未写 soft_reboot.ts"
 grep -Fq 'chmod 0644 "$VARDIR/soft_reboot.ts"' "$SOFT" || fail "soft_reboot.ts 未设 0644"
 grep -Fq 'rm -f "$VARDIR/standalone.active"' "$SOFT" || fail "soft_reboot_prep 未清理 standalone.active"
@@ -549,14 +557,7 @@ ok "临时 Root：ksud patch 优先 + soft_reboot.ts + standalone.active 清理"
 # v0.4.5-R6 用例 22：五框架主载荷探测、LSPosed 2.2 与无 XP 独立模式的 id 同步。
 # 截取纯函数，在宿主临时目录跑真实优先级与清除逻辑。
 {
-    sed -n '/^find_vector_dir()/,/^}/p' "$SA"
-    sed -n '/^find_primary_framework()/,/^}/p' "$SA"
-    sed -n '/^find_framework_32_payload()/,/^}/p' "$SA"
-    sed -n '/^vector_payload_64()/,/^}/p' "$SA"
-    sed -n '/^vector_payload_32()/,/^}/p' "$SA"
-    sed -n '/^detect_primary_framework()/,/^}/p' "$SA"
-    sed -n '/^sync_primary_framework()/,/^}/p' "$SA"
-    sed -n '/^clear_primary_framework()/,/^}/p' "$SA"
+    for fn in find_vector_dir find_primary_framework find_framework_32_payload vector_payload_64 vector_payload_32 detect_primary_framework sync_primary_framework clear_primary_framework; do sed -n "/^${fn}()/,/^}/p" "$COMMON"; done
 } > "$TMP/r6_framework_funcs.sh"
 [ -s "$TMP/r6_framework_funcs.sh" ] || fail "无法截取五框架探测函数"
 grep -Fq 'PRIMARY_ID=${_dpf%%|*}' "$TMP/r6_framework_funcs.sh" || fail "主框架返回值未拆出 PRIMARY_ID"
@@ -645,8 +646,10 @@ RELOAD="$ROOT/module/zloader/bin/reload_zloader.sh"
 grep -Fq 'VARDIR=${ZLOADER_VARDIR:-/data/adb/zloader-vector}' "$RELOAD" || fail "reload 未支持 ZLOADER_VARDIR"
 grep -Fq 'MODULES_DIR=${ZLOADER_MODULES_DIR:-/data/adb/modules}' "$RELOAD" || fail "reload 未支持 ZLOADER_MODULES_DIR"
 grep -Fq 'MODDIR=$(cd "$_md/.." 2>/dev/null && pwd)' "$RELOAD" || fail "reload 未按脚本位置反推 MODDIR"
-grep -Fq 'ZygoteLoader|hma_oss|hide_my_applist' "$RELOAD" || fail "reload 动态 execmem 未兼容 ZygoteLoader"
-sed -n '/^ensure_thirdparty_modules()/,/^ensure_staging()/p' "$RELOAD" | sed '$d' > "$TMP/r2_reload_helpers.sh"
+grep -Fq 'ZygoteLoader|hma_oss|hide_my_applist' "$COMMON" || fail "reload 动态 execmem 未兼容 ZygoteLoader"
+sed -n '/^ensure_thirdparty_modules()/,/^ensure_dynamic_execmem()/p' "$COMMON" | sed '$d' > "$TMP/r2_reload_helpers.sh"
+sed -n '/^ensure_dynamic_execmem()/,/^}/p' "$COMMON" >> "$TMP/r2_reload_helpers.sh"
+for fn in ensure_zn_modules publish_lsposed_uids _zl_pkg_uid _zl_publish_uids find_tool_path apply_single_rule; do sed -n "/^${fn}()/,/^}/p" "$COMMON" >> "$TMP/r2_reload_helpers.sh"; done
 [ -s "$TMP/r2_reload_helpers.sh" ] || fail "无法截取 reload 补齐函数"
 _r2="$TMP/r2_reload"
 mkdir -p "$_r2/modules/thirdparty/zygisk" "$_r2/modules/zloader_core/zygisk" "$_r2/modules/HMA-OSS/zygisk" "$_r2/var" "$_r2/lsp"
@@ -699,5 +702,65 @@ grep -Fq 'ZLOADER_VARDIR="$_av" sh "$_mod/bin/soft_reboot_prep.sh"' "$TMP/r2_aut
     || fail "customize 未透传 ZLOADER_VARDIR 调 soft_reboot_prep"
 ! grep -Fq -- '--reboot' "$TMP/r2_auto_block.sh" || fail "customize 自动拉起误传 --reboot"
 ok "customize：门控与无活体后台热部署正确"
+
+# v0.4.8 用例 26：四脚本统一 source common_lib，且公共库语法通过。
+for _sf in "$PFD" "$SA" "$RELOAD" "$SOFT"; do
+    grep -Fq '. "$MODDIR/bin/common_lib.sh"' "$_sf" || fail "脚本未 source common_lib: ${_sf##*/}"
+done
+[ -f "$COMMON" ] || fail "common_lib.sh 缺失"
+sh -n "$COMMON" || fail "common_lib.sh 语法失败"
+ok "四脚本统一 source common_lib"
+
+# v0.4.8 用例 27：五份 Shell 总行数 ≤1650。
+_total=$(wc -l "$PFD" "$SA" "$RELOAD" "$SOFT" "$COMMON" | tail -n 1 | awk '{print $1}')
+case "$_total" in ''|*[!0-9]*) fail "无法统计脚本总行数" ;; esac
+[ "$_total" -le 1650 ] || fail "五份脚本总行数 $_total 超过 1650"
+ok "五份脚本总行数 $_total ≤1650"
+
+# v0.4.9 用例 28：service.sh 复用 common_lib，不再保留重复判活/描述函数。
+grep -Fq '. "$MODDIR/bin/common_lib.sh"' "$SERVICE" || fail "service 未 source common_lib"
+! grep -Fq 'alive_pid() {' "$SERVICE" || fail "service 仍重复定义 alive_pid"
+! grep -Fq 'root_pid_from() {' "$SERVICE" || fail "service 仍重复定义 root_pid_from"
+! grep -Fq 'set_desc() {' "$SERVICE" || fail "service 仍重复定义 set_desc"
+sh -n "$SERVICE" || fail "service.sh 语法失败"
+ok "service 统一 source common_lib 且无重复 helper"
+
+# v0.5.0-R3 用例 30：verify.sha256 刷入自校验（30-A 合法、30-B 篡改、30-C 缺清单）。
+sed -n '/^verify_package_integrity() {/,/^}/p' "$SRC" > "$TMP/verify_fn.sh"
+[ -s "$TMP/verify_fn.sh" ] || fail "无法提取 verify_package_integrity"
+v30="$TMP/v30"
+mkdir -p "$v30/mp"
+printf 'alpha\n' > "$v30/mp/payload-a.bin"
+printf 'beta\n' > "$v30/mp/payload-b.bin"
+( cd "$v30/mp" && sha256sum payload-a.bin payload-b.bin > "$v30/mp/verify.sha256" )
+( MODPATH="$v30/mp"; unset ZLOADER_SKIP_VERIFY; . "$TMP/verify_fn.sh"; verify_package_integrity ) > "$v30/a.log" 2>&1 \
+    || fail "30-A 合法清单未通过"
+grep -Fq 'Integrity check passed' "$v30/a.log" || fail "30-A 缺少通过回显"
+
+printf 'alphb\n' > "$v30/mp/payload-a.bin"
+if ( MODPATH="$v30/mp"; unset ZLOADER_SKIP_VERIFY; . "$TMP/verify_fn.sh"; verify_package_integrity ) > "$v30/b.log" 2>&1; then
+    fail "30-B 单字节篡改未被拦截"
+fi
+grep -Fq 'payload-a.bin' "$v30/b.log" || fail "30-B 未指出被篡改文件"
+
+rm -f "$v30/mp/verify.sha256"
+if ( MODPATH="$v30/mp"; unset ZLOADER_SKIP_VERIFY; . "$TMP/verify_fn.sh"; verify_package_integrity ) > "$v30/c.log" 2>&1; then
+    fail "30-C 缺失清单未被拦截"
+fi
+grep -Fq 'Integrity manifest missing' "$v30/c.log" || fail "30-C 缺少缺失清单回显"
+ok "verify.sha256 自校验：合法/篡改/缺失三路均正确"
+
+# v0.5.0 用例 29：10 条不变量文档存在且编号完整。
+DOC="$ROOT/docs/INVARIANTS.md"
+[ -f "$DOC" ] || fail "docs/INVARIANTS.md 缺失"
+_count=$(grep -c '^## INV-' "$DOC")
+[ "$_count" -eq 10 ] || fail "docs/INVARIANTS.md 不变量数量为 $_count，期望 10"
+for _inv in INV-01 INV-02 INV-03 INV-04 INV-05 INV-06 INV-07 INV-08 INV-09 INV-10; do
+    grep -Fq "## $_inv " "$DOC" || fail "缺少不变量 $_inv"
+done
+grep -Fq 'PAYLOAD_BLOB_CACHE' "$DOC" || fail "不变量未覆盖载荷缓存"
+grep -Fq 'after_specialize' "$DOC" || fail "不变量未覆盖 after_specialize"
+grep -Fq 'companion_fd' "$DOC" || fail "不变量未覆盖 companion_fd"
+ok "docs/INVARIANTS.md 10 条不变量完整"
 
 echo "ALL PASS ($pass cases)"

@@ -32,6 +32,8 @@ pub const VAL_ALLOW_ALL: u8 = 0x08;
 pub const BIT_NATIVE_ARMED: u8 = 0x10;
 /// 目标进程的负区间 key 置此位；当前与 ARMED 同时写，供用户态热重载识别。
 pub const BIT_NATIVE_INJECT: u8 = 0x20;
+/// v0.4.7：目标 UID 命中 umount.list，需在独立 mount namespace 中安全卸载模块挂载。
+pub const BIT_UMOUNT: u8 = 0x40;
 /// 保留 key，不与任何 FNV 目标 key 重合。
 pub const NATIVE_ARMED_KEY: i32 = i32::MIN;
 /// FNV 目标 key 的起点；它到 -2 的区间与遥测槽严格隔离。
@@ -142,6 +144,14 @@ pub const fn is_isolated_app(uid: u32) -> bool {
     app_id(uid) >= 90_000
 }
 
+/// 仅允许普通应用 UID（app_id >= 10000 且非 isolated/app_zygote）。
+/// 永久拒绝 root(0)、system_server(1000)、shell(2000) 及一切系统核心 UID。
+#[inline(always)]
+pub const fn is_umount_eligible_uid(uid: u32) -> bool {
+    let aid = app_id(uid);
+    aid >= 10_000 && aid < 90_000
+}
+
 #[cfg(test)]
 mod isolated_app_tests {
     use super::*;
@@ -159,8 +169,17 @@ mod isolated_app_tests {
     }
 
     #[test]
-    fn nested_zygote_comm_handles_newline_and_suffix() {
-        for comm in [
+    fn umount_eligible_uid_rejects_system_and_isolated_ranges() {
+        for uid in [0u32, 1000, 2000, 9000, 99001, 1_099_001] {
+            assert!(!is_umount_eligible_uid(uid), "must reject uid={uid}");
+        }
+        for uid in [10_000u32, 10_234, 20_000, 89_999, 110_000, 1_012_345] {
+            assert!(is_umount_eligible_uid(uid), "must accept uid={uid}");
+        }
+    }
+
+    #[test]
+    fn nested_zygote_comm_handles_newline_and_suffix() {        for comm in [
             b"app_zygote".as_slice(),
             b"app_zygote\n",
             b"webview_zygote64\0",
@@ -207,10 +226,9 @@ pub enum EbpfEvent {
     /// 所以把入口的 sp/pc 一起送下来，注入完把这两个寄存器恢复成入口值，
     /// 让 SpecializeCommon 从头再执行一遍（prologue 重跑一遍无害）。
     RequireInject(i32, usize, usize, usize),
-    RequireUmount(i32),
-    /// v0.2.0 只读探针：某个进程的 setresuid 成功返回。
-    /// 用户态据此做一次**只读**寄存器/栈采样，绝不修改目标进程。
-    TraceProbe(i32),
+    /// v0.4.7：仅命中 umount.list（未命中注入白名单）的普通 App，已 SIGSTOP，
+    /// 等待用户态在独立子进程中执行安全卸载后立即 SIGCONT 放行。(pid, uid)
+    RequireUmount(i32, i32),
     /// v0.2.0 tracepoint 正式档：命中白名单后已 SIGSTOP，等待用户态注入。
     /// (pid, uid)
     RequireInjectTp(i32, i32),
@@ -260,6 +278,81 @@ mod telem_tests {
             (20, 2), (21, 3), (100, 3), (101, 4),
         ] {
             assert_eq!(e2e_latency_bucket(ms), want, "e2e ms={ms}");
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+
+    /// v0.4.8：确定性 SplitMix64，固定 seed，零外部依赖，100% 可复现。
+    struct SplitMix64(u64);
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+    }
+
+    #[test]
+    fn property_six_key_spaces_are_disjoint_and_bits_are_orthogonal() {
+        let mut rng = SplitMix64(0x5A17_0008_0000_0001);
+        for _ in 0..1_000 {
+            let users = (rng.next_u64() % 21) as u32;
+            let app = (rng.next_u64() % 100_000) as u32;
+            let uid = users * 100_000 + app;
+            let pid = (rng.next_u64() % 4_194_304 + 1) as i32;
+
+            let mut comm = [0u8; 16];
+            let comm_len = (rng.next_u64() % 16 + 1) as usize;
+            for b in comm.iter_mut().take(comm_len) {
+                *b = (rng.next_u64() % 95 + 32) as u8;
+            }
+            let hash_key = native_hash_key(fnv1a_comm(&comm[..comm_len]));
+            let tagged = (uid as i32) | UID_KEY_TAG;
+
+            // 六类键空间：uid-tag / 正 pid / allow_all / native_armed / telem / native-hash。
+            let fixed = [tagged, pid, ALLOW_ALL_KEY, NATIVE_ARMED_KEY, hash_key];
+            for i in 0..fixed.len() {
+                for j in (i + 1)..fixed.len() {
+                    assert_ne!(fixed[i], fixed[j], "fixed key collision {i}/{j}: {:?}", fixed);
+                }
+            }
+            assert!(tagged > 0, "uid-tag must stay positive: {tagged}");
+            assert!(pid > 0 && pid < UID_KEY_TAG, "pid must stay below uid-tag: {pid}");
+            assert!(hash_key >= NATIVE_HASH_KEY_BASE && hash_key <= -2,
+                    "native hash outside [-2147479552,-2]: {hash_key}");
+            for key in TELEM_KEY_BASE..=TELEM_KEY_END {
+                assert!(key < NATIVE_HASH_KEY_BASE, "telem overlaps native hash: {key}");
+                for fixed_key in fixed {
+                    assert_ne!(key, fixed_key, "telem key {key} collides with {fixed_key}");
+                }
+            }
+
+            // 位标志正交性：16 种组合的置位/清位/恢复都严格可逆。
+            let bits = [BIT_INJECT, BIT_UMOUNT, BIT_LOAD_PRIMARY, VAL_ALLOW_ALL];
+            for mask in 0u8..16 {
+                let mut value = 0u8;
+                for (i, bit) in bits.iter().enumerate() {
+                    if mask & (1 << i) != 0 {
+                        value |= *bit;
+                    }
+                }
+                for (i, bit) in bits.iter().enumerate() {
+                    assert_eq!(value & *bit, if mask & (1 << i) != 0 { *bit } else { 0 });
+                    let restored = if mask & (1 << i) != 0 {
+                        (value & !*bit) | *bit
+                    } else {
+                        (value | *bit) & !*bit
+                    };
+                    assert_eq!(restored, value, "bit restore failed {mask}/{i}");
+                }
+            }
         }
     }
 }

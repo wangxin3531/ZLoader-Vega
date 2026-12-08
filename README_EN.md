@@ -11,9 +11,6 @@ load native modules listed in `zn_modules.txt`. The `zygisk*` names in this
 repository refer to the bridge that hosts third-party Zygisk modules; they do
 not mean that ZLoader-Vega itself is Zygisk.
 
-> **New in v0.4.5**: Now fully supports the latest **LSPosed 2.2** framework (including parasitic manager, Dex optimizer wrapper, and `modules_state` scope sync) as well as **standalone mode without an XP framework**; also fixes temporary-root soft-reboot & false circuit-breaker trips, third-party module coexistence issues (on-demand lossless HMA-OSS Zygisk support, key-module scope isolation, and ZN native manifest parsing), and overhauls hot-reload & eBPF paths for significantly lower idle power draw.
-
-
 ZLoader-Vega can be installed and run **without Vector-ZD / LSPosed**. In this
 standalone mode it loads only third-party Zygisk modules and ZN native modules;
 the XP framework payload is no longer a hard installation prerequisite. When an
@@ -87,6 +84,35 @@ Release artifacts and version history:
   `pidfd_getfd`.
 - **Five eBPF maps**: stays within aya 0.12's five-map limit; `ZlbBootCfg` /
   `BOOT_CFG_SIZE` is fixed at `72 + 4096 = 4168` bytes.
+
+## v0.4.x → v0.5.0 Evolution
+
+- **Four-level adaptive precise trigger engine**: `fexit → kretprobe → tracepoint
+  → uprobe`. On production Android GKI ARM64, kCFI makes the loader land on the
+  single `kretprobe/__sys_setresgid` hook automatically, with no global
+  `raw_syscalls/sys_exit` re-attach and zero global sys_exit overhead.
+- **Safe whitelist-based precise namespace umount**: `$VARDIR/umount.list` is an
+  explicit opt-in, disabled by default, rejects `*`, and passes four guardrails:
+  UID eligibility, three-way namespace comparison, mountinfo double-layer
+  whitelist, and path-depth ordering. Without the list, behavior is identical
+  to previous releases.
+- **Temporary-root and soft-reboot hardening**: post-install automatic
+  background deployment; parameterless `action.sh` one-shot start; soft-reboot
+  preparation coordinated with the boot guard to avoid false circuit trips.
+- **Hot reload and script consolidation**: `inotify` event-driven reload with
+  zero polling; `bin/common_lib.sh` centralizes boot planning, process liveness,
+  framework detection, sepolicy, UID publication, and mirroring so the core
+  shell scripts stay small.
+- **Testing and performance closure**: 302 Rust unit tests and deterministic
+  property tests. v0.4.9 adds hot-path caches for `packages.list`, module scopes,
+  the `system_server` PID, and log FDs, so every app cold start does only a
+  lightweight stat instead of reading a 200KB+ manifest or parsing scopes again.
+- **v0.5.0 final closure**: the 1.34 MB `liblsposed_loader.so` is served from the
+  in-process `PAYLOAD_BLOB_CACHE`, so a hot-path hit only bumps an `Arc` refcount;
+  the experimental `TraceProbe` dead path is removed while keeping five BPF maps;
+  `conceal.rs` enforces strict W^X; every `after_specialize` early exit closes
+  `companion_fd`; and `docs/INVARIANTS.md` formalizes 10 invariants with test
+  mappings.
 
 ## Supported devices and environment matrix
 

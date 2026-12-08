@@ -20,6 +20,7 @@ use ebpf_common::TELEM_EMIT_FAIL;
 use ebpf_common::{EbpfEvent, UID_KEY_TAG, ALLOW_ALL_KEY,
                   VAL_ZYGOTE, BIT_INJECT, VAL_ALLOW_ALL, is_isolated_app,
                   is_nested_zygote_comm, BIT_NATIVE_ARMED, BIT_NATIVE_INJECT,
+                  BIT_UMOUNT, is_umount_eligible_uid,
                   NATIVE_ARMED_KEY, fnv1a_comm, native_hash_key,
                   pack_child_state, child_state,
                   TELEM_ZYGOTE_FORK, TELEM_TP_HIT, TELEM_TP_SKIP_UID,
@@ -40,8 +41,7 @@ const IS_DEBUG: bool = cfg!(is_debug);
 #[derive(Eq, PartialEq)]
 enum ProcessState {
     WaitForAttach,
-    WaitForUmount,
-    /// 这个进程已经注入过了。
+    /// 这个进程已经注入/已处理过了。
     ///
     /// 必须记这个状态：uprobe 是**全局**挂的（不再逐进程 attach/detach），
     /// 而注入完我们会把 PC 恢复成函数入口 —— 那正好是断点所在地址，
@@ -492,65 +492,10 @@ pub fn handle_sched_sched_process_exit(ctx: TracePointContext) -> u32 {
 
 
 
-#[tracepoint]
-pub fn handle_raw_syscalls_sys_enter(ctx: TracePointContext) -> u32 {
-    // 这里原本是「每个 zygote 子进程都先 SIGSTOP，再让用户态决定注不注入」。
-    // 这个契约有毒：用户态任何一步没走完（被杀/阻塞/事件丢），进程就永久停在 SIGSTOP，
-    // 实测能把桌面冻住、开机卡在动画。
-    //
-    // 现在改成：uprobe 全局挂一次（monitor.rs 里 attach(..., None)），
-    // 真正的判断挪到 handle_specialize_common —— 那里第 2 个参数就是 App 的 uid，
-    // 命中白名单才停。这个 tracepoint 不再做任何事。
-    let _ = &ctx;
-    0
-}
-
-
 #[repr(C)]
 struct SyscallExitEvent {
     id: i64,
     return_value: u64
-}
-
-#[tracepoint]
-pub fn handle_raw_syscalls_sys_exit(ctx: TracePointContext) -> u32 {
-    let event: &SyscallExitEvent = ctx.as_event();
-    
-    if event.id != arch_select!(272, 97) /* unshare */ || event.return_value != 0 {
-        return 0;
-    }
-
-    if !is_root() {
-        return 0
-    }
-
-    #[cfg(ebpf_target_arch = "aarch64")]
-    if is_32_bit() {
-        return 0;
-    }
-
-    let current_pid = current_pid();
-
-    unsafe {
-        if child_state_at(current_pid) == Some(ProcessState::WaitForUmount as u32) {
-            if IS_DEBUG {
-                debug!(&ctx, "process unshare: {}", current_pid);
-            }
-
-            stop_current();
-
-            if !emit(&ctx, EbpfEvent::RequireUmount(current_pid)) {
-                if IS_DEBUG {
-                    error!(&ctx, "failed to require umount");
-                }
-                resume_current();
-            }
-            
-            let _ = ZYGOTE_CHILDREN.remove(&current_pid);
-        }
-    }
-    
-    0
 }
 
 
@@ -613,32 +558,46 @@ fn handle_setresgid_hit<C: EbpfContext>(ctx: &C) -> u32 {
         return 0;
     }
 
-    // 位标志前置过滤：allow_all 或该 gid 带 BIT_INJECT 才继续
-    let allowed = unsafe {
+    // v0.4.7：一次查表同时取 allow_all 与目标 uid 位标志，避免为 umount 再查一次。
+    let (allow_all, uid_flags) = unsafe {
         let allow_all = ZYGOTE_PID
             .get(&ALLOW_ALL_KEY)
             .map_or(false, |v| v & VAL_ALLOW_ALL != 0);
-        allow_all
-            || ZYGOTE_PID
-                .get(&(gid | UID_KEY_TAG))
-                .map_or(false, |v| v & BIT_INJECT != 0)
+        let uid_flags = ZYGOTE_PID
+            .get(&(gid | UID_KEY_TAG))
+            .map(|v| *v)
+            .unwrap_or(0);
+        (allow_all, uid_flags)
     };
-    if !allowed {
-        telem_add(TELEM_TP_SKIP_UID, 1);
-        record_probe(probe_start);
-        return 0; // 非白名单：直接放行，零停顿
-    }
+    let want_inject = allow_all || (uid_flags & BIT_INJECT != 0);
+    let want_umount = (uid_flags & BIT_UMOUNT != 0)
+        && is_umount_eligible_uid(gid as u32);
 
-    telem_add(TELEM_TP_HIT, 1);
+    if want_inject {
+        telem_add(TELEM_TP_HIT, 1);
 
-    mark_child(pid, ProcessState::Injected as u32, now_ms());
+        mark_child(pid, ProcessState::Injected as u32, now_ms());
 
-    stop_current();
-    if !emit(ctx, EbpfEvent::RequireInjectTp(pid, gid)) {
-        if IS_DEBUG {
-            error!(ctx, "failed to require inject (setresgid)");
+        stop_current();
+        if !emit(ctx, EbpfEvent::RequireInjectTp(pid, gid)) {
+            if IS_DEBUG {
+                error!(ctx, "failed to require inject (setresgid)");
+            }
+            resume_current();
         }
-        resume_current();
+        // 若该 UID 同时带 BIT_UMOUNT，用户态在注入完成、SIGCONT 前顺带卸载。
+    } else if want_umount {
+        // 仅卸载不注入：银行/检测/风控 App 也走独立 mount namespace 精准卸载。
+        mark_child(pid, ProcessState::Injected as u32, now_ms());
+        stop_current();
+        if !emit(ctx, EbpfEvent::RequireUmount(pid, gid)) {
+            if IS_DEBUG {
+                error!(ctx, "failed to require umount (setresgid)");
+            }
+            resume_current();
+        }
+    } else {
+        telem_add(TELEM_TP_SKIP_UID, 1);
     }
     record_probe(probe_start);
     0
@@ -665,36 +624,6 @@ pub fn handle_kretprobe_setresgid(ctx: ProbeContext) -> u32 {
         return 0;
     }
     handle_setresgid_hit(&ctx)
-}
-
-
-/// v0.2.0（任务 1 只读探针）：setresuid 返回瞬间发一条采样请求。
-///
-/// 这是 tracepoint 档位的前置实验：不挂 uprobe、不改返回地址、不 SIGSTOP，
-/// 只让用户态在事件到达后做一次只读采样（GETREGS + 读栈），用于在真机上
-/// 确认"tracepoint 时刻能否拿到可用的 pc/sp/lr 与 libandroid_runtime 栈帧"。
-///
-/// 过滤策略：eBPF 只做 syscall 号 + 返回值为 0 的粗筛（setresuid 本身低频），
-/// 白名单 uid 的判定交给用户态（它才能读 /proc/<pid>/status）。
-#[tracepoint]
-pub fn handle_sys_exit_setresuid_probe(ctx: TracePointContext) -> u32 {
-    let event: &SyscallExitEvent = ctx.as_event();
-
-    // setresuid: arm64 147 / arm32 208 / x86_64-64 117 / x86_32 208
-    let nr: i64 = if is_32_bit() { 208 } else { arch_select!(117, 147) };
-    if event.id != nr {
-        return 0;
-    }
-    // 只采成功返回：失败时 SpecializeCommon 会走错误分支，参考价值低。
-    if (event.return_value as i64) != 0 {
-        return 0;
-    }
-
-    let pid = current_pid();
-    if !emit(&ctx, EbpfEvent::TraceProbe(pid)) && IS_DEBUG {
-        error!(&ctx, "failed to emit trace probe");
-    }
-    0
 }
 
 

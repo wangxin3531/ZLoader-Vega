@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{c_char, CString};
 use std::mem::size_of;
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::os::unix::fs::MetadataExt;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -34,7 +34,7 @@ use tokio::io::unix::AsyncFd;
 use tokio::task;
 
 use ebpf_common::{EbpfEvent, UID_KEY_TAG, ALLOW_ALL_KEY,
-                  VAL_ZYGOTE, BIT_INJECT, VAL_ALLOW_ALL,
+                  VAL_ZYGOTE, BIT_INJECT, BIT_LOAD_PRIMARY, BIT_UMOUNT, VAL_ALLOW_ALL,
                   BIT_NATIVE_ARMED, BIT_NATIVE_INJECT, NATIVE_ARMED_KEY,
                   fnv1a_comm, native_hash_key,
                   TELEM_ZYGOTE_FORK, TELEM_TP_HIT, TELEM_TP_SKIP_UID,
@@ -54,7 +54,7 @@ const BOOTLOOP_DETECT_THRESHOLD: usize = 3;
 // 非主动软重启的同批成对退出另用 3 秒防抖，避免一次重启被算成两次崩溃。
 const SOFT_REBOOT_GRACE_SECS: u64 = 20;
 const ZYGOTE_CRASH_PAIR_DEBOUNCE: Duration = Duration::from_secs(3);
-const RUNTIME_VERSION: &str = "v0.4.6";
+const RUNTIME_VERSION: &str = "v0.5.0";
 
 // v0.2.2 三端统一状态源（runtime_state，key=value）。
 static RUNTIME_MODE: OnceLock<String> = OnceLock::new();
@@ -64,6 +64,10 @@ static CIRCUIT_OPEN: AtomicBool = AtomicBool::new(false);
 static CRASH_COUNT: AtomicUsize = AtomicUsize::new(0);
 static SCOPE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static SCOPE_COUNT_READY: AtomicBool = AtomicBool::new(false);
+/// v0.4.7：umount.list 生效 UID 集合；默认空集，行为与 v0.4.6 完全一致。
+static UMOUNT_UID_CACHE: OnceLock<Arc<RwLock<HashSet<i32>>>> = OnceLock::new();
+static UMOUNT_SCOPE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static UMOUNT_OK_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// v0.2.8：lifecycle 状态机。只允许任务书定义的 6 个取值。
 static LIFECYCLE: OnceLock<std::sync::Mutex<String>> = OnceLock::new();
 static RELOAD_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -215,9 +219,10 @@ fn runtime_state_body(
     mode: &str, loader_mode: &str, circuit: bool, crash_count: usize,
     scope_count: usize, lifecycle: &str, nested_zygote_skipped: usize,
     reload_count: usize, zn_modules: usize, btf: bool,
+    umount_scope: usize, umount_ok: usize,
 ) -> String {
     format!(
-        "version={RUNTIME_VERSION}\nmode={mode}\nloader_mode={loader_mode}\nbtf={}\ncircuit_open={}\nscope_count={scope_count}\nzn_modules={zn_modules}\n{}crash_count={crash_count}\nlifecycle={lifecycle}\nnested_zygote_skipped={nested_zygote_skipped}\nreload_count={reload_count}\nupdated_at={}\n",
+        "version={RUNTIME_VERSION}\nmode={mode}\nloader_mode={loader_mode}\nbtf={}\ncircuit_open={}\nscope_count={scope_count}\nzn_modules={zn_modules}\n{}crash_count={crash_count}\nlifecycle={lifecycle}\nnested_zygote_skipped={nested_zygote_skipped}\nreload_count={reload_count}\numount_scope={umount_scope}\numount_ok={umount_ok}\nupdated_at={}\n",
         if btf { 1 } else { 0 }, if circuit { 1 } else { 0 }, telem_line(), unix_epoch()
     )
 }
@@ -232,7 +237,8 @@ pub(crate) fn publish_runtime_state() {
         mode, loader_mode, circuit, crash_count, current_scope_count(),
         &lifecycle_value(), NESTED_ZYGOTE_SKIPPED.load(Ordering::Relaxed),
         RELOAD_COUNT.load(Ordering::Relaxed), ZN_COUNT.load(Ordering::Relaxed),
-        BTF_READY.load(Ordering::Relaxed),
+        BTF_READY.load(Ordering::Relaxed), umount_scope_count(),
+        UMOUNT_OK_COUNT.load(Ordering::Relaxed),
     );
     write_atomic(&format!("{}/runtime_state", state_dir()), &body);
 }
@@ -401,17 +407,6 @@ fn report_fatal(msg: &str) {
     }
 }
 
-
-/// v0.2.0：从 /proc/<pid>/status 读实时 Uid（只读，用于探针白名单判定）。
-fn read_proc_uid(pid: i32) -> Option<i32> {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("Uid:") {
-            return rest.split_whitespace().next()?.parse::<i32>().ok();
-        }
-    }
-    None
-}
 
 fn attach_tracepoint(bpf: &mut Ebpf, category: &str, name: &str) -> Result<TracePointLinkId> {
     let program_name = &format!("handle_{category}_{name}");
@@ -1001,6 +996,20 @@ fn staged_zn_entries() -> Vec<RuntimeZnEntry> {
         .unwrap_or_default()
 }
 
+/// v0.4.9：NativeExec 热路径只需找到命中的单条；按引用遍历，未命中时
+/// 不再克隆整个 ZN 清单。
+fn find_staged_zn_entry(exe: &str) -> Option<RuntimeZnEntry> {
+    let lock = ZN_STAGED.get()?;
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    guard.iter().find(|e| e.selector.matches_exe(exe)).cloned()
+}
+
+fn with_staged_zn_entries<R>(f: impl FnOnce(&[RuntimeZnEntry]) -> R) -> R {
+    let lock = ZN_STAGED.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    f(&guard)
+}
+
 fn native_key_of(selector: &ZnSelector) -> Option<i32> {
     let name = match selector {
         ZnSelector::Name(v) => v.as_str(),
@@ -1064,6 +1073,78 @@ pub(crate) fn refresh_zn_manifest() -> usize {
         scan.modules, scan.errors.len()
     ));
     publish_runtime_state();
+    n
+}
+
+fn umount_list_path() -> String {
+    format!("{}/umount.list", state_dir())
+}
+
+fn current_umount_uids() -> HashSet<i32> {
+    UMOUNT_UID_CACHE
+        .get()
+        .map(|c| c.read().unwrap_or_else(|e| e.into_inner()).clone())
+        .unwrap_or_default()
+}
+
+pub(crate) fn is_umount_uid(uid: i32) -> bool {
+    if uid < 0 {
+        return false;
+    }
+    // v0.4.9：直接在读锁护卫下判 contains，避免每次热路径深拷贝整个 HashSet。
+    UMOUNT_UID_CACHE
+        .get()
+        .map(|cache| {
+            cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&uid)
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn umount_scope_count() -> usize {
+    UMOUNT_SCOPE_COUNT.load(Ordering::Relaxed)
+}
+
+pub(crate) fn note_umount_success(count: usize) {
+    if count > 0 {
+        UMOUNT_OK_COUNT.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+fn install_umount_uids(uids: Vec<i32>) -> usize {
+    let n = uids.len();
+    let set: HashSet<i32> = uids.into_iter().collect();
+    *UMOUNT_UID_CACHE
+        .get_or_init(|| Arc::new(RwLock::new(HashSet::new())))
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = set;
+    UMOUNT_SCOPE_COUNT.store(n, Ordering::Relaxed);
+    n
+}
+
+fn umount_has_wildcard(text: &str) -> bool {
+    text.lines()
+        .any(|line| line.split('#').next().unwrap_or("").trim() == "*")
+}
+
+/// 启动/热更新共用：读取 umount.list + packages.list，解析成 UID 集合。
+pub(crate) fn refresh_umount_manifest() -> usize {
+    let path = umount_list_path();
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let packages = std::fs::read_to_string(PACKAGES_LIST).unwrap_or_default();
+    if umount_has_wildcard(&text) {
+        warn!("umount.list 含 *，通配符不安全，已忽略");
+    }
+    let entries = crate::umount::parse_umount_list(&text);
+    let uids = crate::umount::resolve_umount_uids(&entries, &packages);
+    let n = install_umount_uids(uids);
+    if n > 0 {
+        info!("umount.list: scope={n} (默认关；仅显式 opt-in 的普通 App 生效)");
+    } else {
+        debug!("umount.list: scope=0，umount 全关");
+    }
     n
 }
 
@@ -1256,6 +1337,23 @@ fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<()> {
             ));
             report.push_str(&format!("read allow.list failed: {err}\n"));
         }
+    }
+
+    // v0.4.7：把 umount.list 的 BIT_UMOUNT 合并进同一张 ZYGOTE_PID。
+    // 即便 allow.list 为空，umount 目标也必须能独立置位；默认空集时零改动。
+    let umount_uids = current_umount_uids();
+    let mut umount_seeded = 0usize;
+    for uid in &umount_uids {
+        let key = *uid | UID_KEY_TAG;
+        let cur = zygotes.get(&key, 0).unwrap_or(0);
+        if cur & BIT_UMOUNT == 0 {
+            zygotes.insert(key, cur | BIT_UMOUNT, 0)?;
+            umount_seeded += 1;
+        }
+    }
+    if !umount_uids.is_empty() {
+        info!("umount.list seeded {umount_seeded}/{} uid(s)", umount_uids.len());
+        report.push_str(&format!("umount scope = {} (seeded {umount_seeded})\n", umount_uids.len()));
     }
 
     let _ = std::fs::write(format!("{}/seed.log", state_dir()), &report);
@@ -1599,13 +1697,27 @@ fn batch_update_scope<M: IterableMap<i32, u8>>(
     }
 }
 
+/// v0.4.7：BIT_INJECT / BIT_UMOUNT 正交合并；保留 VAL_ALLOW_ALL 与历史 BIT_LOAD_PRIMARY。
+/// 返回 0 表示该 UID key 已无任何作用，应删除。
+fn merge_scope_bits(cur: u8, want_inject: bool, want_umount: bool) -> u8 {
+    let mut next = cur & (VAL_ALLOW_ALL | BIT_LOAD_PRIMARY);
+    if want_inject {
+        next |= BIT_INJECT;
+    }
+    if want_umount {
+        next |= BIT_UMOUNT;
+    }
+    next
+}
+
 /// 对 ZYGOTE_PID eBPF map 做原子增量增删。
-/// 铁律：value==1（zygote pid）一律跳过；只对 value==2/3 做增删。
-/// 返回 (added, removed, total_whitelist_keys)。
+/// 铁律：value==1（zygote pid）一律跳过；UID key 的 BIT_INJECT / BIT_UMOUNT 差分更新。
+/// 返回 (added, removed, total_inject_keys)。
 fn apply_scope_map(
     map: &mut ScopeMap,
     wanted_keys: &HashSet<i32>,
     want_allow_all: bool,
+    umount_keys: &HashSet<i32>,
 ) -> (usize, usize, usize) {
     let existing: Vec<i32> = map.keys().filter_map(|k| k.ok()).collect();
     let mut added = 0usize;
@@ -1613,51 +1725,84 @@ fn apply_scope_map(
 
     for key in existing {
         let value = map.get(&key, 0).unwrap_or(0);
-        // v0.2.0：位标志判定。zygote pid 不带 BIT_INJECT，所以"有 BIT_INJECT
-        // 才是白名单条目"这一条同时把 zygote 天然排除在外。
-        if value & BIT_INJECT == 0 && value & VAL_ALLOW_ALL == 0 {
-            continue; // 不是白名单条目（zygote pid 或历史脏值），绝不动
+        if key == ALLOW_ALL_KEY {
+            let keep = want_allow_all && value & VAL_ALLOW_ALL != 0;
+            if !keep && map.remove(&key).is_ok() {
+                removed += 1;
+            }
+            continue;
         }
-        let keep = (wanted_keys.contains(&key) && value & BIT_INJECT != 0)
-            || (key == ALLOW_ALL_KEY && want_allow_all && value & VAL_ALLOW_ALL != 0);
-        if !keep && map.remove(&key).is_ok() {
-            removed += 1;
+        // 只处理 UID key；zygote pid、原生负 key 与遥测负 key 绝不触碰。
+        if key & UID_KEY_TAG == 0 || key < 0 {
+            continue;
+        }
+        let want_inject = wanted_keys.contains(&key);
+        let want_umount = umount_keys.contains(&key);
+        let desired = merge_scope_bits(value, want_inject, want_umount);
+        if desired == 0 {
+            if map.remove(&key).is_ok() {
+                removed += 1;
+            }
+            continue;
+        }
+        if desired != value {
+            if map.insert(key, &desired, 0).is_ok() {
+                if value & BIT_INJECT == 0 && desired & BIT_INJECT != 0 {
+                    added += 1;
+                }
+                if value & BIT_INJECT != 0 && desired & BIT_INJECT == 0 {
+                    removed += 1;
+                }
+            }
         }
     }
 
-    let mut add_keys: Vec<i32> = Vec::new();
-    for key in wanted_keys {
+    // 新增 key 分两批：只含 BIT_INJECT 的走 batch；带 BIT_UMOUNT 的逐条写，
+    // 避免 batch 的统一 value 覆盖掉另一条正交位。
+    let mut plain_add_keys: Vec<i32> = Vec::new();
+    for key in wanted_keys.iter().chain(umount_keys.iter()) {
+        if *key & UID_KEY_TAG == 0 || *key < 0 {
+            continue;
+        }
         let cur = map.get(key, 0).ok().unwrap_or(0);
-        if cur & BIT_INJECT == 0 {
-            add_keys.push(*key);
+        let want_inject = wanted_keys.contains(key);
+        let want_umount = umount_keys.contains(key);
+        let desired = merge_scope_bits(cur, want_inject, want_umount);
+        if cur != 0 || desired == 0 {
+            continue;
+        }
+        if desired & BIT_UMOUNT != 0 {
+            if map.insert(*key, &desired, 0).is_ok() && desired & BIT_INJECT != 0 {
+                added += 1;
+            }
+        } else {
+            plain_add_keys.push(*key);
         }
     }
 
-    if add_keys.len() >= BATCH_UPDATE_THRESHOLD {
-        match batch_update_scope(map, &add_keys, BIT_INJECT) {
+    if plain_add_keys.len() >= BATCH_UPDATE_THRESHOLD {
+        match batch_update_scope(map, &plain_add_keys, BIT_INJECT) {
             Ok(()) => {
-                added += add_keys.len();
+                added += plain_add_keys.len();
                 log_batch_probe("ok");
             }
             Err(errno) => {
-                // ENOSYS / EINVAL / EOPNOTSUPP 以及其它内核拒绝都无感回退；
-                // 只记录一次探测结果，不把内核差异升级成用户可见故障。
                 log_batch_probe(&format!("fallback(errno={errno})"));
-                for key in &add_keys {
-                    let cur = map.get(key, 0).ok().unwrap_or(0);
-                    if cur & BIT_INJECT == 0 && map.insert(key, &BIT_INJECT, 0).is_ok() {
+                for key in &plain_add_keys {
+                    if map.insert(*key, &BIT_INJECT, 0).is_ok() {
                         added += 1;
                     }
                 }
             }
         }
     } else {
-        for key in &add_keys {
-            if map.insert(key, &BIT_INJECT, 0).is_ok() {
+        for key in &plain_add_keys {
+            if map.insert(*key, &BIT_INJECT, 0).is_ok() {
                 added += 1;
             }
         }
     }
+
     if want_allow_all && map.get(&ALLOW_ALL_KEY, 0).ok().unwrap_or(0) & VAL_ALLOW_ALL == 0 {
         let _ = map.insert(&ALLOW_ALL_KEY, &VAL_ALLOW_ALL, 0);
     }
@@ -1870,9 +2015,12 @@ fn refresh_scope_from_disk(reason: &str) -> Result<(usize, usize, usize)> {
     write_scope_detail(&plan, &packages_text);
     let (wanted_keys, mut want_allow_all) = parse_scope_keys(&plan.merged, &packages_text);
     want_allow_all |= allow_all_flag;
+    refresh_umount_manifest();
+    let umount_keys: HashSet<i32> = current_umount_uids()
+        .iter().map(|uid| *uid | UID_KEY_TAG).collect();
     let (added, removed, total) = {
         let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-        apply_scope_map(&mut guard, &wanted_keys, want_allow_all)
+        apply_scope_map(&mut guard, &wanted_keys, want_allow_all, &umount_keys)
     };
 
     let log_path = format!("{state}/seed.log");
@@ -1948,6 +2096,7 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
     let expand_path = format!("{state}/expand_external_scope.flag");
     let allow_all_path = format!("{state}/allow_all.flag");
     let enabled_path = format!("{state}/enabled_modules.list");
+    let umount_path = format!("{state}/umount.list");
     let log_path = format!("{state}/seed.log");
 
     let log = |line: String| {
@@ -1968,6 +2117,7 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
         expand_path.clone(),
         allow_all_path.clone(),
         enabled_path.clone(),
+        umount_path.clone(),
     ];
     let initial_modules = enabled_module_ids();
     watch_paths.extend(module_scope_watch_paths(&initial_modules));
@@ -2010,7 +2160,7 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
 
     // 记录上一次已经应用的 (allow, packages, enabled, deny, expand_external, omk_expand, allow_all_flag)。
     // 内容签名仍保留：WebUI 原子替换文件时 mtime 可能不变，签名能防抖去重。
-    let mut last_sig: Option<(String, String, String, String, bool, bool, bool)> = None;
+    let mut last_sig: Option<(String, String, String, String, String, bool, bool, bool)> = None;
     // WebUI 的「装载路径」也要跟开关文件联动，不能只在启动时 publish 一次。
     let mut last_loader_mode = loader::use_elf_loader_enabled();
 
@@ -2070,6 +2220,7 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
         let allow_text = std::fs::read_to_string(&allow_path).unwrap_or_default();
         let packages_text = std::fs::read_to_string(PACKAGES_LIST).unwrap_or_default();
         let deny_text = std::fs::read_to_string(&deny_path).unwrap_or_default();
+        let umount_text = std::fs::read_to_string(&umount_path).unwrap_or_default();
         let expand_external = std::path::Path::new(&expand_path).exists()
             || common::scope::expand_flag_present(common::scope::AUTO_EXPAND_EXTERNAL_FLAG);
         let omk_expand = common::scope::expand_flag_present(common::scope::OMK_EXPAND_FLAG);
@@ -2085,7 +2236,7 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
         ).unwrap_or_default();
         let enabled_text = format!("{}\n--\n{}\n--\n{}", modules.join("\n"), extra, categories_text);
         let sig = (allow_text.clone(), packages_text.clone(), enabled_text,
-                   deny_text, expand_external, omk_expand, allow_all_flag);
+                   deny_text, umount_text.clone(), expand_external, omk_expand, allow_all_flag);
 
         if last_sig.as_ref() == Some(&sig) {
             continue; // 内容没变，不写 map、不写日志
@@ -2097,15 +2248,23 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
         write_scope_detail(&plan, &packages_text);
         let (wanted_keys, mut want_allow_all) = parse_scope_keys(&plan.merged, &packages_text);
         want_allow_all |= allow_all_flag;
+        if umount_has_wildcard(&umount_text) {
+            warn!("umount.list 含 *，通配符不安全，已忽略");
+        }
+        let umount_entries = crate::umount::parse_umount_list(&umount_text);
+        let umount_uids = crate::umount::resolve_umount_uids(&umount_entries, &packages_text);
+        let umount_scope = install_umount_uids(umount_uids);
+        let umount_keys: HashSet<i32> = current_umount_uids()
+            .iter().map(|uid| *uid | UID_KEY_TAG).collect();
         // 锁内只做同步 map 操作，不跨 await
         let (added, removed, total) = {
             let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-            apply_scope_map(&mut guard, &wanted_keys, want_allow_all)
+            apply_scope_map(&mut guard, &wanted_keys, want_allow_all, &umount_keys)
         };
 
         last_sig = Some(sig);
         log(format!(
-            "applied: added={added} removed={removed} total={total} allow_all={want_allow_all} uids={} denied={} expand_external={} ({backend})",
+            "applied: added={added} removed={removed} total={total} allow_all={want_allow_all} umount_scope={umount_scope} uids={} denied={} expand_external={} ({backend})",
             wanted_keys.len(), plan.denied.len(), plan.expand_external
         ));
         for d in &plan.denied {
@@ -2326,9 +2485,12 @@ async fn spawn_scope_server(map: std::sync::Arc<std::sync::Mutex<ScopeMap>>) {
         );
         let plan = scope_plan(&entries.join("\n"), expand_external);
         let (wanted_keys, want_allow_all) = parse_scope_keys(&plan.merged, &packages_text);
+        refresh_umount_manifest();
+        let umount_keys: HashSet<i32> = current_umount_uids()
+            .iter().map(|uid| *uid | UID_KEY_TAG).collect();
         let (added, removed, total) = {
             let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-            apply_scope_map(&mut guard, &wanted_keys, want_allow_all)
+            apply_scope_map(&mut guard, &wanted_keys, want_allow_all, &umount_keys)
         };
         let _ = atomic_write_allow(&allow_path, &entries);
         // scope.sock 是 Vector-ZD 推作用域的主通道，分流清单只跟原始条目走。
@@ -2602,6 +2764,7 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
     init_reload_count();
     // ZN 清单必须在 eBPF 前置挂载前扫描，决定是否挂 sched_process_exec。
     refresh_zn_manifest();
+    refresh_umount_manifest();
 
     // v1.0.5：Pre-flight 体检先落盘，再碰 eBPF。
     // 后面任何一步失败（内核缺 CONFIG、符号对不上、SDK 不支持），
@@ -2758,30 +2921,6 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
     // 往指令里塞无效 fd → "fd 13 is not pointing to valid bpf_map / processed 0 insns"。
     // 所以这里用 map_mut 借用，map 留在集合里。
     seed_existing_zygotes(&mut ebpf)?;
-
-    // ---- v0.2.0：tracepoint 只读探针（默认关闭，probe_tp.flag 显式开启） ----
-    //
-    // 这是 tracepoint 档位的**真机取数**前置：只挂 raw_syscalls:sys_exit，
-    // 事件到达后由用户态做一次纯只读采样，不参与任何注入决策。
-    // 与 uprobe 并存是刻意的——探针本身不改变稳态注入，出问题只需删 flag。
-    let probe_tp_flag = "/dev/zloader-lsposed/probe_tp.flag";
-    if std::path::Path::new(probe_tp_flag).exists() {
-        let program: &mut TracePoint = ebpf
-            .program_mut("handle_sys_exit_setresuid_probe")
-            .context("probe_tp: 程序不存在")?
-            .try_into()?;
-        program.load().context("probe_tp: load 失败")?;
-        match program.attach("raw_syscalls", "sys_exit") {
-            Ok(id) => {
-                info!("probe_tp attached: {id:?}");
-                crate::loader::tlog("probe_tp: raw_syscalls/sys_exit 已挂载（只读采样）".to_string());
-            }
-            Err(err) => {
-                // 探针失败不能影响主链：只记录，不返回错误
-                error!("probe_tp attach failed: {err:#}");
-            }
-        }
-    }
 
     // 全局挂一次（pid=None），不按进程逐个 attach。
     // 这样不需要"先停住所有 fork、再挂 uprobe、再放行"那一套，
@@ -3129,7 +3268,7 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                     let shared = std::sync::Arc::new(std::sync::Mutex::new(scope_map));
                     let _ = SCOPE_MAP.set(shared.clone());
                     // ZN 负 key 必须在 SCOPE_MAP 建立后写入；take_map 之前写不了。
-                    apply_native_keys(&[], &staged_zn_entries());
+                    with_staged_zn_entries(|entries| apply_native_keys(&[], entries));
                     // ① 轮询后端（冷启动 + WebUI 手工编辑兼容回退）
                     task::spawn(spawn_allowlist_hotreload(shared.clone()));
                     // ② scope.sock 直连服务端（Vector-ZD 推送，毫秒级生效）
@@ -3209,14 +3348,27 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
     ).context("SIGTERM handler")?;
 
     loop {
-        // WebUI / Action 删除 circuit_open.state 后无需重启守护进程：下一轮自动恢复注入。
-        if circuit.is_open() && !std::path::Path::new(&circuit_state_path).exists() {
-            circuit.reset();
-            CIRCUIT_OPEN.store(false, Ordering::Relaxed);
-            CRASH_COUNT.store(0, Ordering::Relaxed);
-            set_lifecycle(LIFECYCLE_ACTIVE);
-            publish_runtime_state();
-            crate::loader::tlog("[circuit] 状态文件已删除，熔断解除，恢复注入".to_string());
+        // v0.4.8：冷却窗口到点自动复位；WebUI / Action 删除 circuit_open.state
+        // 仍可立即手动解除。两条路径都在下一轮恢复注入。
+        if circuit.is_open() {
+            let cooled = circuit.try_close_after_cooldown(Instant::now());
+            let state_removed = !std::path::Path::new(&circuit_state_path).exists();
+            if cooled || state_removed {
+                if cooled {
+                    let _ = std::fs::remove_file(&circuit_state_path);
+                }
+                CIRCUIT_OPEN.store(false, Ordering::Relaxed);
+                CRASH_COUNT.store(0, Ordering::Relaxed);
+                set_lifecycle(LIFECYCLE_ACTIVE);
+                publish_runtime_state();
+                if cooled {
+                    crate::loader::tlog(
+                        "[circuit] 冷却窗口已到点，自动复位，恢复注入".to_string()
+                    );
+                } else {
+                    crate::loader::tlog("[circuit] 状态文件已删除，熔断解除，恢复注入".to_string());
+                }
+            }
         }
 
         // v0.2.1：RingBuf / PerfEventArray 统一由 EventSource 读取。
@@ -3396,60 +3548,11 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                         });
                     }
                 }
-                EbpfEvent::TraceProbe(pid) => {
-                    // v0.2.0 只读探针：判断白名单后再采样，采样过程不改目标进程任何状态。
-                    // 注意这里是 try block 内部，不能用 continue 跳出，统一用嵌套 if。
-                    if std::path::Path::new("/dev/zloader-lsposed/probe_tp.flag").exists() {
-                        let uid = read_proc_uid(pid).unwrap_or(-1);
-                        // v0.2.0 修复：复用热更新的已解析白名单（UID 位标志），
-                        // 不再按 allow.list 文本匹配数字/uid:xxx —— 包名条目会漏。
-                        let allowed = SCOPE_MAP
-                            .get()
-                            .map(|m| {
-                                let g = m.lock().unwrap_or_else(|e| e.into_inner());
-                                let all = g
-                                    .get(&ALLOW_ALL_KEY, 0)
-                                    .ok()
-                                    .map_or(false, |v| v & VAL_ALLOW_ALL != 0);
-                                let want = g
-                                    .get(&(uid | UID_KEY_TAG), 0)
-                                    .ok()
-                                    .map_or(false, |v| v & BIT_INJECT != 0);
-                                all || want
-                            })
-                            .unwrap_or(false);
-                        if allowed {
-                            task::spawn_blocking(move || {
-                                match crate::loader::probe_trace_snapshot(pid) {
-                                    Ok(line) => {
-                                        let ts = std::time::SystemTime::now()
-                                            .duration_since(std::time::UNIX_EPOCH)
-                                            .map(|d| d.as_secs())
-                                            .unwrap_or(0);
-                                        let msg = format!("{ts} uid={uid} {line}\n");
-                                        use std::io::Write;
-                                        if let Ok(mut f) = std::fs::OpenOptions::new()
-                                            .create(true)
-                                            .append(true)
-                                            .open("/data/adb/zloader-vector/tp_probe.log")
-                                        {
-                                            let _ = f.write_all(msg.as_bytes());
-                                        }
-                                        info!("probe_tp: {line}");
-                                    }
-                                    Err(err) => warn!("probe_tp: pid={pid} 采样失败: {err:#}"),
-                                }
-                            });
-                        }
-                    }
-                }
                 EbpfEvent::NativeExec(pid) => {
                     let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
                         .map(|p| p.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    let matched = staged_zn_entries()
-                        .into_iter()
-                        .find(|e| e.selector.matches_exe(&exe));
+                    let matched = find_staged_zn_entry(&exe);
                     if matched.is_none() {
                         // eBPF 按 comm hash 触发，路径/同名 basename 可能更宽；
                         // 用户态必须二次精确校验，不匹配立即放行。
@@ -3477,25 +3580,62 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                         });
                     }
                 }
-                EbpfEvent::RequireUmount(pid) => {
-                    // 阶段 1 故意不卸载。
-                    //
-                    // 上游在这里 fork 一个 daemon，切进目标进程的 mount namespace，
-                    // 把"看起来像 KSU 模块挂载"的挂载点全部 MNT_DETACH 掉。
-                    // 这是**阶段 4 的隐藏功能**（让 App 看不到模块文件），
-                    // 而且它对**每个**进程都做，不管在不在注入白名单里。
-                    //
-                    // 2026-11-09 RMX5060 实测：filter_mounts_kernelsu() 把 /config、
-                    // /sys/fs/cgroup、/dev/memcg、/dev/cpuset 这些也判成了模块挂载
-                    // （挂载源是这个机型上 KSU 的 loop 设备），于是一路卸下去。
-                    // App 的 namespace 里没有 /sys/fs/cgroup 之后直接废掉 ——
-                    // 表现为开机卡在动画、sys.boot_completed 永远不置位，
-                    // 但 zygote / system_server 都还活着，非常难查。
-                    //
-                    // 阶段 1 只要"注入成功 + App 不崩"，不需要隐藏，所以这里只记日志。
-                    // 等阶段 4 要开这个功能时，必须先把 filter 收紧成只认真正的模块路径，
-                    // 并且只对白名单内的进程做。
-                    debug!("[{pid}] umount event ignored (阶段 1 不卸挂载)");
+                EbpfEvent::RequireUmount(pid, uid) => {
+                    // v0.4.7：eBPF 已把目标 SIGSTOP；任何分支都必须最终 SIGCONT。
+                    if circuit.is_open() {
+                        crate::loader::tlog(format!(
+                            "[{pid}] umount skipped: circuit open, SIGCONT (uid={uid})"
+                        ));
+                        if let Err(err) = kill(Pid::from_raw(pid), Signal::SIGCONT) {
+                            warn!("[{pid}] umount circuit-open SIGCONT failed: {err}");
+                        }
+                    } else if uid < 0 || !is_umount_uid(uid) {
+                        crate::loader::tlog(format!(
+                            "[{pid}] umount skipped: uid not in umount.list (uid={uid}), SIGCONT"
+                        ));
+                        if let Err(err) = kill(Pid::from_raw(pid), Signal::SIGCONT) {
+                            warn!("[{pid}] umount skip SIGCONT failed: {err}");
+                        }
+                    } else {
+                        // v0.4.8：卸载可能耗时数百毫秒，绝不能在主 eBPF 事件循环里 await。
+                        // 与 RequireInjectTp / NativeExec 一致，先 spawn 异步任务，任务内再
+                        // spawn_blocking 执行 fork+setns+umount；结束前无条件 SIGCONT。
+                        task::spawn(async move {
+                            let result = task::spawn_blocking(move || {
+                                crate::umount::umount_process_mounts(pid, uid as u32)
+                            }).await;
+                            match result {
+                                Ok(Ok(outcome)) => {
+                                    let ok = outcome.succeeded();
+                                    if ok > 0 {
+                                        note_umount_success(ok);
+                                        // 白名单 App 数量少，成功卸载后立即刷新一次，
+                                        // 让 WebUI 的 umount_ok 无需等 5 秒节流。
+                                        publish_runtime_state();
+                                    }
+                                    crate::loader::tlog(format!(
+                                        "[{pid}] umount uid={uid} outcome={outcome:?}"
+                                    ));
+                                    if matches!(outcome, crate::umount::UmountOutcome::Done { .. }) {
+                                        info!("[{pid}] umount done: {outcome:?}");
+                                    } else {
+                                        debug!("[{pid}] umount: {outcome:?}");
+                                    }
+                                }
+                                Ok(Err(err)) => {
+                                    warn!("[{pid}] umount failed: {err:#}");
+                                    crate::loader::tlog(format!("[{pid}] umount failed: {err:#}"));
+                                }
+                                Err(join) => {
+                                    warn!("[{pid}] umount join error: {join}");
+                                    crate::loader::tlog(format!("[{pid}] umount join error: {join}"));
+                                }
+                            }
+                            if let Err(err) = kill(Pid::from_raw(pid), Signal::SIGCONT) {
+                                warn!("[{pid}] umount post SIGCONT failed: {err}");
+                            }
+                        });
+                    }
                 }
             }
 
@@ -3710,11 +3850,13 @@ mod runtime_state_tests {
     fn runtime_state_formats_lifecycle_and_reload_counters() {
         let body = runtime_state_body(
             "tracepoint", "elf_loader", false, 2, 7, LIFECYCLE_LATE_LOAD, 3, 4, 1, true,
+            2, 9,
         );
         for line in [
-            "version=v0.4.6", "mode=tracepoint", "loader_mode=elf_loader", "btf=1",
+            "version=v0.5.0", "mode=tracepoint", "loader_mode=elf_loader", "btf=1",
             "circuit_open=0", "scope_count=7", "zn_modules=1", "crash_count=2",
             "lifecycle=late_load", "nested_zygote_skipped=3", "reload_count=4",
+            "umount_scope=2", "umount_ok=9",
         ] {
             assert!(body.lines().any(|l| l == line), "missing {line}: {body}");
         }
@@ -3723,20 +3865,32 @@ mod runtime_state_tests {
         for mode in ["fexit", "kretprobe"] {
             let exact = runtime_state_body(
                 mode, "default", false, 0, 0, LIFECYCLE_ACTIVE, 0, 0, 0, true,
+                0, 0,
             );
             assert!(exact.lines().any(|l| l == format!("mode={mode}")), "missing mode={mode}: {exact}");
         }
         let open = runtime_state_body(
             "uprobe_fallback", "default", true, 9, 0, LIFECYCLE_CIRCUIT_OPEN, 0, 1, 0, false,
+            0, 0,
         );
         assert!(open.contains("circuit_open=1"));
         assert!(open.contains("lifecycle=circuit_open"));
         assert!(open.contains("btf=0"));
         let uprobe = runtime_state_body(
             "uprobe", "default", false, 0, 0, LIFECYCLE_ACTIVE, 0, 0, 0, true,
+            0, 0,
         );
         assert!(uprobe.lines().any(|l| l == "mode=uprobe"));
         assert!(uprobe.lines().any(|l| l == "btf=1"));
+    }
+
+    #[test]
+    fn merge_scope_bits_is_orthogonal_and_reversible() {
+        assert_eq!(merge_scope_bits(0, true, true), BIT_INJECT | BIT_UMOUNT);
+        assert_eq!(merge_scope_bits(BIT_INJECT | BIT_UMOUNT, true, false), BIT_INJECT);
+        assert_eq!(merge_scope_bits(BIT_INJECT | BIT_UMOUNT, false, true), BIT_UMOUNT);
+        assert_eq!(merge_scope_bits(BIT_INJECT | BIT_UMOUNT, false, false), 0);
+        assert_eq!(merge_scope_bits(BIT_LOAD_PRIMARY | BIT_INJECT, true, false), BIT_LOAD_PRIMARY | BIT_INJECT);
     }
 
     #[test]
@@ -3813,5 +3967,104 @@ ffffffff T __arm64_compat_sys_setresgid32
             select_setresgid_kprobe_targets("ffffffff T __arm64_sys_setresgid\n", true),
             vec!["__arm64_sys_setresgid"]
         );
+    }
+
+    #[test]
+    fn property_scope_plan_flat_deny_and_extra_removal() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+        }
+
+        let mut rng = SplitMix64(0x5C0F_0008_0000_0006);
+        let pool = ["com.example.a", "com.example.b", "com.example.c",
+                    "uid:1000", "uid:10123", "*"];
+        for _ in 0..500 {
+            let n = (rng.next_u64() % 8 + 1) as usize;
+            let mut allow_text = String::from("# allow list\n\n");
+            let mut allow_items: Vec<String> = Vec::new();
+            for _ in 0..n {
+                let item = pool[(rng.next_u64() as usize) % pool.len()];
+                allow_text.push_str(&format!("  {item}  \n"));
+                if !allow_items.contains(&item.to_string()) {
+                    allow_items.push(item.to_string());
+                }
+            }
+            let deny_count = (rng.next_u64() % 4) as usize;
+            let mut deny_entries: Vec<String> = Vec::new();
+            for _ in 0..deny_count {
+                let item = pool[(rng.next_u64() as usize) % pool.len()];
+                if !deny_entries.contains(&item.to_string()) {
+                    deny_entries.push(item.to_string());
+                }
+            }
+            let mut extras_all = Vec::new();
+            for _ in 0..(rng.next_u64() % 5) {
+                let item = pool[(rng.next_u64() as usize) % pool.len()];
+                extras_all.push(ScopeExtra {
+                    entry: item.to_string(),
+                    origin: [ScopeOrigin::System, ScopeOrigin::External, ScopeOrigin::ModuleScope][
+                        (rng.next_u64() as usize) % 3],
+                    modules: vec![format!("mod{}", rng.next_u64() % 4)],
+                });
+            }
+            let plan = scope_plan_with_extras(&allow_text, &deny_entries, extras_all, true);
+
+            // base 只来自 allow.list，且绝不含任何 deny 项。
+            for entry in &plan.base_entries {
+                assert!(allow_items.contains(entry), "base entry invented: {entry}");
+                assert!(!deny_entries.contains(entry), "deny leaked into base: {entry}");
+            }
+            // extras 只去掉 deny，不得凭空出现在 base_entries。
+            for extra in &plan.extras {
+                if !allow_items.contains(&extra.entry) {
+                    assert!(!plan.base_entries.contains(&extra.entry),
+                            "extra not in allow.list must not appear in base: {}", extra.entry);
+                }
+                assert!(!deny_entries.contains(&extra.entry),
+                        "deny leaked into extras: {}", extra.entry);
+            }
+            // merged 是 base 与 kept extras 的并集，无重复、无 deny。
+            for entry in &plan.merged {
+                assert!(!deny_entries.contains(entry), "deny leaked into merged: {entry}");
+                assert!(plan.base_entries.contains(entry)
+                        || plan.extras.iter().any(|e| &e.entry == entry),
+                        "merged entry invented: {entry}");
+            }
+            for entry in &plan.base_entries {
+                assert!(plan.merged.contains(entry), "base entry missing from merged: {entry}");
+            }
+            let mut dedup = plan.merged.clone();
+            dedup.sort();
+            let before = dedup.len();
+            dedup.dedup();
+            assert_eq!(before, dedup.len(), "merged has duplicate entries");
+            for entry in &plan.denied {
+                assert!(deny_entries.contains(entry), "denied entry not in deny list: {entry}");
+            }
+        }
+    }
+
+}
+
+#[cfg(test)]
+mod v049_umount_uid_tests {
+    use super::*;
+
+    #[test]
+    fn is_umount_uid_hit_miss_and_negative_uid_without_clone() {
+        install_umount_uids(vec![10_345]);
+        assert!(is_umount_uid(10_345));
+        assert!(!is_umount_uid(10_346));
+        assert!(!is_umount_uid(-1));
+        assert!(!is_umount_uid(0));
+        install_umount_uids(Vec::new());
+        assert!(!is_umount_uid(10_345));
     }
 }

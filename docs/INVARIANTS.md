@@ -1,0 +1,206 @@
+# ZLoader-Vega 核心不变量清单（v0.5.0）
+
+本文件把散落在代码、测试与打包门禁中的隐含约束固化为 10 条可复核的不变量。每条均给出声明、前置条件与断言、证明/反例排查，以及至少一项自动化测试或静态门禁的 1-to-1 映射。测试名可在对应 Rust 文件中直接检索；门禁名可在 `tools/pack_zl_v020.py` 中直接检索。
+
+## INV-01 eBPF 六键空间绝对不相交
+
+**声明**：`pid > 0`、`uid | UID_KEY_TAG`、`ALLOW_ALL_KEY(-1)`、`NATIVE_ARMED_KEY(i32::MIN)`、`TELEM_KEY_BASE..=TELEM_KEY_END`、`native_hash_key(fnv1a_comm)` 六个键域两两互斥；任何 PID 增长、UID 版本变化或 comm 哈希碰撞都不能删除白名单项或污染遥测槽。
+
+**前置条件与断言**：
+
+- `UID_KEY_TAG = 1 << 30`，真实 PID 上界远低于该值；`pid < UID_KEY_TAG`。
+- `TELEM_KEY_BASE = i32::MIN + 0x100`，遥测区间宽度 16；`NATIVE_ARMED_KEY = i32::MIN`。
+- `NATIVE_HASH_KEY_BASE = i32::MIN + 0x1000`（`-2147479552`）；`NATIVE_HASH_KEY_MASK = 0x7fff_effe`。
+- `native_hash_key(hash) = NATIVE_HASH_KEY_BASE.wrapping_add((hash & NATIVE_HASH_KEY_MASK) as i32)`，值域严格落在负区间 `[-2147479552, -2]`，避开 `NATIVE_ARMED_KEY`、`TELEM_KEY_BASE..=TELEM_KEY_END`、`ALLOW_ALL_KEY` 与所有正 PID / UID 键域。
+- 断言：六个集合的交集为空；`BIT_INJECT` / `BIT_UMOUNT` 等位标志彼此正交，合并与拆分可逆。
+
+**证明要点 / 边界反例**：用整数区间与位掩码直接做集合运算即可证明；重点反例是 PID 回收后复用、UID 超过 1,000,000、comm 哈希高位碰撞、遥测桶越界。测试对固定 seed 的随机输入逐项检查，不使用概率性“跑很多次碰运气”。
+
+**1-to-1 自动化映射**：
+
+- `zloader/loader/common/src/lib.rs::telem_key_space_disjoint_from_pids_and_bucket_mapping`
+- `zloader/loader/common/src/lib.rs::property_six_key_spaces_are_disjoint_and_bits_are_orthogonal`
+- `zloader/loader/userspace/src/monitor.rs::merge_scope_bits_is_orthogonal_and_reversible`
+
+## INV-02 BPF Map 数量硬上限 = 5
+
+**声明**：eBPF 目标始终只有 4 张显式 `#[map]` 加 1 张 aya-log Map，共 5 张；不得为任何新功能重挂全局 `raw_syscalls/sys_exit` 或新增第六张 Map。
+
+**前置条件与断言**：
+
+- `zloader/loader/ebpf/src/main.rs` 中 `#[map]` 出现次数严格等于 4。
+- 构建后的 `bin/zloader` 不含被删除的 `handle_sys_exit_setresuid_probe` 符号。
+- aya 0.12 + Android GKI 的加载上限为 5 张 Map；超限会在 load 阶段直接失败，因此这是硬约束而非性能建议。
+
+**证明要点 / 边界反例**：源码静态计数 + 成品二进制反证双保险；反例是把遥测、白名单、ZN 清单各自拆成独立 Map，或恢复 TraceProbe 的 `raw_syscalls/sys_exit` 程序。
+
+**1-to-1 自动化映射**：
+
+- `tools/pack_zl_v020.py::v0.5.0：eBPF 显式 #[map] 严格 4（含 aya-log 共 5）`
+- `tools/pack_zl_v020.py::v0.5.0 废弃 TraceProbe 链路已清理`
+
+## INV-03 `SIGSTOP → SIGCONT` 全路径必达性
+
+**声明**：eBPF 任一 `stop_current()` 在事件 `emit` 失败时，内核侧必须立刻 `resume_current()`；用户态 `RequireInject` / `RequireInjectTp` / `RequireUmount` / `NativeExec` 的成功、早退、异常、超时、熔断分支都必须最终发出 `SIGCONT`，不得留下永久 T 状态进程。
+
+**前置条件与断言**：
+
+- eBPF 侧 `stop_current()` 与 `resume_current()` 成对出现；`emit` 返回 false 时走 `resume_current()`。
+- 用户态注入入口以 `ResumeGuard` 作为栈上守卫，`Drop` 无条件 `kill(pid, SIGCONT)`；显式早退分支另行补发。
+- `RequireUmount` 的子进程超时回收后，父分支仍执行 `SIGCONT`。
+- 断言：所有 `SIGSTOP` 路径都能在函数退出前到达至少一次 `SIGCONT`；重复 `SIGCONT` 对已运行进程是无害空操作。
+
+**证明要点 / 边界反例**：以控制流图检查每个 `return` / `?` 早退前的守卫生命周期；反例是 `emit` 失败后只记录日志、注入线程 panic、卸载子进程超时后父进程直接返回。
+
+**1-to-1 自动化映射**：
+
+- `zloader/loader/userspace/src/loader.rs::late_trace_is_server_only`（覆盖早退判定）
+- `zloader/loader/userspace/src/loader.rs::uprobe_real_uid_from_x1_is_not_empty_dispatch`
+- `tools/pack_zl_v020.py::v0.5.0：SIGSTOP/SIGCONT 守卫与早退分支静态门禁`
+
+## INV-04 内存隐匿严格 W^X + 原子替换
+
+**声明**：`conceal.rs` 用 `mremap(MREMAP_MAYMOVE | MREMAP_FIXED)` 原子替换映射；`perms_to_prot()` 对任何输入都不会同时返回 `PROT_WRITE | PROT_EXEC`。
+
+**前置条件与断言**：
+
+- `perms` 至少 3 字节；前 3 位分别映射 R/W/X；全无权限返回 `None`。
+- 若解析结果同时含 W 与 X（异常 `rwxp`），保守剥离 `PROT_WRITE`，只保留 R/X。
+- 替换后按原权限 `mprotect`；失败时再尝试去掉 W，绝不保留可写可执行页。
+- 断言：遍历全部 `r/w/x/-/p/s` 四位组合（6^4 = 1296 种），`(prot & W) && (prot & X)` 恒为 false。
+
+**证明要点 / 边界反例**：位运算分支穷举即可证明；反例是旧 maps 中被错误标记为 `rwxp` 的段、`mprotect` 第一次失败后的回退路径。
+
+**1-to-1 自动化映射**：
+
+- `zloader/common/src/conceal.rs::perms_to_prot_never_returns_wx_for_all_permutation_combinations`
+- `zloader/common/src/conceal.rs::perms_to_prot_strips_write_on_rwxp_and_keeps_expected_bits`
+
+## INV-05 ELF 缓存刷新零 `PROT_NONE` 越界
+
+**声明**：`exec_cache_ranges()` 输出严格页对齐、单调递增、只覆盖 `PF_X` 页；刷新指令缓存时绝不触碰段间 `PROT_NONE` 空洞，也不触碰非可执行数据页。
+
+**前置条件与断言**：
+
+- 输入为已解析的 `PT_LOAD` 段；只选 `p_flags & PF_X` 的段。
+- 起始地址向下页对齐，结束地址向上页对齐；相邻区间合并后仍单调不重叠。
+- 断言：每个输出区间 `start <= end`、`start % page == 0`、`end % page == 0`；区间并集不跨越非 X 段空洞。
+
+**证明要点 / 边界反例**：对段表做区间运算，页对齐是 `align_down/align_up` 的单调函数；反例是 16 KB 页设备、段尾不足一页、两个 X 段之间夹着 `PROT_NONE` 洞。
+
+**1-to-1 自动化映射**：
+
+- `zloader/api/lsposed-loader/src/elf_loader.rs::property_exec_cache_ranges_are_aligned_monotonic_and_cover_only_x_pages`
+
+## INV-06 安全版精准 Umount 四护栏零系统误杀
+
+**声明**：精准 Umount 只允许 UID 落在 `[10000, 90000)` 的普通 App；目标必须位于私有 Mount Namespace（`target != init && target != ppid`）；系统黑名单绝对否决；卸载在 async-signal-safe 子进程中执行并受超时回收。
+
+**前置条件与断言**：
+
+- UID 硬门槛拒绝 system/root/isolated 进程；`umount.list` 永不接受 `*`。
+- mountinfo 双层黑名单覆盖 `/config`、`/sys`、`/proc`、`/dev`、`/apex`、裸分区根。
+- 命名空间三路比对（target / init / 父进程）任一不满足即拒绝；子进程超时由父进程 `SIGKILL` 回收。
+- 断言：历史 RMX5060 挂载全部拒绝；`system_server` 与系统 UID 永不卸载；空派发路径也不漏卸载。
+
+**证明要点 / 边界反例**：以挂载点前缀树与 UID 区间做集合排除；反例是 overlay 的 `upperdir` 伪装、tmpfs 挂在 `/system` 子路径、裸 `/data` 分区、父进程命名空间相同。
+
+**1-to-1 自动化映射**：
+
+- `zloader/loader/userspace/src/umount.rs::namespace_guard_requires_private_target`
+- `zloader/loader/userspace/src/umount.rs::historical_rmx5060_mounts_are_all_rejected`
+- `zloader/loader/userspace/src/umount.rs::bare_partition_is_protected_even_for_overlay`
+- `zloader/loader/userspace/src/umount.rs::property_blacklist_zero_false_positive_and_empty_dispatch_never_misses`
+- `zloader/loader/userspace/src/umount.rs::property_umount_list_never_allows_star_or_system_uids`
+
+## INV-07 熔断器软重启免疫与崩溃必断
+
+**声明**：20 秒 `soft_reboot.ts` 保护窗内不误熔断；3 秒成对退出防抖只对真实连续崩溃计数；窗口外第三次计数崩溃必熔断，冷却到期后可自动复位。
+
+**前置条件与断言**：
+
+- 软重启标记时间戳在 20 秒内视为计划内重启，清零计数并跳过熔断。
+- 同一批成对退出（Zygote + 子进程）在 3 秒窗口内只计一次。
+- 第三次计数崩溃打开熔断；冷却结束后新崩溃重新计数。
+- 断言：保护窗边界 19/20/21 秒、成对退出 2.9/3.1 秒、第三次与冷却复位均确定。
+
+**证明要点 / 边界反例**：时间窗比较与计数状态机可直接枚举；反例是软重启标记过期、崩溃发生在成对退出窗口边缘、冷却期间继续累加。
+
+**1-to-1 自动化映射**：
+
+- `zloader/common/src/circuit.rs::circuit_breaker_trips_on_third_crash_in_window`
+- `zloader/common/src/circuit.rs::circuit_breaker_window_expires_and_resets_count`
+- `zloader/common/src/circuit.rs::property_skip_windows_never_open_and_cooldown_resets`
+- `zloader/loader/userspace/src/monitor.rs::soft_reboot_marker_window_20s_and_invalid_file`
+- `zloader/loader/userspace/src/monitor.rs::zygote_crash_pair_debounce_still_trips_on_third_counted_batch`
+
+## INV-08 作用域双轨隔离与 `deny.list` 绝对优先
+
+**声明**：`deny.list` 绝对否决；外部模块扩白只进入 extras，永不污染 `base_entries`（LSPosed 作用域）；`block_android_package=true` 时零 `system_server` 泄漏。
+
+**前置条件与断言**：
+
+- `base_entries` 只由主框架/基础作用域生成；外部扩展条目经 `module_scope_extras_only_accept_valid_entries` 过滤后单独存放。
+- `deny.list` 在合并阶段最后执行，命中即删除，不受扩白顺序影响。
+- `block_android_package` 只对 `android` / `system_server` 生效，且不误伤普通 App。
+- 断言：外部模块无法进入 base；deny 删除后不因 extras 重新出现；system_server 不会被 `block_android_package=false` 误删。
+
+**证明要点 / 边界反例**：以集合差与优先级顺序证明；反例是外部模块伪造 `system_server`、deny 条目带后缀、空 contexts 回退到 system_server。
+
+**1-to-1 自动化映射**：
+
+- `zloader/loader/userspace/src/monitor.rs::module_scope_never_enters_base_entries_or_lsposed_uids`
+- `zloader/loader/userspace/src/monitor.rs::module_scope_extras_only_accept_valid_entries`
+- `zloader/loader/userspace/src/monitor.rs::property_scope_plan_flat_deny_and_extra_removal`
+- `zloader/api/lsposed-loader/src/bin/zl_scope_sync.rs::property_block_android_package_never_leaks_android_or_system_server`
+- `zloader/api/lsposed-loader/src/bin/zl_scope_sync.rs::keymint_injector_empty_contexts_does_not_fallback_to_system_server`
+
+## INV-09 进程内缓存指纹失效单调性
+
+**声明**：`PACKAGES_CACHE`、`MODULE_SCOPES_CACHE`、`PAYLOAD_BLOB_CACHE`、`TlogWriter` 均按 `(mtime_ns, len)` 或 `(dev, ino)` 校验；文件删除、覆盖修改、日志轮转后自动刷新，不返回陈旧数据。
+
+**前置条件与断言**：
+
+- `packages.list` 指纹为 `(mtime_ns, len)`；miss 后重读并原子替换。
+- 模块作用域指纹由 enabled 清单 stat、scopes 目录 mtime、每个已加载 `<module>.list` stat 组成。
+- 载荷缓存命中返回同一 `Arc`；修改长度或 mtime 后返回新 `Arc`；删除后返回 `Err` 并清空条目。
+- `TlogWriter` 每 64 次写入或失败时核对 `(dev, ino)`，rename/unlink 后透明重开。
+- 断言：命中路径零重读、零大块拷贝；失效路径必定重建；删除路径不命中旧值。
+
+**证明要点 / 边界反例**：指纹是文件内容版本的必要条件而非充分条件；边界反例是“同长度同 mtime 的外部覆盖”、日志轮转后短写、目录 mtime 未更新的极端文件系统。实现选择保守：读后再次 stat，指纹不一致则不缓存本轮数据。
+
+**1-to-1 自动化映射**：
+
+- `zloader/loader/userspace/src/loader.rs::packages_cache_hits_and_multi_user_fallback_use_app_id_datadir`
+- `zloader/loader/userspace/src/loader.rs::packages_cache_stamp_changes_when_file_mtime_or_len_changes`
+- `zloader/loader/userspace/src/loader.rs::module_scopes_cache_matches_legacy_for_256_random_inputs`
+- `zloader/loader/userspace/src/loader.rs::module_scopes_cache_invalidates_after_scope_file_change`
+- `zloader/loader/userspace/src/loader.rs::load_payload_cache_hit_returns_same_arc`
+- `zloader/loader/userspace/src/loader.rs::load_payload_cache_invalidates_on_length_or_mtime_change`
+- `zloader/loader/userspace/src/loader.rs::load_payload_cache_clears_on_delete_then_recovers`
+- `zloader/loader/userspace/src/loader.rs::tlog_writer_reuses_fd_and_reopens_after_rename_rotation`
+
+## INV-10 升级零破坏与零静态 SELinux 污染
+
+**声明**：覆盖安装保留 `allow.list` / `deny.list` / `umount.list` / `enabled_modules.list` / `scopes/*`；`sepolicy.rule` 严格 0 条静态活跃规则；仅在非 Vector + 启用 HMA-OSS/ZygoteLoader 时按需动态 `ksud sepolicy patch`。
+
+**前置条件与断言**：
+
+- `customize.sh` 对五类用户数据只做缺失补种，不截断已有内容。
+- `after_specialize` 的 `CompanionFdCloseGuard` 在空参数、空模块、非法 FD、重复调用与 panic 展开等所有退出路径关闭 `companion_fd`，确保 `companion_fd` 归零、FD 净增为 0。
+- `sepolicy.rule` 去掉注释与空行后有效规则数 = 0；`execmem` 字面量不得出现在有效规则中。
+- 动态补丁只在 `primary_framework.id` 非 Vector 且目标模块启用时触发；失败不阻断开机。
+- 断言：升级安装后五类文件仍存在且内容不被覆盖；静态规则计数为 0。
+
+**证明要点 / 边界反例**：以“存在即保留、缺失才补种”的文件操作顺序证明；反例是升级时 `rm -rf $VARDIR`、`sepolicy.rule` 恢复旧 `execmem` 规则、`after_specialize` 空参数早退漏关 `companion_fd`、动态补丁无条件执行。
+
+**1-to-1 自动化映射**：
+
+- `tools/test_customize_preserve.sh` 用例：`覆盖安装：已有配置零改写，缺失项迁移，boot_guard 清理`
+- `tools/test_customize_preserve.sh` 用例：`vector_zd：跳过动态 execmem 补丁`
+- `tools/test_customize_preserve.sh` 用例：`zygisk_lsposed：按需补齐 system_server execmem`
+- `zloader/api/lsposed-loader/src/lib.rs::after_specialize_empty_args_closes_companion_fd`
+- `zloader/api/lsposed-loader/src/lib.rs::after_specialize_empty_modules_closes_companion_fd`
+- `zloader/api/lsposed-loader/src/lib.rs::after_specialize_invalid_and_repeated_close_is_idempotent`
+- `tools/pack_zl_v020.py::sepolicy 无 execmem（忽略注释行）`
+- `tools/pack_zl_v020.py::v0.5.0：升级保留与零静态 SELinux 门禁`
