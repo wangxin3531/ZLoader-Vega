@@ -3,8 +3,8 @@
 # 从 build_armv7.sh (Windows/MSYS) 移植：改本机 NDK/toolchain 路径 + Linux clang
 set -o pipefail
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
-NDK="${ZL_NDK:-/home/user/toolchains/android-sdk/ndk/29.0.14206865}"
-CARGO_BIN="${ZL_CARGO_BIN:-/home/user/toolchains/cargo/bin}"
+NDK="${ZL_NDK:-$HOME/toolchains/android-sdk/ndk/29.0.14206865}"
+CARGO_BIN="${ZL_CARGO_BIN:-$HOME/toolchains/cargo/bin}"
 WBIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
 TC="${ZL_RUSTUP_TC:-$HOME/.rustup/toolchains/nightly-2024-09-01-x86_64-unknown-linux-gnu}"
 

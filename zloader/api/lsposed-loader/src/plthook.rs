@@ -70,9 +70,17 @@ struct Entry {
     symbol: String,
     new_fn: usize,
     old_out: usize, // *mut *mut c_void 的地址，0 表示不要回填
+    /// v0.3.2：hook_by_base 的登记来源；0 表示普通 register。
+    /// 还原时只删除同一 base+symbol 的条目，不会误删标准 Zygisk 的 hook。
+    base_key: usize,
 }
 
 static REGISTRY: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+
+/// v0.3.2：`pltHook(base_addr, ...)` 的单次精确基址过滤。
+/// 0 表示普通 commit（按路径/正则匹配）；非 0 时 callback 只处理 dlpi_addr 相同的库。
+/// 所有调用都在 REGISTRY 锁内串行化，避免并发 pltHook 互相污染过滤条件。
+static ONLY_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 pub fn register(lib_pattern: &str, symbol: &str, new_fn: usize, old_out: usize) {
     if let Ok(mut r) = REGISTRY.lock() {
@@ -81,6 +89,7 @@ pub fn register(lib_pattern: &str, symbol: &str, new_fn: usize, old_out: usize) 
             symbol: symbol.to_string(),
             new_fn,
             old_out,
+            base_key: 0,
         });
     }
 }
@@ -335,11 +344,15 @@ unsafe extern "C" fn callback(
     if name.is_empty() {
         return 0;
     }
+    let only_base = ONLY_BASE.load(std::sync::atomic::Ordering::Acquire);
+    let base = info.dlpi_addr as usize;
+    if only_base != 0 && base != only_base {
+        return 0;
+    }
     if !regs.iter().any(|e| pattern_matches(&e.lib_pattern, &name)) {
         return 0;
     }
 
-    let base = info.dlpi_addr as usize;
     let phdr = info.dlpi_phdr;
     let phnum = info.dlpi_phnum as usize;
     if phdr.is_null() || phnum == 0 {
@@ -489,6 +502,55 @@ unsafe extern "C" fn callback(
     0
 }
 
+/// v0.3.2：按加载基址精确改一个 PLT/GOT 槽，供 `ZygiskNextAPI::pltHook` 使用。
+///
+/// `base` 是 `dl_iterate_phdr` 的 `dlpi_addr`（即 ELF load bias）。找不到该库、
+/// 或符号不存在时返回 false；不会触碰其它库。调用方负责单所有权检查。
+pub fn hook_by_base(
+    base: usize, symbol: &str, new_fn: usize, old_out: usize,
+) -> bool {
+    if base == 0 || symbol.is_empty() {
+        return false;
+    }
+    let mut regs = match REGISTRY.lock() {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    regs.push(Entry {
+        lib_pattern: "*".to_string(),
+        symbol: symbol.to_string(),
+        new_fn,
+        old_out,
+        base_key: base,
+    });
+    ONLY_BASE.store(base, std::sync::atomic::Ordering::Release);
+    let mut hooks = 0usize;
+    {
+        let mut data = (&mut *regs, &mut hooks);
+        unsafe {
+            libc::dl_iterate_phdr(Some(callback), &mut data as *mut _ as *mut c_void);
+        }
+    }
+    ONLY_BASE.store(0, std::sync::atomic::Ordering::Release);
+    // 没命中就撤回临时登记，避免污染后续 commit。
+    if hooks == 0 {
+        let _ = regs.pop();
+    }
+    drop(regs);
+    crate::abi::trace_api(&format!(
+        "zn pltHook: base={base:#x} symbol={symbol} hooks={hooks}"
+    ));
+    hooks > 0
+}
+
+/// v0.3.2：删除 hook_by_base 成功登记的条目（还原时调用）。
+/// 只匹配 base_key + symbol，不触碰普通 `register(dev/ino)` 的 hook。
+pub fn unhook_by_base(base: usize, symbol: &str) {
+    if let Ok(mut regs) = REGISTRY.lock() {
+        regs.retain(|e| !(e.base_key == base && e.symbol == symbol));
+    }
+}
+
 /// 32 位（armeabi-v7a）版本。
 ///
 /// 与 64 位不是"改几个常量"那么简单：
@@ -529,11 +591,15 @@ unsafe extern "C" fn callback(
     if name.is_empty() {
         return 0;
     }
+    let only_base = ONLY_BASE.load(std::sync::atomic::Ordering::Acquire);
+    let base = info.dlpi_addr as usize;
+    if only_base != 0 && base != only_base {
+        return 0;
+    }
     if !regs.iter().any(|e| pattern_matches(&e.lib_pattern, &name)) {
         return 0;
     }
 
-    let base = info.dlpi_addr as usize;
     let phdr = info.dlpi_phdr;
     let phnum = info.dlpi_phnum as usize;
     if phdr.is_null() || phnum == 0 {

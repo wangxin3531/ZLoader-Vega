@@ -66,7 +66,14 @@ impl AppSpecializeArgs {
     /// （system_server 里就是一次软重启）。未知版本号一律按最宽的 v3 布局兜底：
     /// API v4/v5 的 `AppSpecializeArgs` 与 v3 字段完全一致（v4 只改了 Api 函数表），
     /// 给足字段比给错布局安全。
-    pub fn new(args: &SpecializeArgs, api: libc::c_long) -> Self {
+    /// v0.3.5：`empty_fds_to_ignore` 的槽由 `ModuleContext` 每模块独立持有。
+    /// 构造前先把槽内容清零，模块读到的始终是“空忽略列表”；槽地址在
+    /// `ModuleContext` 的 Box 生命周期内稳定，不会悬垂。
+    pub fn new_with_empty_fds_slot(
+        args: &SpecializeArgs,
+        api: libc::c_long,
+        empty_fds_slot: *mut jintArray,
+    ) -> Self {
         // v1.0.3：`fds_to_ignore` 不能再给裸 NULL。
         //
         // Zygisk v5 的模块（实测 `fuckgetpriority` / Kill UID Seccomp）会在
@@ -76,9 +83,13 @@ impl AppSpecializeArgs {
         // 表现正是"开模块后目标进程卡启动 / 崩在 native"。
         //
         // 正确做法：给一个**有效地址**，其内容是 NULL，语义等于"忽略列表为空"。
-        // 必须是 static：这个槽的地址会被模块长期持有，栈上的临时变量会悬垂。
-        static mut EMPTY_JINT_ARRAY: jintArray = ptr::null_mut();
-        let empty_fds_slot = ptr::addr_of_mut!(EMPTY_JINT_ARRAY) as *mut jintArray;
+        // v0.3.5 起地址由 ModuleContext 持有，不再用跨模块共享的 static。
+        let empty_fds_slot = if empty_fds_slot.is_null() {
+            ptr::null_mut()
+        } else {
+            unsafe { *empty_fds_slot = ptr::null_mut() };
+            empty_fds_slot
+        };
 
         if api <= 2 {
             Self {
@@ -195,6 +206,9 @@ pub struct ModuleContext {
     /// 模块调过 `setOption(DLCLOSE_MODULE_LIBRARY)`。
     /// v1.0.4 起真正生效：post 回调跑完后由 `ZygiskModule::dlclose_if_requested` 卸载。
     pub dlclose_requested: bool,
+    /// v0.3.5：每模块独立的 `fds_to_ignore` 空槽，避免跨模块共享 static。
+    /// 地址随 ApiAbi 的 Box 稳定；每次构造 AppSpecializeArgs 前清零。
+    pub empty_fds_to_ignore: jintArray,
 }
 
 impl ModuleContext {
@@ -204,6 +218,7 @@ impl ModuleContext {
             module_abi: ptr::null(),
             api_version: 0,
             dlclose_requested: false,
+            empty_fds_to_ignore: ptr::null_mut(),
         }
     }
 }
@@ -522,12 +537,12 @@ const COMPANION_SOCKET: &str = "/dev/zloader-lsposed/companion.sock";
 /// 同一次批量写入。>= 0 走匿名多路复用通道，-1 回退旧具名路径（legacy_sock.flag）。
 #[inline]
 fn companion_fd() -> c_int {
-    unsafe { bridge::ZLB_BOOT_CFG.companion_fd }
+    bridge::companion_fd_value()
 }
 
 #[inline]
-fn set_companion_fd(v: c_int) {
-    unsafe { bridge::ZLB_BOOT_CFG.companion_fd = v; }
+fn take_companion_fd() -> c_int {
+    bridge::take_companion_fd()
 }
 
 /// 统计当前进程打开的 fd 数（含 readdir 自身的目录 fd，前后统计口径一致）。
@@ -581,11 +596,9 @@ static COMPANION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// 自卸载前主动关闭匿名控制通道，避免目标进程残留多余 fd。
 pub fn close_companion_fd() {
     let _g = COMPANION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    unsafe {
-        if companion_fd() >= 0 {
-            libc::close(companion_fd());
-            set_companion_fd(-1);
-        }
+    let fd = take_companion_fd();
+    if fd >= 0 {
+        unsafe { libc::close(fd) };
     }
 }
 
@@ -777,18 +790,18 @@ fn request_dir_via_companion(id: &str) -> Option<c_int> {
                     return Some(dfd);
                 }
                 if status.is_none() {
-                    // 对端已断，清空句柄以便走回退
-                    unsafe {
-                        libc::close(ctrl);
-                        set_companion_fd(-1);
+                    // 对端已断，原子接管后关闭，避免与其他线程重复 close
+                    let owned = take_companion_fd();
+                    if owned >= 0 {
+                        unsafe { libc::close(owned) };
                     }
                 } else {
                     return None;
                 }
             } else {
-                unsafe {
-                    libc::close(ctrl);
-                    set_companion_fd(-1);
+                let owned = take_companion_fd();
+                if owned >= 0 {
+                    unsafe { libc::close(owned) };
                 }
             }
         }
@@ -815,10 +828,20 @@ fn request_dir_via_companion(id: &str) -> Option<c_int> {
 /// 把对端经由控制通道以 SCM_RIGHTS 交给 `zl_companion`，全程不触碰具名路径；
 /// 仅当控制通道未配置时回退旧版具名 socket（legacy_sock.flag）。
 extern "C" fn api_connect_companion(ctx: *mut ModuleContext) -> c_int {
-    let id = ctx_id(ctx);
+    connect_companion_impl(&ctx_id(ctx))
+}
+
+/// v0.3.2：Zygisk Next `connectCompanion(self_handle)` 的公共入口。
+/// ZN 模块不持有 `ModuleContext`，但它的 `self_handle` 里有 module_id；
+/// 连接语义与 Zygisk 完全相同，统一到这里，避免两套握手实现漂移。
+pub fn connect_companion_for_id(id: &str) -> c_int {
+    connect_companion_impl(id)
+}
+
+fn connect_companion_impl(id: &str) -> c_int {
     let primary = id.is_empty() || id == "LSPosed" || id == "Vector-ZD";
 
-    if !primary && !is_valid_module_id(&id) {
+    if !primary && !is_valid_module_id(id) {
         trace_api(&format!("API connectCompanion: 模块 ID 非法 {id:?}，拒绝"));
         return -1;
     }
@@ -839,7 +862,7 @@ extern "C" fn api_connect_companion(ctx: *mut ModuleContext) -> c_int {
             };
             if rc == 0 {
                 let cmd = if primary { REQ_PRIMARY_COMPANION } else { REQ_COMPANION };
-                let req_id = if primary { "" } else { id.as_str() };
+                let req_id: &str = if primary { "" } else { id };
                 let sent = send_request_with_fd(ctrl, cmd, req_id, pair[1]);
                 unsafe { libc::close(pair[1]) };
                 if sent {
@@ -860,16 +883,20 @@ extern "C" fn api_connect_companion(ctx: *mut ModuleContext) -> c_int {
                         None => {
                             unsafe {
                                 libc::close(pair[0]);
-                                libc::close(ctrl);
-                                set_companion_fd(-1);
+                            }
+                            let owned = take_companion_fd();
+                            if owned >= 0 {
+                                unsafe { libc::close(owned) };
                             }
                         }
                     }
                 } else {
                     unsafe {
                         libc::close(pair[0]);
-                        libc::close(ctrl);
-                        set_companion_fd(-1);
+                    }
+                    let owned = take_companion_fd();
+                    if owned >= 0 {
+                        unsafe { libc::close(owned) };
                     }
                 }
             }
@@ -888,7 +915,7 @@ extern "C" fn api_connect_companion(ctx: *mut ModuleContext) -> c_int {
     };
 
     if !primary {
-        if !send_request(fd, REQ_COMPANION, &id) {
+        if !send_request(fd, REQ_COMPANION, id) {
             trace_api(&format!("API connectCompanion({id}): 发送握手失败"));
             unsafe { libc::close(fd) };
             return -1;
@@ -1010,10 +1037,33 @@ extern "C" fn api_get_module_dir(ctx: *mut ModuleContext) -> c_int {
     -1
 }
 
+#[allow(dead_code)] // 保留官方 ABI 位定义，等待真实 Root/DenyList 状态源接入
+const PROCESS_GRANTED_ROOT: u32 = 1 << 0;
+#[allow(dead_code)]
+const PROCESS_ON_DENYLIST: u32 = 1 << 1;
+
+/// v0.3.9：恢复 Zygisk 官方 process flags 语义。
+///
+/// 官方 ABI 中 `getFlags` 只反映真实的 root 授权 / DenyList 状态；普通 App
+/// 未接入这两个状态源时必须返回 0。`want_lsposed` 只是 LSPosed 作用域标志，
+/// 不能冒充 PROCESS_GRANTED_ROOT 或 PROCESS_ON_DENYLIST，否则会让第三方
+/// Zygisk 模块误判并主动退出。
+///
+/// 保留两个常量用于未来接入真实状态源；当前一律返回 0，且不新增 boot cfg 字段。
+fn process_flags_from_boot_cfg(_want_lsposed: bool) -> u32 {
+    0
+}
+
 extern "C" fn api_get_flags(ctx: *mut ModuleContext) -> u32 {
     let id = ctx_id(ctx);
-    trace_api(&format!("API getFlags({id}) -> 0"));
-    0
+    let cfg = unsafe { &*core::ptr::addr_of!(bridge::ZLB_BOOT_CFG) };
+    let flags = if cfg.magic == bridge::ZLB_BOOT_CFG_MAGIC {
+        process_flags_from_boot_cfg(cfg.want_lsposed != 0)
+    } else {
+        0
+    };
+    trace_api(&format!("API getFlags({id}) -> {flags:#x}"));
+    flags
 }
 
 // ============================================================================
@@ -1347,6 +1397,15 @@ mod hook_jni_tests {
         assert_eq!(CLEAR_CALLS.load(Ordering::SeqCst), 1);
         assert_eq!(REGISTER_CALLS.load(Ordering::SeqCst), 0);
         assert_eq!(DELETE_CALLS.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn process_flags_match_zygisk_abi() {
+        // v0.3.9：普通进程不再被 want_lsposed 冒充 root/denylist，恒为 0。
+        assert_eq!(super::process_flags_from_boot_cfg(true), 0);
+        assert_eq!(super::process_flags_from_boot_cfg(false), 0);
+        assert_eq!(super::PROCESS_GRANTED_ROOT, 0x1);
+        assert_eq!(super::PROCESS_ON_DENYLIST, 0x2);
     }
 
 }

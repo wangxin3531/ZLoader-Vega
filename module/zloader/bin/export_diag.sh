@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# ZLoader-Vega v0.3.0 一键脱敏诊断包
+# ZLoader-Vega v0.3.1 一键脱敏诊断包
 # 只采集排障必需的工程信息；不读取设备唯一标识、网络身份或账号凭证。
 VARDIR=/data/adb/zloader-vector
 MODDIR=/data/adb/modules/zloader_core
@@ -165,26 +165,29 @@ case "$_pid" in
         fi
         ;;
 esac
-_cpid=$(pgrep -f '[z]l_companion' 2>/dev/null | head -n 1)
-case "$_cpid" in
-    ''|*[!0-9]*)
-        echo "companion_pid=(missing)" >> "$OUT"
-        echo "companion_alive=no" >> "$OUT"
-        ;;
-    *)
-        echo "companion_pid=$_cpid" >> "$OUT"
-        if kill -0 "$_cpid" 2>/dev/null; then
-            echo "companion_alive=yes" >> "$OUT"
-        else
-            echo "companion_alive=no" >> "$OUT"
-        fi
-        ;;
-esac
+_broker=no
+[ -S "$VARDIR/companion_broker.sock" ] && _broker=yes
+[ -S "/dev/zloader-lsposed/companion.sock" ] && _broker=yes
+[ -S "/debug_ramdisk/zloader-lsposed/companion.sock" ] && _broker=yes
+echo "companion_broker=$_broker" >> "$OUT"
+echo "companion_pid=merged-into-zloader" >> "$OUT"
+echo "companion_alive=single-daemon" >> "$OUT"
+
+section "standalone_manager"
+# v0.3.1：只读检测。独立版 org.matrix.vector.manager 已安装时，寄生入口
+# 默认让位于独立 APK；若要寄生模式，需卸载独立 APK 并强停 com.android.shell。
+if command -v pm >/dev/null 2>&1 && pm list packages org.matrix.vector.manager 2>/dev/null | grep -q '^package:org.matrix.vector.manager$'; then
+    echo "org.matrix.vector.manager=installed" >> "$OUT"
+    echo "manager_hint=parasitic_entry_yields_to_standalone_apk" >> "$OUT"
+    echo "manager_hint_action=uninstall standalone APK and force-stop com.android.shell to use parasitic mode" >> "$OUT"
+else
+    echo "org.matrix.vector.manager=absent" >> "$OUT"
+    echo "manager_hint=no_standalone_apk_parasitic_entry_preferred" >> "$OUT"
+fi
 
 section "logs"
 show_tail "$VARDIR/inject.log"
 show_tail "$VARDIR/seed.log"
-show_tail "$VARDIR/companion.log"
 show_tail "/data/adb/zloader-vector.log"
 show_tail "$VARDIR/zloader.out"
 

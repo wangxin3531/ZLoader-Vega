@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # beta9 独立启动入口：start | stop | status
-# 与常驻 Root 路径分离，PID 文件统一使用 standalone_ 前缀。
+# v0.3.1 起单守护：不再启动 zl_companion；PID 文件统一使用 standalone_ 前缀。
 
 MODDIR=${0%/*}
 [ "$MODDIR" = "$0" ] && MODDIR=.
@@ -19,7 +19,12 @@ if [ -f "$MODDIR/bin/env_detect.sh" ]; then
 fi
 RUNTIME_MODE=${RUNTIME_MODE:-persistent}
 ZLOADER_MODE_TRIGGER=${ZLOADER_MODE_TRIGGER:-unknown}
-VARDIR=${VARDIR:-$MODDIR/var}
+# v0.4.0 实测返修：persistent 档必须沿用常驻目录；只有临时档才回退模块内 var。
+if [ "$RUNTIME_MODE" = "persistent" ]; then
+    VARDIR=${VARDIR:-/data/adb/zloader-vector}
+else
+    VARDIR=${VARDIR:-$MODDIR/var}
+fi
 # v0.2.1：显式传入的 VECTOR_VARDIR 优先；临时 Root 且 /data/adb 不可写、
 # 或走纯独立目录时，自动收敛到 $VARDIR/vector_zd，避免写 /data/adb 失败。
 _ZD_VV_EXPLICIT=${VECTOR_VARDIR:+1}
@@ -40,6 +45,28 @@ log() {
     echo "$*"
     echo "$(date '+%m-%d %H:%M:%S') $*" >> "$LOG" 2>/dev/null
     return 0
+}
+
+# v0.4.0：安装期预制方案。用户手动 force_uprobe.flag / use_uprobe.flag
+# 优先级高于 boot_plan.conf；缺失方案默认 tracepoint。
+boot_plan_engine() {
+    _bpe=tracepoint
+    if [ -f "$VARDIR/boot_plan.conf" ]; then
+        _bpv=$(grep -m1 '^RECOMMENDED_ENGINE=' "$VARDIR/boot_plan.conf" 2>/dev/null | cut -d= -f2- | tr -d ' \r')
+        case "$_bpv" in
+            uprobe) _bpe=uprobe ;;
+            tracepoint) _bpe=tracepoint ;;
+        esac
+    fi
+    echo "$_bpe"
+}
+
+apply_boot_plan_engine() {
+    _bpe=$(boot_plan_engine)
+    unset ZLOADER_FORCE_UPROBE
+    if [ ! -f "$VARDIR/force_uprobe.flag" ] && [ ! -f "$VARDIR/use_uprobe.flag" ] && [ "$_bpe" = "uprobe" ]; then
+        export ZLOADER_FORCE_UPROBE=1
+    fi
 }
 
 # 判活：pid 文件 -> uid 0 -> 进程状态非僵尸 -> cmdline / exe / comm 三段核验。
@@ -353,7 +380,8 @@ prepare_standalone_mirror() {
     log "- zygisk modules deployed: 64=$_n64 32=$_n32"
 
     _wl="$VARDIR/enabled_modules.list"
-    if [ ! -s "$_wl" ]; then
+    # v0.3.1：只在文件完全不存在时播种；用户主动清空成 0 字节的空文件必须保留。
+    if [ ! -f "$_wl" ]; then
         cp -f "$_ids" "$_wl" 2>/dev/null || : > "$_wl"
         chmod 0644 "$_wl" 2>/dev/null
         log "- enabled_modules.list seeded from standalone scan"
@@ -366,14 +394,15 @@ prepare_standalone_mirror() {
         rm -f "$_lsp/enabled_modules.list" 2>/dev/null
     fi
 
-    # 4) 独立作用域镜像：先清运行时目录，避免旧模块 scope 残留。
-    SCOPE_SRC="$MODDIR/config/scopes"
-    SCOPE_DST="$VARDIR/scopes"
+    # 4) 独立作用域镜像：持久化真源是 VARDIR/scopes，只向 tmpfs 单向复制。
+    #    模块目录 config/scopes 不再作为真源，绝不清空 VARDIR/scopes。
+    SCOPE_SRC="$VARDIR/scopes"
+    SCOPE_DST="$MIRROR_DIR/scopes"
     mkdir -p "$SCOPE_SRC" "$SCOPE_DST" 2>/dev/null
     if [ -d "$SCOPE_SRC" ]; then
         rm -rf "$SCOPE_DST" 2>/dev/null
         mkdir -p "$SCOPE_DST" 2>/dev/null
-        chmod 0755 "$SCOPE_SRC" "$SCOPE_DST" 2>/dev/null
+        chmod 0755 "$SCOPE_DST" 2>/dev/null
         for _sf in "$SCOPE_SRC"/*.list; do
             [ -f "$_sf" ] || continue
             _base=${_sf##*/}
@@ -385,7 +414,7 @@ prepare_standalone_mirror() {
             fi
         done
         chcon -R u:object_r:system_file:s0 "$SCOPE_DST" 2>/dev/null
-        log "- scope mirror synced: $SCOPE_DST"
+        log "- scope mirror synced: $SCOPE_DST (source=$SCOPE_SRC)"
     fi
 
     # 5) 目录权限与 SELinux 标签：system_server / 普通应用要能遍历并加载。
@@ -425,6 +454,10 @@ cmd_start() {
     # v0.2.1：ZLOADER_VARDIR 必须透传给 zloader / zl_companion，
     # 否则独立目录模式下二者仍会退回 /data/adb。
     export ZLOADER_VARDIR="$VARDIR"
+    # v0.4.0：临时 Root / 独立目录的模块根必须同步透传，companion 的
+    # modules_roots() 才能收敛到 $MODULES_DIR。
+    export ZLOADER_MODULES_DIR="$MODULES_DIR"
+    apply_boot_plan_engine
 
     # 1) 冲突检测：发现第二套 Zygisk / XP 框架直接中止，绝不双注入。
     if ! late_conflict_check; then
@@ -440,29 +473,15 @@ cmd_start() {
     hot_apply_sepolicy
     run_standalone_scope_sync
 
-    # 4) companion 先行，最多 5 秒（25 * 0.2s）等 broker 或 legacy socket 出现
-    if alive_pid "$VARDIR/standalone_companion.pid" "zl_companion"; then
-        log "- zl_companion already running"
-    elif [ -x "$MODDIR/bin/zl_companion" ]; then
-        setsid "$MODDIR/bin/zl_companion" </dev/null >>"$VARDIR/companion.out" 2>&1 &
-        _cp=$!
-        echo "$_cp" > "$VARDIR/standalone_companion.pid"
-        log "- zl_companion started pid=$_cp"
-    else
-        log "! zl_companion binary missing: $MODDIR/bin/zl_companion"
-    fi
-
-    _lsp=${MIRROR_DIR:-/dev/zloader-lsposed}
-    _i=0
-    while [ ! -S "$VARDIR/companion_broker.sock" ] && [ ! -S /data/adb/zloader-vector/companion_broker.sock ] && [ ! -S /dev/zloader-lsposed/companion.sock ] && [ ! -S "$_lsp/companion.sock" ] && [ "$_i" -lt 25 ]; do
-        "$SLEEP" 0.2
-        _i=$((_i + 1))
+    # 4) v0.3.1 单守护：不再单独拉起 zl_companion，也不跨进程轮询 broker。
+    #    broker / module dir / fork worker 由 zloader 自身启动；这里只清理升级遗留。
+    for _op in $(root_pid_from '[z]l_companion'); do
+        kill -9 "$_op" 2>/dev/null
     done
-    if [ -S "$VARDIR/companion_broker.sock" ] || [ -S /data/adb/zloader-vector/companion_broker.sock ] || [ -S /dev/zloader-lsposed/companion.sock ] || [ -S "$_lsp/companion.sock" ]; then
-        log "- companion broker ready"
-    else
-        log "! companion broker not ready after 5s"
-    fi
+    rm -f "$VARDIR/standalone_companion.pid" "$VARDIR/companion.pid" 2>/dev/null
+    rm -f "$VARDIR/companion.out" "$VARDIR/companion.log" 2>/dev/null
+    rm -f "$VARDIR/companion_broker.sock" 2>/dev/null
+    rm -f /dev/zloader-lsposed/companion.sock /debug_ramdisk/zloader-lsposed/companion.sock 2>/dev/null
 
     # 5) 先拉起 Vector-ZD，等 vectord / lspd（uid 0）存活，最多 4 秒。
     VEC_DIR=$(find_vector_dir)
@@ -504,6 +523,8 @@ cmd_start() {
         if [ "$RUNTIME_MODE" != persistent ]; then
             set -- "$@" --late-inject-ss
         fi
+        export ZLOADER_VARDIR="$VARDIR"
+        export ZLOADER_MODULES_DIR="$MODULES_DIR"
         export ZLB_NOLOAD=1
         setsid "$MODDIR/bin/zloader" "$@" </dev/null >>"$VARDIR/zloader.out" 2>&1 &
         _zp=$!
@@ -521,12 +542,11 @@ cmd_start() {
 }
 
 cmd_stop() {
-    for _e in vectord vectorsup zloader companion; do
+    for _e in vectord vectorsup zloader; do
         _pf="$VARDIR/standalone_$_e.pid"
         [ -f "$_pf" ] || continue
         case "$_e" in
             zloader)   _pat='bin/zloader' ;;
-            companion) _pat='zl_companion' ;;
             vectord)   _pat='vectord' ;;
             vectorsup) _pat='vector_zd/service.sh' ;;
         esac
@@ -547,6 +567,42 @@ cmd_stop() {
     log "- standalone stop done"
 }
 
+persistent_worker_count() {
+    _pwc=$(pgrep -f 'companion-worker-daemon' 2>/dev/null | wc -l)
+    case "$_pwc" in ''|*[!0-9]*) _pwc=0 ;; esac
+    echo "$_pwc"
+}
+
+scope_count() {
+    _sc=0
+    _has_sc=0
+    if [ -f "$VARDIR/runtime_state" ]; then
+        _scv=$(grep -m1 '^scope_count=' "$VARDIR/runtime_state" 2>/dev/null | cut -d= -f2- | tr -d ' \r')
+        case "$_scv" in
+            ''|*[!0-9]*) ;;
+            *) _sc=$_scv; _has_sc=1 ;;
+        esac
+    fi
+    if [ "$_has_sc" = "0" ] && [ -d "$VARDIR/scopes" ]; then
+        for _sf in "$VARDIR/scopes"/*.list; do
+            [ -f "$_sf" ] || continue
+            _n=$(wc -l < "$_sf" 2>/dev/null)
+            case "$_n" in ''|*[!0-9]*) _n=0 ;; esac
+            _sc=$((_sc + _n))
+        done
+    fi
+    echo "$_sc"
+}
+
+crash_count() {
+    _cc=0
+    if [ -f "$VARDIR/runtime_state" ]; then
+        _ccv=$(grep -m1 '^crash_count=' "$VARDIR/runtime_state" 2>/dev/null | cut -d= -f2- | tr -d ' \r')
+        case "$_ccv" in ''|*[!0-9]*) ;; *) _cc=$_ccv ;; esac
+    fi
+    echo "$_cc"
+}
+
 cmd_status() {
     echo "RUNTIME_MODE: $RUNTIME_MODE"
     echo "TRIGGER: $ZLOADER_MODE_TRIGGER"
@@ -559,6 +615,10 @@ cmd_status() {
     if [ -f "$VARDIR/fallback_reason" ]; then
         echo "FALLBACK_REASON: $(cat "$VARDIR/fallback_reason" 2>/dev/null)"
     fi
+    echo "RECOMMENDED_ENGINE: $(boot_plan_engine)"
+    echo "PERSISTENT_WORKERS: $(persistent_worker_count)"
+    echo "SCOPE_COUNT: $(scope_count)"
+    echo "CRASH_COUNT: $(crash_count)"
 
     if [ -f /dev/zloader-lsposed/use_system_linker.flag ] \
         || [ -f "$VARDIR/mirror/use_system_linker.flag" ] \
@@ -576,11 +636,6 @@ cmd_status() {
     else
         echo "zloader: DEAD"
     fi
-    if alive_pid "$VARDIR/standalone_companion.pid" "zl_companion"; then
-        echo "zl_companion: ALIVE"
-    else
-        echo "zl_companion: DEAD"
-    fi
     if alive_pid "$VARDIR/standalone_vectord.pid" "vectord"; then
         echo "vectord: ALIVE"
     else
@@ -597,12 +652,74 @@ cmd_status() {
     echo "LOADED_MODULES: $_cnt"
 }
 
+cmd_restart() {
+    cmd_stop
+    "$SLEEP" 1
+    cmd_start
+}
+
+cmd_doctor() {
+    echo "===== ZLoader-Vega doctor ====="
+    _uid=$(id -u 2>/dev/null)
+    echo "UID: ${_uid:-unknown} (root=0)"
+    _kv=$(uname -r 2>/dev/null)
+    _kmaj=${_kv%%.*}
+    _kmin=0
+    case "$_kv" in
+        *.*) _kr=${_kv#*.}; _kmin=${_kr%%.*} ;;
+    esac
+    case "$_kmaj" in ''|*[!0-9]*) _kmaj=0 ;; esac
+    case "$_kmin" in ''|*[!0-9]*) _kmin=0 ;; esac
+    if [ "$_kmaj" -lt 5 ] || { [ "$_kmaj" -eq 5 ] && [ "$_kmin" -lt 8 ]; }; then
+        echo "KERNEL: ${_kv:-unknown} (baseline=FAIL, need Linux 5.8+)"
+    else
+        echo "KERNEL: ${_kv:-unknown} (baseline=PASS)"
+    fi
+    echo "SELINUX: $(getenforce 2>/dev/null || echo unknown)"
+    if [ -e /sys/kernel/btf/vmlinux ]; then echo "BTF: present"; else echo "BTF: absent"; fi
+    if [ -d /sys/fs/bpf ]; then echo "BPF_FS: present"; else echo "BPF_FS: absent"; fi
+    _tf=
+    for _d in /sys/kernel/tracing /sys/kernel/debug/tracing; do
+        [ -d "$_d/events" ] && { _tf=$_d; break; }
+    done
+    if [ -n "$_tf" ]; then echo "TRACEFS: $_tf"; else echo "TRACEFS: absent"; fi
+    echo "RUNTIME_MODE: $RUNTIME_MODE"
+    echo "VARDIR: $VARDIR"
+    if [ -w "$VARDIR" ]; then echo "VARDIR_WRITABLE: yes"; else echo "VARDIR_WRITABLE: no"; fi
+    _mc=0
+    for _m in "$MODULES_DIR"/*; do
+        [ -d "$_m" ] && _mc=$((_mc + 1))
+    done
+    echo "MODULES_DIR: $MODULES_DIR (modules=$_mc)"
+    if [ -f "$VARDIR/boot_plan.conf" ]; then
+        echo "BOOT_PLAN: present (recommended=$(boot_plan_engine))"
+    else
+        echo "BOOT_PLAN: absent (default tracepoint)"
+    fi
+    _zp=$(root_pid_from '[b]in/zloader')
+    if [ -n "$_zp" ]; then echo "ZLOADER: ALIVE pid=$_zp"; else echo "ZLOADER: DEAD"; fi
+    echo "PERSISTENT_WORKERS: $(persistent_worker_count)"
+    if [ -S "$VARDIR/companion_broker.sock" ]; then
+        echo "BROKER_SOCKET: present"
+    else
+        echo "BROKER_SOCKET: absent"
+    fi
+    if [ -f "$VARDIR/runtime_state" ]; then
+        echo "RUNTIME_STATE:"
+        grep -E '^(version|mode|loader_mode|btf|scope_count|crash_count|batch_map_update)=' "$VARDIR/runtime_state" 2>/dev/null
+    else
+        echo "RUNTIME_STATE: absent"
+    fi
+}
+
 case "$1" in
-    start)  cmd_start ;;
-    stop)   cmd_stop ;;
-    status) cmd_status ;;
+    start)   cmd_start ;;
+    stop)    cmd_stop ;;
+    restart) cmd_restart ;;
+    status)  cmd_status ;;
+    doctor)  cmd_doctor ;;
     *)
-        echo "usage: $0 {start|stop|status}"
+        echo "usage: $0 {start|stop|restart|status|doctor}"
         exit 2
         ;;
 esac

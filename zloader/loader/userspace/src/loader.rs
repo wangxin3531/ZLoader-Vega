@@ -363,11 +363,31 @@ fn module_bounds(pid: i32, name: &str) -> Option<(usize, usize)> {
 struct Tracee {
     pid: Pid,
     arch: Arch,
+    /// v0.3.4：eBPF SIGSTOP 时刻（CLOCK_MONOTONIC 毫秒）。0 表示非 Zygote 路径。
+    stop_ms: u32,
+}
+
+fn monotonic_ms() -> u64 {
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if rc != 0 {
+        return 0;
+    }
+    (ts.tv_sec as u64).saturating_mul(1000)
+        .saturating_add((ts.tv_nsec as u64) / 1_000_000)
 }
 
 impl Tracee {
     fn new(pid: i32) -> Self {
-        Self { pid: Pid::from_raw(pid), arch: if is_32bit(pid) { Arch::A32 } else { Arch::A64 } }
+        Self::new_at(pid, 0)
+    }
+
+    fn new_at(pid: i32, stop_ms: u32) -> Self {
+        Self {
+            pid: Pid::from_raw(pid),
+            arch: if is_32bit(pid) { Arch::A32 } else { Arch::A64 },
+            stop_ms,
+        }
     }
 
     fn attach(&self) -> Result<()> {
@@ -657,7 +677,7 @@ impl Tracee {
     ///
     /// 为什么需要它：zygote 是常驻 fork 服务，SIGCHLD 极其频繁。原来的调用方式是
     /// "cont 一次 → wait 一次 → 比对 pc"，被信号打断时会误判成 wrong return address
-    /// （实测：+4 秒注入 zygote 必失败）。原来那个 `wait()` 对非 SIGTRAP/SIGSEGV 的
+    /// （实测：+4 秒注入 zygote 必失败）。原来的全局等待接口对非 SIGTRAP/SIGSEGV 的
     /// 停点直接 bail，也不适合这种场景。
     ///
     /// v1.0.3 关键修复（`remote call never returned` 的根因）：
@@ -871,6 +891,15 @@ impl Drop for Tracee {
         if let Err(err) = ptrace::detach(self.pid, None) {
            error!("[{}] failed to detach: {}", self.pid, err);
            return
+        }
+
+        // v0.3.4：detach 恢复即端到端注入结束；内核 SIGSTOP 时刻来自
+        // ZYGOTE_CHILDREN 高 32 位，同源 CLOCK_MONOTONIC，误差只在用户态调度。
+        if self.stop_ms != 0 {
+            let now = monotonic_ms();
+            if now >= self.stop_ms as u64 {
+                crate::monitor::note_inject_latency(now - self.stop_ms as u64);
+            }
         }
 
         // v0.2：`TracerPid` 是内核根据 ptrace 关系**实时生成**的字段，
@@ -2744,26 +2773,14 @@ fn dump_bridge_trace(
 /// 目标进程是不是 system_server（loader 是 root，能读 cmdline）
 
 
-/// v0.2.6 热修：第三方模块清单存在任一非注释行时，非 system_server 的命中
-/// 目标也需要一次轻量 late-trace，否则 media.module 等进程里的第三方模块
-/// 状态永远不会落到 module_status.state。
-fn enabled_modules_configured() -> bool {
-    let mut paths = vec![format!(
-        "{}/enabled_modules.list",
-        crate::monitor::state_dir()
-    )];
-    paths.push("/dev/zloader-lsposed/enabled_modules.list".to_string());
-    paths.push("/debug_ramdisk/zloader-lsposed/enabled_modules.list".to_string());
-    for path in paths {
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        if text.lines().any(|line| {
-            let line = line.trim();
-            !line.is_empty() && !line.starts_with('#')
-        }) {
-            return true;
-        }
-    }
-    false
+/// v0.3.8 P0：3 秒延时二次 PTRACE_ATTACH 只允许 system_server 走。
+///
+/// 普通 App 在 tracepoint/uprobe 的首次注入窗口内已经同步读过一次
+/// `ZLB_TRACE_BUF`，再在 3 秒后 attach 会与 App 自己的线程（尤其
+/// `probe-group-*`）产生 ptrace 竞争，RMX5060 上实测触发 SIGABRT。
+/// 第三方模块也不再有例外：它们的状态同样由首次同步读带回。
+fn should_schedule_late_trace(is_server: bool) -> bool {
+    is_server
 }
 
 /// 每个目标进程只安排一次 late-trace，避免重复注入/重试时叠加 attach。
@@ -3408,17 +3425,6 @@ fn module_ids_summary(text: &str) -> String {
     }
 }
 
-/// 只读 `/proc/<pid>/status` 取 real uid；uprobe 入口在 attach 前用它做空派发预判。
-fn read_pid_uid(pid: i32) -> Option<u32> {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("Uid:") {
-            return rest.split_whitespace().next()?.parse().ok();
-        }
-    }
-    None
-}
-
 /// uprobe 路径用 uid 反查包名，给作用域过滤使用；反查不到时用 `uid<数字>` 占位，
 /// 这样 `uid:XXXX` 规则仍能命中，而具体包名规则自然不命中。
 fn boot_cfg_pkg(uid: u32, is_server: bool) -> String {
@@ -3433,6 +3439,7 @@ fn boot_cfg_pkg(uid: u32, is_server: bool) -> String {
 
 
 const BOOT_CFG_SIZE: usize = 72 + 4096;
+const _: () = assert!(BOOT_CFG_SIZE == 72 + 4096);
 const BOOT_CFG_MAGIC: u32 = 0x5A4C_4232;
 const BOOT_CFG_VERSION: u32 = 2;
 const BOOT_CFG_OFF_MAGIC: usize = 0;
@@ -3964,10 +3971,9 @@ fn load_bridge(tracee: &Tracee, config: &BridgeConfig) -> Result<()> {
 
     tracee.set_regs(&regs)?;
 
-    // system_server 固定做一次 poss 窗口延时重读；第三方模块启用时，
-    // 非 system_server 的命中进程（如 media.module）也要一次，才能把
-    // 第三方 id|ok/fail 与 vector_zd|ok 及时汇总到 module_status.state。
-    if is_server || enabled_modules_configured() {
+    // v0.3.8：普通 App 的 trace 已在 pre 回调后同步读回；3 秒延时 attach
+    // 只留给 system_server，避免与 App 线程的 ptrace 竞争。
+    if should_schedule_late_trace(is_server) {
         let pid = tracee.pid.as_raw();
         let lib_name = PathBuf::from(&config.library)
             .file_name().unwrap().to_str().unwrap().to_string();
@@ -4171,30 +4177,9 @@ impl Drop for ResumeGuard {
     }
 }
 
-pub fn handle_proc(pid: i32, config: &BridgeConfig) -> Result<()> {
+pub fn handle_proc(pid: i32, config: &BridgeConfig, stop_ms: u32) -> Result<()> {
     // 先挂兜底，再干任何事
     let _guard = ResumeGuard::new(pid);
-
-    // v0.3.0 P0-2：uprobe 路径在 attach 前也做一次空派发预判，和 tracepoint
-    // 路径保持同一语义。uid 读不到时绝不短路，避免把未知目标误放行。
-    if let Some(uid) = read_pid_uid(pid) {
-        let is_server = uid == 1000;
-        let pkg = boot_cfg_pkg(uid, is_server);
-        let want = is_server || crate::monitor::is_lsposed_uid(uid as i32);
-        let filtered = filter_modules_for_process(
-            &read_enabled_modules(),
-            &module_scopes_dir(),
-            &pkg,
-            uid,
-            is_server,
-        );
-        if !want && non_comment_lines(&filtered) == 0 {
-            tlog(format!(
-                "[{pid}] skip empty_dispatch: uid={uid} pkg={pkg} path=uprobe"
-            ));
-            return Ok(());
-        }
-    }
 
     if is_32bit(pid) {
         // v1.0.3：32 位独立链路。与 64 位共用 attach / 白名单 / 兜底 SIGCONT，
@@ -4203,24 +4188,35 @@ pub fn handle_proc(pid: i32, config: &BridgeConfig) -> Result<()> {
             debug!("[{pid}] 32 位进程，但未配置 32 位载荷，跳过");
             return Ok(());
         }
+    }
 
-        let tracee = Tracee::new(pid);
-        tracee.attach()?;
+    let tracee = Tracee::new_at(pid, stop_ms);
+    tracee.attach()?;
 
-        let backup = tracee.regs()?;
+    let backup = tracee.regs()?;
 
+    // v0.3.8 P0：empty_dispatch 绝不能在 attach 前用 /proc/<pid>/status 的
+    // real uid 判断。uprobe 命中 SpecializeCommon 入口时 setresuid 还没执行，
+    // 那里永远是 0；真实 uid 在第一个参数槽（AArch64 x1 / ARM32 r1）。
+    // 现在统一 attach 后读参：命中空派发就恢复寄存器、干净 detach，零 dlopen。
+    let real_uid = tracee.arg(config.entry_sp, &backup, 1)? as u32;
+    let is_server = real_uid == 1000;
+    let pkg = boot_cfg_pkg(real_uid, is_server);
+    if uprobe_should_skip_empty_dispatch(real_uid, is_server, &pkg) {
+        let _ = tracee.set_regs(&backup);
+        tlog(format!(
+            "[{pid}] skip empty_dispatch: uid={real_uid} pkg={pkg} path=uprobe (post-attach x1/r1)"
+        ));
+        return Ok(());
+    }
+
+    if is_32bit(pid) {
         if let Err(err) = load_bridge_32(&tracee, config) {
             let _ = tracee.set_regs(&backup);
             error!("error occurred while tracing 32-bit process {}: {}", pid, err);
         }
-
         return Ok(());
     }
-
-    let tracee = Tracee::new(pid);
-    tracee.attach()?;
-
-    let backup = tracee.regs()?;
 
     // restore context if anything error
     if let Err(err) = load_bridge(&tracee, config) {
@@ -4229,6 +4225,31 @@ pub fn handle_proc(pid: i32, config: &BridgeConfig) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// uprobe 档的真实 uid 空派发判定。`uid` 必须来自 SpecializeCommon 的第 2 个
+/// 参数（x1 / r1），绝不是 attach 前 `/proc/<pid>/status` 的 real uid。
+fn uprobe_should_skip_empty_dispatch(uid: u32, is_server: bool, pkg: &str) -> bool {
+    let want_lsposed = crate::monitor::is_lsposed_uid(uid as i32);
+    let filtered = filter_modules_for_process(
+        &read_enabled_modules(),
+        &module_scopes_dir(),
+        pkg,
+        uid,
+        is_server,
+    );
+    uprobe_empty_dispatch_from(uid, is_server, want_lsposed, &filtered)
+}
+
+/// 纯判定：只要不是 system_server、不在 LSPosed uid，且按作用域过滤后没有
+/// 任何非注释模块行，才是空派发。单独抽出来给宿主单测钉死 uid 来源。
+fn uprobe_empty_dispatch_from(
+    _uid: u32,
+    is_server: bool,
+    want_lsposed: bool,
+    filtered: &str,
+) -> bool {
+    !(is_server || want_lsposed) && non_comment_lines(filtered) == 0
 }
 
 /// v0.2.0（任务 1 只读探针）：对目标进程做一次**纯只读**采样。
@@ -4411,7 +4432,7 @@ pub(crate) fn is_child_zygote_status(status: &str, uid: u32) -> bool {
 ///   * pre 返回后立即调 `zlb_tp_after` 执行 post（不再等 SpecializeCommon 返回），
 ///     且不 dlclose（tracepoint 档常驻，避免普通栈帧里自卸载崩溃）。
 #[cfg(target_arch = "aarch64")]
-pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig) -> Result<()> {
+pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -> Result<()> {
     // v0.2.8：在 resolve_tp_target / attach 之前安全放行嵌套 Zygote 与隔离 App。
     // tracepoint 路径 eBPF 已经 SIGSTOP 目标，任何提前 return 都必须 SIGCONT，
     // 否则目标会永久停在 T 状态（ANR / 僵尸）。
@@ -4473,7 +4494,7 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig) -> Result<()> {
     let data_c = CString::new(datadir.as_str()).map_err(|_| anyhow!("数据目录含 NUL"))?;
     let seinfo_c = CString::new(seinfo.as_str()).map_err(|_| anyhow!("seinfo 含 NUL"))?;
 
-    let tracee = Tracee::new(pid);
+    let tracee = Tracee::new_at(pid, stop_ms);
     tracee.attach()?;
     let backup = tracee.regs()?;
 
@@ -4527,6 +4548,12 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig) -> Result<()> {
         let library = PathBuf::from(&config.library);
         let library = library.file_name().unwrap().to_str().unwrap().to_string();
 
+        // v0.3.8 P0：普通 App 不再安排 3 秒后的二次 attach。首次注入窗口内
+        // （pre 返回后、tracee 还 attach 着）同步读一次 ZLB_TRACE_BUF 就够了；
+        // 读到的 module_status.state 与延时路径完全同源。
+        let trace_buf_addr = wrapper.find_symbol_addr(&library, "ZLB_TRACE_BUF").ok();
+        let trace_len_addr = wrapper.find_symbol_addr(&library, "ZLB_TRACE_LEN").ok();
+
         // 真实返回地址一次写进 ZLB_BOOT_CFG.return_addr：trampoline 执行完 after 后跳回它。
         write_boot_cfg(
             &wrapper,
@@ -4570,6 +4597,10 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig) -> Result<()> {
             bail!("zlb_tp_specialize 返回 {rc:#x}（JNIEnv 不可用），放弃本次注入");
         }
         tlog_debug!("[{pid}] tp: pre done");
+
+        // v0.3.8：首次同步读。必须在 detach 之前、pre 已写完状态之后。
+        dump_bridge_trace(&wrapper, &tracee, &library, trace_buf_addr, trace_len_addr);
+        tlog_debug!("[{pid}] tp: trace read once in first injection window");
 
         let pac = if config.pac != PacMode::None {
             config.pac
@@ -4622,12 +4653,9 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig) -> Result<()> {
             }
         }
 
-        // v0.2.6 R3：tracepoint 主路径也要做一次 private-safe late-trace。
-        // 原实现只在 uprobe 的 load_bridge_64 里调用，tracepoint 真机因此
-        // 永远读不到私有装载后的 ZLB_TRACE_BUF，module_status.state 全空。
-        let trace_buf_addr = wrapper.find_symbol_addr(&library, "ZLB_TRACE_BUF").ok();
-        let trace_len_addr = wrapper.find_symbol_addr(&library, "ZLB_TRACE_LEN").ok();
-        if is_server || enabled_modules_configured() {
+        // v0.3.8：只有 system_server 允许 3 秒后的 poss 窗口二次 attach。
+        // 普通 App 的状态已在上面的首次同步读里落盘，绝不再 attach。
+        if should_schedule_late_trace(is_server) {
             schedule_late_trace_once(pid, library.clone(), trace_buf_addr, trace_len_addr);
         }
         Ok(())
@@ -4643,8 +4671,48 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig) -> Result<()> {
 
 /// `/proc/<pid>/maps` 里模块首段（offset=0）的起始地址 == 该 ELF 的加载基址。
 #[cfg(not(target_arch = "aarch64"))]
-pub fn handle_proc_tp(_pid: i32, _uid: u32, _config: &BridgeConfig) -> Result<()> {
+pub fn handle_proc_tp(_pid: i32, _uid: u32, _config: &BridgeConfig, _stop_ms: u32) -> Result<()> {
     bail!("handle_proc_tp 仅支持 aarch64")
+}
+
+/// v0.3.2 原生进程注入：eBPF `sched_process_exec` 已经把目标 SIGSTOP，
+/// 这里只做 attach + remote_dlopen 主 bridge。ZN 模块加载由 bridge 的
+/// `on_dlopen` 自己读 `/dev/zloader-lsposed/zn_modules.list` 完成。
+///
+/// 失败路径必须 SIGCONT；成功路径由 `Tracee::drop` detach 后自动恢复。
+/// 不触碰 CRASH_COUNT / boot_guard —— 原生目标退出不是 Zygote 崩溃。
+#[cfg(target_arch = "aarch64")]
+pub fn handle_native_exec(pid: i32, library: &str, library32: &str) -> Result<()> {
+    let tracee = Tracee::new(pid);
+    if let Err(err) = tracee.attach() {
+        let _ = kill(Pid::from_raw(pid), Signal::SIGCONT);
+        return Err(err).with_context(|| format!("[{pid}] native attach failed"));
+    }
+    let result: Result<()> = (|| {
+        let mut wrapper = TraceeWrapper::new(&tracee)?;
+        let lib = if tracee.arch == Arch::A32 { library32 } else { library };
+        if lib.is_empty() {
+            bail!("[{pid}] native {} bridge path empty", if tracee.arch == Arch::A32 { "32-bit" } else { "64-bit" });
+        }
+        tlog(format!(
+            "[{pid}] native exec: dlopen {} ({})",
+            lib,
+            if tracee.arch == Arch::A32 { "A32" } else { "A64" }
+        ));
+        remote_dlopen(&mut wrapper, lib)?;
+        tlog(format!("[{pid}] native exec: dlopen ok"));
+        Ok(())
+    })();
+    // Drop 负责 detach；失败时也绝不留 stopped。这里不能 mem::forget。
+    if result.is_err() {
+        let _ = kill(Pid::from_raw(pid), Signal::SIGCONT);
+    }
+    result
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub fn handle_native_exec(_pid: i32, _library: &str, _library32: &str) -> Result<()> {
+    bail!("handle_native_exec 仅支持 aarch64")
 }
 
 fn module_base(pid: i32, needle: &str) -> Option<usize> {
@@ -5379,5 +5447,23 @@ mod late_inject_safety_tests {
         assert_eq!(module_ids_summary("# head\n\n"), "[]");
         assert_eq!(module_ids_summary("a\nb\nc\nd\ne\n"), "[a,b,c,d,+1]");
         assert_eq!(module_ids_summary("a\n# note\nb\n"), "[a,b]");
+    }
+
+    #[test]
+    fn late_trace_is_server_only() {
+        // v0.3.8 P0：普通 App 绝不进入 3 秒延时二次 attach 路径。
+        assert!(should_schedule_late_trace(true));
+        assert!(!should_schedule_late_trace(false));
+    }
+
+    #[test]
+    fn uprobe_real_uid_from_x1_is_not_empty_dispatch() {
+        // v0.3.8 P0：proc uid=0（SpecializeCommon 入口还没 setresuid），
+        // 但 x1=10400 且该 uid 在 LSPosed 清单里：必须进入注入，不能空派发。
+        assert!(!uprobe_empty_dispatch_from(10400, false, true, ""));
+        // 反向：x1=10400 不在 LSPosed、无模块，才是空派发。
+        assert!(uprobe_empty_dispatch_from(10400, false, false, ""));
+        // system_server 永不空派发。
+        assert!(!uprobe_empty_dispatch_from(1000, true, false, ""));
     }
 }

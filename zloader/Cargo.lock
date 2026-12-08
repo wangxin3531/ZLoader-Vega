@@ -514,6 +514,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "companion"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "libc",
+]
+
+[[package]]
 name = "core-error"
 version = "0.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1314,9 +1322,12 @@ dependencies = [
  "bytes",
  "clap",
  "common",
+ "companion",
  "cpp_demangle",
  "ebpf-common",
+ "flate2",
  "jni-sys",
+ "libc",
  "libloading",
  "log",
  "lzma-rs",

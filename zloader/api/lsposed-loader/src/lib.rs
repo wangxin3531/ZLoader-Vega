@@ -21,6 +21,7 @@ mod plthook;
 mod filter;
 mod anon;
 mod elf_loader;
+mod zn_api;
 
 /// v0.2：统一从这里拿载荷 fd。
 ///
@@ -342,6 +343,11 @@ impl ApiBridge for ZygiskCompat {
         // conceal.rs 的 anonymize_range() 会在 .text 自身执行期间先以
         // PROT_READ|PROT_WRITE 覆盖代码页再 mprotect 恢复可执行权限，
         // 直接触发 SIGSEGV → system_server 反复重启卡开机。稳定性优先，移除该调用。
+
+        // v0.3.2：原生非 Zygote 进程由 eBPF sched_process_exec 触发 remote_dlopen，
+        // ctor 进入这里。zygote/system_server 会在 zn_api 内部直接跳过；只有
+        // zn_modules.list 与当前 exe 精确匹配时才 dlopen ZN 模块。
+        let _ = zn_api::load_for_current_process();
     }
 
     fn on_specialize(&self, args: SpecializeArgs) {
@@ -603,7 +609,7 @@ mod boot_cfg_tests {
             self_base: 0x7f00_1000_0000,
             self_len: 0x0000_0000_000e_a000,
             munmap_addr: 0x7f00_0000_3000,
-            companion_fd: 42,
+            companion_fd: std::sync::atomic::AtomicI32::new(42),
             want_lsposed: 1,
             enabled_mods_set: 1,
             enabled_mods_len: 3,
@@ -624,7 +630,10 @@ mod boot_cfg_tests {
         assert_eq!(back.self_base, cfg.self_base);
         assert_eq!(back.self_len, cfg.self_len);
         assert_eq!(back.munmap_addr, cfg.munmap_addr);
-        assert_eq!(back.companion_fd, cfg.companion_fd);
+        assert_eq!(
+            back.companion_fd.load(std::sync::atomic::Ordering::Relaxed),
+            cfg.companion_fd.load(std::sync::atomic::Ordering::Relaxed)
+        );
         assert_eq!(back.want_lsposed, cfg.want_lsposed);
         assert_eq!(back.enabled_mods_set, cfg.enabled_mods_set);
         assert_eq!(back.enabled_mods_len, cfg.enabled_mods_len);
@@ -643,7 +652,7 @@ mod boot_cfg_tests {
             self_base: 0,
             self_len: 0,
             munmap_addr: 0,
-            companion_fd: -1,
+            companion_fd: std::sync::atomic::AtomicI32::new(-1),
             want_lsposed: 0,
             enabled_mods_set: 0,
             enabled_mods_len: 0,
@@ -651,7 +660,7 @@ mod boot_cfg_tests {
         };
 
         // dlopen 模式：handle + dlclose 优先，即使 munmap 字段也有值。
-        let mut dlopen = base;
+        let mut dlopen = base.clone();
         dlopen.self_handle = 0x7f00_0000_1000;
         dlopen.dlclose_addr = 0x7f00_0000_2000;
         dlopen.self_base = 0x7f00_1000_0000;
@@ -663,7 +672,7 @@ mod boot_cfg_tests {
         );
 
         // elf_loader 模式：self_handle == 0，选 munmap(self_base, self_len)。
-        let mut private = base;
+        let mut private = base.clone();
         private.self_base = 0x7f00_1000_0000;
         private.self_len = 0x0000_0000_000e_a000;
         private.munmap_addr = 0x7f00_0000_3000;
@@ -677,10 +686,10 @@ mod boot_cfg_tests {
         );
 
         // 任一必要参数为 0 -> 安全常驻。
-        let mut missing_len = private;
+        let mut missing_len = private.clone();
         missing_len.self_len = 0;
         assert_eq!(bridge::plan_self_unload(&missing_len, true), bridge::UnloadPlan::default());
-        let mut missing_munmap = private;
+        let mut missing_munmap = private.clone();
         missing_munmap.munmap_addr = 0;
         assert_eq!(bridge::plan_self_unload(&missing_munmap, true), bridge::UnloadPlan::default());
 

@@ -1,0 +1,13 @@
+[package]
+name = "companion"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.77.0"
+
+[lib]
+name = "companion"
+path = "src/lib.rs"
+
+[dependencies]
+libc = "0.2"
+common = { path = "../common" }

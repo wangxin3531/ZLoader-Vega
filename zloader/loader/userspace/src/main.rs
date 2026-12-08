@@ -75,8 +75,34 @@ fn log_exit(code: i32, reason: &str) {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+// v0.3.7：可执行文件入口的 BTI 着陆垫。`__libc_init` 通过 `blr` 间接调用
+// `main`，而 rustc 自动合成的 C ABI `main` shim 不带 `bti c`；包裹后由
+// `__wrap_main` 先清 `PSTATE.BTYPE`，再用直接 `b` 跳到真实 `main`。
+#[cfg(all(target_arch = "aarch64", target_os = "android"))]
+core::arch::global_asm!(
+    ".text",
+    ".global __wrap_main",
+    ".type __wrap_main, %function",
+    "__wrap_main:",
+    "    hint #34",
+    "    b __real_main",
+    ".size __wrap_main, .-__wrap_main",
+);
+
+fn main() -> Result<()> {
+    // v0.3.1 热修：内部 short-lived companion worker 入口必须在 tokio / logger
+    // 初始化之前处理。worker 由 fork+execve 重新进入本二进制，保持单 bin。
+    if let Some(code) = companion::maybe_run_companion_worker() {
+        std::process::exit(code);
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     init_logger();
     dump_tombstone_on_panic();
 
@@ -94,6 +120,10 @@ async fn main() -> Result<()> {
             std::process::exit(2);
         }
     };
+
+    // v0.3.1：原 zl_companion 的 broker / module dir / fork worker 已并入本进程。
+    // 必须在 monitor 之前起，确保脚本等待的 $VARDIR/companion_broker.sock 尽快出现。
+    companion::start();
 
     let result = monitor::main(&args.bridge, args.filter.as_deref(), args.late_inject_ss).await;
 

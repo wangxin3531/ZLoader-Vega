@@ -128,7 +128,14 @@ impl ZygiskModule {
     }
 
     pub fn args_app(&self, args: &SpecializeArgs) -> Option<AppSpecializeArgs> {
-        self.module().map(|m| AppSpecializeArgs::new(args, m.version))
+        let m = self.module()?;
+        let ctx = self.api().impl_ptr;
+        let slot = if ctx.is_null() {
+            std::ptr::null_mut()
+        } else {
+            unsafe { std::ptr::addr_of_mut!((*ctx).empty_fds_to_ignore) }
+        };
+        Some(AppSpecializeArgs::new_with_empty_fds_slot(args, m.version, slot))
     }
 
     pub fn args_server(&self, args: &SpecializeArgs) -> Option<ServerSpecializeArgs> {

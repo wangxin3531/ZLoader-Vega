@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["xbuild", "common", "loader/*", "api/*"]
+members = ["xbuild", "common", "loader/*", "api/*", "companion"]
 exclude = ["loader/ebpf"]
 
 [profile.dev]

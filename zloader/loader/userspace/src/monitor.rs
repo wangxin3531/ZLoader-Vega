@@ -5,14 +5,15 @@ use std::ffi::{c_char, CString};
 use std::mem::size_of;
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::os::unix::fs::MetadataExt;
+use std::os::fd::{AsFd, AsRawFd};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use aya::{Ebpf, include_bytes_aligned};
+use aya::{Ebpf, EbpfLoader, include_bytes_aligned};
 
-use aya::maps::{AsyncPerfEventArray, RingBuf};
+use aya::maps::{AsyncPerfEventArray, RingBuf, IterableMap};
 use aya::maps::MapData;
 use bytes::BytesMut;
 use aya::programs::{TracePoint, UProbe};
@@ -31,7 +32,14 @@ use tokio::io::unix::AsyncFd;
 use tokio::task;
 
 use ebpf_common::{EbpfEvent, UID_KEY_TAG, ALLOW_ALL_KEY,
-                  VAL_ZYGOTE, BIT_INJECT, VAL_ALLOW_ALL};
+                  VAL_ZYGOTE, BIT_INJECT, VAL_ALLOW_ALL,
+                  BIT_NATIVE_ARMED, BIT_NATIVE_INJECT, NATIVE_ARMED_KEY,
+                  fnv1a_comm, native_hash_key,
+                  TELEM_ZYGOTE_FORK, TELEM_TP_HIT, TELEM_TP_SKIP_UID,
+                  TELEM_TP_SKIP_NESTED, TELEM_UPROBE_HIT, TELEM_NATIVE_EXEC_HIT,
+                  TELEM_EMIT_FAIL, TELEM_KERNEL_BUCKET_BASE,
+                  child_stop_ms, e2e_latency_bucket};
+use common::zn_manifest::{self, RuntimeZnEntry, ZnSelector};
 
 use common::circuit::CircuitBreaker;
 use crate::{loader, symbols};
@@ -40,10 +48,12 @@ use crate::symbols::ArgCounter;
 
 const BOOTLOOP_DETECT_DURATION: Duration = Duration::from_mins(5);
 const BOOTLOOP_DETECT_THRESHOLD: usize = 3;
-const RUNTIME_VERSION: &str = "v0.3.0";
+const RUNTIME_VERSION: &str = "v0.4.0";
 
 // v0.2.2 三端统一状态源（runtime_state，key=value）。
 static RUNTIME_MODE: OnceLock<String> = OnceLock::new();
+/// v0.3.5：本次启动探测到的内核 BTF 状态（1=ready，0=无 BTF/空文件/不可读）。
+static BTF_READY: AtomicBool = AtomicBool::new(false);
 static CIRCUIT_OPEN: AtomicBool = AtomicBool::new(false);
 static CRASH_COUNT: AtomicUsize = AtomicUsize::new(0);
 static SCOPE_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -52,6 +62,9 @@ static SCOPE_COUNT_READY: AtomicBool = AtomicBool::new(false);
 static LIFECYCLE: OnceLock<std::sync::Mutex<String>> = OnceLock::new();
 static RELOAD_COUNT: AtomicUsize = AtomicUsize::new(0);
 static NESTED_ZYGOTE_SKIPPED: AtomicUsize = AtomicUsize::new(0);
+/// 当前生效的 ZN 原生目标条目数（条目级，不是模块目录数）。
+static ZN_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ZN_STAGED: OnceLock<std::sync::Mutex<Vec<RuntimeZnEntry>>> = OnceLock::new();
 
 /// 用户态 tracepoint 兜底路径命中的嵌套 Zygote 也计入 runtime_state，
 /// 与 seed 阶段共用同一计数器，便于真机验收观察跳过是否发生。
@@ -142,15 +155,64 @@ fn current_scope_count() -> usize {
         .unwrap_or(0)
 }
 
+fn telem_u64(key: i32) -> u64 {
+    TELEM_MAP
+        .get()
+        .and_then(|m| {
+            let g = m.lock().unwrap_or_else(|e| e.into_inner());
+            g.get(&key, 0).ok()
+        })
+        .unwrap_or(0)
+}
+
+fn telem_line() -> String {
+    let counters = [
+        TELEM_ZYGOTE_FORK, TELEM_TP_HIT, TELEM_TP_SKIP_UID,
+        TELEM_TP_SKIP_NESTED, TELEM_UPROBE_HIT, TELEM_NATIVE_EXEC_HIT,
+        TELEM_EMIT_FAIL,
+    ];
+    let c: Vec<u64> = counters.iter().map(|k| telem_u64(*k)).collect();
+    let kb: Vec<u64> = (0..4).map(|i| telem_u64(TELEM_KERNEL_BUCKET_BASE + i)).collect();
+    let eb: Vec<u64> = (0..5)
+        .map(|i| E2E_BUCKETS[i].load(Ordering::Relaxed))
+        .collect();
+    let hit = c[1].saturating_add(c[4]).saturating_add(c[5]);
+    let skip = c[2].saturating_add(c[3]);
+    format!(
+        "telem=fork={},tp={},skip_uid={},skip_nested={},uprobe={},native={},emit_fail={},hit={hit},skip={skip},kb={},{},{},{},eb={},{},{},{},{}\n",
+        c[0], c[1], c[2], c[3], c[4], c[5], c[6],
+        kb[0], kb[1], kb[2], kb[3],
+        eb[0], eb[1], eb[2], eb[3], eb[4],
+    )
+}
+
+/// 用户态从 ZYGOTE_CHILDREN 正 pid 条目读取内核 SIGSTOP 时刻（毫秒）。
+pub(crate) fn injection_start_ms(pid: i32) -> u32 {
+    TELEM_MAP
+        .get()
+        .and_then(|m| {
+            let g = m.lock().unwrap_or_else(|e| e.into_inner());
+            g.get(&pid, 0).ok()
+        })
+        .map(child_stop_ms)
+        .unwrap_or(0)
+}
+
+/// 在 Tracee::drop（detach 恢复）时汇总真实端到端耗时。
+pub(crate) fn note_inject_latency(delta_ms: u64) {
+    let idx = e2e_latency_bucket(delta_ms);
+    E2E_BUCKETS[idx].fetch_add(1, Ordering::Relaxed);
+}
+
 /// 原子更新 runtime_state：临时文件写入 + rename，不做破坏性清理。
 fn runtime_state_body(
     mode: &str, loader_mode: &str, circuit: bool, crash_count: usize,
     scope_count: usize, lifecycle: &str, nested_zygote_skipped: usize,
-    reload_count: usize,
+    reload_count: usize, zn_modules: usize, btf: bool,
 ) -> String {
     format!(
-        "version={RUNTIME_VERSION}\nmode={mode}\nloader_mode={loader_mode}\ncircuit_open={}\nscope_count={scope_count}\ncrash_count={crash_count}\nlifecycle={lifecycle}\nnested_zygote_skipped={nested_zygote_skipped}\nreload_count={reload_count}\nupdated_at={}\n",
-        if circuit { 1 } else { 0 }, unix_epoch()
+        "version={RUNTIME_VERSION}\nmode={mode}\nloader_mode={loader_mode}\nbtf={}\ncircuit_open={}\nscope_count={scope_count}\nzn_modules={zn_modules}\n{}crash_count={crash_count}\nlifecycle={lifecycle}\nnested_zygote_skipped={nested_zygote_skipped}\nreload_count={reload_count}\nupdated_at={}\n",
+        if btf { 1 } else { 0 }, if circuit { 1 } else { 0 }, telem_line(), unix_epoch()
     )
 }
 
@@ -163,7 +225,8 @@ pub(crate) fn publish_runtime_state() {
     let body = runtime_state_body(
         mode, loader_mode, circuit, crash_count, current_scope_count(),
         &lifecycle_value(), NESTED_ZYGOTE_SKIPPED.load(Ordering::Relaxed),
-        RELOAD_COUNT.load(Ordering::Relaxed),
+        RELOAD_COUNT.load(Ordering::Relaxed), ZN_COUNT.load(Ordering::Relaxed),
+        BTF_READY.load(Ordering::Relaxed),
     );
     write_atomic(&format!("{}/runtime_state", state_dir()), &body);
 }
@@ -192,9 +255,35 @@ enum EventBackend {
     PerfEventArray,
 }
 
+/// v0.3.5：BTF 自适应。aya 默认自动吃 `/sys/kernel/btf/vmlinux`；内核没有
+/// BTF 或 CO-RE 重定位失败时，显式 `btf(None)` 再试一次，走偏移/无 BTF 路径。
+fn load_blob_with_btf_fallback(data: &[u8], btf_ready: bool) -> Result<Ebpf> {
+    match Ebpf::load(data) {
+        Ok(b) => Ok(b),
+        Err(err) => {
+            let raw = format!("{err:#}");
+            let low = raw.to_lowercase();
+            let btf_related = low.contains("btf")
+                || low.contains("co-re")
+                || low.contains("core relocation")
+                || low.contains("relocation");
+            if btf_ready && !btf_related {
+                return Err(err.into());
+            }
+            warn!("eBPF 加载失败，尝试无 BTF 模式：{raw}");
+            crate::loader::tlog(format!("ebpf: BTF 加载失败，切无 BTF 重试（{raw}）"));
+            let mut loader = EbpfLoader::new();
+            loader.btf(None);
+            loader
+                .load(data)
+                .context("无 BTF 模式重试仍失败")
+        }
+    }
+}
+
 /// v0.2.1：先载默认 RingBuf 字节码；内核不支持 RingBuf（EINVAL / ENOSYS /
 /// EOPNOTSUPP 等）时自动改载 perf-channel 字节码，避免 5.10 裁剪内核上直接退出。
-fn load_ebpf() -> Result<(Ebpf, EventBackend)> {
+fn load_ebpf(btf_ready: bool) -> Result<(Ebpf, EventBackend)> {
     let ring_data = include_bytes_aligned!(
         concat!(
             env!("PROJECT_ROOT"),
@@ -206,7 +295,7 @@ fn load_ebpf() -> Result<(Ebpf, EventBackend)> {
         )
     );
 
-    match Ebpf::load(ring_data) {
+    match load_blob_with_btf_fallback(ring_data, btf_ready) {
         Ok(b) => Ok((b, EventBackend::RingBuf)),
         Err(err) => {
             let raw = format!("{err:#}");
@@ -236,7 +325,7 @@ fn load_ebpf() -> Result<(Ebpf, EventBackend)> {
                     "/zloader-ebpf-perf"
                 )
             );
-            let b = Ebpf::load(perf_data)
+            let b = load_blob_with_btf_fallback(perf_data, btf_ready)
                 .context("PerfEventArray 备选字节码也加载失败")?;
             Ok((b, EventBackend::PerfEventArray))
         }
@@ -835,6 +924,97 @@ fn write_scope_detail(plan: &ScopePlan, packages_text: &str) {
     write_atomic(&format!("{}/scope_detail.state", state_dir()), &body);
 }
 
+fn zn_staging_dir() -> std::path::PathBuf {
+    for base in ["/dev/zloader-lsposed", "/debug_ramdisk/zloader-lsposed"] {
+        if std::path::Path::new(base).is_dir() {
+            return std::path::Path::new(base).join("zn_modules");
+        }
+    }
+    std::path::PathBuf::from("/dev/zloader-lsposed/zn_modules")
+}
+
+fn zn_list_path() -> String {
+    for base in ["/dev/zloader-lsposed", "/debug_ramdisk/zloader-lsposed"] {
+        if std::path::Path::new(base).is_dir() {
+            return format!("{base}/zn_modules.list");
+        }
+    }
+    "/dev/zloader-lsposed/zn_modules.list".to_string()
+}
+
+fn staged_zn_entries() -> Vec<RuntimeZnEntry> {
+    ZN_STAGED
+        .get()
+        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        .unwrap_or_default()
+}
+
+fn native_key_of(selector: &ZnSelector) -> Option<i32> {
+    let name = match selector {
+        ZnSelector::Name(v) => v.as_str(),
+        ZnSelector::Path(v) => std::path::Path::new(v).file_name()?.to_str()?,
+    };
+    Some(native_hash_key(fnv1a_comm(name.as_bytes())))
+}
+
+/// 只通过 SCOPE_MAP 的共享句柄写负 key；take_map 之后这是唯一入口。
+fn apply_native_keys(old: &[RuntimeZnEntry], new: &[RuntimeZnEntry]) {
+    let Some(shared) = SCOPE_MAP.get() else { return };
+    let mut map = shared.lock().unwrap_or_else(|e| e.into_inner());
+    for e in old {
+        if let Some(key) = native_key_of(&e.selector) {
+            let _ = map.remove(&key);
+        }
+    }
+    if new.is_empty() {
+        let _ = map.remove(&NATIVE_ARMED_KEY);
+        return;
+    }
+    if let Err(err) = map.insert(NATIVE_ARMED_KEY, BIT_NATIVE_ARMED, 0) {
+        warn!("ZN: insert NATIVE_ARMED_KEY failed: {err}");
+    }
+    for e in new {
+        if let Some(key) = native_key_of(&e.selector) {
+            if let Err(err) = map.insert(key, BIT_NATIVE_ARMED | BIT_NATIVE_INJECT, 0) {
+                warn!("ZN[{}]: insert native key {key} failed: {err}", e.module_id);
+            }
+        }
+    }
+}
+
+/// 扫描 /data/adb/modules/*/zn_modules.txt，把清单复制到目标可读的
+/// `/dev/zloader-lsposed/zn_modules/`，并写 tab 分隔的 `zn_modules.list`。
+/// 不直接让目标读 /data：目标进程的 SELinux 域通常没有权限。
+pub(crate) fn refresh_zn_manifest() -> usize {
+    let old = staged_zn_entries();
+    let scan = zn_manifest::scan_modules(std::path::Path::new("/data/adb/modules"));
+    for err in &scan.errors {
+        crate::loader::tlog(format!("[zn] scan: {err}"));
+    }
+    let dir = zn_staging_dir();
+    let staged = match zn_manifest::stage_entries(&scan.entries, &dir) {
+        Ok(v) => v,
+        Err(err) => {
+            warn!("ZN: stage_entries failed: {err:#}");
+            Vec::new()
+        }
+    };
+    let list = zn_list_path();
+    let text = zn_manifest::runtime_text_runtime(&staged);
+    write_atomic(&list, &text);
+    let n = staged.len();
+    ZN_COUNT.store(n, Ordering::Relaxed);
+    *ZN_STAGED.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+        .lock().unwrap_or_else(|e| e.into_inner()) = staged.clone();
+    apply_native_keys(&old, &staged);
+    crate::loader::tlog(format!(
+        "[zn] scan: modules={} entries={n} errors={} list={list}",
+        scan.modules, scan.errors.len()
+    ));
+    publish_runtime_state();
+    n
+}
+
 fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<()> {
     // 用 map_mut 而不是 take_map：take 会把 map 从集合里摘掉，
     // 而后面 uprobe.load() 还要解析这个 map 的引用。
@@ -949,6 +1129,7 @@ fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<()> {
 
             let mut wanted = plan.merged;
             let mut hits = 0;
+            let mut seed_uid_keys: Vec<i32> = Vec::new();
 
             // allow.list 支持 uid:<N> 直接按 uid 放行（system_server 不是包，只能这样写）。
             // Vector 这类框架必须注入 system_server 才能初始化 ——
@@ -957,7 +1138,7 @@ fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<()> {
                 if let Some(num) = entry.strip_prefix("uid:") {
                     if let Ok(u) = num.trim().parse::<i32>() {
                         // v1.3.2 P0：uid key 抬到 u|UID_KEY_TAG，与 zygote pid 键空间隔离。
-                        zygotes.insert(u | UID_KEY_TAG, BIT_INJECT, 0)?;
+                        seed_uid_keys.push(u | UID_KEY_TAG);
                         info!("allow uid(by number): {u}");
                         report.push_str(&format!("allow uid: {u}\n"));
                         hits += 1;
@@ -981,11 +1162,29 @@ fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<()> {
                 };
                 if let Some(pos) = wanted.iter().position(|w| w == name) {
                     // v1.3.2 P0：uid key 抬到 uid|UID_KEY_TAG，与 eBPF 侧判断严格对应。
-                    zygotes.insert(uid | UID_KEY_TAG, BIT_INJECT, 0)?;
+                    seed_uid_keys.push(uid | UID_KEY_TAG);
                     info!("allow uid: {name} -> {uid}");
                     report.push_str(&format!("allow uid: {name} -> {uid}\n"));
                     wanted.swap_remove(pos);
                     hits += 1;
+                }
+            }
+
+            // v0.3.8 任务 6：启动 seed 的 100+ UID 也优先批量写；
+            // 内核不支持批量时无感回退逐条 insert。
+            if seed_uid_keys.len() >= BATCH_UPDATE_THRESHOLD {
+                match batch_update_scope(&zygotes, &seed_uid_keys, BIT_INJECT) {
+                    Ok(()) => log_batch_probe("ok"),
+                    Err(errno) => {
+                        log_batch_probe(&format!("fallback(errno={errno})"));
+                        for key in &seed_uid_keys {
+                            zygotes.insert(key, BIT_INJECT, 0)?;
+                        }
+                    }
+                }
+            } else {
+                for key in &seed_uid_keys {
+                    zygotes.insert(key, BIT_INJECT, 0)?;
                 }
             }
 
@@ -1032,6 +1231,17 @@ type ScopeMap = aya::maps::HashMap<aya::maps::MapData, i32, u8>;
 /// `seed`/hotreload 完全一致，否则包名条目会被漏判。
 static SCOPE_MAP: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<ScopeMap>>> =
     std::sync::OnceLock::new();
+
+/// v0.3.4：ZYGOTE_CHILDREN 用户态只读句柄。低 32 位状态、高 32 位 SIGSTOP
+/// 时刻；负 key 为内核侧聚合遥测。只在 runtime_state 发布时读，不占热路径磁盘。
+type TelemMap = aya::maps::HashMap<MapData, i32, u64>;
+static TELEM_MAP: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<TelemMap>>> =
+    std::sync::OnceLock::new();
+/// 端到端注入耗时分桶由用户态在 Tracee::drop 时汇总。
+static E2E_BUCKETS: [AtomicU64; 5] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0),
+];
 
 const PACKAGES_LIST: &str = "/data/system/packages.list";
 const SCOPE_SOCK: &str = "/dev/zloader-lsposed/scope.sock";
@@ -1277,6 +1487,66 @@ fn parse_scope_keys(
     (wanted_keys, want_allow_all)
 }
 
+/// v0.3.8：只有达到 100 条量级才值得走 BPF_MAP_UPDATE_BATCH；小批量逐条
+/// insert 更省一次 syscall，也避免老内核在 count=1 上返回 EINVAL。
+const BATCH_UPDATE_THRESHOLD: usize = 100;
+const BPF_MAP_UPDATE_BATCH: u32 = 26;
+
+#[repr(C)]
+struct BpfMapBatchAttr {
+    in_batch: u64,
+    out_batch: u64,
+    keys: u64,
+    values: u64,
+    count: u32,
+    map_fd: u32,
+    elem_flags: u64,
+    flags: u64,
+}
+
+static BATCH_PROBE_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn log_batch_probe(result: &str) {
+    if !BATCH_PROBE_LOGGED.swap(true, Ordering::Relaxed) {
+        crate::loader::tlog(format!("batch_map_update={result}"));
+    }
+}
+
+/// 一次 BPF_MAP_UPDATE_BATCH 写入同一 value 的多个 key。返回内核 errno。
+fn batch_update_scope<M: IterableMap<i32, u8>>(
+    map: &M,
+    keys: &[i32],
+    value: u8,
+) -> std::result::Result<(), i32> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let values = vec![value; keys.len()];
+    let mut attr = BpfMapBatchAttr {
+        in_batch: 0,
+        out_batch: 0,
+        keys: keys.as_ptr() as u64,
+        values: values.as_ptr() as u64,
+        count: keys.len() as u32,
+        map_fd: map.map().fd().as_fd().as_raw_fd() as u32,
+        elem_flags: 0,
+        flags: 0,
+    };
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            BPF_MAP_UPDATE_BATCH as libc::c_long,
+            &mut attr as *mut BpfMapBatchAttr,
+            size_of::<BpfMapBatchAttr>() as libc::c_long,
+        )
+    };
+    if rc < 0 {
+        Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+    } else {
+        Ok(())
+    }
+}
+
 /// 对 ZYGOTE_PID eBPF map 做原子增量增删。
 /// 铁律：value==1（zygote pid）一律跳过；只对 value==2/3 做增删。
 /// 返回 (added, removed, total_whitelist_keys)。
@@ -1303,10 +1573,37 @@ fn apply_scope_map(
         }
     }
 
+    let mut add_keys: Vec<i32> = Vec::new();
     for key in wanted_keys {
         let cur = map.get(key, 0).ok().unwrap_or(0);
-        if cur & BIT_INJECT == 0 && map.insert(key, &BIT_INJECT, 0).is_ok() {
-            added += 1;
+        if cur & BIT_INJECT == 0 {
+            add_keys.push(*key);
+        }
+    }
+
+    if add_keys.len() >= BATCH_UPDATE_THRESHOLD {
+        match batch_update_scope(map, &add_keys, BIT_INJECT) {
+            Ok(()) => {
+                added += add_keys.len();
+                log_batch_probe("ok");
+            }
+            Err(errno) => {
+                // ENOSYS / EINVAL / EOPNOTSUPP 以及其它内核拒绝都无感回退；
+                // 只记录一次探测结果，不把内核差异升级成用户可见故障。
+                log_batch_probe(&format!("fallback(errno={errno})"));
+                for key in &add_keys {
+                    let cur = map.get(key, 0).ok().unwrap_or(0);
+                    if cur & BIT_INJECT == 0 && map.insert(key, &BIT_INJECT, 0).is_ok() {
+                        added += 1;
+                    }
+                }
+            }
+        }
+    } else {
+        for key in &add_keys {
+            if map.insert(key, &BIT_INJECT, 0).is_ok() {
+                added += 1;
+            }
         }
     }
     if want_allow_all && map.get(&ALLOW_ALL_KEY, 0).ok().unwrap_or(0) & VAL_ALLOW_ALL == 0 {
@@ -1463,6 +1760,7 @@ fn init_reload_count() {
 
 fn handle_soft_reload() {
     let n = bump_reload_count();
+    refresh_zn_manifest();
     set_lifecycle(LIFECYCLE_RELOADING);
     publish_runtime_state();
     crate::loader::tlog(format!("[sigusr1] soft reload #{n}: refresh scope without restart"));
@@ -1997,13 +2295,20 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
     bump_rlimit();
     init_lifecycle();
     init_reload_count();
+    // ZN 清单必须在 eBPF 前置挂载前扫描，决定是否挂 sched_process_exec。
+    refresh_zn_manifest();
 
     // v1.0.5：Pre-flight 体检先落盘，再碰 eBPF。
     // 后面任何一步失败（内核缺 CONFIG、符号对不上、SDK 不支持），
     // 用户都能在 compat_check.log 里看到完整上下文，而不是只有一句英文报错。
     crate::compat::begin();
 
-    let (mut ebpf, backend) = match load_ebpf() {
+    // v0.3.5：BTF 探测一次，既写入 compat_check.log，也作为 eBPF 无 BTF 重试依据。
+    let btf_status = crate::compat::probe_kernel_btf();
+    BTF_READY.store(btf_status.ready(), Ordering::Relaxed);
+    crate::loader::tlog(format!("btf: {}", btf_status.label()));
+
+    let (mut ebpf, backend) = match load_ebpf(btf_status.ready()) {
         Ok(b) => b,
         Err(e) => {
             // 分类诊断 → 中文写盘 → 优雅退出（交给 service.sh 30s 退避 + trying 熔断）
@@ -2056,7 +2361,21 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
         }
     }
 
-
+    // v0.3.2：没有 zn_modules.txt 时绝不挂 sched_process_exec，零事件开销。
+    if ZN_COUNT.load(Ordering::Relaxed) > 0 {
+        match attach_tracepoint(&mut ebpf, "sched", "sched_process_exec") {
+            Ok(id) => crate::loader::tlog(format!(
+                "tp: sched/sched_process_exec attached ({id:?}) for {} ZN target(s)",
+                ZN_COUNT.load(Ordering::Relaxed)
+            )),
+            Err(err) => {
+                warn!("ZN native trigger attach failed: {err:#}");
+                crate::loader::tlog(format!("[zn] sched_process_exec attach failed: {err:#}"));
+            }
+        }
+    } else {
+        crate::loader::tlog("[zn] no manifest: sched_process_exec not attached".to_string());
+    }
 
     crate::loader::tlog(format!("=== loader start pid={} ===", std::process::id()));
 
@@ -2165,12 +2484,17 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
     // 也就没有"停了没放"的泄漏面。非白名单进程只是多跑一次极短的 BPF 程序。
     crate::loader::tlog(format!("uprobe: {func_name} @ {func_addr:#x} in {uprobe_lib}"));
 
-    // v0.2.0：默认 tracepoint 档 —— 不挂 uprobe，彻底不产生 libandroid_runtime.so
-    // 上的 4 KB 匿名可执行页。use_uprobe.flag 存在时走旧档（全局 uprobe）。
-    // v0.2.1：uprobe 延迟加载 —— 只有手动档或 tracepoint 启动失败回退时才 load，
-    // 避免内核裁剪了 uprobe 时反过来误杀 tracepoint 主链路。
-    let use_uprobe = std::path::Path::new(&format!("{}/use_uprobe.flag", state_dir())).exists()
+    // v0.3.5：`force_uprobe.flag` 强制 uprobe 档；uprobe 无法 load/attach 时
+    // 必须回退 tracepoint 而不是熔断。`use_uprobe.flag` 仍是普通手动档。
+    let force_uprobe = std::path::Path::new(&format!("{}/force_uprobe.flag", state_dir())).exists()
+        || std::path::Path::new("/dev/zloader-lsposed/force_uprobe.flag").exists()
+        || std::env::var("ZLOADER_FORCE_UPROBE").ok().as_deref() == Some("1");
+    let use_uprobe = force_uprobe
+        || std::path::Path::new(&format!("{}/use_uprobe.flag", state_dir())).exists()
         || std::path::Path::new("/dev/zloader-lsposed/use_uprobe.flag").exists();
+    if force_uprobe {
+        crate::loader::tlog("force_uprobe.flag 存在：强制 uprobe 档，失败自动回退 tracepoint".to_string());
+    }
 
     // ---- v1.0.3：32 位（armeabi-v7a）链路 ----
     //
@@ -2232,31 +2556,54 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
     }
 
     let mut uprobe_loaded = false;
+    let mut uprobe_active = false;
+    let mut force_fallback_reason: Option<String> = None;
     let mut global_link: Option<aya::programs::uprobe::UProbeLinkId> = None;
     let mut link_32: Option<aya::programs::uprobe::UProbeLinkId> = None;
 
     if use_uprobe {
-        load_uprobe(&mut ebpf)?;
-        uprobe_loaded = true;
-        let link = attach_uprobe64(&mut ebpf, func_addr, uprobe_lib)?;
-        info!("global uprobe attached: {link:?}");
-        crate::loader::tlog(format!("uprobe attached: {link:?}"));
-        global_link = Some(link);
+        match load_uprobe(&mut ebpf) {
+            Ok(()) => {
+                uprobe_loaded = true;
+                match attach_uprobe64(&mut ebpf, func_addr, uprobe_lib) {
+                    Ok(link) => {
+                        uprobe_active = true;
+                        info!("global uprobe attached: {link:?}");
+                        crate::loader::tlog(format!("uprobe attached: {link:?}"));
+                        global_link = Some(link);
 
-        if let Some((offset, slots)) = uprobe32_plan {
-            match attach_uprobe32(&mut ebpf, offset, uprobe_lib_32) {
-                Ok(link) => {
-                    info!("32-bit uprobe attached: {link:?}");
-                    crate::loader::tlog("uprobe32 attached");
-                    bridge_32 = bridge_32_path.clone();
-                    args_count_32 = slots;
-                    link_32 = Some(link);
-                }
-                Err(err) => {
-                    // 挂不上就放弃 32 位，不影响 64 位
-                    crate::loader::tlog(format!("uprobe32 attach failed (忽略): {err}"));
+                        if let Some((offset, slots)) = uprobe32_plan {
+                            match attach_uprobe32(&mut ebpf, offset, uprobe_lib_32) {
+                                Ok(link) => {
+                                    info!("32-bit uprobe attached: {link:?}");
+                                    crate::loader::tlog("uprobe32 attached");
+                                    bridge_32 = bridge_32_path.clone();
+                                    args_count_32 = slots;
+                                    link_32 = Some(link);
+                                }
+                                Err(err) => {
+                                    // 挂不上就放弃 32 位，不影响 64 位
+                                    crate::loader::tlog(format!("uprobe32 attach failed (忽略): {err}"));
+                                }
+                            }
+                        }
+                    }
+                    Err(err) if force_uprobe => {
+                        let reason = format!("force_uprobe attach 64 位失败：{err:#}");
+                        error!("{reason}；自动回退 tracepoint");
+                        crate::loader::tlog(&reason);
+                        force_fallback_reason = Some(reason);
+                    }
+                    Err(err) => return Err(err),
                 }
             }
+            Err(err) if force_uprobe => {
+                let reason = format!("force_uprobe load 失败：{err:#}");
+                error!("{reason}；自动回退 tracepoint");
+                crate::loader::tlog(&reason);
+                force_fallback_reason = Some(reason);
+            }
+            Err(err) => return Err(err),
         }
     } else {
         crate::loader::tlog("tracepoint 档：跳过 uprobe load/attach（杜绝 4 KB 可执行脏页）".to_string());
@@ -2265,7 +2612,7 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
     // ---- v0.2.0 tracepoint 正式注入引擎 / v0.2.1 自动回退 ----
     let mut fallback_reason: Option<String> = None;
     let mut _tp_link: Option<TracePointLinkId> = None;
-    if !use_uprobe {
+    if !uprobe_active {
         let tp_result = if pre_tp_errors.is_empty() {
             start_tracepoint_engine(&mut ebpf)
         } else {
@@ -2279,9 +2626,20 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                 info!("tracepoint inject engine attached: {id:?}");
                 crate::loader::tlog("tracepoint 注入引擎已挂载（默认档）".to_string());
                 _tp_link = Some(id);
+                if let Some(reason) = &force_fallback_reason {
+                    crate::loader::tlog(format!("force_uprobe 已回退 tracepoint：{reason}"));
+                }
             }
             Err(err) => {
                 let reason = format!("{err:#}");
+                if force_uprobe {
+                    // force_uprobe 已经失败，tracepoint 也起不来：两档都不可用，
+                    // 如实返回错误交给 service.sh 退避；绝不假装成功。
+                    error!("force_uprobe 与 tracepoint 均不可用：{reason}");
+                    return Err(anyhow::anyhow!(
+                        "force_uprobe 失败且 tracepoint 回退失败：{reason}"
+                    ));
+                }
                 error!("tracepoint 启动失败，自动回退 uprobe：{reason}");
                 crate::loader::tlog(format!("tracepoint 启动失败，自动回退 uprobe：{reason}"));
                 fallback_reason = Some(reason);
@@ -2291,6 +2649,7 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                 }
                 let link = attach_uprobe64(&mut ebpf, func_addr, uprobe_lib)
                     .context("回退 uprobe attach 失败")?;
+                uprobe_active = true;
                 info!("fallback uprobe attached: {link:?}");
                 crate::loader::tlog(format!("fallback uprobe attached: {link:?}"));
                 global_link = Some(link);
@@ -2313,7 +2672,7 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
         }
     }
 
-    let mode = if use_uprobe {
+    let mode = if uprobe_active {
         "uprobe"
     } else if fallback_reason.is_some() {
         "uprobe_fallback"
@@ -2333,7 +2692,18 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
         }
     }
     crate::loader::tlog(format!("trigger mode = {mode} ({mode_path})"));
-    let runtime_mode = if mode == "uprobe" { "uprobe_fallback" } else { mode };
+    let force_reason_path = format!("{}/force_uprobe_fallback.reason", state_dir());
+    match &force_fallback_reason {
+        Some(reason) => {
+            let _ = std::fs::write(&force_reason_path, format!("{reason}\n"));
+            crate::loader::tlog(format!("force_uprobe fallback ({force_reason_path}): {reason}"));
+        }
+        None => {
+            let _ = std::fs::remove_file(&force_reason_path);
+        }
+    }
+    // v0.3.5：实际 uprobe 成功时必须如实写 mode=uprobe（旧版误写成 uprobe_fallback）。
+    let runtime_mode = mode;
     let _ = RUNTIME_MODE.set(runtime_mode.to_string());
     if lifecycle_value() == LIFECYCLE_LATE_LOAD {
         // late-load 状态保留到首轮发布后再切 active，便于 WebUI/诊断确认热拉起路径。
@@ -2361,6 +2731,8 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                 Ok(scope_map) => {
                     let shared = std::sync::Arc::new(std::sync::Mutex::new(scope_map));
                     let _ = SCOPE_MAP.set(shared.clone());
+                    // ZN 负 key 必须在 SCOPE_MAP 建立后写入；take_map 之前写不了。
+                    apply_native_keys(&[], &staged_zn_entries());
                     // ① 轮询后端（冷启动 + WebUI 手工编辑兼容回退）
                     task::spawn(spawn_allowlist_hotreload(shared.clone()));
                     // ② scope.sock 直连服务端（Vector-ZD 推送，毫秒级生效）
@@ -2375,6 +2747,23 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
         None => {
             warn!("ZYGOTE_PID map missing after uprobe load, scope backends disabled");
         }
+    }
+
+    // v0.3.4：所有引用 ZYGOTE_CHILDREN 的程序已 load/attach，此时 take_map
+    // 只移走用户态句柄，不影响已加载 eBPF；之后 runtime_state 直接读内核聚合值。
+    match ebpf.take_map("ZYGOTE_CHILDREN") {
+        Some(raw_map) => {
+            match aya::maps::HashMap::<aya::maps::MapData, i32, u64>::try_from(raw_map) {
+                Ok(map) => {
+                    let shared = std::sync::Arc::new(std::sync::Mutex::new(map));
+                    let _ = TELEM_MAP.set(shared);
+                    publish_runtime_state();
+                    crate::loader::tlog("telemetry map ZYGOTE_CHILDREN readback enabled");
+                }
+                Err(err) => warn!("failed to wrap ZYGOTE_CHILDREN map: {err}"),
+            }
+        }
+        None => warn!("ZYGOTE_CHILDREN map missing after uprobe load, telemetry disabled"),
     }
 
     // v0.1-beta9：临时 Root / 热拉起模式下，eBPF 已就绪，对运行中的 system_server
@@ -2410,6 +2799,9 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
     };
 
     let started = Instant::now();
+    // v0.3.4：遥测分桶只在状态发布时汇总，最多每 5s 落一次盘；注入热路径
+    // 只做原子加，不写 runtime_state。
+    let mut last_telem_publish = Instant::now();
     let mut sigusr1 = tokio::signal::unix::signal(
         tokio::signal::unix::SignalKind::user_defined1()
     ).context("SIGUSR1 handler")?;
@@ -2455,7 +2847,14 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                             format!("事件通道读取失败：pid={} uptime={:?}", process::id(), started.elapsed())
                         });
                     }
-                    Err(_) => continue,
+                    Err(_) => {
+                        // 周期发布遥测；事件热路径本身仍然零磁盘 I/O。
+                        if last_telem_publish.elapsed() >= Duration::from_secs(5) {
+                            publish_runtime_state();
+                            last_telem_publish = Instant::now();
+                        }
+                        continue;
+                    }
                 }
             }
         };
@@ -2526,6 +2925,7 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                         pac,
                     };
 
+                    let start_ms = injection_start_ms(pid);
                     if circuit.is_open() {
                         // 熔断期间 eBPF 可能已经 SIGSTOP 了目标；必须立即放行，
                         // 否则会留下永久暂停的子进程（ANR / 僵尸）。
@@ -2537,7 +2937,7 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                         ));
                     } else {
                         task::spawn(async move {
-                            if let Err(err) = loader::handle_proc(pid, &config) {
+                            if let Err(err) = loader::handle_proc(pid, &config, start_ms) {
                                 error!("failed to inject {pid}: {err}");
                             }
                         });
@@ -2557,6 +2957,7 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                         entry_pc: 0,
                         pac,
                     };
+                    let start_ms = injection_start_ms(pid);
                     if circuit.is_open() {
                         if let Err(err) = kill(Pid::from_raw(pid), Signal::SIGCONT) {
                             warn!("[{pid}] circuit open: SIGCONT failed: {err}");
@@ -2566,7 +2967,7 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                         ));
                     } else {
                         task::spawn(async move {
-                            if let Err(err) = loader::handle_proc_tp(pid, uid as u32, &config) {
+                            if let Err(err) = loader::handle_proc_tp(pid, uid as u32, &config, start_ms) {
                                 error!("tracepoint inject {pid} failed: {err:#}");
                             }
                         });
@@ -2617,6 +3018,40 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                                 }
                             });
                         }
+                    }
+                }
+                EbpfEvent::NativeExec(pid) => {
+                    let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let matched = staged_zn_entries()
+                        .into_iter()
+                        .find(|e| e.selector.matches_exe(&exe));
+                    if matched.is_none() {
+                        // eBPF 按 comm hash 触发，路径/同名 basename 可能更宽；
+                        // 用户态必须二次精确校验，不匹配立即放行。
+                        let _ = kill(Pid::from_raw(pid), Signal::SIGCONT);
+                        crate::loader::tlog(format!(
+                            "[{pid}] native exec: no manifest match exe={exe:?}, SIGCONT"
+                        ));
+                    } else if circuit.is_open() {
+                        let entry = matched.as_ref().expect("checked");
+                        let _ = kill(Pid::from_raw(pid), Signal::SIGCONT);
+                        crate::loader::tlog(format!(
+                            "[{pid}] native exec: circuit open, skip + SIGCONT ({})",
+                            entry.module_id
+                        ));
+                    } else {
+                        let entry = matched.as_ref().expect("checked");
+                        let bridge = bridge.to_string();
+                        let bridge32 = bridge_32.clone();
+                        let mid = entry.module_id.clone();
+                        task::spawn(async move {
+                            if let Err(err) = loader::handle_native_exec(pid, &bridge, &bridge32) {
+                                error!("native inject {pid} ({mid}) failed: {err:#}");
+                                let _ = kill(Pid::from_raw(pid), Signal::SIGCONT);
+                            }
+                        });
                     }
                 }
                 EbpfEvent::RequireUmount(pid) => {
@@ -2756,20 +3191,35 @@ mod runtime_state_tests {
     #[test]
     fn runtime_state_formats_lifecycle_and_reload_counters() {
         let body = runtime_state_body(
-            "tracepoint", "elf_loader", false, 2, 7, LIFECYCLE_LATE_LOAD, 3, 4,
+            "tracepoint", "elf_loader", false, 2, 7, LIFECYCLE_LATE_LOAD, 3, 4, 1, true,
         );
         for line in [
-            "version=v0.3.0", "mode=tracepoint", "loader_mode=elf_loader",
-            "circuit_open=0", "scope_count=7", "crash_count=2",
+            "version=v0.4.0", "mode=tracepoint", "loader_mode=elf_loader", "btf=1",
+            "circuit_open=0", "scope_count=7", "zn_modules=1", "crash_count=2",
             "lifecycle=late_load", "nested_zygote_skipped=3", "reload_count=4",
         ] {
             assert!(body.lines().any(|l| l == line), "missing {line}: {body}");
         }
         assert!(body.lines().any(|l| l.starts_with("updated_at=")));
+        assert!(body.lines().any(|l| l.starts_with("telem=") && l.contains("kb=") && l.contains("eb=")));
         let open = runtime_state_body(
-            "uprobe_fallback", "default", true, 9, 0, LIFECYCLE_CIRCUIT_OPEN, 0, 1,
+            "uprobe_fallback", "default", true, 9, 0, LIFECYCLE_CIRCUIT_OPEN, 0, 1, 0, false,
         );
         assert!(open.contains("circuit_open=1"));
         assert!(open.contains("lifecycle=circuit_open"));
+        assert!(open.contains("btf=0"));
+        let uprobe = runtime_state_body(
+            "uprobe", "default", false, 0, 0, LIFECYCLE_ACTIVE, 0, 0, 0, true,
+        );
+        assert!(uprobe.lines().any(|l| l == "mode=uprobe"));
+        assert!(uprobe.lines().any(|l| l == "btf=1"));
+    }
+
+    #[test]
+    fn batch_update_starts_at_hundred_entries() {
+        // v0.3.8 任务 6：100+ 条白名单 UID 走 BPF_MAP_UPDATE_BATCH，
+        // 小批量仍走逐条 insert。
+        assert_eq!(BATCH_UPDATE_THRESHOLD, 100);
+        assert_eq!(BPF_MAP_UPDATE_BATCH, 26);
     }
 }

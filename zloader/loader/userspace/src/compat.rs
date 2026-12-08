@@ -12,12 +12,101 @@
 
 use std::ffi::CStr;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
 
 use nix::libc;
 
 use common::platform::{detect_pac_from_bytes, PacMode};
 use common::properties::getprop;
 use common::zygote::{self, ArgCheck};
+
+/// ARM64 BTI 能力位：Linux `HWCAP2_BTI` 是第 17 位（`1 << 17`）。
+pub const HWCAP2_BTI: u64 = 1 << 17;
+
+/// 纯判定函数，单测可注入任意 HWCAP2 值。
+pub fn bti_from_hwcap2(hwcap2: u64) -> bool {
+    hwcap2 & HWCAP2_BTI != 0
+}
+
+/// 读取当前进程的 `AT_HWCAP2` 并判断 BTI 是否可用。
+pub fn arm64_bti_supported() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let hwcap2 = unsafe { libc::getauxval(libc::AT_HWCAP2) };
+        bti_from_hwcap2(hwcap2)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
+/// 内核 BTF 探测结果。`Ready` 携带 `/sys/kernel/btf/vmlinux` 的字节数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BtfStatus {
+    Ready(u64),
+    Empty,
+    Unavailable(&'static str),
+}
+
+impl BtfStatus {
+    pub fn ready(&self) -> bool {
+        matches!(self, Self::Ready(_))
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Ready(size) => format!("ready ({size} B)"),
+            Self::Empty => "unavailable (empty BTF, fallback to offset/non-BTF mode)".to_string(),
+            Self::Unavailable(reason) => {
+                format!("unavailable ({reason}, fallback to offset/non-BTF mode)")
+            }
+        }
+    }
+}
+
+/// 纯文件探测：存在且非空才算 Ready；空文件、非普通文件、权限受限都走无 BTF 回退。
+pub fn btf_status_from(path: &Path) -> BtfStatus {
+    match std::fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => BtfStatus::Unavailable("not a regular file"),
+        Ok(meta) if meta.len() == 0 => BtfStatus::Empty,
+        Ok(meta) => match std::fs::File::open(path) {
+            Ok(_) => BtfStatus::Ready(meta.len()),
+            Err(err) => match err.kind() {
+                std::io::ErrorKind::PermissionDenied => BtfStatus::Unavailable("permission denied"),
+                _ => BtfStatus::Unavailable("open failed"),
+            },
+        },
+        Err(err) => match err.kind() {
+            std::io::ErrorKind::NotFound => BtfStatus::Unavailable("missing"),
+            std::io::ErrorKind::PermissionDenied => BtfStatus::Unavailable("permission denied"),
+            _ => BtfStatus::Unavailable("metadata error"),
+        },
+    }
+}
+
+pub fn probe_kernel_btf() -> BtfStatus {
+    btf_status_from(Path::new("/sys/kernel/btf/vmlinux"))
+}
+
+/// 辅助诊断：若 `/proc/config.gz` 可读，解压后检查 `CONFIG_DEBUG_INFO_BTF`。
+/// `None` 表示配置不可读/解压失败；`Some(true/false)` 才是明确的内核配置结论。
+/// 主判定仍以 `/sys/kernel/btf/vmlinux` 是否存在且非空为准，配置项只写日志。
+pub fn config_btf_hint() -> Option<bool> {
+    let raw = std::fs::read("/proc/config.gz").ok()?;
+    config_btf_hint_from_gz(&raw)
+}
+
+fn config_btf_hint_from_gz(raw: &[u8]) -> Option<bool> {
+    use flate2::read::GzDecoder;
+
+    let mut text = String::new();
+    GzDecoder::new(raw).read_to_string(&mut text).ok()?;
+    Some(text.lines().any(|line| {
+        let line = line.trim();
+        line == "CONFIG_DEBUG_INFO_BTF=y" || line == "CONFIG_DEBUG_INFO_BTF=Y"
+    }))
+}
 
 /// 体检报告中要提示用户自行编译内核时开启的选项。
 ///
@@ -184,15 +273,24 @@ pub fn begin() {
             v.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ")
         }
     };
+    let btf = probe_kernel_btf();
+    let btf_cfg = match config_btf_hint() {
+        Some(true) => "enabled",
+        Some(false) => "disabled",
+        None => "unknown (config.gz unreadable)",
+    };
 
     let text = format!(
-        "=== ZLoader-Vega v0.3.0 · Pre-flight 体检 ===\n\
+        "=== ZLoader-Vega v0.4.0 · Pre-flight 体检 ===\n\
          time          : {}\n\
          device        : {} {}\n\
          soc           : {} / {} / {}\n\
          android sdk   : {}\n\
          kernel        : {}\n\
          page size     : {}\n\
+         arm64 bti     : {}\n\
+         kernel btf    : {}\n\
+         kernel btf cfg: {}\n\
          zygote64 pid  : {}\n\
          zygote32 pid  : {}\n\
          lib32 runtime : {}\n",
@@ -205,6 +303,9 @@ pub fn begin() {
         sdk_desc,
         kernel_release(),
         page_size(),
+        if arm64_bti_supported() { "supported" } else { "not supported" },
+        btf.label(),
+        btf_cfg,
         zygote_desc(&z64),
         zygote_desc(&z32),
         if has32 { "yes (/system/lib/libandroid_runtime.so)" } else { "no (纯 64 位，32 位链路跳过)" },
@@ -275,4 +376,82 @@ pub fn record_ebpf_failure(diag: &str) {
 /// 其它预检错误（符号解析失败、SDK 不支持……）。
 pub fn record_error(msg: &str) {
     append(&format!("--- 预检错误 ---\n{msg}\n"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bti_hwcap2_bit17_is_detected() {
+        assert!(!bti_from_hwcap2(0));
+        assert!(!bti_from_hwcap2(1 << 16));
+        assert!(bti_from_hwcap2(1 << 17));
+        assert!(bti_from_hwcap2(u64::MAX));
+    }
+
+    #[test]
+    fn btf_status_distinguishes_ready_empty_and_missing() {
+        let root = std::env::temp_dir().join(format!(
+            "zl_btf_probe_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let ready = root.join("ready");
+        std::fs::write(&ready, b"BTF!").unwrap();
+        assert_eq!(btf_status_from(&ready), BtfStatus::Ready(4));
+
+        let empty = root.join("empty");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(btf_status_from(&empty), BtfStatus::Empty);
+
+        let missing = root.join("missing");
+        assert_eq!(
+            btf_status_from(&missing),
+            BtfStatus::Unavailable("missing")
+        );
+
+        let dir = root.join("dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            btf_status_from(&dir),
+            BtfStatus::Unavailable("not a regular file")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn btf_label_contains_size_or_fallback_reason() {
+        assert_eq!(BtfStatus::Ready(4096).label(), "ready (4096 B)");
+        assert!(BtfStatus::Empty.label().contains("fallback to offset/non-BTF mode"));
+        assert!(BtfStatus::Unavailable("missing")
+            .label()
+            .contains("fallback to offset/non-BTF mode"));
+    }
+
+    #[test]
+    fn config_btf_hint_parses_gzipped_kernel_config() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(b"CONFIG_DEBUG_INFO=y\nCONFIG_DEBUG_INFO_BTF=y\n# CONFIG_DEBUG_INFO_BTF_MODULES is not set\n")
+            .unwrap();
+        let gz = enc.finish().unwrap();
+        assert_eq!(config_btf_hint_from_gz(&gz), Some(true));
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(b"# CONFIG_DEBUG_INFO_BTF is not set\n").unwrap();
+        let gz = enc.finish().unwrap();
+        assert_eq!(config_btf_hint_from_gz(&gz), Some(false));
+
+        assert_eq!(config_btf_hint_from_gz(b"not gzip"), None);
+    }
 }

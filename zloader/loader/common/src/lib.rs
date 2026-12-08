@@ -27,6 +27,83 @@ pub const VAL_ZYGOTE: u8 = 0x01;
 pub const BIT_INJECT: u8 = 0x02;
 pub const BIT_LOAD_PRIMARY: u8 = 0x04;
 pub const VAL_ALLOW_ALL: u8 = 0x08;
+/// v0.3.2 原生进程注入：复用 ZYGOTE_PID 的负 key 区间，不新增第 6 个 BPF Map。
+/// `NATIVE_ARMED_KEY` 的 value 置此位表示"清单已装载，原生 exec 可以触发"。
+pub const BIT_NATIVE_ARMED: u8 = 0x10;
+/// 目标进程的负区间 key 置此位；当前与 ARMED 同时写，供用户态热重载识别。
+pub const BIT_NATIVE_INJECT: u8 = 0x20;
+/// 保留 key，不与任何 FNV 目标 key 重合。
+pub const NATIVE_ARMED_KEY: i32 = i32::MIN;
+/// FNV 目标 key 的起点；它到 -2 的区间与遥测槽严格隔离。
+pub const NATIVE_HASH_KEY_BASE: i32 = i32::MIN + 0x1000;
+/// v0.3.4 遥测负 key：放在 NATIVE_HASH_KEY_BASE 之前，避开：
+///   * 真实 pid > 0；
+///   * ALLOW_ALL_KEY(-1)；
+///   * NATIVE_ARMED_KEY(i32::MIN)；
+///   * native_hash_key() 的 [i32::MIN+0x1000, -2] 目标区间。
+/// 共 16 槽，热路径频繁更新，LRU 不会淘汰。
+pub const TELEM_KEY_BASE: i32 = i32::MIN + 0x100;
+pub const TELEM_ZYGOTE_FORK: i32 = TELEM_KEY_BASE;
+pub const TELEM_TP_HIT: i32 = TELEM_KEY_BASE + 1;
+pub const TELEM_TP_SKIP_UID: i32 = TELEM_KEY_BASE + 2;
+pub const TELEM_TP_SKIP_NESTED: i32 = TELEM_KEY_BASE + 3;
+pub const TELEM_UPROBE_HIT: i32 = TELEM_KEY_BASE + 4;
+pub const TELEM_NATIVE_EXEC_HIT: i32 = TELEM_KEY_BASE + 5;
+pub const TELEM_EMIT_FAIL: i32 = TELEM_KEY_BASE + 6;
+pub const TELEM_KERNEL_BUCKET_BASE: i32 = TELEM_KEY_BASE + 7;
+pub const TELEM_E2E_BUCKET_BASE: i32 = TELEM_KEY_BASE + 11;
+pub const TELEM_KEY_END: i32 = TELEM_KEY_BASE + 15;
+
+/// ZYGOTE_CHILDREN 正 pid 值：低 32 位 ProcessState，高 32 位 SIGSTOP 时刻
+/// （CLOCK_MONOTONIC 毫秒）。零额外内存。
+pub const CHILD_STATE_MASK: u64 = 0xFFFF_FFFF;
+pub const fn pack_child_state(state: u32, stop_ms: u32) -> u64 {
+    ((stop_ms as u64) << 32) | (state as u64 & CHILD_STATE_MASK)
+}
+pub const fn child_state(v: u64) -> u32 {
+    (v & CHILD_STATE_MASK) as u32
+}
+pub const fn child_stop_ms(v: u64) -> u32 {
+    (v >> 32) as u32
+}
+
+/// 内核探针 4 桶：<=1us / 1~5us / 5~20us / >20us。
+pub fn kernel_latency_bucket(delta_ns: u64) -> usize {
+    if delta_ns <= 1_000 { 0 }
+    else if delta_ns <= 5_000 { 1 }
+    else if delta_ns <= 20_000 { 2 }
+    else { 3 }
+}
+
+/// 端到端 5 桶：<=1ms / 1~5ms / 5~20ms / 20~100ms / >100ms。
+pub fn e2e_latency_bucket(delta_ms: u64) -> usize {
+    if delta_ms <= 1 { 0 }
+    else if delta_ms <= 5 { 1 }
+    else if delta_ms <= 20 { 2 }
+    else if delta_ms <= 100 { 3 }
+    else { 4 }
+}
+const NATIVE_HASH_KEY_MASK: u32 = 0x7fff_effe;
+
+/// FNV-1a 32 位，eBPF 与用户态必须完全同实现。只取 comm 前 16 字节（NUL 前）。
+#[inline(always)]
+pub const fn fnv1a_comm(comm: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    let mut i = 0usize;
+    while i < comm.len() && comm[i] != 0 {
+        hash ^= comm[i] as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+        i += 1;
+    }
+    hash
+}
+
+/// 把 32 位 comm hash 映射到负 key 区间 [-2147479552, -2]，
+/// 避开 `NATIVE_ARMED_KEY(i32::MIN)`、`ALLOW_ALL_KEY(-1)` 与所有真实 pid。
+#[inline(always)]
+pub const fn native_hash_key(hash: u32) -> i32 {
+    NATIVE_HASH_KEY_BASE.wrapping_add((hash & NATIVE_HASH_KEY_MASK) as i32)
+}
 
 /// Android 多用户 UID 的 app_id：按 100000 进制取模，屏蔽多用户前缀。
 /// 隔离进程：isolated_app 99000..99999，app_zygote/webview_zygote 90000..98999。
@@ -137,4 +214,52 @@ pub enum EbpfEvent {
     /// v0.2.0 tracepoint 正式档：命中白名单后已 SIGSTOP，等待用户态注入。
     /// (pid, uid)
     RequireInjectTp(i32, i32),
+    /// v0.3.2：原生进程 exec 命中 zn_modules.txt 的 comm hash，已 SIGSTOP。
+    /// 用户态必须 attach + remote_dlopen；不匹配/失败必须 SIGCONT。
+    NativeExec(i32),
+}
+
+#[cfg(test)]
+mod telem_tests {
+    use super::*;
+
+    #[test]
+    fn telem_key_space_disjoint_from_pids_and_bucket_mapping() {
+        // 遥测键必须全部落在负区间，且避开 -1 / i32::MIN / native hash 区间。
+        for key in TELEM_KEY_BASE..=TELEM_KEY_END {
+            assert!(key < 0, "telem key 不能是真实 pid: {key}");
+            assert_ne!(key, ALLOW_ALL_KEY, "不能撞 ALLOW_ALL_KEY");
+            assert_ne!(key, NATIVE_ARMED_KEY, "不能撞 NATIVE_ARMED_KEY");
+            assert!(
+                key < NATIVE_HASH_KEY_BASE,
+                "遥测键必须位于 native hash 区间之前: {key}"
+            );
+        }
+        // native_hash_key 的输出可能覆盖大量负 key，但绝不进入遥测槽。
+        for hash in [0u32, 1, 0x1234_5678, u32::MAX] {
+            let k = native_hash_key(hash);
+            assert!(
+                !(TELEM_KEY_BASE..=TELEM_KEY_END).contains(&k),
+                "native key {k} 撞遥测槽"
+            );
+        }
+        assert_eq!(pack_child_state(3, 0x1234), 0x1234_0000_0003);
+        assert_eq!(child_state(0x1234_0000_0003), 3);
+        assert_eq!(child_stop_ms(0x1234_0000_0003), 0x1234);
+
+        // 内核 4 桶边界：<=1us / 1~5us / 5~20us / >20us
+        for (ns, want) in [
+            (0, 0), (1_000, 0), (1_001, 1), (5_000, 1),
+            (5_001, 2), (20_000, 2), (20_001, 3), (1_000_000, 3),
+        ] {
+            assert_eq!(kernel_latency_bucket(ns), want, "kernel ns={ns}");
+        }
+        // 端到端 5 桶：<=1ms / 1~5ms / 5~20ms / 20~100ms / >100ms
+        for (ms, want) in [
+            (0, 0), (1, 0), (2, 1), (5, 1), (6, 2),
+            (20, 2), (21, 3), (100, 3), (101, 4),
+        ] {
+            assert_eq!(e2e_latency_bucket(ms), want, "e2e ms={ms}");
+        }
+    }
 }

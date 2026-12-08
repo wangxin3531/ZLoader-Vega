@@ -72,6 +72,10 @@
     //unused_results,
 )]
 #![allow(clippy::missing_safety_doc, clippy::len_without_is_empty)]
+// v0.3.6：`-Z build-std` 会向依赖 crate 注入 sysroot 的 alloc/panic_abort 等
+// 隐式 crate，触发本 crate 的 unused_crate_dependencies 误报；仅放宽该 lint，
+// 不改变 aya 的运行时逻辑与 BTI 编译属性。
+#![allow(unused_crate_dependencies)]
 #![cfg_attr(
     all(feature = "async_tokio", feature = "async_std"),
     allow(unused_crate_dependencies)

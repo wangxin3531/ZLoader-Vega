@@ -106,6 +106,20 @@ fn init_logger() {
     );
 }
 
+// v0.3.7：可执行文件入口的 BTI 着陆垫。`__libc_init` 通过 `blr` 间接调用
+// `main`，而 rustc 自动合成的 C ABI `main` shim 不带 `bti c`；包裹后由
+// `__wrap_main` 先清 `PSTATE.BTYPE`，再用直接 `b` 跳到真实 `main`。
+#[cfg(all(target_arch = "aarch64", target_os = "android"))]
+core::arch::global_asm!(
+    ".text",
+    ".global __wrap_main",
+    ".type __wrap_main, %function",
+    "__wrap_main:",
+    "    hint #34",
+    "    b __real_main",
+    ".size __wrap_main, .-__wrap_main",
+);
+
 fn main() -> Result<()> {
     init_logger();
     dump_tombstone_on_panic();

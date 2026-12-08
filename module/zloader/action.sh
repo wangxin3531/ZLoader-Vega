@@ -2,7 +2,21 @@
 # ZLoader-Vega 模块 Action：读取 runtime_state，点击时清理熔断并恢复注入。
 # 用法：action.sh         打印当前状态；若 circuit_open.state 存在则一并清理
 #       action.sh clear   只清理熔断状态
+#       action.sh prep    软重启一键准备（热 sepolicy + 白名单/单守护刷新）
+#       action.sh reboot  准备后直接 setprop ctl.restart zygote
 MODDIR=${0%/*}
+
+# v0.3.1：管理器 Action 入口直接暴露软重启准备；先于状态读取执行。
+if [ "$1" = "prep" ] || [ "$1" = "reboot" ]; then
+    if [ -x "$MODDIR/bin/soft_reboot_prep.sh" ]; then
+        _arg=""
+        [ "$1" = "reboot" ] && _arg="--reboot"
+        exec sh "$MODDIR/bin/soft_reboot_prep.sh" $_arg
+    fi
+    echo "! bin/soft_reboot_prep.sh missing"
+    exit 1
+fi
+
 STATE=""
 STATE_DIR=""
 

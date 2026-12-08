@@ -472,6 +472,7 @@ core::arch::global_asm!(
 .hidden zlb_tlsdesc_resolver_body
 .type zlb_tlsdesc_resolver_trampoline, %function
 zlb_tlsdesc_resolver_trampoline:
+    hint    #34
     sub     sp, sp, #688
     stp     x1, x2, [sp, #0]
     stp     x3, x4, [sp, #16]

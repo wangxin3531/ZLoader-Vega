@@ -1,11 +1,24 @@
-# beta9 安装期兼容性体检
-# 硬性前置：Android 12+（API >= 31）且 arm64；其余项目可降级到兼容模式。
+# v0.4.0 安装期完整内核 / Root / 启动方案体检
+# 硬性前置：Android 12+（API >= 31）且 arm64；任一必需能力不满足直接 abort。
 
-if [ "${API:-0}" -lt 31 ]; then
+PLAN_DIR=/data/adb/zloader-vector
+MODULES_SCAN=${ZLOADER_MODULES_DIR:-/data/adb/modules}
+_HARD=0
+
+_zl_hard_fail() {
+    _HARD=1
+    ui_print "! [FAIL] $1"
+}
+
+_API=${API:-0}
+case "$_API" in
+    ''|*[!0-9]*) _API=0 ;;
+esac
+if [ "$_API" -lt 31 ]; then
     ui_print "! Unsupported SDK: ${API:-unknown}"
     abort "! Minimal supported SDK is 31 (Android 12)"
 fi
-ui_print "- Device SDK: $API"
+ui_print "- Device SDK: $_API"
 
 case "${ARCH:-}" in
     arm64|aarch64) ui_print "- Device platform: arm64" ;;
@@ -15,124 +28,327 @@ case "${ARCH:-}" in
         ;;
 esac
 
-# 内核主版本：参数展开取 '-' 之前的部分，不依赖文本处理工具。
 KVER=$(uname -r 2>/dev/null)
 KVER=${KVER%%-*}
+KMAJ=${KVER%%.*}
+KMIN=0
+case "$KVER" in
+    *.*) _K_REST=${KVER#*.}; KMIN=${_K_REST%%.*} ;;
+    *) KMIN=0 ;;
+esac
+case "$KMAJ" in ''|*[!0-9]*) KMAJ=0 ;; esac
+case "$KMIN" in ''|*[!0-9]*) KMIN=0 ;; esac
 ui_print "- Kernel version: ${KVER:-unknown}"
 
-MISSING=""
-
-# 1) eBPF 挂载点
-if [ -d /sys/fs/bpf ]; then
-    ui_print "- eBPF: ready"
-else
-    MISSING="$MISSING eBPF"
-    ui_print "! eBPF: /sys/fs/bpf unavailable"
-fi
-
-# 2) CONFIG_UPROBES：配置文件缺失时按可用处理。
-_UPROBE=1
 _CFG=
-if [ -f /proc/config.gz ]; then
+if [ -r /proc/config.gz ]; then
     _CFG=/proc/config.gz
-elif [ -f "/boot/config-$(uname -r)" ]; then
+elif [ -r "/boot/config-$(uname -r)" ]; then
     _CFG="/boot/config-$(uname -r)"
 fi
-if [ -n "$_CFG" ]; then
+
+_zl_cfg_has() {
+    [ -n "$_CFG" ] || return 1
     if [ "$_CFG" = /proc/config.gz ]; then
-        if ! gzip -cd "$_CFG" 2>/dev/null | grep -q '^CONFIG_UPROBES=y'; then
-            _UPROBE=0
-        fi
+        gzip -cd "$_CFG" 2>/dev/null | grep -q "^$1=y"
     else
-        if ! grep -q '^CONFIG_UPROBES=y' "$_CFG" 2>/dev/null; then
-            _UPROBE=0
-        fi
-    fi
-fi
-if [ "$_UPROBE" = "1" ]; then
-    ui_print "- uprobe: ready"
-else
-    MISSING="$MISSING uprobe"
-    ui_print "! uprobe: CONFIG_UPROBES not enabled"
-fi
-
-# 3) libandroid_runtime.so 目标文件可读性。
-# beta9 原版在这里调用 `zloader --compat-check`，但 zloader 根本没有这个参数：
-# clap 对未知参数以非 0 退出，一旦 zip 里的二进制带可执行位，每次安装都会被判成
-# "运行时符号不可读"而进入音量键门控，15 秒无操作直接 abort 安装。
-# 真正的符号校验（SpecializeCommon 签名）由 zloader 启动后写 compat_check.log，
-# 安装期只做文件可读性检查。
-_SYMBOL=1
-if [ ! -r /system/lib64/libandroid_runtime.so ] && [ ! -r /system/lib/libandroid_runtime.so ]; then
-    _SYMBOL=0
-fi
-if [ "$_SYMBOL" = "1" ]; then
-    ui_print "- runtime symbol: ready"
-else
-    MISSING="$MISSING runtime-symbol"
-    ui_print "! runtime symbol: libandroid_runtime.so target unreadable"
-fi
-
-# 后台轮询音量键：仅记录一次选择，主流程用 /system/bin/sleep 1 计数 15 秒。
-# 轮询器用 setsid 单独成组：超时后按进程组 kill，把卡在 getevent 里的子进程一并带走
-# （beta9 原版只 kill 子壳，getevent 会留在安装器里一直占着 /dev/input）。
-_wait_fallback_choice() {
-    _key_file="$TMPDIR/.zloader_key_choice"
-    FALLBACK_CHOICE=""
-    rm -f "$_key_file" 2>/dev/null
-    setsid /system/bin/sh -c '
-        while [ ! -f "$1" ]; do
-            getevent -lqc 1 2>/dev/null | while IFS= read -r _ev; do
-                case "$_ev" in
-                    *KEY_VOLUMEUP*)   echo up > "$1" ;;
-                    *KEY_VOLUMEDOWN*) echo down > "$1" ;;
-                esac
-            done
-            /system/bin/sleep 0.2
-        done' sh "$_key_file" </dev/null >/dev/null 2>&1 &
-    _poll_pid=$!
-    _i=0
-    while [ "$_i" -lt 15 ] && [ ! -f "$_key_file" ]; do
-        /system/bin/sleep 1
-        _i=$((_i + 1))
-    done
-    kill -TERM -- "-$_poll_pid" 2>/dev/null || kill "$_poll_pid" 2>/dev/null
-    if [ -f "$_key_file" ]; then
-        read -r FALLBACK_CHOICE < "$_key_file"
-        rm -f "$_key_file" 2>/dev/null
+        grep -q "^$1=y" "$_CFG" 2>/dev/null
     fi
 }
 
-if [ -z "$MISSING" ]; then
-    ui_print "- Environment check: PASS (eBPF + uprobe)"
-else
-    ui_print "! Degradable environment issue(s):$MISSING"
-    if [ "${ZLOADER_ACCEPT_FALLBACK:-0}" = "1" ]; then
-        mkdir -p "$MODPATH/config"
-        : > "$MODPATH/config/compat_fallback.flag"
-        ui_print "- Fallback accepted via ZLOADER_ACCEPT_FALLBACK"
-    else
-        ui_print "[Vol+] 继续刷入（兼容模式）"
-        ui_print "[Vol-] 或 15 秒无操作安全中止"
-        _wait_fallback_choice
-        if [ "$FALLBACK_CHOICE" = "up" ]; then
-            mkdir -p "$MODPATH/config"
-            : > "$MODPATH/config/compat_fallback.flag"
-            ui_print "- Fallback accepted, continuing"
-        else
-            rm -f "$MODPATH/config/compat_fallback.flag" 2>/dev/null
-            abort "! Aborted: volume-down or 15s timeout"
-        fi
+# 1) Linux 5.8+ RingBuf / 5.5+ bpf_send_signal_thread 基线
+if [ "$KMAJ" -lt 5 ] || { [ "$KMAJ" -eq 5 ] && [ "$KMIN" -lt 8 ]; }; then
+    _zl_hard_fail "内核 ${KVER:-unknown} 缺少 BPF_MAP_TYPE_RINGBUF（Linux 5.8+）与 bpf_send_signal_thread（Linux 5.5+）完整支持"
+fi
+
+# 2) eBPF 子系统完整性
+HAS_BPF=0
+_BPF_OK=1
+if [ ! -d /sys/fs/bpf ]; then
+    _BPF_OK=0
+    _zl_hard_fail "缺少 /sys/fs/bpf 挂载点"
+fi
+if [ -n "$_CFG" ]; then
+    if ! _zl_cfg_has CONFIG_BPF; then
+        _BPF_OK=0
+        _zl_hard_fail "内核未开启 CONFIG_BPF"
     fi
+    if ! _zl_cfg_has CONFIG_BPF_SYSCALL; then
+        _BPF_OK=0
+        _zl_hard_fail "内核未开启 CONFIG_BPF_SYSCALL"
+    fi
+fi
+if [ "$_BPF_OK" = "1" ]; then HAS_BPF=1; fi
+
+# 3) 触发引擎完整性
+_TRACEFS=
+for _d in /sys/kernel/tracing /sys/kernel/debug/tracing; do
+    if [ -d "$_d/events" ]; then
+        _TRACEFS=$_d
+        break
+    fi
+done
+if [ -n "$_TRACEFS" ]; then
+    ui_print "- tracefs: $_TRACEFS"
+else
+    ui_print "! tracefs: unavailable"
+fi
+
+_TP_NODE=0
+_SYS_NODE=0
+_UP_NODE=0
+if [ -n "$_TRACEFS" ]; then
+    [ -e "$_TRACEFS/events/sched/sched_process_fork" ] && _TP_NODE=1
+    if [ -e "$_TRACEFS/events/raw_syscalls/sys_enter" ] && [ -e "$_TRACEFS/events/raw_syscalls/sys_exit" ]; then
+        _SYS_NODE=1
+    fi
+    [ -e "$_TRACEFS/uprobe_events" ] && _UP_NODE=1
+fi
+
+HAS_TRACEPOINT=0
+if [ "$_TP_NODE" = "1" ] && [ "$_SYS_NODE" = "1" ]; then
+    # 活体 tracefs 为第一真源，与 monitor.rs 实际挂载点（sched_process_fork + raw_syscalls）严格一致
+    HAS_TRACEPOINT=1
+elif [ -z "$_TRACEFS" ] && [ -n "$_CFG" ]; then
+    if _zl_cfg_has CONFIG_TRACEPOINTS && _zl_cfg_has CONFIG_HAVE_SYSCALL_TRACEPOINTS; then
+        HAS_TRACEPOINT=1
+    fi
+fi
+
+HAS_UPROBE=0
+if [ "$_UP_NODE" = "1" ]; then
+    # 活体 uprobe_events 优先；仅 tracefs 不可用时才看静态配置。
+    HAS_UPROBE=1
+elif [ -z "$_TRACEFS" ] && [ -n "$_CFG" ]; then
+    if _zl_cfg_has CONFIG_UPROBES && _zl_cfg_has CONFIG_UPROBE_EVENTS; then
+        HAS_UPROBE=1
+    fi
+fi
+
+if [ "$HAS_TRACEPOINT" = "1" ]; then
+    RECOMMENDED_ENGINE=tracepoint
+    ui_print "- trigger: tracepoint ready"
+elif [ "$HAS_UPROBE" = "1" ]; then
+    RECOMMENDED_ENGINE=uprobe
+    ui_print "- trigger: tracepoint unavailable, uprobe ready (recommended=uprobe)"
+else
+    RECOMMENDED_ENGINE=none
+    _zl_hard_fail "内核既不支持 tracepoint/raw_syscalls 也不支持 uprobe_events，缺少可用触发引擎"
+fi
+
+# 4) 运行时目标完整性
+if [ ! -r /system/lib64/libandroid_runtime.so ]; then
+    _zl_hard_fail "/system/lib64/libandroid_runtime.so 不可读"
+fi
+
+# 5) 附加信息项（不阻塞）
+HAS_BTF=0
+[ -e /sys/kernel/btf/vmlinux ] && HAS_BTF=1
+
+# 6) Root 方式识别
+ROOT_TYPE=temp_root
+_KSU_BIN=
+for _kp in /data/adb/ksu/bin/ksud /data/adb/ksud /system/bin/ksud; do
+    [ -x "$_kp" ] && { _KSU_BIN=$_kp; break; }
+done
+if [ "${KSU:-}" = "true" ] || [ -n "${KSU_VER:-}" ] || [ -n "$_KSU_BIN" ]; then
+    ROOT_TYPE=ksu
+    case "${KSU_VER:-}" in
+        *[Ss][Uu][Kk][Ii][Ss][Uu]*) ROOT_TYPE=sukisu ;;
+    esac
+    if [ -e /data/adb/ksu/.sukisu ] || [ -e /data/adb/ksu/sukisu ]; then
+        ROOT_TYPE=sukisu
+    fi
+    if [ "$ROOT_TYPE" = "ksu" ] && [ -n "$_KSU_BIN" ]; then
+        _KSU_CLI_VER=$("$_KSU_BIN" --version 2>/dev/null)
+        case "$_KSU_CLI_VER" in
+            *[Ss][Uu][Kk][Ii][Ss][Uu]*) ROOT_TYPE=sukisu ;;
+        esac
+    fi
+elif [ "${APATCH:-}" = "true" ] || [ -n "${APATCH_VER:-}" ] || [ -x /data/adb/apd ] || [ -x /data/adb/ap/bin/apd ] || [ -x /system/bin/apd ]; then
+    ROOT_TYPE=apatch
+elif [ -n "${MAGISK_VER_CODE:-}" ] || [ -n "${MAGISK_VER:-}" ]; then
+    ROOT_TYPE=magisk
+fi
+
+# 7) 冲突模块预警（只警告，不中断）
+CONFLICT_WARN=
+_XPOSED_N=0
+if [ -d "$MODULES_SCAN" ]; then
+    for _m in "$MODULES_SCAN"/*; do
+        [ -d "$_m" ] || continue
+        [ -e "$_m/disable" ] && continue
+        _mid=${_m##*/}
+        case "$_mid" in
+            zygisksu|rezygisk|neo_zygisk|nyazygisk|zloader_probe)
+                CONFLICT_WARN="$CONFLICT_WARN $_mid" ;;
+            *lsposed*|*LSPosed*|*edxposed*|*EdXposed*)
+                _XPOSED_N=$((_XPOSED_N + 1)) ;;
+        esac
+    done
+fi
+CONFLICT_WARN=${CONFLICT_WARN# }
+if [ "$_XPOSED_N" -gt 1 ]; then
+    CONFLICT_WARN="$CONFLICT_WARN multiple-xposed"
+fi
+CONFLICT_WARN=${CONFLICT_WARN# }
+if [ -n "$CONFLICT_WARN" ]; then
+    ui_print "! Warning: conflicting module(s) active: $CONFLICT_WARN"
+fi
+
+# 8) 启动策略
+# 纯临时 Root 没有 /data/adb 管理目录时，把方案落到 standalone 实际使用的
+# 独立目录；持久 Root 仍固定 /data/adb/zloader-vector。
+if [ "$ROOT_TYPE" = "temp_root" ]; then
+    if [ -n "${ZLOADER_VARDIR:-}" ]; then
+        PLAN_DIR=$ZLOADER_VARDIR
+    elif [ -n "${MODPATH:-}" ]; then
+        PLAN_DIR=$MODPATH/var
+    fi
+fi
+case "$ROOT_TYPE" in
+    ksu|sukisu|apatch|magisk) BOOT_STRATEGY=persistent_post_fs ;;
+    temp_root) BOOT_STRATEGY=temp_root_standalone ;;
+    *) BOOT_STRATEGY=temp_root_standalone ;;
+esac
+
+ui_print "- Root type: $ROOT_TYPE"
+ui_print "- BPF: $HAS_BPF  BTF: $HAS_BTF  Tracepoint: $HAS_TRACEPOINT  Uprobe: $HAS_UPROBE"
+ui_print "- Boot plan: engine=$RECOMMENDED_ENGINE strategy=$BOOT_STRATEGY"
+if [ -n "${KSU_VER:-}" ]; then ui_print "- Root version: $KSU_VER"; fi
+
+if [ "$_HARD" = "1" ]; then
+    abort "! Installation blocked: kernel/environment does not meet ZLoader-Vega requirements"
+fi
+
+# 9) 预制启动方案；只写 boot_plan.conf，绝不覆盖任何用户手动配置文件
+mkdir -p "$PLAN_DIR" 2>/dev/null
+_PLAN_TMP="$PLAN_DIR/.boot_plan.conf.tmp"
+if printf 'ROOT_TYPE=%s\nKERNEL_VER=%s\nHAS_BPF=%s\nHAS_BTF=%s\nHAS_TRACEPOINT=%s\nHAS_UPROBE=%s\nRECOMMENDED_ENGINE=%s\nBOOT_STRATEGY=%s\nCONFLICT_WARN=%s\n' \
+    "$ROOT_TYPE" "${KVER:-unknown}" "$HAS_BPF" "$HAS_BTF" "$HAS_TRACEPOINT" "$HAS_UPROBE" "$RECOMMENDED_ENGINE" "$BOOT_STRATEGY" "$CONFLICT_WARN" > "$_PLAN_TMP" 2>/dev/null; then
+    chmod 0644 "$_PLAN_TMP" 2>/dev/null
+    mv -f "$_PLAN_TMP" "$PLAN_DIR/boot_plan.conf" 2>/dev/null
+    ui_print "- boot_plan.conf: $PLAN_DIR/boot_plan.conf"
+else
+    rm -f "$_PLAN_TMP" 2>/dev/null
+    ui_print "! boot_plan.conf write failed"
 fi
 
 # Build9：刷入新包时重置上一次版本遗留的开机保护状态。
 # 旧测试包若把 boot_guard 计数推到熔断或留下 trying 标记，post-fs-data 会直接
 # 跳过拉起 zloader 或自动 disable 模块，导致新版本"刷了也不生效"。
-# 这三个文件只影响本模块自身，删掉即回到干净状态。
+# 这几个文件只影响本模块自身，删掉即回到干净状态；watchdog_fired 是旧版
+# 常驻守护自熔断留下的 WebUI 橙色「熔断/保护中」标记，升级时必须一并清掉。
 VAR_DIR=/data/adb/zloader-vector
-rm -f "$VAR_DIR/boot_guard.cnt" "$VAR_DIR/boot_guard.tripped" "$VAR_DIR/trying" 2>/dev/null
+# 临时 Root 若已把启动方案落到独立目录，覆盖保留也使用同一 VAR_DIR。
+if [ "${ROOT_TYPE:-}" = "temp_root" ] && [ "${PLAN_DIR:-/data/adb/zloader-vector}" != "/data/adb/zloader-vector" ]; then
+    VAR_DIR=$PLAN_DIR
+fi
+# v0.3.1：只有 tripped 存在（上次确实触发了熔断）才联动移除自动写入的 disable；
+# 用户手动关闭模块留下的 disable 不在此列，绝不能被一次刷机顺手打开。
+if [ -f "$VAR_DIR/boot_guard.tripped" ]; then
+    rm -f /data/adb/modules/zloader_core/disable 2>/dev/null
+    ui_print "- boot guard tripped marker found; auto-disable removed"
+fi
+rm -f "$VAR_DIR/boot_guard.cnt" "$VAR_DIR/boot_guard.tripped" "$VAR_DIR/watchdog_fired" "$VAR_DIR/trying" 2>/dev/null
 ui_print "- boot guard state reset"
+
+# v0.3.5 任务 A：覆盖安装保留用户已有作用域与开关。
+# 只做“目标缺失才从旧目录补齐”的单向迁移，绝不拿新包 config 反向覆盖 VAR_DIR。
+# 纯 mksh：不使用外部文本改写、进程级命名空间逃逸，也不强制中止安装。
+_zl_preserve_one() {
+    _src="$1"
+    _dst="$2"
+    if [ -f "$_dst" ]; then
+        return 0
+    fi
+    if [ ! -f "$_src" ]; then
+        return 1
+    fi
+    case "$_dst" in
+        */*) mkdir -p "${_dst%/*}" 2>/dev/null ;;
+    esac
+    if cp -f "$_src" "$_dst" 2>/dev/null; then
+        chmod 0644 "$_dst" 2>/dev/null
+        return 0
+    fi
+    return 2
+}
+
+_zl_count_lines() {
+    if [ -f "$1" ]; then
+        _lc=$(wc -l < "$1" 2>/dev/null)
+        echo "${_lc:-0}"
+    else
+        echo "0"
+    fi
+}
+
+OLD_CONFIG=/data/adb/modules/zloader_core/config
+_zl_preserved=0
+_zl_migrated=0
+_zl_overlay=0
+if [ -d "$VAR_DIR" ] || [ -d "$OLD_CONFIG/scopes" ]; then
+    _zl_overlay=1
+fi
+
+# 固定配置文件：VAR_DIR 已有就原样保留；只有缺失时才从旧模块目录补。
+for _base in allow.list deny.list enabled_modules.list use_system_linker.flag no_self_unload.flag legacy_sock.flag force_uprobe.flag zn_modules.list; do
+    if [ -f "$VAR_DIR/$_base" ]; then
+        _zl_preserved=$((_zl_preserved + 1))
+    else
+        _zl_preserve_one "$OLD_CONFIG/$_base" "$VAR_DIR/$_base"
+        case $? in
+            0) _zl_preserved=$((_zl_preserved + 1)); _zl_migrated=$((_zl_migrated + 1)) ;;
+        esac
+    fi
+done
+
+# 独立作用域：逐文件迁移，目标已存在时绝不覆盖。
+if [ -d "$OLD_CONFIG/scopes" ]; then
+    for _src in "$OLD_CONFIG/scopes"/*.list; do
+        [ -f "$_src" ] || continue
+        _name=${_src##*/}
+        case "$_name" in
+            */*|*..*) continue ;;
+        esac
+        if [ -f "$VAR_DIR/scopes/$_name" ]; then
+            _zl_preserved=$((_zl_preserved + 1))
+        else
+            _zl_preserve_one "$_src" "$VAR_DIR/scopes/$_name"
+            case $? in
+                0) _zl_preserved=$((_zl_preserved + 1)); _zl_migrated=$((_zl_migrated + 1)) ;;
+            esac
+        fi
+    done
+fi
+mkdir -p "$VAR_DIR/scopes" 2>/dev/null
+_zl_scope_files=0
+for _sf in "$VAR_DIR/scopes"/*.list; do
+    [ -f "$_sf" ] || continue
+    _zl_scope_files=$((_zl_scope_files + 1))
+done
+
+if [ "$_zl_overlay" = "1" ]; then
+    ui_print "- Preserved existing scope: $_zl_preserved file(s), migrated $_zl_migrated"
+    for _base in allow.list deny.list enabled_modules.list zn_modules.list; do
+        if [ -f "$VAR_DIR/$_base" ]; then
+            ui_print "  $_base: $(_zl_count_lines "$VAR_DIR/$_base") entries"
+        else
+            ui_print "  $_base: absent"
+        fi
+    done
+    for _base in use_system_linker.flag no_self_unload.flag legacy_sock.flag force_uprobe.flag; do
+        if [ -f "$VAR_DIR/$_base" ]; then
+            ui_print "  $_base: enabled"
+        else
+            ui_print "  $_base: disabled"
+        fi
+    done
+    ui_print "  scopes/*.list: $_zl_scope_files file(s)"
+else
+    ui_print "- Fresh install: no existing scope found"
+fi
 
 # p10 收口：管理器解压后的 action.sh 可能丢失可执行位（RMX5060/SukiSU Nova 实测），
 # 这里显式补 0755；与打包脚本写入 zip 的外部权限属性形成双保险。

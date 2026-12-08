@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # build_linux.sh — 把 build_native.sh 的 Windows 宿主流程移植到本机 Linux 离线编译
 #   bash scripts/build_linux.sh [ebpf|userspace|all] [release|debug]
-# 产物：src/zloader/target/aarch64-linux-android/<profile>/{zloader,liblsposed_loader.so,zl_companion,zl_scope_sync,libzygisk_compat.so,zygiskd}
+# 产物：src/zloader/target/aarch64-linux-android/<profile>/{zloader,liblsposed_loader.so,zl_scope_sync,libzygisk_compat.so,zygiskd}
 set -o pipefail
 
 STEP="${1:-all}"
 PROFILE_ARG="${2:-release}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SRC="$(cd "$HERE/.." && pwd)"
-NDK="${ZL_NDK:-/home/user/toolchains/android-sdk/ndk/29.0.14206865}"
-CARGO_BIN="${ZL_CARGO_BIN:-/home/user/toolchains/cargo/bin}"
+NDK="${ZL_NDK:-$HOME/toolchains/android-sdk/ndk/29.0.14206865}"
+CARGO_BIN="${ZL_CARGO_BIN:-$HOME/toolchains/cargo/bin}"
 PREBUILT="$(echo "$NDK"/toolchains/llvm/prebuilt/*/bin)"
 CLANG="$PREBUILT/aarch64-linux-android26-clang"
 AR="$PREBUILT/llvm-ar"
@@ -29,8 +29,8 @@ export PROJECT_ROOT="$SRC"
 export EBPF_TARGET="bpfel-unknown-none"
 export CARGO_NET_GIT_FETCH_WITH_CLI=true
 
-EXTRA=()
-[ "$PROFILE_ARG" = "release" ] && EXTRA+=(--release)
+EXTRA=""
+[ "$PROFILE_ARG" = "release" ] && EXTRA="--release"
 
 build_ebpf() {
     echo "[*] === eBPF ($PROFILE_ARG: ringbuf + perf) ==="
@@ -44,11 +44,11 @@ build_ebpf() {
     _build_variant() {
         _feat="$1"; _name="$2"
         if [ -n "$_feat" ]; then
-            _extra=(--features "$_feat")
+            _extra="--features $_feat"
         else
-            _extra=()
+            _extra=""
         fi
-        ( cd "$SRC/loader/ebpf" && cargo build --target bpfel-unknown-none -Z build-std=core "${EXTRA[@]}" "${_extra[@]}" ) || { echo "!! eBPF compile failed ($_name)"; return 1; }
+        ( cd "$SRC/loader/ebpf" && cargo build --target bpfel-unknown-none -Z build-std=core $EXTRA $_extra ) || { echo "!! eBPF compile failed ($_name)"; return 1; }
         [ -f "$EBPF_DIR/zloader-ebpf" ] || { echo "!! eBPF output missing: $EBPF_DIR/zloader-ebpf"; return 1; }
         cp -f "$EBPF_DIR/zloader-ebpf" "$EBPF_DIR/$_name" || return 1
         printf '    %-28s %10d B  %s\n' "$_name" "$(stat -c %s "$EBPF_DIR/$_name")" "$(sha256sum "$EBPF_DIR/$_name" | cut -c1-16)"
@@ -63,16 +63,21 @@ build_userspace() {
     unset RUSTFLAGS
     export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CLANG"
     export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$AR"
-    export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS='-C link-arg=--target=aarch64-linux-android26 -C link-arg=-Wl,--rosegment'
+    # v0.3.6：build-std 的 compiler_builtins 未编 C intrinsic 时，链接 NDK 自带
+    # compiler-rt builtins（其对象同样带 BTI）补齐 __floatunditf/__floatditf。
+    # v0.3.7：显式取单个存在文件，避免多版本 clang 的 glob 展开成多个路径。
+    BUILTINS="$(ls "$PREBUILT"/../lib/clang/*/lib/linux/libclang_rt.builtins-aarch64-android.a 2>/dev/null | head -n 1)"
+    [ -f "$BUILTINS" ] || { echo "!! compiler-rt builtins not found"; return 1; }
+    export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-Z branch-protection=bti -C link-arg=--target=aarch64-linux-android26 -C link-arg=-Wl,--rosegment -C link-arg=$BUILTINS -C link-arg=-Wl,-z,bti-report=error"
     export CC_aarch64_linux_android="$CLANG"
-    export CFLAGS_aarch64_linux_android='--target=aarch64-linux-android26'
+    export CFLAGS_aarch64_linux_android='--target=aarch64-linux-android26 -mbranch-protection=bti'
     export AR_aarch64_linux_android="$AR"
     export LIBSQLITE3_FLAGS="-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_STAT2 -USQLITE_ENABLE_STAT4 -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_MEMORY_MANAGEMENT"
-    PKGS=(-p loader -p lsposed-loader -p zygisk-compat)
-    ( cd "$SRC" && cargo build "${EXTRA[@]}" --target aarch64-linux-android "${PKGS[@]}" ) || { echo "!! userspace compile failed"; return 1; }
+    PKGS="-p loader -p lsposed-loader -p zygisk-compat"
+    ( cd "$SRC" && cargo build $EXTRA -Z build-std=std,panic_abort --target aarch64-linux-android $PKGS ) || { echo "!! userspace compile failed"; return 1; }
     echo "[*] === artifacts ==="
     OUT="$SRC/target/aarch64-linux-android/$PROFILE_ARG"
-    for f in zloader liblsposed_loader.so zl_companion zl_scope_sync libzygisk_compat.so zygiskd; do
+    for f in zloader liblsposed_loader.so zl_scope_sync libzygisk_compat.so zygiskd; do
         if [ -f "$OUT/$f" ]; then
             printf '    %-26s %10d B  %s\n' "$f" "$(stat -c %s "$OUT/$f")" "$(sha256sum "$OUT/$f" | cut -c1-16)"
         else

@@ -19,7 +19,11 @@ pkill -9 -f 'bin/zloader' 2>/dev/null
 sleep 1
 
 echo "- 放行所有 SIGSTOP 的进程"
-for pid in $(ps -A -o PID,STAT | awk '$2 ~ /^[Tt]/ {print $1}'); do
+for pid in $(ps -A -o PID,STAT | while read -r _pid _stat; do
+    case "$_stat" in
+        T*|t*) echo "$_pid" ;;
+    esac
+done); do
     if kill -CONT "$pid" 2>/dev/null; then
         echo "  CONT $pid"
     fi

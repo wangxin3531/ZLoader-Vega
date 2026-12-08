@@ -244,6 +244,7 @@ body::after{
 }
 .banner.show{display:flex}
 .banner.warn{background:var(--warn-soft);border-color:rgba(245,158,11,0.34);color:var(--text)}
+.banner.info{background:var(--accent-soft);border-color:var(--accent-border);color:var(--text)}
 .banner.err{background:var(--err-soft);border-color:rgba(239,68,68,0.34);color:var(--text)}
 .banner-ico{flex-shrink:0;margin-top:1px}
 .banner-title{font-size:13.5px;font-weight:650}
@@ -280,6 +281,21 @@ body::after{
 .metric.clickable{cursor:pointer;transition:background .16s ease,transform .16s ease}
 .metric.clickable:active{transform:scale(0.98);background:var(--card-hover)}
 .metric-sub{font-size:11.5px;color:var(--text-3);margin-top:2px}
+
+/* eBPF telemetry */
+.telem-pad{padding:14px 16px}
+.telem-stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:14px}
+.telem-stat{background:var(--card-hover);border:1px solid var(--card-border);border-radius:13px;padding:8px 10px;min-width:0}
+.telem-k{font-size:10.5px;color:var(--text-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.telem-v{font-size:15px;font-weight:700;margin-top:2px}
+.telem-block{margin-top:12px}
+.telem-label{font-size:11.5px;color:var(--text-2);margin-bottom:8px}
+.telem-bar-row{display:grid;grid-template-columns:62px 1fr 44px;gap:8px;align-items:center;margin:6px 0}
+.telem-bar-label{font-size:10.5px;color:var(--text-3);white-space:nowrap}
+.telem-bar-track{height:7px;border-radius:999px;background:var(--divider);overflow:hidden}
+.telem-bar-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,var(--accent),var(--ok));min-width:0;transition:width .25s ease}
+.telem-bar-val{font-size:10.5px;color:var(--text-2);text-align:right;font-variant-numeric:tabular-nums}
+.telem-empty{font-size:11.5px;color:var(--text-3);padding:4px 0}
 
 /* Buttons */
 .btn-row{display:flex;gap:10px;flex-wrap:wrap}
@@ -540,7 +556,7 @@ html[data-ui="m3"] .switch.on::after{transform:translateX(22px);width:24px;heigh
       </div>
     </div>
     <div class="top-actions">
-      <span class="ver-pill" id="ver-pill">v0.3.0</span>
+      <span class="ver-pill" id="ver-pill">v0.4.0</span>
       <button class="icon-btn" id="btn-refresh" aria-label="Refresh" title="Refresh">
         <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
       </button>
@@ -561,6 +577,13 @@ html[data-ui="m3"] .switch.on::after{transform:translateX(22px);width:24px;heigh
       <div>
         <div class="banner-title" data-i18n="bootTitle">开机熔断保护已触发</div>
         <div class="banner-desc" id="boot-text"></div>
+      </div>
+    </div>
+    <div class="banner info" id="banner-manager">
+      <div class="banner-ico">ℹ️</div>
+      <div>
+        <div class="banner-title" data-i18n="managerTitle">独立管理器共存</div>
+        <div class="banner-desc" data-i18n="managerText">检测到独立版 org.matrix.vector.manager，寄生入口默认让位于独立 APK。</div>
       </div>
     </div>
     <div id="scope-init-home"></div>
@@ -599,8 +622,24 @@ html[data-ui="m3"] .switch.on::after{transform:translateX(22px);width:24px;heigh
     </div>
 
     <div class="sec-head">
-      <span class="sec-title" data-i18n="loaderSwitchTitle">加载器档位切换</span>
-      <span class="sec-meta" id="loader-flag-hint">use_system_linker.flag</span>
+      <span class="sec-title" data-i18n="telemTitle">eBPF 遥测</span>
+      <span class="sec-meta" data-i18n="telemHint">内核侧聚合 · 零额外磁盘 I/O</span>
+    </div>
+    <div class="card telem-pad">
+      <div class="telem-stats" id="telem-stats"></div>
+      <div class="telem-block">
+        <div class="telem-label" data-i18n="telemKernelLatency">内核探针耗时</div>
+        <div id="telem-kb"></div>
+      </div>
+      <div class="telem-block">
+        <div class="telem-label" data-i18n="telemE2eLatency">端到端注入耗时</div>
+        <div id="telem-eb"></div>
+      </div>
+    </div>
+
+    <div class="sec-head">
+      <span class="sec-title" data-i18n="loaderSwitchTitle">运行档位切换</span>
+      <span class="sec-meta" id="loader-flag-hint">use_system_linker.flag · force_uprobe.flag</span>
     </div>
     <div class="card">
       <div class="row">
@@ -610,10 +649,18 @@ html[data-ui="m3"] .switch.on::after{transform:translateX(22px);width:24px;heigh
         </div>
         <button class="switch on" id="sw-loader" role="switch" aria-checked="true"></button>
       </div>
+      <div class="row">
+        <div class="row-left">
+          <div class="row-label" data-i18n="forceUprobe">强制 Uprobe 触发引擎</div>
+          <div class="row-sub" id="uprobe-hint" data-i18n="forceUprobeHint">默认关闭（自动选择 tracepoint）；开启后写入 force_uprobe.flag 强制走 uprobe 档，失败自动回退 tracepoint，重启注入器生效</div>
+        </div>
+        <button class="switch" id="sw-uprobe" role="switch" aria-checked="false"></button>
+      </div>
     </div>
 
     <div class="btn-row">
       <button class="btn primary" id="btn-restart" data-i18n="restart">重启注入器</button>
+      <button class="btn soft" id="btn-soft-reboot-prep" data-i18n="softRebootPrep">软重启准备</button>
       <button class="btn" id="btn-soft" data-i18n="softReload">零中断热刷</button>
       <button class="btn" id="btn-sync" data-i18n="syncScope">一键同步并热刷</button>
       <button class="btn" id="btn-diag" data-i18n="diagnostics">诊断摘要</button>
@@ -829,14 +876,21 @@ var I18N = {
     tabHome:"概览", tabModules:"模块", tabSettings:"设置",
     running:"运行中", stopped:"未运行", disabled:"已停用", breaker:"熔断 / 保护中",
     triggerEngine:"触发引擎", loaderEngine:"加载器", scopeEntries:"作用域条目", bootGuardShort:"开机保护",
-    loaderSwitchTitle:"加载器档位切换", privateLoader:"私有 ELF 加载器（推荐）",
+    loaderSwitchTitle:"运行档位切换", privateLoader:"私有 ELF 加载器（推荐）",
     privateLoaderHint:"默认开启；关闭后写入 use_system_linker.flag 回退系统 linker，重启注入器生效",
+    forceUprobe:"强制 Uprobe 触发引擎",
+    forceUprobeHint:"默认关闭（自动选择 tracepoint）；开启后写入 force_uprobe.flag 强制走 uprobe 档，失败自动回退 tracepoint，重启注入器生效",
+    forceUprobeActive:"uprobe 已生效", forceUprobeFallback:"已回退 tracepoint",
     loaderPrivate:"私有 ELF", loaderSystem:"系统 linker", loaderActive:"当前生效", loaderPending:"重启后生效",
-    restart:"重启注入器", softReload:"零中断热刷", softReloading:"已发送 SIGUSR1 热刷", diagnostics:"诊断摘要", restarting:"已触发重启注入器",
+    restart:"重启注入器", softReload:"零中断热刷", softReloading:"已发送 SIGUSR1 热刷", softRebootPrep:"软重启准备", softRebootPrepDone:"准备完成，请点击管理器「软重启」", diagnostics:"诊断摘要", restarting:"已触发重启注入器", managerTitle:"独立管理器共存", managerText:"检测到独立版 org.matrix.vector.manager：寄生入口默认让位于独立 APK。如需寄生模式，请卸载独立 APK 并强停 com.android.shell。",
     conflictTitle:"检测到多框架冲突", conflictMods:"冲突模块",
     bootTitle:"开机熔断保护已触发", bootText:"上次开机未完成，已自动写入 disable 停止加载。",
     bootOk:"正常", bootTripped:"已熔断", circuitOk:"熔断器正常", circuitOpen:"熔断开启",
     crashCount:"崩溃计数",
+    telemTitle:"eBPF 遥测", telemHint:"内核侧聚合 · 零额外磁盘 I/O",
+    telemFork:"Zygote fork", telemTp:"白名单命中", telemSkipUid:"UID 跳过", telemSkipNested:"嵌套跳过",
+    telemUprobe:"Uprobe 命中", telemNative:"原生命中", telemEmitFail:"通道满兜底", telemHit:"命中总数", telemSkip:"跳过总数",
+    telemKernelLatency:"内核探针耗时", telemE2eLatency:"端到端注入耗时", telemEmpty:"等待首轮遥测数据",
     mainPayload:"主载荷", mainTag:"主载荷", thirdPartyMods:"第三方 Zygisk 模块", ksuScan:"KSU 模块目录扫描",
     modCountUnit:"个模块", noThirdMods:"暂未发现第三方 Zygisk 模块",
     statusOk:"作用中", statusFail:"加载失败", statusPending:"待触发",
@@ -880,21 +934,28 @@ var I18N = {
     aboutTitle:"关于作者", authorLine:"作者：wangxin3531 · 致谢 Mufanc",
     aboutDesc:"面向 Android 12–17 (ARM64/ARM32) 的轻量级 eBPF Zygote 注入与兼容框架，采用私有 ELF 加载器与单次开机熔断保护。",
     loading:"加载中...", saved:"已保存", writeFail:"写入失败：", badModuleId:"非法模块 ID",
-    loaderSwitched:"加载器档位已切换，请重启注入器生效", noBridge:"未检测到 KSU WebUI 桥接，当前为预览模式"
+    loaderSwitched:"加载器档位已切换，请重启注入器生效", forceUprobeSwitched:"触发引擎档位已切换，请点击「重启注入器」生效", noBridge:"未检测到 KSU WebUI 桥接，当前为预览模式"
   },
   "zh-TW": {
     subtitle:"eBPF Zygote 注入框架",
     tabHome:"概覽", tabModules:"模組", tabSettings:"設定",
     running:"執行中", stopped:"未執行", disabled:"已停用", breaker:"熔斷 / 保護中",
     triggerEngine:"觸發引擎", loaderEngine:"載入器", scopeEntries:"作用域條目", bootGuardShort:"開機保護",
-    loaderSwitchTitle:"載入器檔位切換", privateLoader:"私有 ELF 載入器（推薦）",
+    loaderSwitchTitle:"執行檔位切換", privateLoader:"私有 ELF 載入器（推薦）",
     privateLoaderHint:"預設開啟；關閉後寫入 use_system_linker.flag 回退系統 linker，重啟注入器生效",
+    forceUprobe:"強制 Uprobe 觸發引擎",
+    forceUprobeHint:"預設關閉（自動選擇 tracepoint）；開啟後寫入 force_uprobe.flag 強制走 uprobe 檔，失敗自動回退 tracepoint，重啟注入器生效",
+    forceUprobeActive:"uprobe 已生效", forceUprobeFallback:"已回退 tracepoint",
     loaderPrivate:"私有 ELF", loaderSystem:"系統 linker", loaderActive:"目前生效", loaderPending:"重啟後生效",
-    restart:"重啟注入器", softReload:"零中斷熱刷", softReloading:"已送出 SIGUSR1 熱刷", diagnostics:"診斷摘要", restarting:"已觸發重啟注入器",
+    restart:"重啟注入器", softReload:"零中斷熱刷", softReloading:"已送出 SIGUSR1 熱刷", softRebootPrep:"軟重啟準備", softRebootPrepDone:"準備完成，請點擊管理器「軟重啟」", diagnostics:"診斷摘要", restarting:"已觸發重啟注入器", managerTitle:"獨立管理器共存", managerText:"偵測到獨立版 org.matrix.vector.manager：寄生入口預設讓位於獨立 APK。如需寄生模式，請卸載獨立 APK 並強停 com.android.shell。",
     conflictTitle:"偵測到多框架衝突", conflictMods:"衝突模組",
     bootTitle:"開機熔斷保護已觸發", bootText:"上次開機未完成，已自動寫入 disable 停止載入。",
     bootOk:"正常", bootTripped:"已熔斷", circuitOk:"熔斷器正常", circuitOpen:"熔斷開啟",
     crashCount:"崩潰計數",
+    telemTitle:"eBPF 遙測", telemHint:"核心端聚合 · 零額外磁碟 I/O",
+    telemFork:"Zygote fork", telemTp:"白名單命中", telemSkipUid:"UID 跳過", telemSkipNested:"巢狀跳過",
+    telemUprobe:"Uprobe 命中", telemNative:"原生命中", telemEmitFail:"通道滿兜底", telemHit:"命中總數", telemSkip:"跳過總數",
+    telemKernelLatency:"核心探針耗時", telemE2eLatency:"端到端注入耗時", telemEmpty:"等待首輪遙測資料",
     mainPayload:"主載荷", mainTag:"主載荷", thirdPartyMods:"第三方 Zygisk 模組", ksuScan:"KSU 模組目錄掃描",
     modCountUnit:"個模組", noThirdMods:"暫未發現第三方 Zygisk 模組",
     statusOk:"作用中", statusFail:"載入失敗", statusPending:"待觸發",
@@ -938,21 +999,28 @@ var I18N = {
     aboutTitle:"關於作者", authorLine:"作者：wangxin3531 · 致謝 Mufanc",
     aboutDesc:"面向 Android 12–17 (ARM64/ARM32) 的輕量級 eBPF Zygote 注入與相容框架，採用私有 ELF 載入器與單次開機熔斷保護。",
     loading:"載入中...", saved:"已儲存", writeFail:"寫入失敗：", badModuleId:"無效模組 ID",
-    loaderSwitched:"載入器檔位已切換，請重啟注入器生效", noBridge:"未偵測到 KSU WebUI 橋接，目前為預覽模式"
+    loaderSwitched:"載入器檔位已切換，請重啟注入器生效", forceUprobeSwitched:"觸發引擎檔位已切換，請點擊「重啟注入器」生效", noBridge:"未偵測到 KSU WebUI 橋接，目前為預覽模式"
   },
   "en": {
     subtitle:"eBPF Zygote Injection Framework",
     tabHome:"Home", tabModules:"Modules", tabSettings:"Settings",
     running:"Running", stopped:"Stopped", disabled:"Disabled", breaker:"Circuit / Guard",
     triggerEngine:"Trigger", loaderEngine:"Loader", scopeEntries:"Scope", bootGuardShort:"Boot Guard",
-    loaderSwitchTitle:"Loader Mode", privateLoader:"Private ELF Loader (Recommended)",
+    loaderSwitchTitle:"Run Mode", privateLoader:"Private ELF Loader (Recommended)",
     privateLoaderHint:"On by default; turning off writes use_system_linker.flag to fall back to system linker after reload",
+    forceUprobe:"Force Uprobe Trigger",
+    forceUprobeHint:"Off by default (auto-selects tracepoint). Turning on writes force_uprobe.flag to force the uprobe path; failures fall back to tracepoint. Reload the injector to apply.",
+    forceUprobeActive:"uprobe active", forceUprobeFallback:"Fell back to tracepoint",
     loaderPrivate:"Private ELF", loaderSystem:"System linker", loaderActive:"Active", loaderPending:"Applies on reload",
-    restart:"Restart Injector", softReload:"Zero-downtime Reload", softReloading:"SIGUSR1 soft reload sent", diagnostics:"Diagnostics", restarting:"Injector reload triggered",
+    restart:"Restart Injector", softReload:"Zero-downtime Reload", softReloading:"SIGUSR1 soft reload sent", softRebootPrep:"Soft Reboot Prep", softRebootPrepDone:"Prep done; tap the manager Soft Reboot button", diagnostics:"Diagnostics", restarting:"Injector reload triggered", managerTitle:"Standalone Manager", managerText:"org.matrix.vector.manager is installed; the parasitic entry yields to the standalone APK. To use parasitic mode, uninstall the standalone APK and force-stop com.android.shell.",
     conflictTitle:"Framework Conflict Detected", conflictMods:"Conflicting modules",
     bootTitle:"Boot-Loop Guard Tripped", bootText:"Previous boot did not complete; disable file was created automatically.",
     bootOk:"Healthy", bootTripped:"Tripped", circuitOk:"Circuit closed", circuitOpen:"Circuit open",
     crashCount:"Crashes",
+    telemTitle:"eBPF Telemetry", telemHint:"Kernel-side aggregates · zero extra disk I/O",
+    telemFork:"Zygote fork", telemTp:"Allowlist hit", telemSkipUid:"UID skip", telemSkipNested:"Nested skip",
+    telemUprobe:"Uprobe hit", telemNative:"Native hit", telemEmitFail:"Channel full fallback", telemHit:"Total hits", telemSkip:"Total skips",
+    telemKernelLatency:"Kernel probe latency", telemE2eLatency:"End-to-end injection latency", telemEmpty:"Waiting for first telemetry sample",
     mainPayload:"Primary Payload", mainTag:"Primary", thirdPartyMods:"Third-Party Zygisk Modules", ksuScan:"KSU modules directory",
     modCountUnit:"modules", noThirdMods:"No third-party Zygisk modules found",
     statusOk:"Active", statusFail:"Failed", statusPending:"Pending",
@@ -996,21 +1064,28 @@ var I18N = {
     aboutTitle:"About", authorLine:"Author: wangxin3531 · Credits: Mufanc",
     aboutDesc:"Lightweight eBPF Zygote injection and compatibility framework for Android 12–17 (ARM64/ARM32) with private ELF loader and single-boot guard.",
     loading:"Loading...", saved:"Saved", writeFail:"Write failed: ", badModuleId:"Invalid module ID",
-    loaderSwitched:"Loader mode updated; restart injector to apply", noBridge:"KSU WebUI bridge not detected (preview mode)"
+    loaderSwitched:"Loader mode updated; restart injector to apply", forceUprobeSwitched:"Trigger engine mode updated; tap Restart Injector to apply", noBridge:"KSU WebUI bridge not detected (preview mode)"
   },
   "ja": {
     subtitle:"eBPF Zygote インジェクション基盤",
     tabHome:"概要", tabModules:"モジュール", tabSettings:"設定",
     running:"動作中", stopped:"停止中", disabled:"無効", breaker:"保護 / 遮断中",
     triggerEngine:"トリガー", loaderEngine:"ローダー", scopeEntries:"スコープ数", bootGuardShort:"起動保護",
-    loaderSwitchTitle:"ローダー切替", privateLoader:"プライベート ELF ローダー（推奨）",
+    loaderSwitchTitle:"実行モード切替", privateLoader:"プライベート ELF ローダー（推奨）",
     privateLoaderHint:"既定で有効。無効にすると use_system_linker.flag を作成し、再起動後にシステム linker へ切替",
+    forceUprobe:"Uprobe トリガーを強制",
+    forceUprobeHint:"既定は無効（tracepoint を自動選択）。有効にすると force_uprobe.flag を書き込み uprobe を強制し、失敗時は tracepoint へ自動フォールバック。インジェクター再起動後に適用",
+    forceUprobeActive:"uprobe 適用中", forceUprobeFallback:"tracepoint にフォールバック",
     loaderPrivate:"Private ELF", loaderSystem:"System linker", loaderActive:"適用中", loaderPending:"再起動後に適用",
-    restart:"インジェクター再起動", softReload:"無停止リロード", softReloading:"SIGUSR1 を送信しました", diagnostics:"診断サマリー", restarting:"再起動を開始しました",
+    restart:"インジェクター再起動", softReload:"無停止リロード", softReloading:"SIGUSR1 を送信しました", softRebootPrep:"ソフト再起動準備", softRebootPrepDone:"準備完了。マネージャーの「ソフト再起動」を押してください", diagnostics:"診断サマリー", restarting:"再起動を開始しました", managerTitle:"スタンドアロンマネージャー", managerText:"org.matrix.vector.manager がインストールされています。寄生エントリはスタンドアロン APK を優先します。寄生モードを使うには、スタンドアロン APK をアンインストールし、com.android.shell を強制停止してください。",
     conflictTitle:"フレームワーク競合を検出", conflictMods:"競合モジュール",
     bootTitle:"起動ループ保護が作動", bootText:"前回の起動が未完了のため disable を作成して停止しました。",
     bootOk:"正常", bootTripped:"作動済み", circuitOk:"ブレーカー正常", circuitOpen:"ブレーカー開放",
     crashCount:"クラッシュ",
+    telemTitle:"eBPF テレメトリ", telemHint:"カーネル側集計 · 追加ディスク I/O なし",
+    telemFork:"Zygote fork", telemTp:"ホワイトリスト命中", telemSkipUid:"UID スキップ", telemSkipNested:"ネストスキップ",
+    telemUprobe:"Uprobe 命中", telemNative:"ネイティブ命中", telemEmitFail:"チャネル満杯フォールバック", telemHit:"命中合計", telemSkip:"スキップ合計",
+    telemKernelLatency:"カーネルプローブ遅延", telemE2eLatency:"エンドツーエンド注入遅延", telemEmpty:"最初のテレメトリを待機中",
     mainPayload:"メインペイロード", mainTag:"メイン", thirdPartyMods:"サードパーティ Zygisk モジュール", ksuScan:"KSU モジュール走査",
     modCountUnit:"個", noThirdMods:"サードパーティ Zygisk モジュールはありません",
     statusOk:"動作中", statusFail:"読込失敗", statusPending:"待機中",
@@ -1054,7 +1129,7 @@ var I18N = {
     aboutTitle:"作者について", authorLine:"作者: wangxin3531 · 謝辞: Mufanc",
     aboutDesc:"Android 12–17 (ARM64/ARM32) 向け軽量 eBPF Zygote インジェクション基盤。プライベート ELF ローダーと起動保護を搭載。",
     loading:"読み込み中...", saved:"保存しました", writeFail:"書き込み失敗: ", badModuleId:"不正なモジュール ID",
-    loaderSwitched:"ローダー設定を変更しました。再起動で反映されます", noBridge:"KSU WebUI ブリッジ未検出（プレビュー）"
+    loaderSwitched:"ローダー設定を変更しました。再起動で反映されます", forceUprobeSwitched:"トリガーモードを切り替えました。「インジェクター再起動」を押して適用してください", noBridge:"KSU WebUI ブリッジ未検出（プレビュー）"
   }
 };
 
@@ -1302,11 +1377,14 @@ function homeCmd(){
       "LF=$(grep -m1 \"^lifecycle=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
       "RC=$(grep -m1 \"^reload_count=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
       "NZ=$(grep -m1 \"^nested_zygote_skipped=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
+      "TL=$(grep -m1 \"^telem=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
     "fi; " +
     "VE=$(grep -m1 \"^version=\" $M/module.prop 2>/dev/null | cut -d= -f2-); " +
     "UP=0; [ -f /dev/zloader-lsposed/use_uprobe.flag ] && UP=1; " +
+    "FU=0; [ -f $V/force_uprobe.flag ] && FU=1; " +
+    "FR=\"\"; [ -f $V/force_uprobe_fallback.reason ] && FR=$(head -n 1 $V/force_uprobe_fallback.reason 2>/dev/null | tr '|' '/'); " +
     "AR=64; [ -f /system/lib/libandroid_runtime.so ] && AR=32; " +
-    "echo \"OV|$P|$D|$W|$T|$BG|$BGT|$C|$CM|$LM|$TM|$CS|$SC|$CC|$LMD|$VE|$UP|$AR|$LF|$RC|$NZ\"";
+    "echo \"OV|$P|$D|$W|$T|$BG|$BGT|$C|$CM|$LM|$TM|$CS|$SC|$CC|$LMD|$VE|$UP|$AR|$LF|$RC|$NZ|$TL|$FU|$FR\"";
 }
 
 function parseHome(out){
@@ -1314,8 +1392,10 @@ function parseHome(out){
     running:false, disabled:false, watchdog:false, trying:false,
     bootGuard:0, bootTrip:false, conflict:false, conflictMods:"",
     useSysFlag:false, mode:"unknown", circuit:false, scopeCount:0,
-    crashCount:0, loaderMode:"elf_loader", version:"v0.3.0", uprobe:false, arch:"64",
-    lifecycle:"unknown", reloadCount:0, nestedSkipped:0
+    crashCount:0, loaderMode:"elf_loader", version:"v0.4.0", uprobe:false, arch:"64",
+    lifecycle:"unknown", reloadCount:0, nestedSkipped:0,
+    telemRaw:"", telem:parseTelem(""),
+    forceUprobe:false, forceUprobeReason:""
   };
   (out || "").split("\n").forEach(function(l){
     if (l.indexOf("OV|") !== 0) return;
@@ -1334,14 +1414,75 @@ function parseHome(out){
     d.scopeCount = parseInt(f[11], 10) || 0;
     d.crashCount = parseInt(f[12], 10) || 0;
     d.loaderMode = f[13] || "elf_loader";
-    d.version = f[14] || "v0.3.0";
+    d.version = f[14] || "v0.4.0";
     d.uprobe = f[15] === "1";
     d.arch = f[16] === "32" ? "64+32-bit" : "64-bit";
     d.lifecycle = f[17] || "unknown";
     d.reloadCount = parseInt(f[18], 10) || 0;
     d.nestedSkipped = parseInt(f[19], 10) || 0;
+    d.telemRaw = f[20] || "";
+    d.telem = parseTelem(d.telemRaw);
+    d.forceUprobe = f[21] === "1";
+    d.forceUprobeReason = f[22] || "";
   });
   return d;
+}
+
+function parseTelem(s){
+  var o = {fork:0,tp:0,skip_uid:0,skip_nested:0,uprobe:0,native:0,emit_fail:0,hit:0,skip:0,kb:[0,0,0,0],eb:[0,0,0,0,0]};
+  if (!s) return o;
+  function bucket(key, n){
+    var m = s.match(new RegExp("(?:^|,)" + key + "=([0-9]+(?:,[0-9]+)*)"));
+    if (!m) return;
+    var vals = m[1].split(",").map(function(x){ return parseInt(x, 10) || 0; });
+    for (var i=0; i<n && i<vals.length; i++) o[key][i] = vals[i];
+  }
+  s.split(",").forEach(function(part){
+    var eq = part.indexOf("=");
+    if (eq < 0) return;
+    var k = part.slice(0, eq), v = part.slice(eq + 1);
+    if (k !== "kb" && k !== "eb" && Object.prototype.hasOwnProperty.call(o, k)) {
+      o[k] = parseInt(v, 10) || 0;
+    }
+  });
+  bucket("kb", 4);
+  bucket("eb", 5);
+  return o;
+}
+
+function renderTelem(x){
+  x = x || parseTelem("");
+  var stats = [
+    [t("telemFork"), x.fork], [t("telemTp"), x.tp], [t("telemSkipUid"), x.skip_uid],
+    [t("telemSkipNested"), x.skip_nested], [t("telemUprobe"), x.uprobe],
+    [t("telemNative"), x.native], [t("telemEmitFail"), x.emit_fail],
+    [t("telemHit"), x.hit], [t("telemSkip"), x.skip]
+  ];
+  var statsEl = document.getElementById("telem-stats");
+  if (statsEl) {
+    statsEl.innerHTML = stats.map(function(row){
+      return '<div class="telem-stat"><div class="telem-k">' + esc(row[0]) +
+        '</div><div class="telem-v">' + String(row[1] || 0) + '</div></div>';
+    }).join("");
+  }
+  function bars(id, vals, labels){
+    var el = document.getElementById(id);
+    if (!el) return;
+    var max = 0;
+    vals.forEach(function(v){ if (v > max) max = v; });
+    if (max <= 0) {
+      el.innerHTML = '<div class="telem-empty">' + esc(t("telemEmpty")) + '</div>';
+      return;
+    }
+    el.innerHTML = vals.map(function(v, i){
+      var pct = Math.round((v / max) * 100);
+      return '<div class="telem-bar-row"><div class="telem-bar-label">' + esc(labels[i]) +
+        '</div><div class="telem-bar-track"><div class="telem-bar-fill" style="width:' + pct +
+        '%"></div></div><div class="telem-bar-val">' + v + '</div></div>';
+    }).join("");
+  }
+  bars("telem-kb", x.kb, ["≤1μs", "1–5μs", "5–20μs", ">20μs"]);
+  bars("telem-eb", x.eb, ["≤1ms", "1–5ms", "5–20ms", "20–100ms", ">100ms"]);
 }
 
 function renderHome(d){
@@ -1370,11 +1511,19 @@ function renderHome(d){
   }
   document.getElementById("hero-orb").innerHTML = orbSvg;
   document.getElementById("hero-title").textContent = title;
-  document.getElementById("hero-meta").textContent = (d.version || "v0.3.0") + " · " + d.arch + " · " + (d.mode || "tracepoint")
+  document.getElementById("hero-meta").textContent = (d.version || "v0.4.0") + " · " + d.arch + " · " + (d.mode || "tracepoint")
       + " · " + (d.lifecycle || "unknown") + " · reload=" + (d.reloadCount || 0) + " · nested=" + (d.nestedSkipped || 0);
 
   document.getElementById("home-mode").textContent = d.mode || "tracepoint";
-  document.getElementById("home-arch").textContent = d.arch + (d.uprobe ? " · uprobe flag" : "");
+  var trigSub = d.arch;
+  var uprobeMismatch = !!d.forceUprobe !== (d.mode === "uprobe");
+  if (d.forceUprobe && d.mode === "uprobe") {
+    trigSub += " · " + t("forceUprobeActive");
+  } else if (uprobeMismatch) {
+    if (d.forceUprobe && d.forceUprobeReason) trigSub += " · " + t("forceUprobeFallback");
+    else trigSub += " · " + t("loaderPending");
+  }
+  document.getElementById("home-arch").textContent = trigSub;
 
   var isRuntimePrivate = d.loaderMode === "elf_loader";
   var wantPrivate = !d.useSysFlag;
@@ -1387,22 +1536,45 @@ function renderHome(d){
 
   document.getElementById("home-boot").textContent = d.bootTrip ? t("bootTripped") : t("bootOk");
   document.getElementById("home-circuit").textContent = d.circuit ? t("circuitOpen") : (t("circuitOk") + " · cnt=" + d.bootGuard);
+  renderTelem(d.telem);
 
   var sw = document.getElementById("sw-loader");
   sw.classList.toggle("on", wantPrivate);
   sw.setAttribute("aria-checked", wantPrivate ? "true" : "false");
+
+  var upHint = t("forceUprobeHint");
+  if (uprobeMismatch) {
+    if (d.forceUprobe && d.forceUprobeReason) upHint += " · " + t("forceUprobeFallback") + ": " + d.forceUprobeReason;
+    else upHint += " · " + t("loaderPending");
+  }
+  document.getElementById("uprobe-hint").textContent = upHint;
+  var swUp = document.getElementById("sw-uprobe");
+  swUp.classList.toggle("on", !!d.forceUprobe);
+  swUp.setAttribute("aria-checked", d.forceUprobe ? "true" : "false");
+}
+
+function loadManagerStatus(){
+  // v0.3.4：只读检测独立管理器；无 KSU bridge 时静默隐藏。
+  sh("pm list packages org.matrix.vector.manager 2>/dev/null | grep -q '^package:org.matrix.vector.manager$' && echo 1 || echo 0").then(function(r){
+    var banner = document.getElementById("banner-manager");
+    if (!banner) return;
+    var installed = r && r.errno !== 127 && String(r.stdout || "").trim() === "1";
+    banner.classList.toggle("show", installed);
+  });
 }
 
 function loadHome(){
   return sh(homeCmd()).then(function(r){
     if (r.errno === 127) {
-      STATE.home = { running:true, disabled:false, watchdog:false, trying:false, bootGuard:0, bootTrip:false, conflict:false, conflictMods:"", useSysFlag:false, mode:"tracepoint", circuit:false, scopeCount:28, crashCount:0, loaderMode:"elf_loader", version:"v0.3.0", uprobe:false, arch:"64+32-bit",
-        lifecycle:"unknown", reloadCount:0, nestedSkipped:0 };
+      STATE.home = { running:true, disabled:false, watchdog:false, trying:false, bootGuard:0, bootTrip:false, conflict:false, conflictMods:"", useSysFlag:false, mode:"tracepoint", circuit:false, scopeCount:28, crashCount:0, loaderMode:"elf_loader", version:"v0.4.0", uprobe:false, arch:"64+32-bit",
+        lifecycle:"unknown", reloadCount:0, nestedSkipped:0, telemRaw:"", telem:parseTelem(""), forceUprobe:false, forceUprobeReason:"" };
       renderHome(STATE.home);
+      loadManagerStatus();
       return;
     }
     STATE.home = parseHome(r.stdout);
     renderHome(STATE.home);
+    loadManagerStatus();
     loadScopeInit();
   });
 }
@@ -1418,6 +1590,24 @@ function setLoader(wantPrivate){
     }
     if (r.errno !== 0) return toast(t("writeFail") + (r.stderr || ""));
     toast(t("loaderSwitched"));
+    loadHome();
+  });
+}
+
+function setUprobe(wantUprobe){
+  var cmd = "V=" + VARDIR + "; mkdir -p \"$V\"; " +
+    (wantUprobe
+      ? ": > \"$V/force_uprobe.flag\" && rm -f \"$V/force_uprobe_fallback.reason\""
+      : "rm -f \"$V/force_uprobe.flag\" \"/dev/zloader-lsposed/force_uprobe.flag\" \"$V/force_uprobe_fallback.reason\"") +
+    " && echo ok";
+  sh(cmd).then(function(r){
+    if (r.errno === 127) {
+      if (STATE.home) { STATE.home.forceUprobe = wantUprobe; STATE.home.forceUprobeReason = ""; renderHome(STATE.home); }
+      toast(t("noBridge"));
+      return;
+    }
+    if (r.errno !== 0) return toast(t("writeFail") + (r.stderr || ""));
+    toast(t("forceUprobeSwitched"));
     loadHome();
   });
 }
@@ -2406,7 +2596,7 @@ function settingsCmd(){
     "echo \"BG|$BG|$BGT|$D\"; " +
     "echo \"PL|$MK|$CB\"; " +
     "echo \"ES|$ES\"; " +
-    "for n in inject.log seed.log companion.log zloader-vector.log; do " +
+    "for n in inject.log seed.log zloader-vector.log; do " +
       "if [ \"$n\" = zloader-vector.log ]; then f=/data/adb/zloader-vector.log; else f=$V/$n; fi; " +
       "sz=$(stat -c %s \"$f\" 2>/dev/null || echo 0); echo \"LG|$n|$sz\"; " +
     "done";
@@ -2492,7 +2682,7 @@ function loadSettings(){
         logs: [
           { name:"inject.log", size:18420 },
           { name:"seed.log", size:2140 },
-          { name:"companion.log", size:840 },
+          
           { name:"zloader-vector.log", size:6412 }
         ]
       };
@@ -2608,6 +2798,11 @@ document.getElementById("sw-loader").addEventListener("click", function(){
   setLoader(wantPrivate);
 });
 
+document.getElementById("sw-uprobe").addEventListener("click", function(){
+  var wantUprobe = !this.classList.contains("on");
+  setUprobe(wantUprobe);
+});
+
 document.getElementById("btn-restart").addEventListener("click", function(){
   sh("setsid sh " + MODDIR + "/bin/reload_zloader.sh </dev/null >/dev/null 2>&1 & echo started").then(function(r){
     if (r.errno === 127) return toast(t("noBridge"));
@@ -2621,6 +2816,14 @@ document.getElementById("btn-soft").addEventListener("click", function(){
     if (r.errno === 127) return toast(t("noBridge"));
     toast(t("softReloading"));
     setTimeout(loadHome, 800);
+  });
+});
+
+document.getElementById("btn-soft-reboot-prep").addEventListener("click", function(){
+  sh("sh " + MODDIR + "/bin/soft_reboot_prep.sh 2>&1").then(function(r){
+    if (r.errno === 127) return toast(t("noBridge"));
+    openSheet(t("softRebootPrep"), r.stdout || t("softRebootPrepDone"), false);
+    setTimeout(loadHome, 1200);
   });
 });
 
@@ -2734,7 +2937,7 @@ document.getElementById("logs-card").addEventListener("click", function(ev){
 });
 
 document.getElementById("btn-clear-logs").addEventListener("click", function(){
-  var cmd = "V=" + VARDIR + "; for f in $V/inject.log $V/seed.log $V/companion.log /data/adb/zloader-vector.log; do [ -f \"$f\" ] && : > \"$f\"; done; echo ok";
+  var cmd = "V=" + VARDIR + "; for f in $V/inject.log $V/seed.log /data/adb/zloader-vector.log; do [ -f \"$f\" ] && : > \"$f\"; done; echo ok";
   sh(cmd).then(function(r){
     if (r.errno === 0) { toast(t("cleared")); loadSettings(); }
     else if (r.errno === 127) toast(t("noBridge"));

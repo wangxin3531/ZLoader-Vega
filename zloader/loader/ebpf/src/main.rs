@@ -15,9 +15,17 @@ use aya_ebpf::programs::{ProbeContext, TracePointContext};
 use aya_log_ebpf::{debug, error};
 use seq_macro::seq;
 
+#[cfg(not(feature = "perf-channel"))]
+use ebpf_common::TELEM_EMIT_FAIL;
 use ebpf_common::{EbpfEvent, UID_KEY_TAG, ALLOW_ALL_KEY,
                   VAL_ZYGOTE, BIT_INJECT, VAL_ALLOW_ALL, is_isolated_app,
-                  is_nested_zygote_comm};
+                  is_nested_zygote_comm, BIT_NATIVE_ARMED, BIT_NATIVE_INJECT,
+                  NATIVE_ARMED_KEY, fnv1a_comm, native_hash_key,
+                  pack_child_state, child_state,
+                  TELEM_ZYGOTE_FORK, TELEM_TP_HIT, TELEM_TP_SKIP_UID,
+                  TELEM_TP_SKIP_NESTED, TELEM_UPROBE_HIT, TELEM_NATIVE_EXEC_HIT,
+                  TELEM_KERNEL_BUCKET_BASE,
+                  kernel_latency_bucket};
 
 // v1.0.3：32 位 zygote 的 comm 就是 `zygote`（后跟 NUL），前缀与 zygote64 相同，
 // 所以这里必须带上结尾的 NUL 做**精确**匹配，否则会把 64 位 zygote 也吞进来。
@@ -76,7 +84,10 @@ static mut ZYGOTE_PID: LruHashMap<i32, u8> = LruHashMap::with_max_entries(1024, 
 // 高并发 fork 时 512 槽会被"还没来得及 exit 的子进程"顶满，之后 fork 的子进程
 // 记不进来，uprobe 命中时查不到状态、整条注入链静默失效。
 #[map]
-static mut ZYGOTE_CHILDREN: LruHashMap<i32, ProcessState> = LruHashMap::with_max_entries(2048, 0);
+// v0.3.4：value 从 ProcessState(u32) 扩为 u64，低 32 位状态，高 32 位
+// SIGSTOP 时刻（CLOCK_MONOTONIC 毫秒）；负 key 槽位同时承载内核侧遥测。
+// 容量从 2048 提到 4096，避免高频 fork 时正 pid 条目被 LRU 淘汰。
+static mut ZYGOTE_CHILDREN: LruHashMap<i32, u64> = LruHashMap::with_max_entries(4096, 0);
 
 // 白名单 uid 不再单独开一个 map —— 复用 ZYGOTE_PID，用 key 空间 + value 双重区分：
 //   key = 真实 pid,          value = 1  → 这是个 zygote 的 pid
@@ -145,6 +156,37 @@ fn strcmp16(str1: &[u8], str2: &[u8]) -> bool {
 }
 
 
+#[inline(always)]
+fn telem_add(key: i32, delta: u64) {
+    unsafe {
+        let old = ZYGOTE_CHILDREN.get(&key).copied().unwrap_or(0);
+        let _ = ZYGOTE_CHILDREN.insert(&key, &old.saturating_add(delta), BPF_ANY as _);
+    }
+}
+
+#[inline(always)]
+fn now_ms() -> u32 {
+    (unsafe { helpers::bpf_ktime_get_ns() } / 1_000_000) as u32
+}
+
+#[inline(always)]
+fn mark_child(pid: i32, state: u32, stop_ms: u32) {
+    unsafe {
+        let _ = ZYGOTE_CHILDREN.insert(&pid, &pack_child_state(state, stop_ms), BPF_ANY as _);
+    }
+}
+
+#[inline(always)]
+fn child_state_at(pid: i32) -> Option<u32> {
+    unsafe { ZYGOTE_CHILDREN.get(&pid).map(|v| child_state(*v)) }
+}
+
+#[inline(always)]
+fn record_probe(start_ns: u64) {
+    let d = unsafe { helpers::bpf_ktime_get_ns() }.saturating_sub(start_ns);
+    telem_add(TELEM_KERNEL_BUCKET_BASE + kernel_latency_bucket(d) as i32, 1);
+}
+
 #[cfg(not(feature = "perf-channel"))]
 #[inline(always)]
 fn emit<C: EbpfContext>(_ctx: &C, value: EbpfEvent) -> bool {
@@ -152,7 +194,10 @@ fn emit<C: EbpfContext>(_ctx: &C, value: EbpfEvent) -> bool {
         let entry = EVENT_CHANNEL.reserve::<EbpfEvent>(0);
         let mut entry = match entry {
             Some(entry) => entry,
-            None => return false
+            None => {
+                telem_add(TELEM_EMIT_FAIL, 1);
+                return false
+            }
         };
 
         entry.write(value);
@@ -241,6 +286,54 @@ struct TaskRenameEvent {
     pid: i32,
     old_comm: [u8; 16],
     new_comm: [u8; 16]
+}
+
+
+
+/// v0.3.2 原生进程 exec 触发。`sched_process_exec` 在 exec 完成后触发，
+/// `bpf_get_current_comm` 此时已是新程序 basename。清单 target 的 basename
+/// 在 ZYGOTE_PID 的负 key 区间；命中才 SIGSTOP + 上报，不命中零事件。
+///
+/// 这里刻意不做 is_root() 过滤：要注入的原生进程可能是 non-root（如 keymint）。
+/// 安全边界由清单 key 决定，而不是 uid。
+#[repr(C)]
+struct ProcessExecEvent {
+    _common: [u8; 8],
+    pid: i32,
+    _old_pid: i32,
+    _filename: usize,
+}
+
+#[tracepoint]
+pub fn handle_sched_sched_process_exec(ctx: TracePointContext) -> u32 {
+    let event: &ProcessExecEvent = ctx.as_event();
+    let pid = event.pid;
+
+    let comm = match helpers::bpf_get_current_comm() {
+        Ok(v) => v,
+        Err(_) => return 0,
+    };
+    let key = native_hash_key(fnv1a_comm(&comm));
+    let armed = unsafe {
+        ZYGOTE_PID
+            .get(&key)
+            .map_or(false, |v| v & BIT_NATIVE_ARMED != 0)
+    };
+    if !armed {
+        return 0;
+    }
+
+    telem_add(TELEM_NATIVE_EXEC_HIT, 1);
+    stop_current();
+    if !emit(&ctx, EbpfEvent::NativeExec(pid)) {
+        // 事件通道满时绝不能把目标永久留在 SIGSTOP。
+        resume_current();
+    }
+
+    // 保留一个标记，热重载时用户态可区分"清单 key"与普通位。
+    let _ = BIT_NATIVE_INJECT;
+    let _ = NATIVE_ARMED_KEY;
+    0
 }
 
 #[tracepoint]
@@ -338,6 +431,8 @@ pub fn handle_task_task_newtask(ctx: TracePointContext) -> u32 {
         return 0;
     }
 
+    telem_add(TELEM_ZYGOTE_FORK, 1);
+
     if IS_DEBUG {
         debug!(&ctx, "zygote forked: {} -> {} (clone_flags={:x})", current_pid, child_pid, event.clone_flags);
     }
@@ -346,11 +441,7 @@ pub fn handle_task_task_newtask(ctx: TracePointContext) -> u32 {
         error!(&ctx, "failed to notify zygote fork");
     }
 
-    unsafe {
-        if ZYGOTE_CHILDREN.insert(&child_pid, &ProcessState::WaitForAttach, BPF_ANY as _).is_err() && IS_DEBUG {
-            error!(&ctx, "failed to mark process {} as unattached", child_pid);
-        }
-    }
+    mark_child(child_pid, ProcessState::WaitForAttach as u32, 0);
 
     0
 }
@@ -387,7 +478,12 @@ pub fn handle_sched_sched_process_exit(ctx: TracePointContext) -> u32 {
             let _ = ZYGOTE_PID.remove(&pid);
         }
 
-        let _ = ZYGOTE_CHILDREN.remove(&pid);
+        // v0.3.8：只清理正 pid。负 key 是内核侧遥测槽位（TELEM_*），
+        // 绝不能因为一个退出事件就把统计桶删掉。ZYGOTE_CHILDREN 是
+        // 4096 槽 LRU，已退出的子进程长期占槽会挤掉仍存活的 USAP 预孵化池。
+        if pid > 0 {
+            let _ = ZYGOTE_CHILDREN.remove(&pid);
+        }
     }
     
     0
@@ -436,7 +532,7 @@ pub fn handle_raw_syscalls_sys_exit(ctx: TracePointContext) -> u32 {
     let current_pid = current_pid();
 
     unsafe {
-        if ZYGOTE_CHILDREN.get(&current_pid) == Some(&ProcessState::WaitForUmount) {
+        if child_state_at(current_pid) == Some(ProcessState::WaitForUmount as u32) {
             if IS_DEBUG {
                 debug!(&ctx, "process unshare: {}", current_pid);
             }
@@ -474,6 +570,7 @@ pub fn handle_raw_syscalls_sys_exit(ctx: TracePointContext) -> u32 {
 /// 函数名保留 `handle_sys_exit_setresuid`，与 monitor.rs 的挂载名一致。
 #[tracepoint]
 pub fn handle_sys_exit_setresuid(ctx: TracePointContext) -> u32 {
+    let probe_start = unsafe { helpers::bpf_ktime_get_ns() };
     let event: &SyscallExitEvent = ctx.as_event();
 
     // setresgid: arm64 149 / arm32 210(NR_setresgid32) / x86_64 119
@@ -484,10 +581,8 @@ pub fn handle_sys_exit_setresuid(ctx: TracePointContext) -> u32 {
 
     let pid = current_pid();
     // 只对 zygote fork 出来、还没注入过的子进程动作
-    unsafe {
-        if ZYGOTE_CHILDREN.get(&pid) != Some(&ProcessState::WaitForAttach) {
-            return 0;
-        }
+    if child_state_at(pid) != Some(ProcessState::WaitForAttach as u32) {
+        return 0;
     }
 
     // 低 32 位 = uid（此刻仍为 0），高 32 位 = gid（已切换为目标进程 ID）
@@ -501,6 +596,8 @@ pub fn handle_sys_exit_setresuid(ctx: TracePointContext) -> u32 {
     // Android isolated_app (99000..99999) 与 app_zygote/webview_zygote (90000..98999)
     // 处于受限域，不参与注入；webview_zygote 自身在 AID 1053 下，也必须放行。
     if is_isolated_app(gid as u32) || (gid as u32) % 100_000 == AID_WEBVIEW_ZYGOTE {
+        telem_add(TELEM_TP_SKIP_NESTED, 1);
+        record_probe(probe_start);
         return 0;
     }
 
@@ -515,12 +612,14 @@ pub fn handle_sys_exit_setresuid(ctx: TracePointContext) -> u32 {
                 .map_or(false, |v| v & BIT_INJECT != 0)
     };
     if !allowed {
+        telem_add(TELEM_TP_SKIP_UID, 1);
+        record_probe(probe_start);
         return 0; // 非白名单：直接放行，零停顿
     }
 
-    unsafe {
-        let _ = ZYGOTE_CHILDREN.insert(&pid, &ProcessState::Injected, BPF_ANY as _);
-    }
+    telem_add(TELEM_TP_HIT, 1);
+
+    mark_child(pid, ProcessState::Injected as u32, now_ms());
 
     stop_current();
     if !emit(&ctx, EbpfEvent::RequireInjectTp(pid, gid)) {
@@ -529,6 +628,7 @@ pub fn handle_sys_exit_setresuid(ctx: TracePointContext) -> u32 {
         }
         resume_current();
     }
+    record_probe(probe_start);
     0
 }
 
@@ -567,6 +667,13 @@ pub fn handle_sys_exit_setresuid_probe(ctx: TracePointContext) -> u32 {
 pub fn handle_specialize_common(ctx: ProbeContext) -> u32 {
     #[inline(always)]
     fn try_run(ctx: &ProbeContext) -> Option<()> {
+        let probe_start = unsafe { helpers::bpf_ktime_get_ns() };
+        let out = try_run_body(ctx);
+        record_probe(probe_start);
+        out
+    }
+
+    fn try_run_body(ctx: &ProbeContext) -> Option<()> {
         let current_pid = current_pid();
 
         // v1.0.3：32 位（AArch32 compat）进程的 uprobe 里，r0..r3 只有低 32 位有效，
@@ -607,12 +714,11 @@ pub fn handle_specialize_common(ctx: ProbeContext) -> u32 {
         }
 
         // PC 复位到入口后会再次命中这个全局断点，注入过的直接放行
-        unsafe {
-            if ZYGOTE_CHILDREN.get(&current_pid) == Some(&ProcessState::Injected) {
-                return None;
-            }
-            let _ = ZYGOTE_CHILDREN.insert(&current_pid, &ProcessState::Injected, BPF_ANY as _);
+        telem_add(TELEM_UPROBE_HIT, 1);
+        if child_state_at(current_pid) == Some(ProcessState::Injected as u32) {
+            return None;
         }
+        mark_child(current_pid, ProcessState::Injected as u32, now_ms());
 
         #[cfg(ebpf_target_arch = "x86_64")]
         let lr = unsafe {

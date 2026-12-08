@@ -16,8 +16,11 @@ aya-log = { git = "https://github.com/aya-rs/aya" }
 bytes = "1"
 clap = { version = "4.5", features = ["derive"] }
 common = { path  = "../../common", features = ["demangle"] }
+companion = { path = "../../companion" }
+libc = "0.2"
 cpp_demangle = "0.4"
 ebpf-common = { path = "../common" }
+flate2 = "1.0.28"
 jni-sys = "0.4.0"
 libloading = "0.8"
 log = "0.4"

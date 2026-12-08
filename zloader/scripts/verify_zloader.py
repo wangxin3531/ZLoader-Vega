@@ -4,9 +4,9 @@
 import os, struct, subprocess, sys, zipfile, hashlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TARGET = os.path.join(ROOT, "src", "zloader", "target")
+TARGET = os.path.join(ROOT, "target")
 OUT = os.path.join(TARGET, "aarch64-linux-android", "release")
-EBPF = os.path.join(TARGET, "bpfel-unknown-none", "release", "zloader-ebpf")
+EBPF = os.path.join(TARGET, "bpfel-unknown-none", "release", "zloader-ebpf-ringbuf")
 fails = []
 
 
@@ -44,7 +44,7 @@ print("ZLoader 源码重编产物 · 静态验收")
 print("=" * 72)
 
 # 0. 产物齐备
-BINS = ["zloader", "liblsposed_loader.so", "zl_companion", "zl_scope_sync", "libzygisk_compat.so", "zygiskd"]
+BINS = ["zloader", "liblsposed_loader.so", "zl_scope_sync", "libzygisk_compat.so", "zygiskd"]
 data = {}
 for f in BINS:
     p = os.path.join(OUT, f)
@@ -70,9 +70,9 @@ recs = [struct.unpack_from("<7I", m, o) for o in range(0, len(m), 28)]
 pid, child = recs[1], recs[2]
 print(f"    eBPF maps: {len(m)}B, 记录数={len(recs)}")
 print(f"    ZYGOTE_PID      type={pid[0]} max_entries={pid[3]} (期望 9/1024)")
-print(f"    ZYGOTE_CHILDREN type={child[0]} max_entries={child[3]} (期望 9/2048)")
+print(f"    ZYGOTE_CHILDREN type={child[0]} max_entries={child[3]} (期望 9/4096)")
 if pid[0] != 9 or pid[3] != 1024: fails.append("ZYGOTE_PID 参数不符")
-if child[0] != 9 or child[3] != 2048: fails.append("ZYGOTE_CHILDREN 参数不符")
+if child[0] != 9 or child[3] != 4096: fails.append("ZYGOTE_CHILDREN 参数不符")
 embedded = m in data.get("zloader", b"")
 print(f"    maps 段完整内嵌于 zloader: {embedded}")
 if not embedded: fails.append("zloader 未内嵌 eBPF maps 段")
@@ -82,7 +82,7 @@ print("[3] zloader 行为特征字符串")
 zl = data.get("zloader", b"")
 checks = {
     "stack LR @": (b"stack LR @", 1),
-    "继续监听，不退出": ("继续监听，不退出".encode(), 2),
+    "守护继续监听": ("守护继续监听".encode(), 1),
     "旧退出串(应为0)": (b"zygote crashed too many times", 0),
     "参数写回": (b"args write-back", 1),
 }

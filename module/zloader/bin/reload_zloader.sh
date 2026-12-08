@@ -94,33 +94,6 @@ late_conflict_check() {
     return 0
 }
 
-ensure_companion() {
-    [ -x "$MODDIR/bin/zl_companion" ] || return 0
-    for _cp in $(root_pids '[z]l_companion'); do
-        return 0
-    done
-    setsid "$MODDIR/bin/zl_companion" </dev/null >>"$VARDIR/companion.out" 2>&1 &
-    echo $! > "$VARDIR/companion.pid"
-    [ -f /sys/fs/cgroup/cgroup.procs ] && echo $! > /sys/fs/cgroup/cgroup.procs 2>/dev/null
-    _cw=0
-    while [ "$_cw" -lt 10 ]; do
-        for _cp in $(root_pids '[z]l_companion'); do
-            echo "$_cp" > "$VARDIR/companion.pid"
-            _cw=10
-            break
-        done
-        [ "$_cw" -lt 10 ] && /system/bin/sleep 0.2
-        _cw=$((_cw + 1))
-    done
-    _cw=0
-    while [ "$_cw" -lt 10 ]; do
-        [ -S "$VARDIR/companion_broker.sock" ] && break
-        [ -S "$LSPDIR/companion.sock" ] && break
-        /system/bin/sleep 0.2
-        _cw=$((_cw + 1))
-    done
-}
-
 ensure_staging() {
     [ "$(getprop sys.boot_completed)" = "1" ] || return 1
     late_conflict_check || return 1
@@ -285,11 +258,28 @@ if [ "$LATE_MODE" = "1" ]; then
     rm -f "$VARDIR/trying" 2>/dev/null
 fi
 
-# late-load 或冷启动前，确保 companion 已存在（post-fs-data 正常路径已拉起则跳过）。
-ensure_companion
+# v0.3.1：首次安装/升级后 enabled_modules.list 缺失时，在 staging 重建完成后
+# 自动播种；已存在（含用户清空后的空文件）严格保留。
+if [ -x "$MODDIR/bin/seed_enabled_modules.sh" ]; then
+    ZLOADER_VARDIR="$VARDIR" ZLOADER_LSPDIR="$LSPDIR" "$MODDIR/bin/seed_enabled_modules.sh" >> "$VARDIR/seed.log" 2>&1 || true
+fi
 
 if [ -f "$LSPDIR/liblsposed_loader.so" ] && ! zloader_pid; then
     export ZLB_NOLOAD=1
+    # v0.4.0：与 post-fs-data / start_standalone 对齐读取 boot_plan.conf；
+    # 用户手动 force_uprobe.flag / use_uprobe.flag 优先级始终更高。
+    _RL_BPE=tracepoint
+    if [ -f "$VARDIR/boot_plan.conf" ]; then
+        _rl_bpv=$(grep -m1 '^RECOMMENDED_ENGINE=' "$VARDIR/boot_plan.conf" 2>/dev/null | cut -d= -f2- | tr -d ' \r')
+        case "$_rl_bpv" in
+            uprobe) _RL_BPE=uprobe ;;
+            tracepoint) _RL_BPE=tracepoint ;;
+        esac
+    fi
+    unset ZLOADER_FORCE_UPROBE
+    if [ ! -f "$VARDIR/force_uprobe.flag" ] && [ ! -f "$VARDIR/use_uprobe.flag" ] && [ "$_RL_BPE" = "uprobe" ]; then
+        export ZLOADER_FORCE_UPROBE=1
+    fi
     if [ "$LATE_MODE" = "1" ]; then
         export ZLB_LATE_LOAD=1
         export ZLB_LIFECYCLE=late_load

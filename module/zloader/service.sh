@@ -15,15 +15,18 @@ if [ -f "$MODDIR/bin/env_detect.sh" ]; then
 fi
 RUNTIME_MODE=${RUNTIME_MODE:-persistent}
 
-# v0.3.0：service 阶段再镜像一次独立作用域，覆盖“开机后 WebUI 尚未启动、
-# 但模块目录里已经有 scopes”的场景。持久化真源只读模块目录，运行时目录整份重建。
+# v0.3.5：持久化真源是 VARDIR/scopes，service 只向 App 可读 tmpfs 单向镜像。
+# v0.3.4 及更早从模块目录 config/scopes 反向重建 VARDIR 的逻辑已删除。
 sync_scope_mirror() {
-    _src="$MODDIR/config/scopes"
-    _dst="$VARDIR/scopes"
+    _src="$VARDIR/scopes"
+    _lsp=/dev/zloader-lsposed
+    [ -d "$_lsp" ] || _lsp=/debug_ramdisk/zloader-lsposed
+    [ -d "$_lsp" ] || return 0
+    _dst="$_lsp/scopes"
     [ -d "$_src" ] || return 0
     rm -rf "$_dst"
     mkdir -p "$_dst"
-    chmod 0755 "$_src" "$_dst" 2>/dev/null
+    chmod 0755 "$_dst" 2>/dev/null
     for _sf in "$_src"/*.list; do
         [ -f "$_sf" ] || continue
         _base=${_sf##*/}
@@ -34,7 +37,7 @@ sync_scope_mirror() {
         chmod 0644 "$_dst/$_base" 2>/dev/null
     done
     chcon -R u:object_r:system_file:s0 "$_dst" 2>/dev/null
-    echo "scope mirror synced: $_dst"
+    echo "scope mirror synced: $_dst (source=$_src)"
 }
 sync_scope_mirror
 
@@ -146,6 +149,38 @@ root_pid_from() {
     return 1
 }
 
+# v0.3.1：supervisor 原子互斥锁。mkdir 本身是原子操作，抢占失败者必须
+# 复核锁内 pid 是否真的是存活的 root supervisor（uid 0 + cmdline），
+# 只有确认陈旧死锁才清理重试；绝不无条件 rm -rf 后重建。
+supervisor_lock_alive() {
+    [ -f "$LOCK/pid" ] || return 1
+    _sl=""
+    read -r _sl < "$LOCK/pid" 2>/dev/null
+    [ -n "$_sl" ] || return 1
+    [ "$_sl" -gt 1 ] 2>/dev/null || return 1
+    kill -0 "$_sl" 2>/dev/null || return 1
+    [ "$(stat -c %u "/proc/$_sl" 2>/dev/null)" = "0" ] || return 1
+    tr '\000' ' ' < "/proc/$_sl/cmdline" 2>/dev/null | grep -q 'service.sh' || return 1
+    return 0
+}
+
+acquire_supervisor_lock() {
+    _al=0
+    while [ "$_al" -lt 3 ]; do
+        if mkdir "$LOCK" 2>/dev/null; then
+            echo $$ > "$LOCK/pid"
+            return 0
+        fi
+        if supervisor_lock_alive; then
+            return 1
+        fi
+        # 锁目录存在但 pid 已死 / 非 root / cmdline 不符 → 陈旧锁，清掉重试。
+        rm -rf "$LOCK" 2>/dev/null
+        _al=$((_al + 1))
+    done
+    return 1
+}
+
 # 模块列表简介：只读 runtime_state 与守护 pidfile，不触发任何拉起动作。
 # 启动路径在 zloader 就绪后立即调用一次，主循环每 30s 再刷新，避免模块管理器
 # 首个轮询周期内一直显示静态/过期描述。
@@ -187,12 +222,16 @@ update_desc() {
     if [ "$_mode" = "tracepoint" ] && [ -f "$VARDIR/use_uprobe.flag" ]; then
         _mode=uprobe
     fi
+    # v0.3.1：单守护只认 zloader.pid + 内置 broker socket；不再看 companion.pid。
+    _broker=0
+    [ -S "$VARDIR/companion_broker.sock" ] && _broker=1
+    [ -S "$_lsp_d/companion.sock" ] && _broker=1
     if [ "$_circuit" = "1" ]; then
         set_desc "[⛔ Circuit Open | $_mode/$_loader] paused after $_crash zygote crashes; scope=$_scope, modules=$_mc"
-    elif alive_pid "$VARDIR/zloader.pid" "bin/zloader" && alive_pid "$VARDIR/companion.pid" "zl_companion"; then
-        set_desc "[✅ Active | $_mode/$_loader] eBPF Zygote injection · modules=$_mc · scope=$_scope · crash=$_crash"
+    elif alive_pid "$VARDIR/zloader.pid" "bin/zloader" && [ "$_broker" = "1" ]; then
+        set_desc "[✅ Active | $_mode/$_loader] single-daemon eBPF injection · broker=ok · modules=$_mc · scope=$_scope · crash=$_crash"
     else
-        set_desc "[❌ Stopped | $_mode/$_loader] daemon down (retrying) · modules=$_mc · scope=$_scope"
+        set_desc "[❌ Stopped | $_mode/$_loader] zloader or broker down (retrying) · modules=$_mc · scope=$_scope"
     fi
 }
 
@@ -201,8 +240,11 @@ if [ "$1" = "--supervise" ]; then
     [ -f /dev/cpuset/cgroup.procs ] && echo $$ > /dev/cpuset/cgroup.procs 2>/dev/null
     [ -f /dev/stune/cgroup.procs ] && echo $$ > /dev/stune/cgroup.procs 2>/dev/null
     [ -f /sys/fs/cgroup/freezer/cgroup.procs ] && echo $$ > /sys/fs/cgroup/freezer/cgroup.procs 2>/dev/null
-    mkdir -p "$LOCK" 2>/dev/null
-    echo $$ > "$LOCK/pid"
+    if ! acquire_supervisor_lock; then
+        echo "SUPERVISOR_LOCK_BUSY"
+        exit 0
+    fi
+    trap 'rm -rf "$LOCK"' EXIT INT TERM
     echo "===== $(date '+%m-%d %H:%M:%S') zloader_core supervisor pid=$$ 启动 =====" >> "$LOG"
 
     # 单一低频主循环：companion / zloader / inotifyd 的存活检查全部收在这里，
@@ -216,8 +258,6 @@ if [ "$1" = "--supervise" ]; then
         rotate_log "$LOG"
         rotate_log "$VARDIR/zloader.out"
         rotate_log "$VARDIR/inject.log"
-        rotate_log "$VARDIR/companion.out"
-        rotate_log "$VARDIR/companion.log"
         rotate_log "$VARDIR/seed.log"
 
         # 开机未完成：5s 一探，只做这一件事，不碰任何守护
@@ -233,7 +273,7 @@ if [ "$1" = "--supervise" ]; then
             touch "$VARDIR/boot_reloaded"
             # v0.2.0 boot_guard：开机确认完成，清零连续失败计数并撤销告警标记
             echo 0 > "$VARDIR/boot_guard.cnt"
-            rm -f "$VARDIR/boot_guard.tripped"
+            rm -f "$VARDIR/boot_guard.tripped" "$VARDIR/watchdog_fired"
             echo "$(date '+%m-%d %H:%M:%S') boot completed; auto-syncing scope (hot-reload, no restart)" >> "$LOG"
             "$SLEEP" 3
             # 只需 zl_scope_sync 重写 allow.list，zloader 内置热更新会自行检测变更
@@ -259,51 +299,9 @@ if [ "$1" = "--supervise" ]; then
             fi
         fi
 
-        # 2) companion：常驻提供 getModuleDir 的 root 代理与第三方模块通道。
-        #    连续 3 次拉起失败只延长退避，绝不写 skip 永久停摆。
-        # beta9: 临时档位若 standalone 已持有 companion，则本循环不再重复拉起。
-        if [ "$RUNTIME_MODE" = persistent ] || ! alive_pid "$VARDIR/standalone_companion.pid" "zl_companion"; then
-        if ! alive_pid "$VARDIR/companion.pid" "zl_companion"; then
-            _cp=$(root_pid_from '[z]l_companion')
-            if [ -n "$_cp" ]; then
-                # 本模块的老实例：补写 pidfile，下一轮起走零 fork 路径
-                echo "$_cp" > "$VARDIR/companion.pid"
-            else
-                _now=$(date +%s)
-                _last=$(cat "$VARDIR/companion_last" 2>/dev/null || echo 0)
-                if [ $((_now - _last)) -ge 30 ]; then
-                    echo "$_now" > "$VARDIR/companion_last"
-                    _lsp=/dev/zloader-lsposed
-                    [ -d "$_lsp" ] || _lsp=/debug_ramdisk/zloader-lsposed
-                    if [ -d "$_lsp" ]; then
-                        setsid "$MODDIR/bin/zl_companion" </dev/null >>"$VARDIR/companion.out" 2>&1 &
-                        echo $! > "$VARDIR/companion.pid"
-                        "$SLEEP" 1
-                        # setsid 在部分 toybox/busybox 上会二次 fork，$! 只是中间进程。
-                        # 核一次身份，对不上就用 pgrep 捞一次真实 pid —— 只在启动路径，
-                        # 不进主循环，主循环仍然看不到 pgrep。
-                        if ! alive_pid "$VARDIR/companion.pid" "zl_companion"; then
-                            _cp=$(root_pid_from '[z]l_companion')
-                            [ -n "$_cp" ] && echo "$_cp" > "$VARDIR/companion.pid"
-                        fi
-                        "$SLEEP" 2
-                        if ! alive_pid "$VARDIR/companion.pid" "zl_companion"; then
-                            _f=$(cat "$VARDIR/companion_fails" 2>/dev/null || echo 0)
-                            _f=$((_f + 1))
-                            echo "$_f" > "$VARDIR/companion_fails"
-                            if [ "$_f" -ge 3 ]; then
-                                echo "! zl_companion 连续 3 次拉起失败，退避 60s 后继续重试" >> "$LOG"
-                                echo 0 > "$VARDIR/companion_fails"
-                                "$SLEEP" 60
-                            fi
-                        else
-                            echo 0 > "$VARDIR/companion_fails"
-                        fi
-                    fi
-                fi
-            fi
-        fi
-        fi
+        # 2) v0.3.1 单守护：broker / module dir / fork worker 全在 zloader 内，
+        #    不再单独拉起或判活 zl_companion。旧进程只在 post-fs-data 升级清理时杀掉。
+        #    这里仅检查 zloader 的 broker socket 是否已就绪，供 update_desc 展示。
 
         # 3) zloader：先让路给 WebUI 的显式热重载，避免双实例
         # beta9: 临时档位若 standalone 已持有 zloader，则本循环不再拉起第二实例。
@@ -383,18 +381,15 @@ if [ "$RUNTIME_MODE" != persistent ] && [ -f "$VARDIR/standalone.active" ]; then
     exit 0
 fi
 
-if [ -f "$LOCK/pid" ]; then
-    OLD=$(cat "$LOCK/pid" 2>/dev/null)
-    # 同样防 PID 复用：pid 活着、属主是 root 且 cmdline 不是 service.sh，说明是别人的进程
-    # （P2-D：属主核验同样必要 —— App 伪造 argv[0]=service.sh 就能让 supervisor 永不启动）
-    if [ -n "$OLD" ] && kill -0 "$OLD" 2>/dev/null \
-        && [ "$(stat -c %u "/proc/$OLD" 2>/dev/null)" = "0" ] \
-        && tr '\000' ' ' < "/proc/$OLD/cmdline" 2>/dev/null | grep -q 'service.sh'; then
+# v0.3.1：启动前只做一次锁检查；真正的互斥由 --supervise 里的原子 mkdir 决定，
+# 即使这里并发多启动一次，也只会有一个 supervisor 抢到锁，其余立即退出。
+if [ -d "$LOCK" ]; then
+    if supervisor_lock_alive; then
         exit 0
     fi
+    rm -rf "$LOCK" 2>/dev/null
 fi
 
-mkdir -p "$LOCK" 2>/dev/null
 setsid sh "$MODDIR/service.sh" --supervise </dev/null >>"$LOG" 2>&1 &
 "$SLEEP" 1
 exit 0

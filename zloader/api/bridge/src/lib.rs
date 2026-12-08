@@ -1,7 +1,9 @@
 #![feature(naked_functions)]
 
 use std::arch::asm;
+use std::cell::RefCell;
 use std::env;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use ctor::ctor;
 use log::{debug, error};
@@ -44,7 +46,6 @@ pub static mut ZLB_DLCLOSE_ADDR: usize = 0;
 /// 字段全部定长（u64/i32），32 位与 64 位进程共用同一份布局，
 /// 避免 `usize` 在不同 ABI 下改变偏移。
 #[repr(C)]
-#[derive(Clone, Copy)]
 pub struct ZlbBootCfg {
     /// `ZLB_BOOT_CFG_MAGIC`，未写入时为 0
     pub magic: u32,
@@ -63,8 +64,9 @@ pub struct ZlbBootCfg {
     pub self_len: u64,
     /// 目标进程 libc.so!munmap 地址；0 = 找不到，安全退回常驻。
     pub munmap_addr: u64,
-    /// 匿名 socketpair 控制通道 fd，-1 = 未建立
-    pub companion_fd: i32,
+    /// 匿名 socketpair 控制通道 fd，-1 = 未建立。
+    /// v0.3.5：用 AtomicI32 收口跨 crate 的关闭竞争；关闭必须 swap(-1) 接管后再 close。
+    pub companion_fd: AtomicI32,
     /// 1 = 需要加载主载荷（Vector-ZD / LSPosed）
     pub want_lsposed: i32,
     /// 1 = enabled_mods_buf 有效
@@ -90,12 +92,24 @@ pub static mut ZLB_BOOT_CFG: ZlbBootCfg = ZlbBootCfg {
     self_base: 0,
     self_len: 0,
     munmap_addr: 0,
-    companion_fd: -1,
+    companion_fd: AtomicI32::new(-1),
     want_lsposed: 0,
     enabled_mods_set: 0,
     enabled_mods_len: 0,
     enabled_mods_buf: [0; ZLB_BOOT_CFG_MODS_CAP],
 };
+
+/// v0.3.5：跨 crate 关闭 companion fd 的唯一入口。
+/// `swap(-1)` 原子接管所有权；只有拿到 >= 0 的调用者可以 close，从而消除
+/// bridge / lsposed-loader 同时读 fd 再各自 close 的 ABA 竞态。
+pub fn take_companion_fd() -> i32 {
+    unsafe { ZLB_BOOT_CFG.companion_fd.swap(-1, Ordering::AcqRel) }
+}
+
+/// 只读探测，不接管所有权；用于需要判断“控制通道是否已建立”的路径。
+pub fn companion_fd_value() -> i32 {
+    unsafe { ZLB_BOOT_CFG.companion_fd.load(Ordering::Acquire) }
+}
 
 /// 与 `ZlbBootCfg` 布局严格对应的字段偏移。loader 侧手工组装字节时使用同一组
 /// 数值（bin crate 不链接 bridge，无法直接复用常量，改为靠单测锁死）。
@@ -113,6 +127,29 @@ pub const CFG_OFF_MODS_SET: usize = 64;
 pub const CFG_OFF_MODS_LEN: usize = 68;
 pub const CFG_OFF_MODS_BUF: usize = 72;
 pub const CFG_SIZE: usize = CFG_OFF_MODS_BUF + ZLB_BOOT_CFG_MODS_CAP;
+/// v0.3.8：任务 4 明确不得改总长度；编译期双端同步钉死。
+const _: () = assert!(CFG_SIZE == 72 + 4096);
+const _: () = assert!(core::mem::size_of::<ZlbBootCfg>() == 72 + 4096);
+
+impl Clone for ZlbBootCfg {
+    fn clone(&self) -> Self {
+        Self {
+            magic: self.magic,
+            version: self.version,
+            return_addr: self.return_addr,
+            self_handle: self.self_handle,
+            dlclose_addr: self.dlclose_addr,
+            self_base: self.self_base,
+            self_len: self.self_len,
+            munmap_addr: self.munmap_addr,
+            companion_fd: AtomicI32::new(self.companion_fd.load(Ordering::Relaxed)),
+            want_lsposed: self.want_lsposed,
+            enabled_mods_set: self.enabled_mods_set,
+            enabled_mods_len: self.enabled_mods_len,
+            enabled_mods_buf: self.enabled_mods_buf,
+        }
+    }
+}
 
 impl ZlbBootCfg {
     /// 小端序列化。loader 用同一布局拼字节，一次 process_vm_writev 写进目标进程。
@@ -133,7 +170,7 @@ impl ZlbBootCfg {
         b[CFG_OFF_MUNMAP_ADDR..CFG_OFF_MUNMAP_ADDR + 8]
             .copy_from_slice(&self.munmap_addr.to_le_bytes());
         b[CFG_OFF_COMPANION_FD..CFG_OFF_COMPANION_FD + 4]
-            .copy_from_slice(&self.companion_fd.to_le_bytes());
+            .copy_from_slice(&self.companion_fd.load(Ordering::Relaxed).to_le_bytes());
         b[CFG_OFF_WANT_LSPOSED..CFG_OFF_WANT_LSPOSED + 4]
             .copy_from_slice(&self.want_lsposed.to_le_bytes());
         b[CFG_OFF_MODS_SET..CFG_OFF_MODS_SET + 4]
@@ -168,7 +205,7 @@ impl ZlbBootCfg {
             self_base: rd_u64(CFG_OFF_SELF_BASE),
             self_len: rd_u64(CFG_OFF_SELF_LEN),
             munmap_addr: rd_u64(CFG_OFF_MUNMAP_ADDR),
-            companion_fd: rd_i32(CFG_OFF_COMPANION_FD),
+            companion_fd: AtomicI32::new(rd_i32(CFG_OFF_COMPANION_FD)),
             want_lsposed: rd_i32(CFG_OFF_WANT_LSPOSED),
             enabled_mods_set: rd_i32(CFG_OFF_MODS_SET),
             enabled_mods_len: rd_u32(CFG_OFF_MODS_LEN),
@@ -251,7 +288,8 @@ pub extern "C" fn zlb_tp_specialize(
         vals[0] = env as u64;
         vals[1] = uid as u64;
         vals[2] = gid as u64;
-        vals[3] = new_empty_int_array(env) as u64;
+        let gids = new_int_array_from(env, &current_process_groups());
+        vals[3] = gids as u64;
         vals[10] = se as u64;
         vals[11] = nice as u64;
         vals[12] = (is_server != 0) as u64;
@@ -282,7 +320,7 @@ pub extern "C" fn zlb_tp_specialize(
             flat[tbl[0]] = env as u32;
             flat[tbl[1]] = uid as u32;
             flat[tbl[2]] = gid as u32;
-            flat[tbl[3]] = new_empty_int_array(env) as u32;
+            flat[tbl[3]] = gids as u32;
             flat[tbl[f_se]] = se as u32;
             flat[tbl[f_nice]] = nice as u32;
             flat[tbl[f_server]] = (is_server != 0) as u32;
@@ -292,6 +330,16 @@ pub extern "C" fn zlb_tp_specialize(
         #[cfg(target_pointer_width = "32")]
         let args = SpecializeArgs::from(flat.as_mut_ptr() as *mut u64);
 
+        stash_tp_local_refs(
+            env,
+            [
+                nice as jni_sys::jobject,
+                data as jni_sys::jobject,
+                se as jni_sys::jobject,
+                iset as jni_sys::jobject,
+                gids as jni_sys::jobject,
+            ],
+        );
         G_BRIDGE.on_specialize(args);
     }
     0
@@ -305,6 +353,9 @@ pub extern "C" fn zlb_tp_specialize(
 #[no_mangle]
 pub extern "C" fn zlb_tp_after() -> i32 {
     let unload = G_BRIDGE.after_specialize();
+    // v0.3.5：post 回调全部结束后才释放 pre 阶段合成的 5 个 JNI 局部引用；
+    // 提前释放会让模块 post 读到悬空 jstring/jintArray。
+    release_tp_local_refs();
     if unload {
         // 1 = 允许卸载。本函数返回后，loader 会在 ptrace 外部用 dlclose(self_handle)
         // 完成卸载；此时 PC 已不在被卸载库内，不需要 trampoline 尾调。
@@ -312,10 +363,9 @@ pub extern "C" fn zlb_tp_after() -> i32 {
     }
     // 0 = 需常驻：把匿名 companion fd 关掉，避免长期占着 socket 对端。
     unsafe {
-        let fd = ZLB_BOOT_CFG.companion_fd;
+        let fd = ZLB_BOOT_CFG.companion_fd.swap(-1, Ordering::AcqRel);
         if fd >= 0 {
             libc::close(fd);
-            ZLB_BOOT_CFG.companion_fd = -1;
             log::debug!("[{}] tp: resident, companion fd {fd} closed", *PID);
         }
     }
@@ -333,7 +383,12 @@ unsafe fn new_jstring(env: *mut jni_sys::JNIEnv, s: *const std::ffi::c_char) -> 
         return std::ptr::null_mut();
     }
     // jni-sys 0.4 把函数表按版本分层：NewStringUTF 属于 v1_1
-    ((*table).v1_1.NewStringUTF)(env, s)
+    let out = ((*table).v1_1.NewStringUTF)(env, s);
+    if clear_pending_exception(env) {
+        std::ptr::null_mut()
+    } else {
+        out
+    }
 }
 
 /// 空 `int[]`：给 `SpecializeArgs.gids` 这类数组字段一个非空、长度 0 的合法对象。
@@ -348,7 +403,109 @@ unsafe fn new_empty_int_array(env: *mut jni_sys::JNIEnv) -> jni_sys::jintArray {
     if table.is_null() {
         return std::ptr::null_mut();
     }
-    ((*table).v1_1.NewIntArray)(env, 0)
+    let out = ((*table).v1_1.NewIntArray)(env, 0);
+    if clear_pending_exception(env) {
+        std::ptr::null_mut()
+    } else {
+        out
+    }
+}
+
+/// v0.3.8：从真实 GID 列表构造 `int[]`。空列表直接复用空数组路径。
+unsafe fn new_int_array_from(
+    env: *mut jni_sys::JNIEnv,
+    values: &[i32],
+) -> jni_sys::jintArray {
+    if values.is_empty() {
+        return new_empty_int_array(env);
+    }
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
+    let table = *env;
+    if table.is_null() {
+        return std::ptr::null_mut();
+    }
+    let len = values.len() as jni_sys::jsize;
+    let out = ((*table).v1_1.NewIntArray)(env, len);
+    if out.is_null() {
+        let _ = clear_pending_exception(env);
+        return std::ptr::null_mut();
+    }
+    ((*table).v1_1.SetIntArrayRegion)(env, out, 0, len, values.as_ptr());
+    if clear_pending_exception(env) {
+        std::ptr::null_mut()
+    } else {
+        out
+    }
+}
+
+/// 解析 `/proc/self/status` 的 `Groups:` 行。解析失败/为空返回空列表，
+/// 调用方回退空 `jintArray`；不 panic，不读越界。
+pub fn parse_groups_line(status: &str) -> Vec<i32> {
+    let Some(rest) = status.lines().find_map(|line| line.strip_prefix("Groups:")) else {
+        return Vec::new();
+    };
+    rest.split_whitespace()
+        .filter_map(|s| s.parse::<i32>().ok())
+        .filter(|g| *g >= 0)
+        .collect()
+}
+
+fn current_process_groups() -> Vec<i32> {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    parse_groups_line(&status)
+}
+
+/// v0.3.5：JNI 调用后必须消费 pending exception。模块拿到的空句柄比带着
+/// 未处理异常继续跑更安全；异常状态若不清，下一次 JNI 调用会直接失败。
+unsafe fn clear_pending_exception(env: *mut jni_sys::JNIEnv) -> bool {
+    if env.is_null() {
+        return false;
+    }
+    let table = *env;
+    if table.is_null() {
+        return false;
+    }
+    if ((*table).v1_2.ExceptionCheck)(env) {
+        ((*table).v1_1.ExceptionClear)(env);
+        true
+    } else {
+        false
+    }
+}
+
+thread_local! {
+    /// v0.3.5：tracepoint pre 创建的 5 个 JNI 局部引用必须活到 post 回调结束，
+    /// 由同一线程统一释放。线程本地避免多进程/多线程并发覆盖。
+    static TP_LOCAL_REFS: RefCell<Option<(*mut jni_sys::JNIEnv, [jni_sys::jobject; 5])>> =
+        RefCell::new(None);
+}
+
+fn stash_tp_local_refs(env: *mut jni_sys::JNIEnv, refs: [jni_sys::jobject; 5]) {
+    TP_LOCAL_REFS.with(|slot| {
+        *slot.borrow_mut() = Some((env, refs));
+    });
+}
+
+fn release_tp_local_refs() {
+    let Some((env, refs)) = TP_LOCAL_REFS.with(|slot| slot.borrow_mut().take()) else {
+        return;
+    };
+    if env.is_null() {
+        return;
+    }
+    unsafe {
+        let table = *env;
+        if table.is_null() {
+            return;
+        }
+        for obj in refs {
+            if !obj.is_null() {
+                ((*table).v1_1.DeleteLocalRef)(env, obj);
+            }
+        }
+    }
 }
 
 static G_BRIDGE: LateInit<Box<dyn ApiBridge>> = LateInit::new();
@@ -599,6 +756,10 @@ pub fn trace_buf(msg: &str) {
 
 #[ctor]
 fn init() {
+    // 宿主单测二进制没有 lsposed-loader 的 bridge_main / G_BRIDGE 注册；
+    // 构造器直接跳过，避免测试进程在 main 之前 abort。
+    #[cfg(test)]
+    return;
     // 构造器第一行就打点：system_server 里如果这一行都没有，说明 .so 根本没被 dlopen 到
     // 构造函数执行；如果有且 noload=true，说明被 ZLB_NOLOAD 挡掉了。
     //
@@ -712,13 +873,15 @@ extern "C" fn after_specialize(out: *mut UnloadPlan) {
     debug!("[{}] after specialize", *PID);
 
     let should_unload = G_BRIDGE.after_specialize();
+    // v0.3.6：trampoline 的 after_specialize 结束路径与 zlb_tp_after 一样释放
+    // pre 阶段合成的 5 个 JNI 局部引用；否则该进程会一直持有悬空 LocalRef。
+    release_tp_local_refs();
     // p10 收口：trampoline 主路径也做兜底关闭。无论 should_unload 真/假，
     // post 回调结束后都不再允许 connectCompanion，fd 必须归零。
     unsafe {
-        let fd = ZLB_BOOT_CFG.companion_fd;
+        let fd = ZLB_BOOT_CFG.companion_fd.swap(-1, Ordering::AcqRel);
         if fd >= 0 {
             libc::close(fd);
-            ZLB_BOOT_CFG.companion_fd = -1;
             log::debug!("[{}] companion fd {} closed (trampoline)", *PID, fd);
         }
     }
@@ -776,6 +939,7 @@ unsafe extern "C" fn trampoline() {
 #[naked]
 unsafe extern "C" fn trampoline() {
     asm!(
+        "hint #34",                    // 0. bti c：允许 blr 间接调用落点
         "sub sp, sp, #0x30",           // 1. 48 字节：plan[0..24]，返回地址[24]
         "bl {probe}",                  // 2. x0 = ZLB_RETURN_ADDRESS
         "str x0, [sp, #24]",           // 3. 返回地址落栈
@@ -850,7 +1014,7 @@ mod setcontext_hook {
     use std::ffi::{c_char, c_void, CStr, CString};
 
     use common::zygote::SpecializeArgs;
-    use super::{attach_env, new_empty_int_array, new_jstring, G_BRIDGE, PID};
+    use super::{attach_env, current_process_groups, new_int_array_from, new_jstring, G_BRIDGE, PID};
 
     type OrigSetcontext = unsafe extern "C" fn(u32, u8, *const c_char, *const c_char) -> i32;
 
@@ -1166,6 +1330,31 @@ mod setcontext_hook {
         Some(out)
     }
 
+    /// Android libc 只导出 `__errno()`；宿主 Linux 用 `__errno_location()`。
+    pub(super) unsafe fn errno_ptr() -> *mut i32 {
+        #[cfg(target_os = "android")]
+        {
+            libc::__errno()
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            libc::__errno_location()
+        }
+    }
+
+    /// 恢复调用方 errno 后调用原函数，返回值与 errno 都由原函数决定。
+    pub(super) unsafe fn call_orig(
+        f: OrigSetcontext,
+        uid: u32,
+        is_server: u8,
+        seinfo: *const c_char,
+        pkgname: *const c_char,
+        entry_errno: i32,
+    ) -> i32 {
+        *errno_ptr() = entry_errno;
+        f(uid, is_server, seinfo, pkgname)
+    }
+
     /// SpecializeCommon → selinux_android_setcontext 的替身。
     unsafe extern "C" fn hook_setcontext(
         uid: u32,
@@ -1175,15 +1364,15 @@ mod setcontext_hook {
     ) -> i32 {
         let orig = ORIG_FN;
         let slot = GOT_SLOT;
-        if orig == 0 {
-            // 理论上不会发生（安装时已用 dlsym 兜底过）；真遇到就拒绝调用，
-            // 绝不能 transmute(0) 后跳过去。
-            return -1;
-        }
+        // v0.3.8 P0：进入 hook 的第一件事保存 errno。后面的 write_ptr / JNI /
+        // log 都可能改 errno，原函数必须看到调用方进入时的值，返回值也必须
+        // 原样透传，绝不能因为 hook 自己失败就伪造 -1。
+        let entry_errno = *errno_ptr();
+        debug_assert!(orig != 0, "setcontext arm 必须拒绝 orig==0");
         let f_early: OrigSetcontext = std::mem::transmute(orig);
         if !ARMED {
             // 已经还原过（不应再有第二次进入）：透传原函数。
-            return f_early(uid, is_server, seinfo, pkgname);
+            return call_orig(f_early, uid, is_server, seinfo, pkgname, entry_errno);
         }
 
         // 1) 立即还原原 GOT 项：单次生效，后续调用（含本进程内其他线程）直接走原函数。
@@ -1194,7 +1383,7 @@ mod setcontext_hook {
         let env = attach_env();
         if env.is_null() {
             log::error!("[{}] tp: uid2000 hook 里 JNIEnv 为空，透传原 setcontext", *PID);
-            return f(uid, is_server, seinfo, pkgname);
+            return call_orig(f, uid, is_server, seinfo, pkgname, entry_errno);
         }
 
         let real_pkg = if pkgname.is_null() {
@@ -1229,7 +1418,7 @@ mod setcontext_hook {
         vals[0] = env as u64;
         vals[1] = uid as u64;
         vals[2] = CTX_GID as u64;
-        vals[3] = new_empty_int_array(env) as u64;
+        vals[3] = new_int_array_from(env, &current_process_groups()) as u64;
         vals[10] = se as u64;
         vals[11] = nice as u64;
         vals[12] = 0;
@@ -1274,7 +1463,9 @@ mod setcontext_hook {
             }
         );
 
-        f(uid, is_server, seinfo, final_pkg)
+        // 恢复调用方进入 hook 时的 errno，再调用原函数。原函数的返回值与
+        // 它自己设置的 errno 必须原样透传，这里不再读写 errno。
+        call_orig(f, uid, is_server, seinfo, final_pkg, entry_errno)
     }
 
     /// 安装一次性 GOT 拦截。返回 false 表示找不到槽/写不进去，调用方应回退原路径。
@@ -1343,5 +1534,54 @@ mod setcontext_hook {
     /// AArch32 的 GOT 项是 4 字节、重定位表是 DT_REL，本轮不做 32 位拦截。
     pub unsafe fn arm(_uid: i32, _gid: i32, _datadir: *const c_char) -> bool {
         false
+    }
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod setcontext_hook_tests {
+    use super::setcontext_hook::*;
+    use std::ffi::c_char;
+
+    unsafe extern "C" fn fake_orig(
+        _uid: u32,
+        _is_server: u8,
+        _seinfo: *const c_char,
+        _pkgname: *const c_char,
+    ) -> i32 {
+        // 模拟原函数自己设置 errno 并返回非 -1。
+        *errno_ptr() = libc::ENOENT;
+        7
+    }
+
+    #[test]
+    fn orig_return_and_errno_are_passed_through() {
+        unsafe {
+            *errno_ptr() = 0;
+            let rc = call_orig(fake_orig, 2000, 0, std::ptr::null(), std::ptr::null(), 0);
+            assert_eq!(rc, 7, "hook 必须透传原函数返回值，不能伪造 -1");
+            assert_eq!(*errno_ptr(), libc::ENOENT,
+                       "原函数设置的 errno 必须原样保留");
+        }
+    }
+}
+
+#[cfg(test)]
+mod bridge_tests {
+    use super::parse_groups_line;
+
+    // bridge 的 init 会引用 lsposed-loader 提供的 bridge_main；单测二进制没有它。
+    #[no_mangle]
+    pub extern "C" fn bridge_main() {}
+
+    #[test]
+    fn groups_line_parses_real_gids() {
+        assert_eq!(
+            parse_groups_line("Name:\tapp\nGroups:\t3003 9997 20335 50335\n"),
+            vec![3003, 9997, 20335, 50335]
+        );
+        // 空附加组 / 缺行 / 非法 token 都安全回退。
+        assert!(parse_groups_line("Groups:\t\n").is_empty());
+        assert!(parse_groups_line("Name:\tapp\n").is_empty());
+        assert_eq!(parse_groups_line("Groups:\tabc 10 -5\n"), vec![10]);
     }
 }

@@ -6,12 +6,6 @@ edition = "2021"
 [lib]
 crate-type = ["cdylib"]
 
-# connectCompanion 的服务端守护进程。
-# 注意：bin 与 cdylib 同包，bin 不得 use 本包的 lib（cdylib 不能当 rlib 链接），
-# 所以 zl_companion 只依赖 libc。
-[[bin]]
-name = "zl_companion"
-path = "src/bin/zl_companion.rs"
 
 # Vector 作用域同步工具（WebUI「同步 Vector 作用域并重载」直接调用）。
 # 复用本包已带的 rusqlite(bundled)，不依赖设备上有没有 sqlite3。
