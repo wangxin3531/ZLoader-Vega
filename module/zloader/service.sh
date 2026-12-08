@@ -3,7 +3,7 @@ MODDIR=${0%/*}
 cd "$MODDIR" || exit 0
 
 LOG=/data/adb/zloader-vector.log
-VARDIR=/data/adb/zloader-vector
+VARDIR=${ZLOADER_VARDIR:-/data/adb/zloader-vector}
 SLEEP=/system/bin/sleep
 LOCK="$VARDIR/supervisor.lock"
 mkdir -p "$VARDIR"

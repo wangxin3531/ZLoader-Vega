@@ -6,6 +6,8 @@ set -u
 
 ROOT=${1:-$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)}
 SRC="$ROOT/module/zloader/customize.sh"
+ZLOADER_NO_AUTOSTART=1
+export ZLOADER_NO_AUTOSTART
 PFD="$ROOT/module/zloader/post-fs-data.sh"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/zl_preserve.XXXXXX") || exit 1
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM
@@ -387,6 +389,10 @@ rm -f "$_lsp/liblsposed_loader.so"
 sed -n '/^staging_ready()/,/^}/p' "$RL" > "$TMP/staging_rebuild_funcs.sh"
 sed -n '/^find_payload()/,/^}/p' "$RL" >> "$TMP/staging_rebuild_funcs.sh"
 sed -n '/^sync_primary_identity()/,/^}/p' "$RL" >> "$TMP/staging_rebuild_funcs.sh"
+sed -n '/^ensure_thirdparty_modules()/,/^}/p' "$RL" >> "$TMP/staging_rebuild_funcs.sh"
+sed -n '/^ensure_zn_modules()/,/^}/p' "$RL" >> "$TMP/staging_rebuild_funcs.sh"
+sed -n '/^publish_lsposed_uids()/,/^}/p' "$RL" >> "$TMP/staging_rebuild_funcs.sh"
+sed -n '/^ensure_dynamic_execmem()/,/^}/p' "$RL" >> "$TMP/staging_rebuild_funcs.sh"
 sed -n '/^ensure_staging()/,/^}/p' "$RL" >> "$TMP/staging_rebuild_funcs.sh"
 sed -e "s#for _base in /dev /debug_ramdisk; do#for _base in $TMP/reload_stage/lsp1 $TMP/reload_stage/lsp2; do#"     "$TMP/staging_rebuild_funcs.sh" > "$TMP/staging_rebuild_run.sh"
 mkdir -p "$TMP/reload_stage/mod/lib"
@@ -395,6 +401,7 @@ mkdir -p "$TMP/reload_stage/mod/lib"
     LSPDIR=
     MODDIR="$TMP/reload_stage/mod"
     VARDIR="$TMP/reload_stage/var"
+    MODULES_DIR="$TMP/reload_stage/modules"
     getprop() { echo 1; }
     late_conflict_check() { return 0; }
     chcon() { :; }
@@ -603,5 +610,94 @@ printf 'stale\n' > "$_r6/mirror/primary_framework.id"
     [ ! -e "$_r6/mirror/primary_framework.id" ] || exit 1
 ) || fail "无 XP 独立模式未探测为空或未清旧主载荷/id"
 ok "五框架探测：vector_zd 优先、LSPosed 2.2、无 XP 独立模式均正确"
+
+
+# v0.4.5-r2 用例 23：action 无参时自动拉起；已有 root 守护时不重复拉起。
+AC="$TMP/r2_action"
+mkdir -p "$AC/bin" "$AC/var" "$AC/fake"
+cp "$ROOT/module/zloader/action.sh" "$AC/action.sh"
+cat > "$AC/bin/soft_reboot_prep.sh" <<'EOS'
+#!/system/bin/sh
+printf '%s\n' "$ZLOADER_VARDIR" >> "$SOFTLOG"
+exit 0
+EOS
+cat > "$AC/fake/stat" <<'EOS'
+#!/bin/sh
+echo 0
+EOS
+chmod 0755 "$AC/fake/stat" "$AC/bin/soft_reboot_prep.sh"
+: > "$AC/soft.log"
+PATH="$AC/fake:$PATH" ZLOADER_VARDIR="$AC/var" SOFTLOG="$AC/soft.log" \
+    sh "$AC/action.sh" > "$AC/auto.out" 2>&1 || fail "action 无参自动拉起执行失败"
+grep -qx "$AC/var" "$AC/soft.log" || fail "action 无参未调用 soft_reboot_prep 或未透传 VARDIR"
+grep -q '已自动拉起' "$AC/auto.out" || fail "action 自动拉起缺少中文提示"
+grep -q 'Auto-start complete' "$AC/auto.out" || fail "action 自动拉起缺少英文提示"
+: > "$AC/soft.log"
+printf '%s\n' "$$" > "$AC/var/zloader.pid"
+PATH="$AC/fake:$PATH" ZLOADER_VARDIR="$AC/var" SOFTLOG="$AC/soft.log" \
+    sh "$AC/action.sh" > "$AC/running.out" 2>&1 || fail "action 已运行分支执行失败"
+[ ! -s "$AC/soft.log" ] || fail "action 已有守护时重复拉起 soft_reboot_prep"
+grep -q 'ZLoader-Vega runtime state' "$AC/running.out" || fail "action 已运行未打印状态"
+ok "action：无参自动拉起，已有守护零重复"
+
+# v0.4.5-r2 用例 24：reload 补齐第三方镜像、zn_modules、uids、动态 execmem。
+RELOAD="$ROOT/module/zloader/bin/reload_zloader.sh"
+grep -Fq 'VARDIR=${ZLOADER_VARDIR:-/data/adb/zloader-vector}' "$RELOAD" || fail "reload 未支持 ZLOADER_VARDIR"
+grep -Fq 'MODULES_DIR=${ZLOADER_MODULES_DIR:-/data/adb/modules}' "$RELOAD" || fail "reload 未支持 ZLOADER_MODULES_DIR"
+grep -Fq 'MODDIR=$(cd "$_md/.." 2>/dev/null && pwd)' "$RELOAD" || fail "reload 未按脚本位置反推 MODDIR"
+grep -Fq 'ZygoteLoader|hma_oss|hide_my_applist' "$RELOAD" || fail "reload 动态 execmem 未兼容 ZygoteLoader"
+sed -n '/^ensure_thirdparty_modules()/,/^ensure_staging()/p' "$RELOAD" | sed '$d' > "$TMP/r2_reload_helpers.sh"
+[ -s "$TMP/r2_reload_helpers.sh" ] || fail "无法截取 reload 补齐函数"
+_r2="$TMP/r2_reload"
+mkdir -p "$_r2/modules/thirdparty/zygisk" "$_r2/modules/zloader_core/zygisk" "$_r2/modules/HMA-OSS/zygisk" "$_r2/var" "$_r2/lsp"
+printf 'fake64\n' > "$_r2/modules/thirdparty/zygisk/arm64-v8a.so"
+printf 'fake32\n' > "$_r2/modules/thirdparty/zygisk/armeabi-v7a.so"
+printf 'core64\n' > "$_r2/modules/zloader_core/zygisk/arm64-v8a.so"
+: > "$_r2/runtime32"
+printf 'lsposed\n' > "$_r2/lsp/primary_framework.id"
+printf 'com.example\n' > "$_r2/var/allow.list"
+printf 'com.example 10123 0\n' > "$_r2/packages.list"
+cat > "$TMP/r2_sepolicy_tool" <<'EOS'
+#!/bin/sh
+printf '%s\n' "$*" > "$ZLOADER_TEST_POLICY_LOG"
+exit 0
+EOS
+chmod 0755 "$TMP/r2_sepolicy_tool"
+sed -e "s#/data/system/packages.list#$_r2/packages.list#g" -e "s#/system/lib/libandroid_runtime.so#$_r2/runtime32#g" "$TMP/r2_reload_helpers.sh" > "$TMP/r2_reload_helpers_run.sh"
+(
+    LSPDIR="$_r2/lsp"
+    VARDIR="$_r2/var"
+    MODULES_DIR="$_r2/modules"
+    ZLOADER_SEPOLICY_TOOL="$TMP/r2_sepolicy_tool"
+    ZLOADER_TEST_POLICY_LOG="$_r2/policy.log"
+    export LSPDIR VARDIR MODULES_DIR ZLOADER_SEPOLICY_TOOL ZLOADER_TEST_POLICY_LOG
+    . "$TMP/r2_reload_helpers_run.sh"
+    ensure_thirdparty_modules || exit 1
+    ensure_zn_modules || exit 1
+    publish_lsposed_uids || exit 1
+    ensure_dynamic_execmem || exit 1
+) > "$_r2/run.log" 2>&1 || fail "reload 补齐函数执行失败"
+[ "$(cat "$_r2/lsp/modules/thirdparty.so")" = "fake64" ] || fail "第三方 .so 未镜像"
+[ ! -e "$_r2/lsp/modules/zloader_core.so" ] || fail "核心框架被误镜像"
+[ "$(cat "$_r2/lsp/modules32/thirdparty.so")" = "fake32" ] || fail "32 位镜像未同步"
+[ "$(stat -c %a "$_r2/lsp/zn_modules")" = "755" ] || fail "zn_modules 权限不是 0755"
+grep -qx '1000' "$_r2/lsp/lsposed_uids.list" || fail "uids 首行不是 1000"
+grep -qx '10123' "$_r2/lsp/lsposed_uids.list" || fail "allow 包名未换算为 uid"
+grep -Fq 'allow system_server system_server process execmem' "$_r2/policy.log" || fail "动态 execmem 未调用 ksud 口径"
+ok "reload：镜像/zn/uids/动态 execmem 全补齐"
+
+# v0.4.5-r2 用例 25：customize 的门控与后台热部署块，且不传 --reboot。
+sed -n '/# v0.4.5-r2：安装收尾/,$p' "$SRC" > "$TMP/r2_auto_block.sh"
+[ -s "$TMP/r2_auto_block.sh" ] || fail "customize 缺少 R2 自动热部署块"
+for _tok in 'ZLOADER_NO_AUTOSTART' 'sys.boot_completed' 'boot_stage_ok' \
+    'setsid sh -c' '/system/bin/sleep 2' 'ZLOADER_AUTO_VARDIR' \
+    'soft_reboot_prep.sh' 'Auto-start: no active daemon detected; background hot-staging scheduled (safe to Soft Reboot)' \
+    'pgrep -f "[b]in/zloader"'; do
+    grep -Fq "$_tok" "$TMP/r2_auto_block.sh" || fail "customize 自动块缺少：$_tok"
+done
+grep -Fq 'ZLOADER_VARDIR="$_av" sh "$_mod/bin/soft_reboot_prep.sh"' "$TMP/r2_auto_block.sh" \
+    || fail "customize 未透传 ZLOADER_VARDIR 调 soft_reboot_prep"
+! grep -Fq -- '--reboot' "$TMP/r2_auto_block.sh" || fail "customize 自动拉起误传 --reboot"
+ok "customize：门控与无活体后台热部署正确"
 
 echo "ALL PASS ($pass cases)"

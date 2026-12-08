@@ -5,9 +5,32 @@
 #       action.sh prep    软重启一键准备（热 sepolicy + 白名单/单守护刷新）
 #       action.sh reboot  准备后直接 setprop ctl.restart zygote
 MODDIR=${0%/*}
+VARDIR=${ZLOADER_VARDIR:-/data/adb/zloader-vector}
+export ZLOADER_VARDIR="$VARDIR"
+
+action_zloader_pid() {
+    _ap=$(cat "$VARDIR/zloader.pid" 2>/dev/null)
+    case "$_ap" in
+        ''|*[!0-9]*) ;;
+        *)
+            if [ -d "/proc/$_ap" ] && [ "$(stat -c %u "/proc/$_ap" 2>/dev/null)" = "0" ] && kill -0 "$_ap" 2>/dev/null; then
+                echo "$_ap"
+                return 0
+            fi
+            ;;
+    esac
+    for _ap in $(pgrep -f '[b]in/zloader' 2>/dev/null); do
+        [ "$(stat -c %u "/proc/$_ap" 2>/dev/null)" = "0" ] || continue
+        if kill -0 "$_ap" 2>/dev/null; then
+            echo "$_ap"
+            return 0
+        fi
+    done
+    return 1
+}
 
 # v0.3.1：管理器 Action 入口直接暴露软重启准备；先于状态读取执行。
-if [ "$1" = "prep" ] || [ "$1" = "reboot" ]; then
+if [ "${1:-}" = "prep" ] || [ "${1:-}" = "reboot" ]; then
     if [ -x "$MODDIR/bin/soft_reboot_prep.sh" ]; then
         _arg=""
         [ "$1" = "reboot" ] && _arg="--reboot"
@@ -15,6 +38,25 @@ if [ "$1" = "prep" ] || [ "$1" = "reboot" ]; then
     fi
     echo "! bin/soft_reboot_prep.sh missing"
     exit 1
+fi
+
+# v0.4.5-r2：无参点击就是一键拉起。已有 root 守护时不重复拉起；
+# 模块被 disable 时保持零副作用，只打印现有状态。
+if [ -z "${1:-}" ]; then
+    if [ -e "$MODDIR/disable" ]; then
+        echo "ZLoader-Vega module is disabled; auto-start skipped"
+    elif ! action_zloader_pid >/dev/null; then
+        echo "ZLoader-Vega not running; preparing hot stage..."
+        _auto_rc=0
+        ZLOADER_VARDIR="$VARDIR" sh "$MODDIR/bin/soft_reboot_prep.sh" >/dev/null 2>&1 || _auto_rc=$?
+        if [ "$_auto_rc" = "0" ]; then
+            echo "已自动拉起，现在可直接点击管理器软重启生效"
+            echo "Auto-start complete: tap Soft Reboot in the manager to take effect."
+        else
+            echo "自动拉起失败，请查看 $VARDIR.log"
+            echo "Auto-start failed; check /data/adb/zloader-vector.log."
+        fi
+    fi
 fi
 
 STATE=""

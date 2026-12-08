@@ -25,9 +25,9 @@ MOD = os.path.join(SRC_ROOT, "module/zloader")
 RUST = os.path.join(SRC_ROOT, "zloader")
 A64 = os.path.join(RUST, "target/aarch64-linux-android/release")
 ARM32 = os.path.join(RUST, "target/armv7-linux-androideabi/release")
-VER = "v0.4.5"
-PKG_VER = "v0.4.5"
-VCODE = "405"
+VER = "v0.4.5-r2"
+PKG_VER = "v0.4.5-r2"
+VCODE = "406"
 
 BINS = {
     "bin/zloader": f"{A64}/zloader",
@@ -2115,7 +2115,7 @@ check("v0.3.4：WebUI 遥测面板与版本 0.3.4",
       b"telem-stats" in new["webroot/index.html"]
       and b"parseTelem" in new["webroot/index.html"]
       and b"telemTitle" in new["webroot/index.html"]
-      and b"v0.4.5" in new["webroot/index.html"]
+      and VER.encode() in new["webroot/index.html"]
       and b"telem=" in new["webroot/index.html"])
 check("v0.3.5：覆盖安装保留 VAR_DIR，旧 config 仅缺失时补齐",
       "Preserved existing scope" in custom2

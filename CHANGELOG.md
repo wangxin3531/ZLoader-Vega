@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.4.5-r2 (versionCode=406)
+
+- `customize.sh` 刷入收尾自动识别无 root `bin/zloader` 活体：开机完成、无 `boot_stage_ok`、未设置 `ZLOADER_NO_AUTOSTART=1` 时，后台一次性协程热部署 `soft_reboot_prep.sh`（不传 `--reboot`），刷机输出明确提示可直接软重启。
+- `action.sh` 无参点击自动拉起：未运行时调用 `soft_reboot_prep.sh` 并输出中英文提示；已有 root 守护时维持原状态打印与熔断清理，不重复拉起。
+- `reload_zloader.sh` 的 `ensure_staging()` 改为幂等补齐：支持 `ZLOADER_VARDIR` / `ZLOADER_MODULES_DIR`、按脚本位置反推模块根；补第三方 Zygisk `.so`（含 32 位镜像）、`zn_modules`、`lsposed_uids.list`，并在非 Vector + HMA-OSS 时动态补 `system_server execmem`。
+- `soft_reboot_prep.sh` 读取 `ZLOADER_VARDIR`，与安装 / Action 透传链路一致。
+- 版本推进到 `v0.4.5-r2` / `406`，`update.json`、WebUI、Rust 状态与打包脚本同步；新增 3 项宿主机回归（总计 25 项）。
+
 ## v0.4.5 (versionCode=405)
 
 - 取消对 Vector-ZD / LSPosed 的强绑定：未检测到 XP 框架载荷时以独立模式继续，仅加载宿主第三方 Zygisk 与 ZN 原生模块。

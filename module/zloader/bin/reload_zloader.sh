@@ -1,7 +1,11 @@
 #!/system/bin/sh
 # WebUI / 开机一键热重载 ZLoader-Vega（带互斥锁防双实例 + 迁回根 cgroup 免疫墓碑冻结）
-VARDIR=/data/adb/zloader-vector
-MODDIR=/data/adb/modules/zloader_core
+VARDIR=${ZLOADER_VARDIR:-/data/adb/zloader-vector}
+MODULES_DIR=${ZLOADER_MODULES_DIR:-/data/adb/modules}
+_md=${0%/*}
+[ "$_md" = "$0" ] && _md=.
+MODDIR=$(cd "$_md/.." 2>/dev/null && pwd)
+[ -n "$MODDIR" ] || MODDIR=/data/adb/modules/zloader_core
 LSPDIR=/dev/zloader-lsposed
 [ -f "$LSPDIR/liblsposed_loader.so" ] || LSPDIR=/debug_ramdisk/zloader-lsposed
 
@@ -67,6 +71,25 @@ find_payload() {
             return 0
         fi
     done
+    if [ "$MODULES_DIR" != "/data/adb/modules" ]; then
+        for _cand in \
+            "$MODULES_DIR/vector_zd/zygisk/arm64-v8a.so" \
+            "$MODULES_DIR/zygisk_vector/zygisk/arm64-v8a.so" \
+            "$MODULES_DIR/zygisk_vector/extras/lsposed/liblspd.so" \
+            "$MODULES_DIR/zygisk_lsposed/zygisk/arm64-v8a.so" \
+            "$MODULES_DIR/zygisk_lsposed/extras/lsposed/liblspd.so" \
+            "$MODULES_DIR/lsposed/zygisk/arm64-v8a.so" \
+            "$MODULES_DIR/lsposed/extras/lsposed/liblspd.so" \
+            "$MODULES_DIR/jingmatrix_lsposed/zygisk/arm64-v8a.so" \
+            "$MODULES_DIR/jingmatrix_lsposed/extras/lsposed/liblspd.so"; do
+            _root=${_cand%/zygisk/*}
+            _root=${_root%/extras/*}
+            if [ -f "$_cand" ] && [ ! -e "$_root/disable" ] && [ ! -e "$_root/remove" ]; then
+                echo "$_cand"
+                return 0
+            fi
+        done
+    fi
     return 1
 }
 
@@ -118,13 +141,155 @@ sync_primary_identity() {
     return 0
 }
 
+# v0.4.5-r2：第三方 Zygisk 模块镜像。核心五框架与冲突注入器不在此列；
+# 只镜像未禁用模块的 arm64-v8a.so，32 位 runtime 存在时同步 modules32。
+ensure_thirdparty_modules() {
+    _et_dir="$LSPDIR/modules"
+    mkdir -p "$_et_dir" "$VARDIR" 2>/dev/null || return 1
+    _et_seen="$VARDIR/.late_module_ids"
+    : > "$_et_seen" 2>/dev/null
+    _et32=0
+    [ -f /system/lib/libandroid_runtime.so ] && _et32=1
+    for _et_root in "$MODULES_DIR" /data/adb/modules; do
+        [ -d "$_et_root" ] || continue
+        for _et_mod in "$_et_root"/*; do
+            [ -d "$_et_mod" ] || continue
+            _et_id=${_et_mod##*/}
+            case "$_et_id" in
+                zloader_core|vector_zd|zygisk_vector|zygisk_lsposed|lsposed|jingmatrix_lsposed|zygisksu|rezygisk|neo_zygisk|nyazygisk|zloader_probe)
+                    continue
+                    ;;
+            esac
+            [ -e "$_et_mod/disable" ] && continue
+            [ -e "$_et_mod/remove" ] && continue
+            grep -qxF "$_et_id" "$_et_seen" 2>/dev/null && continue
+            _et_src="$_et_mod/zygisk/arm64-v8a.so"
+            if [ -f "$_et_src" ]; then
+                cp -f "$_et_src" "$_et_dir/$_et_id.so" 2>/dev/null || continue
+                chmod 0644 "$_et_dir/$_et_id.so" 2>/dev/null
+                echo "$_et_id" >> "$_et_seen"
+                if [ "$_et32" = 1 ] && [ -f "$_et_mod/zygisk/armeabi-v7a.so" ]; then
+                    mkdir -p "$LSPDIR/modules32" 2>/dev/null
+                    cp -f "$_et_mod/zygisk/armeabi-v7a.so" "$LSPDIR/modules32/$_et_id.so" 2>/dev/null
+                    chmod 0644 "$LSPDIR/modules32/$_et_id.so" 2>/dev/null
+                fi
+            fi
+        done
+    done
+    chmod 0755 "$_et_dir" 2>/dev/null
+    [ -d "$LSPDIR/modules32" ] && chmod 0755 "$LSPDIR/modules32" 2>/dev/null
+    return 0
+}
+
+ensure_zn_modules() {
+    mkdir -p "$LSPDIR/zn_modules" 2>/dev/null || return 1
+    chmod 0755 "$LSPDIR/zn_modules" 2>/dev/null
+    chcon u:object_r:system_file:s0 "$LSPDIR/zn_modules" 2>/dev/null
+    return 0
+}
+
+# 与 post-fs-data.sh 同口径：首行 1000，allow.list 支持 * / uid:N / 包名。
+publish_lsposed_uids() {
+    _pu_pkg=/data/system/packages.list
+    _pu_allow="$VARDIR/allow.list"
+    _pu_tmp="$LSPDIR/.lsposed_uids.list.tmp"
+    : > "$_pu_tmp" 2>/dev/null || return 1
+    echo 1000 > "$_pu_tmp"
+    if [ -f "$_pu_allow" ]; then
+        if grep -qx '\*' "$_pu_allow" 2>/dev/null; then
+            if [ -f "$_pu_pkg" ]; then
+                while read -r _pu_name _pu_uid _pu_rest; do
+                    [ -n "$_pu_uid" ] && echo "$_pu_uid" >> "$_pu_tmp"
+                done < "$_pu_pkg"
+            fi
+        else
+            while read -r _pu_line; do
+                case "$_pu_line" in
+                    ''|'#'*) continue ;;
+                    uid:*)
+                        _pu_n=${_pu_line#uid:}
+                        [ -n "$_pu_n" ] && echo "$_pu_n" >> "$_pu_tmp"
+                        ;;
+                    *)
+                        [ -f "$_pu_pkg" ] || continue
+                        _pu_u=$(grep -m1 "^$_pu_line " "$_pu_pkg" 2>/dev/null | cut -d ' ' -f2)
+                        [ -n "$_pu_u" ] && echo "$_pu_u" >> "$_pu_tmp"
+                        ;;
+                esac
+            done < "$_pu_allow"
+        fi
+    fi
+    sort -n -u "$_pu_tmp" > "$_pu_tmp.sorted" 2>/dev/null && mv -f "$_pu_tmp.sorted" "$_pu_tmp"
+    chmod 0644 "$_pu_tmp" 2>/dev/null
+    chcon u:object_r:system_file:s0 "$_pu_tmp" 2>/dev/null
+    mv -f "$_pu_tmp" "$LSPDIR/lsposed_uids.list" 2>/dev/null || return 1
+    chmod 0644 "$LSPDIR/lsposed_uids.list" 2>/dev/null
+    chcon u:object_r:system_file:s0 "$LSPDIR/lsposed_uids.list" 2>/dev/null
+    if [ -d /debug_ramdisk/zloader-lsposed ] && [ /debug_ramdisk/zloader-lsposed != "$LSPDIR" ]; then
+        cp -f "$LSPDIR/lsposed_uids.list" /debug_ramdisk/zloader-lsposed/lsposed_uids.list 2>/dev/null
+        chmod 0644 /debug_ramdisk/zloader-lsposed/lsposed_uids.list 2>/dev/null
+        chcon u:object_r:system_file:s0 /debug_ramdisk/zloader-lsposed/lsposed_uids.list 2>/dev/null
+    fi
+    return 0
+}
+
+# 非 Vector 主框架且存在 HMA-OSS / ZygoteLoader 时，动态补 system_server execmem；
+# ksud patch 优先，其次 apd / magiskpolicy live；静态 sepolicy.rule 保持 0 条。
+ensure_dynamic_execmem() {
+    _de_primary=$(cat "$LSPDIR/primary_framework.id" 2>/dev/null)
+    case "$_de_primary" in
+        vector_zd|zygisk_vector) return 0 ;;
+    esac
+    _de_hma=""
+    for _de_root in "$MODULES_DIR" /data/adb/modules; do
+        [ -d "$_de_root" ] || continue
+        for _de_dir in "$_de_root"/*; do
+            [ -d "$_de_dir" ] || continue
+            [ -e "$_de_dir/disable" ] && continue
+            [ -e "$_de_dir/remove" ] && continue
+            [ -d "$_de_dir/zygisk" ] || continue
+            _de_base=${_de_dir##*/}
+            _de_lc=$(printf '%s' "$_de_base" | tr 'A-Z' 'a-z')
+            _de_match=0
+            case "$_de_lc" in
+                *hma*) _de_match=1 ;;
+            esac
+            if [ "$_de_match" = "0" ] && [ -f "$_de_dir/module.prop" ] \
+                && grep -Eqi 'ZygoteLoader|hma_oss|hide_my_applist' "$_de_dir/module.prop" 2>/dev/null; then
+                _de_match=1
+            fi
+            [ "$_de_match" = "1" ] || continue
+            if [ -f "$_de_dir/sepolicy.rule" ] && grep -q 'execmem' "$_de_dir/sepolicy.rule" 2>/dev/null; then
+                continue
+            fi
+            _de_hma=$_de_dir
+            break 2
+        done
+    done
+    [ -n "$_de_hma" ] || return 0
+    _de_rule='allow system_server system_server process execmem'
+    if [ -n "${ZLOADER_SEPOLICY_TOOL:-}" ]; then
+        "$ZLOADER_SEPOLICY_TOOL" sepolicy patch "$_de_rule" >/dev/null 2>&1 && return 0
+    fi
+    for _de_tool in /data/adb/ksu/bin/ksud ksud /data/adb/ap/bin/apd apd magiskpolicy; do
+        if [ -x "$_de_tool" ] || command -v "$_de_tool" >/dev/null 2>&1; then
+            case "$_de_tool" in
+                *ksud|ksud|*apd|apd)
+                    "$_de_tool" sepolicy patch "$_de_rule" >/dev/null 2>&1 && return 0
+                    ;;
+                *)
+                    "$_de_tool" --live "$_de_rule" >/dev/null 2>&1 && return 0
+                    ;;
+            esac
+        fi
+    done
+    echo "late staging: execmem tool unavailable"
+    return 0
+}
+
 ensure_staging() {
     [ "$(getprop sys.boot_completed)" = "1" ] || return 1
     late_conflict_check || return 1
-    if [ -f "$LSPDIR/liblsposed_loader.so" ]; then
-        sync_primary_identity || return 1
-        return 0
-    fi
 
     if [ ! -f "$LSPDIR/liblsposed_loader.so" ]; then
         for _base in /dev /debug_ramdisk; do
@@ -158,6 +323,11 @@ ensure_staging() {
             done
         fi
     fi
+
+    ensure_thirdparty_modules || return 1
+    ensure_zn_modules || return 1
+    publish_lsposed_uids || return 1
+    ensure_dynamic_execmem || return 1
 
     if [ -f "$VARDIR/enabled_modules.list" ]; then
         cp -f "$VARDIR/enabled_modules.list" "$LSPDIR/enabled_modules.list" 2>/dev/null
@@ -262,8 +432,8 @@ for zp in $(root_pids '[b]in/zloader'); do
 done
 /system/bin/sleep 1
 
-# 开机完成但 staging 被清理：自动幂等重建，不依赖 post-fs-data 已跑过。
-if ! staging_ready; then
+# 开机完成但 staging 被清理，或本次就是 late-load：自动幂等补齐，不依赖 post-fs-data 已跑过。
+if [ "$LATE_MODE" = "1" ] || ! staging_ready; then
     if [ "$(getprop sys.boot_completed)" = "1" ]; then
         LATE_MODE=1
         ensure_staging || { echo "STAGING_REBUILD_FAILED"; exit 0; }

@@ -3,7 +3,7 @@ MODDIR=${0%/*}
 cd "$MODDIR" || exit 0
 
 LOG=/data/adb/zloader-vector.log
-VARDIR=/data/adb/zloader-vector
+VARDIR=${ZLOADER_VARDIR:-/data/adb/zloader-vector}
 
 # beta9: 统一环境探测。常驻路径的 VARDIR 已按原默认值设好，档位判定沿用之。
 if [ -f "$MODDIR/bin/env_detect.sh" ]; then

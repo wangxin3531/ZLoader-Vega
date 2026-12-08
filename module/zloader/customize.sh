@@ -358,3 +358,77 @@ fi
 if [ -f "$MODPATH/bin/export_diag.sh" ]; then
     set_perm "$MODPATH/bin/export_diag.sh" 0 0 0755
 fi
+
+# v0.4.5-r2：安装收尾即完成一次安全热部署。只在开机完成、无 boot_stage_ok、
+# 未显式禁用自动拉起且当前没有 root zloader 时，才在后台起一次性协程。
+_zl_root_zloader_running() {
+    _zl_pid=$(cat "$VAR_DIR/zloader.pid" 2>/dev/null)
+    case "$_zl_pid" in
+        ''|*[!0-9]*) ;;
+        *)
+            if [ -d "/proc/$_zl_pid" ] \
+                && [ "$(stat -c %u "/proc/$_zl_pid" 2>/dev/null)" = "0" ] \
+                && kill -0 "$_zl_pid" 2>/dev/null; then
+                return 0
+            fi
+            ;;
+    esac
+    for _zl_p in $(pgrep -f '[b]in/zloader' 2>/dev/null); do
+        [ "$(stat -c %u "/proc/$_zl_p" 2>/dev/null)" = "0" ] || continue
+        if kill -0 "$_zl_p" 2>/dev/null; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+_zl_auto_stage=1
+if [ "${ZLOADER_NO_AUTOSTART:-0}" = "1" ] \
+    || [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ] \
+    || [ -f "$VAR_DIR/boot_stage_ok" ]; then
+    _zl_auto_stage=0
+fi
+if [ "$_zl_auto_stage" = "1" ] && _zl_root_zloader_running; then
+    _zl_auto_stage=0
+fi
+if [ "$_zl_auto_stage" = "1" ]; then
+    ui_print "- Auto-start: no active daemon detected; background hot-staging scheduled (safe to Soft Reboot)"
+    ZLOADER_AUTO_VARDIR="$VAR_DIR" ZLOADER_AUTO_MODPATH="${MODPATH:-/data/adb/modules/zloader_core}" \
+        setsid sh -c '
+            _av=${ZLOADER_AUTO_VARDIR:-/data/adb/zloader-vector}
+            _am=${ZLOADER_AUTO_MODPATH:-/data/adb/modules/zloader_core}
+            /system/bin/sleep 2
+            _mod=/data/adb/modules/zloader_core
+            if [ ! -x "$_mod/bin/zloader" ]; then
+                _mod=$_am
+            fi
+            if [ -e "$_mod/disable" ]; then
+                :
+            else
+                _alive=0
+                _ap=$(cat "$_av/zloader.pid" 2>/dev/null)
+                case "$_ap" in
+                    ""|*[!0-9]*) ;;
+                    *)
+                        if [ -d "/proc/$_ap" ] \
+                            && [ "$(stat -c %u "/proc/$_ap" 2>/dev/null)" = "0" ] \
+                            && kill -0 "$_ap" 2>/dev/null; then
+                            _alive=1
+                        fi
+                        ;;
+                esac
+                if [ "$_alive" = "0" ]; then
+                    for _ap in $(pgrep -f "[b]in/zloader" 2>/dev/null); do
+                        if [ "$(stat -c %u "/proc/$_ap" 2>/dev/null)" = "0" ] \
+                            && kill -0 "$_ap" 2>/dev/null; then
+                            _alive=1
+                            break
+                        fi
+                    done
+                fi
+                if [ "$_alive" = "0" ] && [ -f "$_mod/bin/soft_reboot_prep.sh" ]; then
+                    ZLOADER_VARDIR="$_av" sh "$_mod/bin/soft_reboot_prep.sh"
+                fi
+            fi
+        ' </dev/null >/dev/null 2>&1 &
+fi

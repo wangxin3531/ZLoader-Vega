@@ -21,7 +21,7 @@ MODDIR=$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd)
 [ -n "$MODDIR" ] || MODDIR=/data/adb/modules/zloader_core
 cd "$MODDIR" || exit 0
 
-VARDIR=/data/adb/zloader-vector
+VARDIR=${ZLOADER_VARDIR:-/data/adb/zloader-vector}
 MODULES_DIR=${ZLOADER_MODULES_DIR:-/data/adb/modules}
 LSPDIR=/dev/zloader-lsposed
 [ -f "$LSPDIR/liblsposed_loader.so" ] || LSPDIR=/debug_ramdisk/zloader-lsposed
