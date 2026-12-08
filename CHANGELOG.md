@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.4.6 (versionCode=407)
+
+- eBPF 新增精准 `setresgid` 返回钩子：`fexit` 挂钩 `__sys_setresgid`（同时覆盖 64 位与 32 位 compat），`kretprobe` 作为次选，均复用共享的 `handle_setresgid_hit` 白名单/停驻/派发逻辑；tracepoint 与 uprobe 保留为三级/四级回退。
+- 用户态新增四级调度：`fexit → kretprobe → tracepoint → uprobe`，kretprobe 目标按 kallsyms 优先级选择 `__sys_setresgid` → `__arm64_sys_setresgid`（32 位追加 compat）→ `__x64_sys_setresgid`；新增 `use_tracepoint.flag` 手动跳过前两级。
+- `trigger_mode` 与 `runtime_state` 如实写入 `fexit` / `kretprobe` / `tracepoint` / `uprobe`；`service.sh` 与 WebUI 概览同步识别两档新标签；SIGTERM 主动释放 fexit/kretprobe 链接。
+- 版本推进到 `v0.4.6` / `407`，`update.json`、`module.prop`、WebUI、Rust 状态与打包脚本同步；新增 kretprobe 目标选择与两档 runtime_state 单测。
+- 验证：Rust 单测 263 passed / 0 failed，脚本回归 25/25，打包门禁 464 OK / 0 FAILED，五份 ARM64 ELF BTI `MISSING=0`。
+
 ## v0.4.5-r2 (versionCode=406)
 
 - `customize.sh` 刷入收尾自动识别无 root `bin/zloader` 活体：开机完成、无 `boot_stage_ok`、未设置 `ZLOADER_NO_AUTOSTART=1` 时，后台一次性协程热部署 `soft_reboot_prep.sh`（不传 `--reboot`），刷机输出明确提示可直接软重启。

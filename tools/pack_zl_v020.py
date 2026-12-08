@@ -25,9 +25,9 @@ MOD = os.path.join(SRC_ROOT, "module/zloader")
 RUST = os.path.join(SRC_ROOT, "zloader")
 A64 = os.path.join(RUST, "target/aarch64-linux-android/release")
 ARM32 = os.path.join(RUST, "target/armv7-linux-androideabi/release")
-VER = "v0.4.5-r2"
-PKG_VER = "v0.4.5-r2"
-VCODE = "406"
+VER = "v0.4.6"
+PKG_VER = "v0.4.6"
+VCODE = "407"
 
 BINS = {
     "bin/zloader": f"{A64}/zloader",

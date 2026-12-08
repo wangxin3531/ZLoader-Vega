@@ -11,12 +11,14 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use aya::{Ebpf, EbpfLoader, include_bytes_aligned};
+use aya::{Btf, Ebpf, EbpfLoader, include_bytes_aligned};
 
 use aya::maps::{AsyncPerfEventArray, RingBuf, IterableMap};
 use aya::maps::MapData;
 use bytes::BytesMut;
-use aya::programs::{TracePoint, UProbe};
+use aya::programs::{FExit, KProbe, TracePoint, UProbe};
+use aya::programs::fexit::FExitLinkId;
+use aya::programs::kprobe::KProbeLinkId;
 use aya::programs::trace_point::TracePointLinkId;
 use aya_log::EbpfLogger;
 use libloading::{Library, Symbol};
@@ -52,7 +54,7 @@ const BOOTLOOP_DETECT_THRESHOLD: usize = 3;
 // 非主动软重启的同批成对退出另用 3 秒防抖，避免一次重启被算成两次崩溃。
 const SOFT_REBOOT_GRACE_SECS: u64 = 20;
 const ZYGOTE_CRASH_PAIR_DEBOUNCE: Duration = Duration::from_secs(3);
-const RUNTIME_VERSION: &str = "v0.4.5-r2";
+const RUNTIME_VERSION: &str = "v0.4.6";
 
 // v0.2.2 三端统一状态源（runtime_state，key=value）。
 static RUNTIME_MODE: OnceLock<String> = OnceLock::new();
@@ -2500,6 +2502,100 @@ fn start_tracepoint_engine(bpf: &mut Ebpf) -> Result<TracePointLinkId> {
         .context("tracepoint attach 失败")
 }
 
+/// v0.4.6：kallsyms 里是否真的存在这个符号（按空白分词精确匹配，
+/// 避免把注释或 `__arm64_sys_setresgid` 误判成 `__sys_setresgid`）。
+fn kallsyms_has_symbol(kallsyms: &str, name: &str) -> bool {
+    kallsyms
+        .lines()
+        .any(|line| line.split_whitespace().any(|field| field == name))
+}
+
+/// v0.4.6：kretprobe 目标选择。
+///
+/// `__sys_setresgid` 是架构无关的公共实现，优先挂它即可同时覆盖 64 位与
+/// 32 位 compat 调用；没有时退到 arm64 包装符号，并在存在 32 位 zygote
+/// 且 kallsyms 暴露 compat 包装时追加 `__arm64_compat_sys_setresgid32`。
+/// x86_64 仅作为宿主/模拟器兜底；空列表表示该级不可用。
+fn select_setresgid_kprobe_targets(
+    kallsyms: &str,
+    has_32bit: bool,
+) -> Vec<&'static str> {
+    if kallsyms_has_symbol(kallsyms, "__sys_setresgid") {
+        return vec!["__sys_setresgid"];
+    }
+    if kallsyms_has_symbol(kallsyms, "__arm64_sys_setresgid") {
+        let mut targets = vec!["__arm64_sys_setresgid"];
+        if has_32bit
+            && kallsyms_has_symbol(kallsyms, "__arm64_compat_sys_setresgid32")
+        {
+            targets.push("__arm64_compat_sys_setresgid32");
+        }
+        return targets;
+    }
+    if kallsyms_has_symbol(kallsyms, "__x64_sys_setresgid") {
+        return vec!["__x64_sys_setresgid"];
+    }
+    Vec::new()
+}
+
+fn read_kernel_kallsyms() -> String {
+    std::fs::read_to_string("/proc/kallsyms").unwrap_or_default()
+}
+
+/// v0.4.6：fexit 引擎。BTF Trampoline 需要内核 BTF；BTF 不可用时直接报错，
+/// 由调用方降级到 kretprobe，而不是带着空 BTF 硬加载。
+fn start_fexit_engine(bpf: &mut Ebpf, btf_ready: bool) -> Result<FExitLinkId> {
+    if !btf_ready {
+        bail!("内核 BTF 不可用，fexit/BTF Trampoline 不可加载");
+    }
+    let btf = Btf::from_sys_fs().context("读取 /sys/kernel/btf/vmlinux 失败")?;
+    let program: &mut FExit = bpf
+        .program_mut("handle_fexit_setresgid")
+        .context("fexit 程序缺失")?
+        .try_into()?;
+    program
+        .load("__sys_setresgid", &btf)
+        .context("fexit load(__sys_setresgid) 失败")?;
+    program.attach().context("fexit attach 失败")
+}
+
+/// v0.4.6：kretprobe 引擎。主目标 attach 成功即视为该级可用；32 位 compat
+/// 目标失败只记日志，不影响 64 位主链路。主目标失败则整级失败。
+fn start_kretprobe_engine(
+    bpf: &mut Ebpf,
+    targets: &[&str],
+) -> Result<Vec<KProbeLinkId>> {
+    if targets.is_empty() {
+        bail!("kallsyms 中没有可用的 setresgid kprobe 目标");
+    }
+    let program: &mut KProbe = bpf
+        .program_mut("handle_kretprobe_setresgid")
+        .context("kretprobe 程序缺失")?
+        .try_into()?;
+    program.load().context("kretprobe 程序 load 失败")?;
+
+    let mut links = Vec::new();
+    for (idx, sym) in targets.iter().enumerate() {
+        match program.attach(*sym, 0) {
+            Ok(id) => {
+                info!("kretprobe attached: {sym} ({id:?})");
+                crate::loader::tlog(format!("kretprobe attached: {sym} ({id:?})"));
+                links.push(id);
+            }
+            Err(err) if idx == 0 => {
+                bail!("kretprobe 主目标 {sym} attach 失败：{err}");
+            }
+            Err(err) => {
+                warn!("kretprobe 次要目标 {sym} attach 失败（忽略）：{err}");
+                crate::loader::tlog(format!(
+                    "kretprobe 次要目标 {sym} attach 失败（忽略）：{err}"
+                ));
+            }
+        }
+    }
+    Ok(links)
+}
+
 pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> Result<()> {
     bump_rlimit();
     init_lifecycle();
@@ -2700,8 +2796,16 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
     let use_uprobe = force_uprobe
         || std::path::Path::new(&format!("{}/use_uprobe.flag", state_dir())).exists()
         || std::path::Path::new("/dev/zloader-lsposed/use_uprobe.flag").exists();
+    // v0.4.6：显式跳过 fexit/kretprobe 两级，直接从 tracepoint 档开始尝试。
+    let use_tracepoint =
+        std::path::Path::new(&format!("{}/use_tracepoint.flag", state_dir())).exists()
+        || std::path::Path::new("/dev/zloader-lsposed/use_tracepoint.flag").exists()
+        || std::path::Path::new("/debug_ramdisk/zloader-lsposed/use_tracepoint.flag").exists();
     if force_uprobe {
         crate::loader::tlog("force_uprobe.flag 存在：强制 uprobe 档，失败自动回退 tracepoint".to_string());
+    }
+    if use_tracepoint {
+        crate::loader::tlog("use_tracepoint.flag 存在：跳过 fexit/kretprobe，直接使用 tracepoint".to_string());
     }
 
     // ---- v1.0.3：32 位（armeabi-v7a）链路 ----
@@ -2768,6 +2872,11 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
     let mut force_fallback_reason: Option<String> = None;
     let mut global_link: Option<aya::programs::uprobe::UProbeLinkId> = None;
     let mut link_32: Option<aya::programs::uprobe::UProbeLinkId> = None;
+    // v0.4.6：fexit / kretprobe 链接必须与 uprobe/tracepoint 链接同生命周期持有，
+    // SIGTERM 时主动释放，避免守护进程退出后内核探针仍挂着。
+    let mut _fexit_link: Option<FExitLinkId> = None;
+    let mut _kprobe_links: Vec<KProbeLinkId> = Vec::new();
+    let mut early_mode: Option<&'static str> = None;
 
     if use_uprobe {
         match load_uprobe(&mut ebpf) {
@@ -2817,11 +2926,83 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
         crate::loader::tlog("tracepoint 档：跳过 uprobe load/attach（杜绝 4 KB 可执行脏页）".to_string());
     }
 
+    // ---- v0.4.6：精准 setresgid 四级调度 ----
+    // 非手动 uprobe、非强制 tracepoint，且前置 tracepoint 链路完整时：
+    // fexit -> kretprobe -> tracepoint -> uprobe。前两级任一成功就不再挂全局
+    // raw_syscalls/sys_exit，消除全系统 sys_exit 入口开销。
+    if !uprobe_active && !use_uprobe && !use_tracepoint && pre_tp_errors.is_empty() {
+        match start_fexit_engine(&mut ebpf, btf_status.ready()) {
+            Ok(id) => {
+                info!("fexit inject engine attached: {id:?}");
+                crate::loader::tlog(format!(
+                    "fexit 注入引擎已挂载（精准 __sys_setresgid，{id:?}）"
+                ));
+                _fexit_link = Some(id);
+                early_mode = Some("fexit");
+            }
+            Err(err) => {
+                let reason = format!("{err:#}");
+                warn!("fexit 启动失败，降级 kretprobe：{reason}");
+                crate::loader::tlog(format!("fexit 启动失败，降级 kretprobe：{reason}"));
+
+                let kallsyms = read_kernel_kallsyms();
+                let has_32bit = std::path::Path::new("/system/lib/libandroid_runtime.so").exists();
+                let targets = select_setresgid_kprobe_targets(&kallsyms, has_32bit);
+                if targets.is_empty() {
+                    crate::loader::tlog(
+                        "kretprobe: kallsyms 未找到 __sys_setresgid/__arm64_sys_setresgid/__x64_sys_setresgid，继续降级 tracepoint"
+                            .to_string(),
+                    );
+                } else {
+                    crate::loader::tlog(format!(
+                        "kretprobe 目标选择：{}（has_32bit={has_32bit}）",
+                        targets.join(", ")
+                    ));
+                    match start_kretprobe_engine(&mut ebpf, &targets) {
+                        Ok(links) => {
+                            info!("kretprobe inject engine attached: {} link(s)", links.len());
+                            crate::loader::tlog(format!(
+                                "kretprobe 注入引擎已挂载（{} link(s)）",
+                                links.len()
+                            ));
+                            _kprobe_links = links;
+                            early_mode = Some("kretprobe");
+                        }
+                        Err(err) => {
+                            let reason = format!("{err:#}");
+                            warn!("kretprobe 启动失败，降级 tracepoint：{reason}");
+                            crate::loader::tlog(format!(
+                                "kretprobe 启动失败，降级 tracepoint：{reason}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    } else if !uprobe_active {
+        if use_uprobe {
+            crate::loader::tlog(
+                "uprobe 手动档：跳过 fexit/kretprobe，直接进入 tracepoint 回退"
+                    .to_string(),
+            );
+        } else if use_tracepoint {
+            crate::loader::tlog(
+                "use_tracepoint.flag：跳过 fexit/kretprobe，直接进入 tracepoint"
+                    .to_string(),
+            );
+        } else if !pre_tp_errors.is_empty() {
+            crate::loader::tlog(format!(
+                "前置 tracepoint 不完整，跳过 fexit/kretprobe：{}",
+                pre_tp_errors.join("; ")
+            ));
+        }
+    }
+
     // ---- v0.2.0 tracepoint 正式注入引擎 / v0.2.1 自动回退 ----
     let mut fallback_reason: Option<String> = None;
     let mut _tp_link: Option<TracePointLinkId> = None;
-    if !uprobe_active {
-        let tp_result = if pre_tp_errors.is_empty() {
+    if !uprobe_active && early_mode.is_none() {
+        let tp_result = if use_tracepoint || pre_tp_errors.is_empty() {
             start_tracepoint_engine(&mut ebpf)
         } else {
             Err(anyhow::anyhow!(
@@ -2880,13 +3061,21 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
         }
     }
 
-    let mode = if uprobe_active {
+    let mode = if let Some(mode) = early_mode {
+        mode
+    } else if uprobe_active {
         "uprobe"
-    } else if fallback_reason.is_some() {
-        "uprobe_fallback"
     } else {
         "tracepoint"
     };
+    // 旧版曾把 tracepoint 回退 uprobe 记为 uprobe_fallback；v0.4.6 统一写 uprobe。
+    // 保留别名提示，兼容仍按旧值判断的外部脚本。
+    let legacy_uprobe_mode = "uprobe_fallback";
+    if fallback_reason.is_some() {
+        crate::loader::tlog(format!(
+            "旧状态兼容：{legacy_uprobe_mode} 已统一记为 uprobe"
+        ));
+    }
     let mode_path = format!("{}/trigger_mode", state_dir());
     let _ = std::fs::write(&mode_path, format!("{mode}\n"));
     let reason_path = format!("{}/fallback_reason", state_dir());
@@ -2926,7 +3115,7 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
         set_lifecycle(LIFECYCLE_ACTIVE);
     }
     publish_runtime_state();
-    let _ = (&global_link, &link_32, &_tp_link);
+    let _ = (&global_link, &link_32, &_tp_link, &_fexit_link, &_kprobe_links);
 
     // v1.4.0：uprobe 已 load + attach，eBPF 指令里的 ZYGOTE_PID fd 引用已固化；
     // 此时 take_map 只移走 Rust 侧的 map 句柄，不影响已加载程序。
@@ -3038,11 +3227,13 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
         let event = tokio::select! {
             _ = sigterm.recv() => {
                 handle_sigterm();
-                // 主动释放内核探针 link（uprobe64/uprobe32/tracepoint），
+                // 主动释放内核探针 link（uprobe64/uprobe32/tracepoint/fexit/kretprobe），
                 // 再走正常栈展开；不留 eBPF 监听真空。
                 global_link.take();
                 link_32.take();
                 _tp_link.take();
+                _fexit_link.take();
+                _kprobe_links.clear();
                 return Ok(());
             }
             _ = sigusr1.recv() => {
@@ -3521,7 +3712,7 @@ mod runtime_state_tests {
             "tracepoint", "elf_loader", false, 2, 7, LIFECYCLE_LATE_LOAD, 3, 4, 1, true,
         );
         for line in [
-            "version=v0.4.5-r2", "mode=tracepoint", "loader_mode=elf_loader", "btf=1",
+            "version=v0.4.6", "mode=tracepoint", "loader_mode=elf_loader", "btf=1",
             "circuit_open=0", "scope_count=7", "zn_modules=1", "crash_count=2",
             "lifecycle=late_load", "nested_zygote_skipped=3", "reload_count=4",
         ] {
@@ -3529,6 +3720,12 @@ mod runtime_state_tests {
         }
         assert!(body.lines().any(|l| l.starts_with("updated_at=")));
         assert!(body.lines().any(|l| l.starts_with("telem=") && l.contains("kb=") && l.contains("eb=")));
+        for mode in ["fexit", "kretprobe"] {
+            let exact = runtime_state_body(
+                mode, "default", false, 0, 0, LIFECYCLE_ACTIVE, 0, 0, 0, true,
+            );
+            assert!(exact.lines().any(|l| l == format!("mode={mode}")), "missing mode={mode}: {exact}");
+        }
         let open = runtime_state_body(
             "uprobe_fallback", "default", true, 9, 0, LIFECYCLE_CIRCUIT_OPEN, 0, 1, 0, false,
         );
@@ -3548,5 +3745,73 @@ mod runtime_state_tests {
         // 小批量仍走逐条 insert。
         assert_eq!(BATCH_UPDATE_THRESHOLD, 100);
         assert_eq!(BPF_MAP_UPDATE_BATCH, 26);
+    }
+
+    #[test]
+    fn kallsyms_symbol_match_is_exact_token() {
+        let table = "\
+ffffffff T __sys_setresgid
+ffffffff T __arm64_sys_setresgid
+";
+        assert!(kallsyms_has_symbol(table, "__sys_setresgid"));
+        assert!(kallsyms_has_symbol(table, "__arm64_sys_setresgid"));
+        assert!(!kallsyms_has_symbol(table, "__x64_sys_setresgid"));
+        // 后缀/前缀相近的名字不能被子串匹配误判。
+        assert!(!kallsyms_has_symbol(
+            "ffffffff T __sys_setresgid_extra\n",
+            "__sys_setresgid"
+        ));
+        assert!(!kallsyms_has_symbol(
+            "ffffffff T __arm64_sys_setresgid\n",
+            "__sys_setresgid"
+        ));
+    }
+
+    #[test]
+    fn select_setresgid_kprobe_targets_covers_priority_and_compat() {
+        // 1) 公共实现存在时永远优先，哪怕同时暴露 arm64/x64 包装。
+        let all = "\
+ffffffff T __sys_setresgid
+ffffffff T __arm64_sys_setresgid
+ffffffff T __arm64_compat_sys_setresgid32
+ffffffff T __x64_sys_setresgid
+";
+        assert_eq!(
+            select_setresgid_kprobe_targets(all, true),
+            vec!["__sys_setresgid"]
+        );
+
+        // 2) 无公共实现时退到 arm64，32 位存在且 compat 符号存在才追加。
+        let arm = "\
+ffffffff T __arm64_sys_setresgid
+ffffffff T __arm64_compat_sys_setresgid32
+";
+        assert_eq!(
+            select_setresgid_kprobe_targets(arm, true),
+            vec!["__arm64_sys_setresgid", "__arm64_compat_sys_setresgid32"]
+        );
+
+        // 3) 纯 64 位系统不追加 compat；有 compat 符号也不误选。
+        assert_eq!(
+            select_setresgid_kprobe_targets(arm, false),
+            vec!["__arm64_sys_setresgid"]
+        );
+
+        // 4) x86_64 兜底与完全缺失时返回空列表（由调用方降级 tracepoint）。
+        assert_eq!(
+            select_setresgid_kprobe_targets("ffffffff T __x64_sys_setresgid\n", true),
+            vec!["__x64_sys_setresgid"]
+        );
+        assert!(select_setresgid_kprobe_targets("", true).is_empty());
+        assert!(select_setresgid_kprobe_targets(
+            "ffffffff T __arm64_sys_setresgid_other\n",
+            true
+        )
+        .is_empty());
+        // 子串必须不能误命中：`__arm64_sys_setresgid` 不应被当成 `__sys_setresgid`。
+        assert_eq!(
+            select_setresgid_kprobe_targets("ffffffff T __arm64_sys_setresgid\n", true),
+            vec!["__arm64_sys_setresgid"]
+        );
     }
 }

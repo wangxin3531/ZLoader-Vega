@@ -204,13 +204,13 @@ update_desc() {
         _crash=$(grep -m1 '^crash_count=' "$VARDIR/runtime_state" 2>/dev/null | cut -d= -f2-)
     fi
     case "$_mode" in
-        tracepoint|uprobe|uprobe_fallback) ;;
+        fexit|kretprobe|tracepoint|uprobe|uprobe_fallback) ;;
         *) _mode=tracepoint ;;
     esac
     # 兼容旧状态：runtime_state 尚未落盘时，用 trigger_mode 兜底。
     if [ ! -f "$VARDIR/runtime_state" ] && [ -f "$VARDIR/trigger_mode" ]; then
         _trig=$(cat "$VARDIR/trigger_mode" 2>/dev/null)
-        case "$_trig" in tracepoint|uprobe|uprobe_fallback) _mode=$_trig ;; esac
+        case "$_trig" in fexit|kretprobe|tracepoint|uprobe|uprobe_fallback) _mode=$_trig ;; esac
     fi
     case "$_loader" in
         default|elf_loader) ;;

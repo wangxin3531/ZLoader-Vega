@@ -5,13 +5,13 @@ use core::cmp;
 
 use aya_ebpf::{EbpfContext, helpers};
 use aya_ebpf::bindings::BPF_ANY;
-use aya_ebpf::macros::{map, tracepoint, uprobe};
+use aya_ebpf::macros::{fexit, kretprobe, map, tracepoint, uprobe};
 #[cfg(not(feature = "perf-channel"))]
 use aya_ebpf::maps::RingBuf;
 #[cfg(feature = "perf-channel")]
 use aya_ebpf::maps::PerfEventArray;
 use aya_ebpf::maps::LruHashMap;
-use aya_ebpf::programs::{ProbeContext, TracePointContext};
+use aya_ebpf::programs::{FExitContext, ProbeContext, TracePointContext};
 use aya_log_ebpf::{debug, error};
 use seq_macro::seq;
 
@@ -578,6 +578,15 @@ pub fn handle_sys_exit_setresuid(ctx: TracePointContext) -> u32 {
         return 0;
     }
 
+    handle_setresgid_hit(&ctx)
+}
+
+/// setresgid 命中后的共享判定/停驻/派发逻辑。
+///
+/// tracepoint（sys_exit 后）、fexit（函数返回时）与 kretprobe（函数返回时）
+/// 复用同一套白名单与状态机，避免三条入口各自演化出不同语义。
+#[inline(always)]
+fn handle_setresgid_hit<C: EbpfContext>(ctx: &C) -> u32 {
     let pid = current_pid();
     // 只对 zygote fork 出来、还没注入过的子进程动作
     if child_state_at(pid) != Some(ProcessState::WaitForAttach as u32) {
@@ -625,14 +634,37 @@ pub fn handle_sys_exit_setresuid(ctx: TracePointContext) -> u32 {
     mark_child(pid, ProcessState::Injected as u32, now_ms());
 
     stop_current();
-    if !emit(&ctx, EbpfEvent::RequireInjectTp(pid, gid)) {
+    if !emit(ctx, EbpfEvent::RequireInjectTp(pid, gid)) {
         if IS_DEBUG {
-            error!(&ctx, "failed to require inject (tracepoint)");
+            error!(ctx, "failed to require inject (setresgid)");
         }
         resume_current();
     }
     record_probe(probe_start);
     0
+}
+
+/// v0.4.6：fexit 精准挂钩 `__sys_setresgid`，同时覆盖 64 位与 32 位 compat 路径。
+/// BTF Trampoline 在函数返回时触发，不再经过全局 `raw_syscalls/sys_exit`。
+/// vendored aya 的 `FExitContext` 不暴露返回值读取接口，成功守门由共享逻辑的
+/// `cur_uid == 0 && gid > 0` 完成；setresgid 失败时 gid 不会切到目标值。
+#[fexit(function = "__sys_setresgid")]
+pub fn handle_fexit_setresgid(ctx: FExitContext) -> u32 {
+    handle_setresgid_hit(&ctx)
+}
+
+/// v0.4.6：kretprobe 次选路径。aya 的 kretprobe 宏使用 ProbeContext，
+/// 返回值从 `ctx.ret()` 读取；仅接受返回 0 的成功 setresgid。
+#[kretprobe]
+pub fn handle_kretprobe_setresgid(ctx: ProbeContext) -> u32 {
+    let ret: i64 = match ctx.ret::<i64>() {
+        Some(v) => v,
+        None => return 0,
+    };
+    if ret != 0 {
+        return 0;
+    }
+    handle_setresgid_hit(&ctx)
 }
 
 
