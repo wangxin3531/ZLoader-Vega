@@ -26,8 +26,8 @@ specialize 阶段完成载荷装载；本身不是 Zygisk 实现，但提供
 4. **无 XP 框架独立运行**：`liblsposed.so` 缺失时只加载第三方 Zygisk 与 ZN
    模块并记录独立模式；五框架探测结果贯通脚本、Rust 状态与 WebUI。
 5. **三态无痕 Umount 与动态 SELinux**：`off / custom / global` 三态，默认
-   `off`；自定义态走 `umount.list` 显式 opt-in，全局态仅覆盖 UID
-   10000–89999 普通 App；禁止 `*`，经 UID 资格、mount 基准与路径深度排序
+   `off`；自定义态走 `umount.list` 显式 opt-in，全局态覆盖 UID
+   10000–89999 普通 App，并可用 `umount_exclude.list` 勾选例外；禁止 `*`，经 UID 资格、mount 基准与路径深度排序
    四道护栏；`execmem` 只在启用且实际注入 `system_server` 的模块存在时按需
    补丁，否则日志记录 `sepolicy=skipped_not_needed`，静态 `sepolicy.rule`
    始终 0 条有效规则；公共启动逻辑集中在 `bin/common_lib.sh`，事件驱动
@@ -90,12 +90,12 @@ ZLoader-Vega/
 ## 安装与使用
 
 1. 在 KernelSU / SukiSU / APatch / Magisk 中刷入
-   `ZLoader-Vega-v0.5.3.zip`，重启后由 `post-fs-data.sh` 部署载荷并启动守护进程。
+   `ZLoader-Vega-v0.5.4.zip`，重启后由 `post-fs-data.sh` 部署载荷并启动守护进程。
 2. 打开模块 WebUI，在「作用域」中按包名或 UID 选择应用；未选择时保持默认
    `off`，不会改动任何进程的 mount namespace。
 3. 需要无痕卸载时，在卸载页选择「自定义」或「全局卸载」。自定义模式只处理
-   `umount.list` 中的普通应用；全局模式覆盖 UID 10000–89999，系统进程与
-   孤立进程始终排除。切回 `off` 后常驻助手立即退出，不留下后台进程。
+   `umount.list` 中的普通应用；全局模式覆盖 UID 10000–89999，可在列表中
+   勾选例外写入 `umount_exclude.list`，系统进程与孤立进程始终排除。切回 `off` 后常驻助手立即退出，不留下后台进程。
 
 ## 从源码构建
 
@@ -104,7 +104,7 @@ cd zloader
 ZL_CARGO_BIN=/path/to/cargo bash scripts/build_linux.sh all release
 ZL_CARGO_BIN=/path/to/cargo bash scripts/build_armv7_linux.sh
 cd ..
-python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.3.zip
+python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.4.zip
 ```
 
 构建需要 Android NDK、Rust nightly 与 `bpf-linker`；模块包与源码包的

@@ -589,7 +589,10 @@ fn handle_setresgid_hit<C: EbpfContext>(ctx: &C) -> u32 {
     let allow_all = allow_flags & VAL_ALLOW_ALL != 0;
     let umount_all = allow_flags & VAL_UMOUNT_ALL != 0;
     let want_inject = allow_all || (uid_flags & BIT_INJECT != 0);
-    let want_umount = (umount_all || (uid_flags & BIT_UMOUNT != 0))
+    let umount_bit_set = uid_flags & BIT_UMOUNT != 0;
+    // v0.5.4：Custom 下 BIT_UMOUNT 是纳入；Global 下同一 bit 是例外，
+    // 因此 Global 采用反义判定，复用同一 Map 与同一标志，不新增状态。
+    let want_umount = (if umount_all { !umount_bit_set } else { umount_bit_set })
         && is_umount_eligible_uid(gid as u32);
 
     if want_inject {

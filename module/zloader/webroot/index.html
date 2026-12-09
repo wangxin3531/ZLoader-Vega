@@ -886,7 +886,7 @@ html[data-motion="reduced"] *::after{animation-duration:.01ms!important;animatio
       </div>
     </div>
     <div class="top-actions">
-      <span class="ver-pill" id="ver-pill">v0.5.3</span>
+      <span class="ver-pill" id="ver-pill">v0.5.4</span>
       <button class="icon-btn" id="btn-refresh" aria-label="Refresh" title="Refresh">
         <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
       </button>
@@ -1274,7 +1274,7 @@ var I18N = {
     scopeRestoreAuto:"恢复自动归类", scopeRestoreHint:"删除当前手工作用域，按分类规则重新生成。", scopeRestoreDone:"已恢复自动归类并热刷", scopeRestoreFail:"恢复自动归类失败：",
     catKeymint:"密钥/系统", catApplist:"隐藏列表", catSeccomp:"Seccomp 过滤", catMedia:"存储路径 / MediaProvider", catGeneric:"通用模块",
     scopeEntriesHint:"点击只读查看当前生效作用域", umountTitle:"精准卸载", umountDefault:"精准卸载：默认关闭", umountWhitelist:"精准卸载：白名单 ", umountCount:" · 已卸载 ", umountTimes:" 次", umountHintOff:"umount.list 未生效", umountHintOn:"白名单卸载已生效", scopeActiveUnit:"条生效", noMatch:"没有匹配结果", emptyList:"列表为空",
-    scopeReadonly:"只读", scopeReadonlyHint:"数据来自 root 侧 scope_detail.state，仅供查看，不支持增删改。", scopeUid:"UID", uidShort:"UID", sameUid:"同 UID", filterAll:"全部", filterSelected:"已选", filterUser:"用户应用", manualToggle:"手动输入", manualHint:"包名或 uid:xxxx", uidSearchHint:"搜索应用名、包名或 UID…", scenePreset:"场景预设", scenePresetHint:"四套一键夜景 / 通透 / 莫奈 / 极客主题", presetNight:"暗夜翡翠", presetGlass:"澎湃通透", presetMonet:"莫奈静谧", presetCompact:"极客紧凑", motionLevel:"动效档位", motionHint:"弹簧 / 简洁 / 减弱，尊重系统减少动效", motionSpring:"灵动弹簧", motionSimple:"简洁过渡", motionReduced:"减弱动效", densityLevel:"列表紧凑度", densityHint:"舒适留白或一屏看全", densityComfort:"舒适", densityCompact:"紧凑", umountPageTitle:"无痕卸载", umountPageHint:"只允许 UID 10000–89999 的普通应用；禁止 * 与系统 UID", umountStatSelected:"已选应用", umountStatChecked:"触发检查", umountStatCheckedUnit:"次", umountStatMounted:"卸载挂载", umountStatMountedUnit:"个", umountStatAvg:"平均", umountSelected:"已选", umountHotDone:"已即时热生效", umountNoApps:"没有符合安全护栏的应用", umountModeOff:"关闭", umountModeCustom:"自定义", umountModeGlobal:"全局卸载", umountOffTitle:"无痕卸载：已关闭", umountDefaultHint:"默认关闭 · 点击配置", umountCustomTitle:"自定义白名单", umountCustomUnit:"个应用", umountGlobalTitle:"全局卸载", umountGlobalScope:"全部普通应用", umountStatOff:"已关闭", umountStatCustom:"自定义", umountStatGlobal:"全局生效", umountModeHintOff:"卸载功能已关闭（默认），切换为「自定义」或「全局卸载」即可启用", umountModeHintGlobal:"已对所有普通应用（UID 10000–89999）启用无痕卸载，系统进程与孤立进程已自动排除，无需逐个勾选",
+    scopeReadonly:"只读", scopeReadonlyHint:"数据来自 root 侧 scope_detail.state，仅供查看，不支持增删改。", scopeUid:"UID", uidShort:"UID", sameUid:"同 UID", filterAll:"全部", filterSelected:"已选", filterUser:"用户应用", manualToggle:"手动输入", manualHint:"包名或 uid:xxxx", uidSearchHint:"搜索应用名、包名或 UID…", scenePreset:"场景预设", scenePresetHint:"四套一键夜景 / 通透 / 莫奈 / 极客主题", presetNight:"暗夜翡翠", presetGlass:"澎湃通透", presetMonet:"莫奈静谧", presetCompact:"极客紧凑", motionLevel:"动效档位", motionHint:"弹簧 / 简洁 / 减弱，尊重系统减少动效", motionSpring:"灵动弹簧", motionSimple:"简洁过渡", motionReduced:"减弱动效", densityLevel:"列表紧凑度", densityHint:"舒适留白或一屏看全", densityComfort:"舒适", densityCompact:"紧凑", umountPageTitle:"无痕卸载", umountPageHint:"只允许 UID 10000–89999 的普通应用；禁止 * 与系统 UID", umountStatSelected:"已选应用", umountStatChecked:"触发检查", umountStatCheckedUnit:"次", umountStatMounted:"卸载挂载", umountStatMountedUnit:"个", umountStatAvg:"平均", umountSelected:"已选", umountHotDone:"已即时热生效", umountNoApps:"没有符合安全护栏的应用", umountModeOff:"关闭", umountModeCustom:"自定义", umountModeGlobal:"全局卸载", umountOffTitle:"无痕卸载：已关闭", umountDefaultHint:"默认关闭 · 点击配置", umountCustomTitle:"自定义白名单", umountCustomUnit:"个应用", umountGlobalTitle:"全局卸载", umountGlobalScope:"全部普通应用", umountStatOff:"已关闭", umountStatCustom:"自定义", umountStatGlobal:"全局生效", umountGlobalExcept:"排除", umountGlobalExceptUnit:"个应用", umountGlobalListTitle:"勾选要排除的应用", umountStatInject:"注入平均", umountSaveExclude:"保存排除列表", umountModeHintOff:"卸载功能已关闭（默认），切换为「自定义」或「全局卸载」即可启用", umountModeHintGlobal:"默认对全部普通应用启用无痕卸载；勾选应用会写入例外清单，不再卸载。系统与孤立进程始终排除。",
     scopeSyncTitle:"作用域同步", expandExternal:"自动同步外部模块作用域", expandExternalHint:"开启后同步第三方模块配置的普通 App；关闭时仅同步 Vector 作用域", expandExternalSaved:"已切换并触发零中断热刷", expandExternalFail:"切换失败：",
     syncScope:"一键同步并热刷", syncing:"正在同步作用域...", syncDone:"作用域已同步并热刷", syncFail:"同步失败：",
     diagExport:"导出诊断包", diagExporting:"正在生成脱敏诊断包...", diagExported:"已导出至", diagExportFail:"导出失败：", diagPrivacy:"不含序列号、IMEI、MAC 等个人标识",
@@ -1339,7 +1339,7 @@ var I18N = {
     scopeRestoreAuto:"恢復自動歸類", scopeRestoreHint:"刪除目前手動作用域，依分類規則重新產生。", scopeRestoreDone:"已恢復自動歸類並熱刷", scopeRestoreFail:"恢復自動歸類失敗：",
     catKeymint:"密鑰/系統", catApplist:"隱藏清單", catSeccomp:"Seccomp 過濾", catMedia:"儲存路徑 / MediaProvider", catGeneric:"通用模組",
     scopeEntriesHint:"點擊以唯讀方式查看目前生效作用域", umountTitle:"精準卸載", umountDefault:"精準卸載：預設關閉", umountWhitelist:"精準卸載：白名單 ", umountCount:" · 已卸載 ", umountTimes:" 次", umountHintOff:"umount.list 未生效", umountHintOn:"白名單卸載已生效", scopeActiveUnit:"條生效", noMatch:"沒有符合的結果", emptyList:"清單為空",
-    scopeReadonly:"唯讀", scopeReadonlyHint:"資料來自 root 側 scope_detail.state，僅供檢視，不支援增刪改。", scopeUid:"UID", uidShort:"UID", sameUid:"同 UID", filterAll:"全部", filterSelected:"已選", filterUser:"使用者應用", manualToggle:"手動輸入", manualHint:"套件名或 uid:xxxx", uidSearchHint:"搜尋應用名稱、套件名或 UID…", scenePreset:"場景預設", scenePresetHint:"四套一鍵夜景 / 通透 / 莫奈 / 極客主題", presetNight:"暗夜翡翠", presetGlass:"澎湃通透", presetMonet:"莫奈靜謐", presetCompact:"極客緊湊", motionLevel:"動效檔位", motionHint:"彈簧 / 簡潔 / 減弱，尊重系統減少動效", motionSpring:"靈動彈簧", motionSimple:"簡潔過渡", motionReduced:"減弱動效", densityLevel:"清單緊湊度", densityHint:"舒適留白或一屏看全", densityComfort:"舒適", densityCompact:"緊湊", umountPageTitle:"無痕卸載", umountPageHint:"只允許 UID 10000–89999 的普通應用；禁止 * 與系統 UID", umountStatSelected:"已選應用", umountStatChecked:"觸發檢查", umountStatCheckedUnit:"次", umountStatMounted:"卸載掛載", umountStatMountedUnit:"個", umountStatAvg:"平均", umountSelected:"已選", umountHotDone:"已即時熱生效", umountNoApps:"沒有符合安全護欄的應用", umountModeOff:"關閉", umountModeCustom:"自訂", umountModeGlobal:"全域卸載", umountOffTitle:"無痕卸載：已關閉", umountDefaultHint:"預設關閉 · 點擊設定", umountCustomTitle:"自訂白名單", umountCustomUnit:"個應用", umountGlobalTitle:"全域卸載", umountGlobalScope:"全部一般應用", umountStatOff:"已關閉", umountStatCustom:"自訂", umountStatGlobal:"全域生效", umountModeHintOff:"卸載功能已關閉（預設），切換為「自訂」或「全域卸載」即可啟用", umountModeHintGlobal:"已對所有一般應用（UID 10000–89999）啟用無痕卸載，系統進程與孤立進程已自動排除，無需逐個勾選",
+    scopeReadonly:"唯讀", scopeReadonlyHint:"資料來自 root 側 scope_detail.state，僅供檢視，不支援增刪改。", scopeUid:"UID", uidShort:"UID", sameUid:"同 UID", filterAll:"全部", filterSelected:"已選", filterUser:"使用者應用", manualToggle:"手動輸入", manualHint:"套件名或 uid:xxxx", uidSearchHint:"搜尋應用名稱、套件名或 UID…", scenePreset:"場景預設", scenePresetHint:"四套一鍵夜景 / 通透 / 莫奈 / 極客主題", presetNight:"暗夜翡翠", presetGlass:"澎湃通透", presetMonet:"莫奈靜謐", presetCompact:"極客緊湊", motionLevel:"動效檔位", motionHint:"彈簧 / 簡潔 / 減弱，尊重系統減少動效", motionSpring:"靈動彈簧", motionSimple:"簡潔過渡", motionReduced:"減弱動效", densityLevel:"清單緊湊度", densityHint:"舒適留白或一屏看全", densityComfort:"舒適", densityCompact:"緊湊", umountPageTitle:"無痕卸載", umountPageHint:"只允許 UID 10000–89999 的普通應用；禁止 * 與系統 UID", umountStatSelected:"已選應用", umountStatChecked:"觸發檢查", umountStatCheckedUnit:"次", umountStatMounted:"卸載掛載", umountStatMountedUnit:"個", umountStatAvg:"平均", umountSelected:"已選", umountHotDone:"已即時熱生效", umountNoApps:"沒有符合安全護欄的應用", umountModeOff:"關閉", umountModeCustom:"自訂", umountModeGlobal:"全域卸載", umountOffTitle:"無痕卸載：已關閉", umountDefaultHint:"預設關閉 · 點擊設定", umountCustomTitle:"自訂白名單", umountCustomUnit:"個應用", umountGlobalTitle:"全域卸載", umountGlobalScope:"全部一般應用", umountStatOff:"已關閉", umountStatCustom:"自訂", umountStatGlobal:"全域生效", umountGlobalExcept:"排除", umountGlobalExceptUnit:"個應用", umountGlobalListTitle:"勾選要排除的應用", umountStatInject:"注入平均", umountSaveExclude:"儲存排除清單", umountModeHintOff:"卸載功能已關閉（預設），切換為「自訂」或「全域卸載」即可啟用", umountModeHintGlobal:"預設對全部一般應用啟用無痕卸載；勾選應用會寫入例外清單，不再卸載。系統與孤立進程始終排除。",
     scopeSyncTitle:"作用域同步", expandExternal:"自動同步外部模組作用域", expandExternalHint:"開啟後同步第三方模組設定的普通 App；關閉時僅同步 Vector 作用域", expandExternalSaved:"已切換並觸發零中斷熱刷", expandExternalFail:"切換失敗：",
     syncScope:"一鍵同步並熱刷", syncing:"正在同步作用域...", syncDone:"作用域已同步並熱刷", syncFail:"同步失敗：",
     diagExport:"匯出診斷包", diagExporting:"正在產生脫敏診斷包...", diagExported:"已匯出至", diagExportFail:"匯出失敗：", diagPrivacy:"不含序號、IMEI、MAC 等個人識別",
@@ -1404,7 +1404,7 @@ var I18N = {
     scopeRestoreAuto:"Restore auto-classification", scopeRestoreHint:"Delete the manual scope file and regenerate it from classification rules.", scopeRestoreDone:"Auto-classification restored and hot-applied", scopeRestoreFail:"Restore auto-classification failed: ",
     catKeymint:"Keymint/System", catApplist:"App list hide", catSeccomp:"Seccomp filter", catMedia:"Storage / MediaProvider", catGeneric:"Generic module",
     scopeEntriesHint:"Tap to view the active scope (read-only)", umountTitle:"Precise umount", umountDefault:"Precise umount: disabled by default", umountWhitelist:"Precise umount: whitelist ", umountCount:" · unmounted ", umountTimes:" times", umountHintOff:"umount.list is not active", umountHintOn:"Whitelist umount is active", scopeActiveUnit:"active", noMatch:"No matching entries", emptyList:"List is empty",
-    scopeReadonly:"Read-only", scopeReadonlyHint:"Sourced from root-side scope_detail.state. View only; no add, edit, or delete.", scopeUid:"UID", uidShort:"UID", sameUid:"Same UID", filterAll:"All", filterSelected:"Selected", filterUser:"User apps", manualToggle:"Manual", manualHint:"package or uid:xxxx", uidSearchHint:"Search app name, package, or UID…", scenePreset:"Scene presets", scenePresetHint:"Four one-tap night, glass, Monet, and compact themes", presetNight:"Night Emerald", presetGlass:"MIUIX Glass", presetMonet:"Material You", presetCompact:"Compact Pro", motionLevel:"Motion level", motionHint:"Spring, simple, or reduced; respects system reduced motion", motionSpring:"Spring", motionSimple:"Simple", motionReduced:"Reduced", densityLevel:"List density", densityHint:"Comfortable whitespace or more on one screen", densityComfort:"Comfortable", densityCompact:"Compact", umountPageTitle:"Umount", umountPageHint:"Only ordinary apps with UID 10000–89999; * and system UIDs are forbidden", umountStatSelected:"Selected apps", umountStatChecked:"Checks", umountStatCheckedUnit:"times", umountStatMounted:"Mounts removed", umountStatMountedUnit:"items", umountStatAvg:"avg", umountSelected:"Selected", umountHotDone:"Applied instantly", umountNoApps:"No app matches the safety guard", umountModeOff:"Off", umountModeCustom:"Custom", umountModeGlobal:"Global", umountOffTitle:"Umount: off", umountDefaultHint:"Off by default · tap to configure", umountCustomTitle:"Custom whitelist", umountCustomUnit:"apps", umountGlobalTitle:"Global umount", umountGlobalScope:"All ordinary apps", umountStatOff:"Off", umountStatCustom:"Custom", umountStatGlobal:"Global active", umountModeHintOff:"Umount is off by default. Switch to Custom or Global to enable it.", umountModeHintGlobal:"Umount is enabled for all ordinary apps (UID 10000–89999). System and isolated processes are excluded; no per-app selection needed.",
+    scopeReadonly:"Read-only", scopeReadonlyHint:"Sourced from root-side scope_detail.state. View only; no add, edit, or delete.", scopeUid:"UID", uidShort:"UID", sameUid:"Same UID", filterAll:"All", filterSelected:"Selected", filterUser:"User apps", manualToggle:"Manual", manualHint:"package or uid:xxxx", uidSearchHint:"Search app name, package, or UID…", scenePreset:"Scene presets", scenePresetHint:"Four one-tap night, glass, Monet, and compact themes", presetNight:"Night Emerald", presetGlass:"MIUIX Glass", presetMonet:"Material You", presetCompact:"Compact Pro", motionLevel:"Motion level", motionHint:"Spring, simple, or reduced; respects system reduced motion", motionSpring:"Spring", motionSimple:"Simple", motionReduced:"Reduced", densityLevel:"List density", densityHint:"Comfortable whitespace or more on one screen", densityComfort:"Comfortable", densityCompact:"Compact", umountPageTitle:"Umount", umountPageHint:"Only ordinary apps with UID 10000–89999; * and system UIDs are forbidden", umountStatSelected:"Selected apps", umountStatChecked:"Checks", umountStatCheckedUnit:"times", umountStatMounted:"Mounts removed", umountStatMountedUnit:"items", umountStatAvg:"avg", umountSelected:"Selected", umountHotDone:"Applied instantly", umountNoApps:"No app matches the safety guard", umountModeOff:"Off", umountModeCustom:"Custom", umountModeGlobal:"Global", umountOffTitle:"Umount: off", umountDefaultHint:"Off by default · tap to configure", umountCustomTitle:"Custom whitelist", umountCustomUnit:"apps", umountGlobalTitle:"Global umount", umountGlobalScope:"All ordinary apps", umountStatOff:"Off", umountStatCustom:"Custom", umountStatGlobal:"Global active", umountGlobalExcept:"Excluded", umountGlobalExceptUnit:"apps", umountGlobalListTitle:"Tick apps to exclude", umountStatInject:"inject avg", umountSaveExclude:"Save exceptions", umountModeHintOff:"Umount is off by default. Switch to Custom or Global to enable it.", umountModeHintGlobal:"Umount applies to all ordinary apps by default. Tick an app to add it to the exception list and leave it untouched. System and isolated processes are always excluded.",
     scopeSyncTitle:"Scope Sync", expandExternal:"Auto-sync external module scopes", expandExternalHint:"When on, sync ordinary apps configured by third-party modules; when off, sync Vector scopes only", expandExternalSaved:"Toggled; zero-downtime reload triggered", expandExternalFail:"Toggle failed: ",
     syncScope:"Sync & Hot Reload", syncing:"Synchronizing scope...", syncDone:"Scope synced and hot-reloaded", syncFail:"Sync failed: ",
     diagExport:"Export diagnostics", diagExporting:"Building sanitized diagnostics...", diagExported:"Saved to", diagExportFail:"Export failed: ", diagPrivacy:"No serial, IMEI, MAC, or other personal identifiers",
@@ -1469,7 +1469,7 @@ var I18N = {
     scopeRestoreAuto:"自動分類に戻す", scopeRestoreHint:"現在の手動スコープを削除し、分類ルールで再生成します。", scopeRestoreDone:"自動分類に戻し、反映しました", scopeRestoreFail:"自動分類への復元失敗: ",
     catKeymint:"鍵/システム", catApplist:"アプリ非表示", catSeccomp:"Seccomp フィルタ", catMedia:"ストレージ / MediaProvider", catGeneric:"汎用モジュール",
     scopeEntriesHint:"タップして現在の有効スコープを読み取り専用で表示", umountTitle:"精密アンマウント", umountDefault:"精密アンマウント：既定で無効", umountWhitelist:"精密アンマウント：ホワイトリスト ", umountCount:" · アンマウント ", umountTimes:" 回", umountHintOff:"umount.list は未適用", umountHintOn:"ホワイトリストアンマウント有効", scopeActiveUnit:"件有効", noMatch:"一致する項目がありません", emptyList:"リストは空です",
-    scopeReadonly:"読み取り専用", scopeReadonlyHint:"root 側の scope_detail.state を参照。閲覧のみで、追加・編集・削除はできません。", scopeUid:"UID", uidShort:"UID", sameUid:"同一 UID", filterAll:"すべて", filterSelected:"選択済み", filterUser:"ユーザーアプリ", manualToggle:"手動入力", manualHint:"パッケージ名または uid:xxxx", uidSearchHint:"アプリ名・パッケージ名・UID を検索…", scenePreset:"シーンプリセット", scenePresetHint:"夜景・透過・モネ・コンパクトの4テーマ", presetNight:"ナイトエメラルド", presetGlass:"MIUIX Glass", presetMonet:"Material You", presetCompact:"Compact Pro", motionLevel:"モーション", motionHint:"スプリング / シンプル / 低減。システム設定を尊重", motionSpring:"スプリング", motionSimple:"シンプル", motionReduced:"低減", densityLevel:"リスト密度", densityHint:"ゆったり、または一画面に多く", densityComfort:"ゆったり", densityCompact:"コンパクト", umountPageTitle:"アンマウント", umountPageHint:"UID 10000–89999 の一般アプリのみ。* とシステム UID は禁止", umountStatSelected:"選択済みアプリ", umountStatChecked:"チェック", umountStatCheckedUnit:"回", umountStatMounted:"アンマウント", umountStatMountedUnit:"件", umountStatAvg:"平均", umountSelected:"選択済み", umountHotDone:"即時反映済み", umountNoApps:"安全ガードに合うアプリがありません", umountModeOff:"オフ", umountModeCustom:"カスタム", umountModeGlobal:"グローバル", umountOffTitle:"アンマウント：オフ", umountDefaultHint:"既定でオフ · タップして設定", umountCustomTitle:"カスタム許可リスト", umountCustomUnit:"個のアプリ", umountGlobalTitle:"グローバルアンマウント", umountGlobalScope:"すべての一般アプリ", umountStatOff:"オフ", umountStatCustom:"カスタム", umountStatGlobal:"グローバル有効", umountModeHintOff:"アンマウントは既定でオフです。「カスタム」または「グローバル」に切り替えると有効になります。", umountModeHintGlobal:"すべての一般アプリ（UID 10000–89999）でアンマウントが有効です。システムプロセスと分離プロセスは自動的に除外され、個別選択は不要です。",
+    scopeReadonly:"読み取り専用", scopeReadonlyHint:"root 側の scope_detail.state を参照。閲覧のみで、追加・編集・削除はできません。", scopeUid:"UID", uidShort:"UID", sameUid:"同一 UID", filterAll:"すべて", filterSelected:"選択済み", filterUser:"ユーザーアプリ", manualToggle:"手動入力", manualHint:"パッケージ名または uid:xxxx", uidSearchHint:"アプリ名・パッケージ名・UID を検索…", scenePreset:"シーンプリセット", scenePresetHint:"夜景・透過・モネ・コンパクトの4テーマ", presetNight:"ナイトエメラルド", presetGlass:"MIUIX Glass", presetMonet:"Material You", presetCompact:"Compact Pro", motionLevel:"モーション", motionHint:"スプリング / シンプル / 低減。システム設定を尊重", motionSpring:"スプリング", motionSimple:"シンプル", motionReduced:"低減", densityLevel:"リスト密度", densityHint:"ゆったり、または一画面に多く", densityComfort:"ゆったり", densityCompact:"コンパクト", umountPageTitle:"アンマウント", umountPageHint:"UID 10000–89999 の一般アプリのみ。* とシステム UID は禁止", umountStatSelected:"選択済みアプリ", umountStatChecked:"チェック", umountStatCheckedUnit:"回", umountStatMounted:"アンマウント", umountStatMountedUnit:"件", umountStatAvg:"平均", umountSelected:"選択済み", umountHotDone:"即時反映済み", umountNoApps:"安全ガードに合うアプリがありません", umountModeOff:"オフ", umountModeCustom:"カスタム", umountModeGlobal:"グローバル", umountOffTitle:"アンマウント：オフ", umountDefaultHint:"既定でオフ · タップして設定", umountCustomTitle:"カスタム許可リスト", umountCustomUnit:"個のアプリ", umountGlobalTitle:"グローバルアンマウント", umountGlobalScope:"すべての一般アプリ", umountStatOff:"オフ", umountStatCustom:"カスタム", umountStatGlobal:"グローバル有効", umountGlobalExcept:"除外", umountGlobalExceptUnit:"個のアプリ", umountGlobalListTitle:"除外するアプリを選択", umountStatInject:"注入平均", umountSaveExclude:"除外リストを保存", umountModeHintOff:"アンマウントは既定でオフです。「カスタム」または「グローバル」に切り替えると有効になります。", umountModeHintGlobal:"既定で全一般アプリをアンマウントします。アプリを選択すると例外リストに入り、アンマウントされません。システムと分離プロセスは常に除外されます。",
     scopeSyncTitle:"スコープ同期", expandExternal:"外部モジュールのスコープを自動同期", expandExternalHint:"有効時はサードパーティモジュールが設定した通常アプリも同期し、無効時は Vector スコープのみ同期します", expandExternalSaved:"切替済み。無停止リロードを実行しました", expandExternalFail:"切替失敗: ",
     syncScope:"同期してホットリロード", syncing:"スコープを同期中...", syncDone:"スコープを同期しホットリロードしました", syncFail:"同期失敗: ",
     diagExport:"診断パッケージを出力", diagExporting:"マスク済み診断を生成中...", diagExported:"保存先", diagExportFail:"出力失敗: ", diagPrivacy:"シリアル・IMEI・MAC などの個人識別子を含みません",
@@ -1907,7 +1907,7 @@ function homeCmd(){
     "BGT=0; [ -e $V/boot_guard.tripped ] && BGT=1; " +
     "C=0; CM=; if [ -f $V/conflict.state ]; then CM=$(grep -m1 \"^modules=\" $V/conflict.state 2>/dev/null | cut -d= -f2-); if [ -n \"$CM\" ]; then C=1; fi; fi; " +
     "LM=0; if [ -f $V/use_system_linker.flag ]; then LM=1; fi; " +
-    "TM=unknown; CS=0; SC=0; CC=0; LMD=elf_loader; LF=unknown; RC=0; NZ=0; UM=off; US=0; UO=0; UC=0; " +
+    "TM=unknown; CS=0; SC=0; CC=0; LMD=elf_loader; LF=unknown; RC=0; NZ=0; UM=off; US=0; UO=0; UC=0; UE=0; IA=0; " +
     "if [ -f $V/runtime_state ]; then " +
       "TM=$(grep -m1 \"^mode=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
       "CS=$(grep -m1 \"^circuit_open=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
@@ -1922,6 +1922,8 @@ function homeCmd(){
       "UO=$(grep -m1 \"^umount_ok=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
       "UC=$(grep -m1 \"^umount_checked=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
       "UM=$(grep -m1 \"^umount_mode=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
+      "UE=$(grep -m1 \"^umount_exclude_scope=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
+      "IA=$(grep -m1 \"^inject_avg_us=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
       "case \"$UM\" in custom|global) ;; *) UM=off ;; esac; " +
     "fi; " +
    "VE=$(grep -m1 \"^version=\" $M/module.prop 2>/dev/null | cut -d= -f2-); " +
@@ -1929,7 +1931,7 @@ function homeCmd(){
     "FU=0; [ -f $V/force_uprobe.flag ] && FU=1; " +
     "FR=\"\"; [ -f $V/force_uprobe_fallback.reason ] && FR=$(head -n 1 $V/force_uprobe_fallback.reason 2>/dev/null | tr '|' '/'); " +
     "AR=64; [ -f /system/lib/libandroid_runtime.so ] && AR=32; " +
-    "echo \"OV|$P|$D|$W|$T|$BG|$BGT|$C|$CM|$LM|$TM|$CS|$SC|$CC|$LMD|$VE|$UP|$AR|$LF|$RC|$NZ|$TL|$US|$UO|$UC|$UM|$FU|$FR\"";
+    "echo \"OV|$P|$D|$W|$T|$BG|$BGT|$C|$CM|$LM|$TM|$CS|$SC|$CC|$LMD|$VE|$UP|$AR|$LF|$RC|$NZ|$TL|$US|$UO|$UC|$UM|$FU|$FR|$UE|$IA\"";
 }
 
 function parseHome(out){
@@ -1937,11 +1939,11 @@ function parseHome(out){
     running:false, disabled:false, watchdog:false, trying:false,
     bootGuard:0, bootTrip:false, conflict:false, conflictMods:"",
     useSysFlag:false, mode:"unknown", circuit:false, scopeCount:0,
-    crashCount:0, loaderMode:"elf_loader", version:"v0.5.3", uprobe:false, arch:"64",
+    crashCount:0, loaderMode:"elf_loader", version:"v0.5.4", uprobe:false, arch:"64",
     lifecycle:"unknown", reloadCount:0, nestedSkipped:0,
     telemRaw:"", telem:parseTelem(""),
     umountScope:0, umountOk:0, umountChecked:0, umountMode:"off",
-    forceUprobe:false, forceUprobeReason:""
+    forceUprobe:false, forceUprobeReason:"", umountExcludeScope:0, injectAvgUs:0
   };
   (out || "").split("\n").forEach(function(l){
     if (l.indexOf("OV|") !== 0) return;
@@ -1960,7 +1962,7 @@ function parseHome(out){
     d.scopeCount = parseInt(f[11], 10) || 0;
     d.crashCount = parseInt(f[12], 10) || 0;
     d.loaderMode = f[13] || "elf_loader";
-    d.version = f[14] || "v0.5.3";
+    d.version = f[14] || "v0.5.4";
     d.uprobe = f[15] === "1";
     d.arch = f[16] === "32" ? "64+32-bit" : "64-bit";
     d.lifecycle = f[17] || "unknown";
@@ -1974,6 +1976,8 @@ function parseHome(out){
     d.umountMode = f[24] || "off";
     d.forceUprobe = f[25] === "1";
     d.forceUprobeReason = f[26] || "";
+    d.umountExcludeScope = parseInt(f[27], 10) || 0;
+    d.injectAvgUs = parseInt(f[28], 10) || 0;
   });
   return d;
 }
@@ -2045,11 +2049,13 @@ function umountStatsText(st){
   return t("umountStatChecked") + " " + checked + " " + t("umountStatCheckedUnit") +
     " · " + t("umountStatMounted") + " " + ok + " " + t("umountStatMountedUnit");
 }
-function umountHomeSummary(mode, scope, checked, ok){
+function umountHomeSummary(mode, scope, checked, ok, excludeScope){
   mode = umountModeOf({mode:mode});
   var st = {checked:checked, ok:ok};
   if (mode === "global") {
-    return {main:t("umountGlobalTitle") + " · " + t("umountGlobalScope"), sub:umountStatsText(st)};
+    var ex = parseInt(excludeScope, 10) || 0;
+    var scopeText = ex > 0 ? t("umountGlobalExcept") + " " + ex + " " + t("umountGlobalExceptUnit") : t("umountGlobalScope");
+    return {main:t("umountGlobalTitle") + " · " + scopeText, sub:umountStatsText(st)};
   }
   if (mode === "custom") {
     return {main:t("umountCustomTitle") + " · " + (parseInt(scope,10)||0) + " " + t("umountCustomUnit"), sub:umountStatsText(st)};
@@ -2062,7 +2068,9 @@ function umountPageStats(mode, selectedCount, st){
   var suffix = umountStatsText(st);
   var avg = parseInt(st && st.avg_us, 10) || 0;
   if (avg > 0) suffix += " · " + t("umountStatAvg") + " " + avg + " µs";
-  if (mode === "global") return t("umountStatGlobal") + " · " + suffix;
+  var inject = parseInt(st && st.inject_avg_us, 10) || 0;
+  if (inject > 0) suffix += " · " + t("umountStatInject") + " " + inject + " µs";
+  if (mode === "global") return t("umountStatGlobal") + " · " + t("umountGlobalExcept") + " " + selectedCount + " " + t("umountGlobalExceptUnit") + " · " + suffix;
   if (mode === "custom") return t("umountStatCustom") + " " + selectedCount + " " + t("umountCustomUnit") + " · " + suffix;
   return t("umountStatOff") + " · " + suffix;
 }
@@ -2093,7 +2101,7 @@ function renderHome(d){
   }
   document.getElementById("hero-orb").innerHTML = orbSvg;
   document.getElementById("hero-title").textContent = title;
-  document.getElementById("hero-meta").textContent = (d.version || "v0.5.3") + " · " + d.arch + " · " + (d.mode || "tracepoint")
+  document.getElementById("hero-meta").textContent = (d.version || "v0.5.4") + " · " + d.arch + " · " + (d.mode || "tracepoint")
       + " · " + (d.lifecycle || "unknown") + " · reload=" + (d.reloadCount || 0) + " · nested=" + (d.nestedSkipped || 0);
 
   var modeText = d.mode || "tracepoint";
@@ -2121,7 +2129,7 @@ function renderHome(d){
 
   var umount = document.getElementById("home-umount");
   var umountSub = document.getElementById("home-umount-sub");
-  var umountSum = umountHomeSummary(d.umountMode, d.umountScope, d.umountChecked, d.umountOk);
+  var umountSum = umountHomeSummary(d.umountMode, d.umountScope, d.umountChecked, d.umountOk, d.umountExcludeScope);
   if (umount) umount.textContent = umountSum.main;
   if (umountSub) umountSub.textContent = umountSum.sub;
 
@@ -2157,7 +2165,7 @@ function loadManagerStatus(){
 function loadHome(){
   return sh(homeCmd()).then(function(r){
     if (r.errno === 127) {
-      STATE.home = { running:true, disabled:false, watchdog:false, trying:false, bootGuard:0, bootTrip:false, conflict:false, conflictMods:"", useSysFlag:false, mode:"tracepoint", circuit:false, scopeCount:28, crashCount:0, loaderMode:"elf_loader", version:"v0.5.3", uprobe:false, arch:"64+32-bit",
+      STATE.home = { running:true, disabled:false, watchdog:false, trying:false, bootGuard:0, bootTrip:false, conflict:false, conflictMods:"", useSysFlag:false, mode:"tracepoint", circuit:false, scopeCount:28, crashCount:0, loaderMode:"elf_loader", version:"v0.5.4", uprobe:false, arch:"64+32-bit",
         lifecycle:"unknown", reloadCount:0, nestedSkipped:0, telemRaw:"", telem:parseTelem(""), forceUprobe:false, forceUprobeReason:"" };
       renderHome(STATE.home);
       loadManagerStatus();
@@ -3683,10 +3691,17 @@ function switchTab(name){
 
 /* ================= 3b. Umount whitelist ================= */
 function umountReadCmd(){
-  return "V=" + VARDIR + "; US=0; UO=0; UC=0; UW=idle; UA=0; M=off; if [ -f \"$V/runtime_state\" ]; then US=$(grep -m1 \"^umount_scope=\" \"$V/runtime_state\" 2>/dev/null | cut -d= -f2-); UO=$(grep -m1 \"^umount_ok=\" \"$V/runtime_state\" 2>/dev/null | cut -d= -f2-); UC=$(grep -m1 \"^umount_checked=\" \"$V/runtime_state\" 2>/dev/null | cut -d= -f2-); UW=$(grep -m1 \"^umount_worker=\" \"$V/runtime_state\" 2>/dev/null | cut -d= -f2-); UA=$(grep -m1 \"^umount_avg_us=\" \"$V/runtime_state\" 2>/dev/null | cut -d= -f2-); M=$(grep -m1 \"^umount_mode=\" \"$V/runtime_state\" 2>/dev/null | cut -d= -f2-); fi; if [ -f \"$V/umount.mode\" ]; then M=$(head -n 1 \"$V/umount.mode\" 2>/dev/null | tr -d '\r\n' | tr 'A-Z' 'a-z'); fi; case \"$M\" in custom|global) ;; *) M=off ;; esac; echo \"UMSTAT|$M|$US|$UO|$UC|$UW|$UA\"; if [ -r \"$V/umount.list\" ]; then while IFS= read -r _l; do [ -n \"$_l\" ] && echo \"UM|$_l\"; done < \"$V/umount.list\"; fi";
+  return "V=" + VARDIR + "; US=0; UO=0; UC=0; UW=idle; UA=0; UE=0; IA=0; M=off; if [ -f \"$V/runtime_state\" ]; then US=$(grep -m1 \"^umount_scope=\" \"$V/runtime_state\" 2>/dev/null | cut -d= -f2-); UO=$(grep -m1 \"^umount_ok=\" \"$V/runtime_state\" 2>/dev/null | cut -d= -f2-); UC=$(grep -m1 \"^umount_checked=\" \"$V/runtime_state\" 2>/dev/null | cut -d= -f2-); UW=$(grep -m1 \"^umount_worker=\" \"$V/runtime_state\" 2>/dev/null | cut -d= -f2-); UA=$(grep -m1 \"^umount_avg_us=\" \"$V/runtime_state\" 2>/dev/null | cut -d= -f2-); IA=$(grep -m1 \"^inject_avg_us=\" \"$V/runtime_state\" 2>/dev/null | cut -d= -f2-); UE=$(grep -m1 \"^umount_exclude_scope=\" \"$V/runtime_state\" 2>/dev/null | cut -d= -f2-); M=$(grep -m1 \"^umount_mode=\" \"$V/runtime_state\" 2>/dev/null | cut -d= -f2-); fi; if [ -f \"$V/umount.mode\" ]; then M=$(head -n 1 \"$V/umount.mode\" 2>/dev/null | tr -d '\r\n' | tr 'A-Z' 'a-z'); fi; case \"$M\" in custom|global) ;; *) M=off ;; esac; echo \"UMSTAT|$M|$US|$UO|$UC|$UW|$UA|$UE|$IA\"; if [ -r \"$V/umount.list\" ]; then while IFS= read -r _l; do [ -n \"$_l\" ] && echo \"UM|$_l\"; done < \"$V/umount.list\"; fi; if [ -r \"$V/umount_exclude.list\" ]; then while IFS= read -r _l; do [ -n \"$_l\" ] && echo \"UMX|$_l\"; done < \"$V/umount_exclude.list\"; fi";
 }
 function parseUmount(out){
-  var pkgs = {}, uids = {}, stats = {mode:"off", scope:0, ok:0, checked:0};
+  var pkgs = {}, uids = {}, excludePkgs = {}, excludeUids = {}, stats = {mode:"off", scope:0, ok:0, checked:0, exclude:0};
+  function put(prefix, line, pset, uset){
+    var v = line.slice(prefix.length).trim();
+    if (/^uid:[0-9]+$/.test(v)) {
+      var n = v.slice(4);
+      if (validAppUid(n)) uset[n] = true;
+    } else if (validScopePkg(v)) pset[v] = true;
+  }
   (out || "").split("\n").forEach(function(line){
     if (line.indexOf("UMSTAT|") === 0) {
       var sf = line.slice(7).split("|");
@@ -3696,16 +3711,14 @@ function parseUmount(out){
       stats.checked = parseInt(sf[3], 10) || 0;
       stats.worker = sf[4] || "idle";
       stats.avg_us = parseInt(sf[5], 10) || 0;
+      stats.exclude = parseInt(sf[6], 10) || 0;
+      stats.inject_avg_us = parseInt(sf[7], 10) || 0;
       return;
     }
-    if (line.indexOf("UM|") !== 0) return;
-    var v = line.slice(3).trim();
-    if (/^uid:[0-9]+$/.test(v)) {
-      var n = v.slice(4);
-      if (validAppUid(n)) uids[n] = true;
-    } else if (validScopePkg(v)) pkgs[v] = true;
+    if (line.indexOf("UM|") === 0) return put("UM|", line, pkgs, uids);
+    if (line.indexOf("UMX|") === 0) return put("UMX|", line, excludePkgs, excludeUids);
   });
-  return { pkgs:pkgs, uids:uids, stats:stats };
+  return { pkgs:pkgs, uids:uids, excludePkgs:excludePkgs, excludeUids:excludeUids, stats:stats };
 }
 function umountRowHtml(a, selected, s, disabled){
   var uid = String(a.uid || "");
@@ -3751,9 +3764,11 @@ function renderUmountPage(){
   if (!s) return;
   var mode = umountModeOf(s.stats);
   var selectedCount = Object.keys(s.selectedPkgs).length + Object.keys(s.selectedUids).length;
-  var isCustom = mode === "custom";
-  setPageAction(t("scopeSave") + (isCustom && selectedCount ? " · " + selectedCount : ""),
-    isCustom ? saveUmount : null, isCustom && selectedCount > 0);
+  var editable = mode === "custom" || mode === "global";
+  var canSave = editable && (mode === "global" || selectedCount > 0);
+  var saveLabel = mode === "global" ? t("umountSaveExclude") : t("scopeSave");
+  setPageAction(saveLabel + (editable && selectedCount ? " · " + selectedCount : ""),
+    editable ? saveUmount : null, canSave);
   var rows = umountVisible(s);
   var body = document.getElementById("sheet-body");
   var listHtml = '';
@@ -3761,18 +3776,20 @@ function renderUmountPage(){
     listHtml = '<div class="shimmer"></div><div class="shimmer"></div><div class="shimmer"></div>';
   } else if (mode === "off") {
     listHtml = '<div class="umount-mode-hint">' + esc(t("umountModeHintOff")) + '</div>';
-  } else if (mode === "global") {
-    listHtml = '<div class="umount-mode-hint global">' + esc(t("umountModeHintGlobal")) + '</div>' +
-      '<div class="app-list-head"><span>' + esc(t("umountGlobalScope")) + '</span><span>UID 10000–89999</span></div>' +
-      '<div class="app-list is-disabled" id="umount-list">' +
-      (rows.length ? rows.map(function(a){ return umountRowHtml(a, true, s, true); }).join("") : '<div class="app-list-empty">' + esc(t("umountNoApps")) + '</div>') + '</div>';
   } else {
-    listHtml = '<div class="search-tools"><div class="search-wrap">' +
+    var headTitle = mode === "global"
+      ? t("umountGlobalListTitle")
+      : (selectedCount + ' ' + t("umountSelected") + ' · ' + rows.length);
+    var countText = mode === "global"
+      ? (selectedCount + ' ' + t("umountGlobalExceptUnit"))
+      : (selectedCount + ' ' + t("umountSelected") + ' · ' + rows.length);
+    listHtml = '<div class="umount-mode-hint' + (mode === "global" ? ' global' : '') + '">' + esc(mode === "global" ? t("umountModeHintGlobal") : t("umountPageHint")) + '</div>' +
+      '<div class="search-tools"><div class="search-wrap">' +
       '<svg class="search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>' +
       '<input class="search-input" id="umount-search" type="search" autocomplete="off" placeholder="' + esc(t("uidSearchHint")) + '" value="' + esc(s.query || "") + '"></div></div>' +
       '<div class="filter-row"><button class="filter-pill' + (s.filter === "all" ? ' active' : '') + '" data-umount-filter="all">' + esc(t("filterAll")) + '</button>' +
       '<button class="filter-pill' + (s.filter === "selected" ? ' active' : '') + '" data-umount-filter="selected">' + esc(t("filterSelected")) + '</button></div>' +
-      '<div class="app-list-head"><span id="umount-count">' + selectedCount + ' ' + esc(t("umountSelected")) + ' · ' + rows.length + '</span><span>UID 10000–89999</span></div>' +
+      '<div class="app-list-head"><span id="umount-count">' + esc(headTitle) + '</span><span>UID 10000–89999</span></div>' +
       '<div class="app-list" id="umount-list">' + (rows.length ? rows.map(function(a){ return umountRowHtml(a, s.selectedPkgs[a.pkg] || s.selectedUids[String(a.uid)], s, false); }).join("") : '<div class="app-list-empty">' + esc(t("umountNoApps")) + '</div>') + '</div>';
   }
   body.innerHTML = '<div class="page-kicker">ZLoader-Vega · UMOUNT</div><div class="page-title">' + esc(t("umountPageTitle")) + '</div>' +
@@ -3780,7 +3797,7 @@ function renderUmountPage(){
     umountModeSwitchHtml(mode) + umountStatsHtml(s, selectedCount) + listHtml +
     '<div class="umount-foot">' + esc(t("umountHotDone")) + ' · LF · 0644</div>';
   body.oninput = function(ev){
-    if (mode !== "custom" || !ev.target || ev.target.id !== "umount-search") return;
+    if (mode === "off" || !ev.target || ev.target.id !== "umount-search") return;
     s.query = ev.target.value;
     var list = document.getElementById("umount-list");
     if (list) {
@@ -3792,12 +3809,12 @@ function renderUmountPage(){
   body.onclick = function(ev){
     var mb = ev.target.closest("[data-umount-mode]");
     if (mb) { setUmountMode(mb.getAttribute("data-umount-mode")); return; }
-    if (mode !== "custom") return;
+    if (mode === "off") return;
     var fb = ev.target.closest("[data-umount-filter]");
     if (fb) { s.filter = fb.getAttribute("data-umount-filter"); renderUmountPage(); }
   };
   body.onchange = function(ev){
-    if (mode !== "custom") return;
+    if (mode === "off") return;
     var pkg = ev.target.getAttribute && ev.target.getAttribute("data-umount-pkg");
     if (!pkg) return;
     var uid = ev.target.getAttribute("data-umount-uid") || "";
@@ -3808,18 +3825,21 @@ function renderUmountPage(){
   observeIcons();
 }
 function openUmountPage(){
-  var s = { query:"", filter:"all", apps:[], appList:[], appsLoading:true, selectedPkgs:{}, selectedUids:{}, stats:{mode:"off", scope:0, ok:0, checked:0} };
+  var s = { query:"", filter:"all", apps:[], appList:[], appsLoading:true, selectedPkgs:{}, selectedUids:{}, stats:{mode:"off", scope:0, ok:0, checked:0, exclude:0} };
   STATE.umount = s;
   openSheet(t("umountPageTitle"), '<div class="empty">' + esc(t("loading")) + '</div>', true);
   setPageAction(null, null, false);
   Promise.all([sh(umountReadCmd()), moduleUserPackages()]).then(function(res){
     if (STATE.umount !== s) return;
     var parsed = parseUmount(res[0] && res[0].stdout);
-    s.selectedPkgs = parsed.pkgs; s.selectedUids = parsed.uids; s.stats = parsed.stats;
+    s.stats = parsed.stats;
+    var mode = umountModeOf(parsed.stats);
+    s.selectedPkgs = mode === "global" ? parsed.excludePkgs : parsed.pkgs;
+    s.selectedUids = mode === "global" ? parsed.excludeUids : parsed.uids;
     s.apps = (res[1] || []).filter(function(a){ return a && validScopePkg(a.pkg) && validAppUid(a.uid || STATE.uidMap[a.pkg]); });
     var allowed = {};
     s.apps.forEach(function(a){ allowed[a.pkg] = true; });
-    Object.keys(s.selectedPkgs).forEach(function(p){ if (!allowed[p]) delete s.selectedPkgs[p]; });
+    [s.selectedPkgs, parsed.excludePkgs].forEach(function(set){ Object.keys(set).forEach(function(p){ if (!allowed[p]) delete set[p]; }); });
     var names = s.apps.map(function(a){ return a.pkg; });
     return loadModuleAppLabels(names).then(function(){
       s.apps.forEach(function(a){ a.label = appLabelForPkg(a.pkg, [{ pkg:a.pkg, label:a.label }]); });
@@ -3830,9 +3850,10 @@ function openUmountPage(){
     if (STATE.umount === s) { s.appsLoading = false; renderUmountPage(); }
   });
 }
-function umountSaveCmd(entries){
+function umountSaveCmd(entries, targetName){
+  var target = targetName === "umount_exclude.list" ? "umount_exclude.list" : "umount.list";
   var args = entries.map(function(e){ return "'" + e + "'"; }).join(" ");
-  return "V=" + VARDIR + "; M=" + MODDIR + "; R=\"$V/umount.list\"; " +
+  return "V=" + VARDIR + "; M=" + MODDIR + "; R=\"$V/" + target + "\"; " +
     "mkdir -p \"$V\" 2>/dev/null; T=\"${R}.tmp.$$\"; : > \"$T\" || { echo UMOUNT_FAIL; exit 6; }; " +
     "for _p in " + (args || ":") + "; do case \"$_p\" in system_server|android) continue;; uid:*) _u=${_p#uid:}; case \"$_u\" in *[!0-9]*|'') continue;; esac; [ \"$_u\" -ge 10000 ] && [ \"$_u\" -le 89999 ] || continue; printf '%s\\n' \"$_p\" >> \"$T\";; *) case \"$_p\" in *[!A-Za-z0-9._-]*|'') continue;; esac; printf '%s\\n' \"$_p\" >> \"$T\";; esac; done; " +
     "chmod 0644 \"$T\" 2>/dev/null; T0=$(date +%s%N 2>/dev/null); case \"$T0\" in ''|*[!0-9]*) T0=$(date +%s);; esac; " +
@@ -3863,6 +3884,7 @@ function setUmountMode(mode){
     }
     if (STATE.umount !== s) return;
     s.stats.mode = mode;
+    s.query = ""; s.filter = "all";
     renderUmountPage();
     toast(t("umountHotDone") + " · " + t(mode === "off" ? "umountModeOff" : (mode === "custom" ? "umountModeCustom" : "umountModeGlobal")));
     setTimeout(function(){ refreshUmountState(s); }, 300);
@@ -3872,8 +3894,12 @@ function refreshUmountState(target){
   return sh(umountReadCmd()).then(function(r){
     if (r.errno === 127) return;
     var parsed = parseUmount(r.stdout);
-    if (STATE.umount && (!target || STATE.umount === target)) {
-      STATE.umount.stats = parsed.stats;
+    var s = STATE.umount;
+    if (s && (!target || s === target)) {
+      s.stats = parsed.stats;
+      var mode = umountModeOf(parsed.stats);
+      s.selectedPkgs = mode === "global" ? parsed.excludePkgs : parsed.pkgs;
+      s.selectedUids = mode === "global" ? parsed.excludeUids : parsed.uids;
       renderUmountPage();
     }
     return loadHome();
@@ -3881,19 +3907,21 @@ function refreshUmountState(target){
 }
 function saveUmount(){
   var s = STATE.umount;
-  if (!s || umountModeOf(s.stats) !== "custom") return;
+  var mode = s ? umountModeOf(s.stats) : "off";
+  if (!s || (mode !== "custom" && mode !== "global")) return;
   var entries = [];
   Object.keys(s.selectedPkgs).forEach(function(p){ if (validScopePkg(p)) entries.push(p); });
   Object.keys(s.selectedUids).forEach(function(u){ if (validAppUid(u)) entries.push("uid:" + u); });
   var started = Date.now();
+  var target = mode === "global" ? "umount_exclude.list" : "umount.list";
   toast(t("syncing"));
-  sh(umountSaveCmd(entries)).then(function(r){
+  sh(umountSaveCmd(entries, target)).then(function(r){
     var line = (r.stdout || "").trim().split("\n").pop();
     if (r.errno === 127) return toast(t("noBridge"));
     if (r.errno !== 0 || line.indexOf("UMOUNT_OK|") !== 0) return toast(t("scopeSaveFail") + (r.stderr || r.stdout || ""));
     var parts = line.split("|"), n = parts[1] || entries.length, ms = parts[2] || (Date.now() - started);
     closeSheet();
-    toast(t("umountHotDone") + " · " + n + " 项 · " + ms + "ms");
+    toast(t("umountHotDone") + " · " + (mode === "global" ? t("umountGlobalExceptUnit") : "项") + " " + n + " · " + ms + "ms");
     setTimeout(function(){ refreshUmountState(null); }, 300);
   });
 }

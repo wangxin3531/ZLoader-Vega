@@ -25,9 +25,9 @@ MOD = os.path.join(SRC_ROOT, "module/zloader")
 RUST = os.path.join(SRC_ROOT, "zloader")
 A64 = os.path.join(RUST, "target/aarch64-linux-android/release")
 ARM32 = os.path.join(RUST, "target/armv7-linux-androideabi/release")
-VER = "v0.5.3"
-PKG_VER = "v0.5.3"
-VCODE = "503"
+VER = "v0.5.4"
+PKG_VER = "v0.5.4"
+VCODE = "504"
 
 BINS = {
     "bin/zloader": f"{A64}/zloader",
@@ -2505,9 +2505,11 @@ check("v0.5.2 A2：maps 泄漏扫描覆盖两处注入路径",
       and "maps_path_leak_scanner_only_flags_disk_payload_paths" in ldr_src)
 _post_umount = ldr_src.find('maybe_umount_for_uid(pid, uid, is_server, "post_inject")')
 _set_regs = ldr_src.find("let _ = tracee.set_regs(&backup);")
-check("v0.5.2 A2：post_inject umount 在 Tracee 释放/SIGCONT 之前",
+check("v0.5.4 R1：post_inject 在 TASK_TRACED 内直接卸载，严禁 detach(SIGSTOP)",
       _post_umount >= 0 and _set_regs >= 0 and _post_umount > _set_regs
-      and "Tracee::drop 发 SIGCONT 之前" in ldr_src)
+      and "match tracee.detach_once" not in ldr_src
+      and "PTRACE_DETACH with a stop signal is forbidden" in ldr_src
+      and "if injected_ok {\n        maybe_umount_for_uid" in ldr_src)
 check("v0.5.2 A3：无必要时输出精确 skipped_not_needed",
       "sepolicy=skipped_not_needed" in _common_lib
       and "find_execmem_module" in _common_lib
@@ -2566,15 +2568,15 @@ check("v0.5.3 README 三节齐全且无内部研发边界话术",
 _prop = open(os.path.join(MOD, "module.prop"), encoding="utf-8").read()
 _upd = open(os.path.join(SRC_ROOT, "update.json"), encoding="utf-8").read()
 _legacy_ver = "v0.5.2-" + "r2"
-check("v0.5.3 正式版：版本号统一 503 / v0.5.3，旧 R2 串 0 残留",
-      "version=v0.5.3" in _prop and "versionCode=503" in _prop
-      and 'VER = "v0.5.3"' in open(os.path.join(SRC_ROOT, "tools/pack_zl_v020.py"), encoding="utf-8").read()
-      and 'PKG_VER = "v0.5.3"' in open(os.path.join(SRC_ROOT, "tools/pack_zl_v020.py"), encoding="utf-8").read()
-      and '"version": "v0.5.3"' in _upd and '"versionCode": 503' in _upd
-      and "/v0.5.3/ZLoader-Vega-v0.5.3.zip" in _upd
-      and 'RUNTIME_VERSION: &str = "v0.5.3"' in mon_src
-      and 'version:"v0.5.3"' in web
-      and _legacy_ver not in web and _legacy_ver not in _prop)
+check("v0.5.4 正式版：版本号统一 504 / v0.5.4，旧版串 0 残留",
+      "version=v0.5.4" in _prop and "versionCode=504" in _prop
+      and 'VER = "v0.5.4"' in open(os.path.join(SRC_ROOT, "tools/pack_zl_v020.py"), encoding="utf-8").read()
+      and 'PKG_VER = "v0.5.4"' in open(os.path.join(SRC_ROOT, "tools/pack_zl_v020.py"), encoding="utf-8").read()
+      and '"version": "v0.5.4"' in _upd and '"versionCode": 504' in _upd
+      and "/v0.5.4/ZLoader-Vega-v0.5.4.zip" in _upd
+      and 'RUNTIME_VERSION: &str = "v0.5.4"' in mon_src
+      and 'version:"v0.5.4"' in web
+      and "v0.5.3" not in _prop and "v0.5.3" not in _upd)
 check("v0.5.3：单二进制常驻极简卸载助手入口在 Tokio/logger 之前",
       "umount::maybe_run_umount_worker()" in main_rs
       and main_rs.index("umount::maybe_run_umount_worker()") < main_rs.index("tokio::runtime::Builder")
@@ -2657,6 +2659,36 @@ check("v0.5.3 R2：16KB 专项测试与动态页边界断言齐全",
       and "fn runtime_page_size()" in mon_src
       and "page_size={}" in mon_src
       and "RingBuf::with_byte_size(0x10000, 0)" in _ebpf_src)
+
+# v0.5.4：全局例外清单、ELF 头擦除、ptrace 窗口压缩。
+check("v0.5.4：Global 例外复用同一 BIT_UMOUNT 与同一 ZYGOTE_PID Map，零新增 Map",
+      "umount_exclude.list" in mon_src
+      and "UmountMode::Global => !is_umount_excluded_uid(uid)" in mon_src
+      and "if umount_all { !umount_bit_set } else { umount_bit_set }" in ebpf_src
+      and "VAL_UMOUNT_ALL" in ebpf_src
+      and len(re.findall(r"^#\[map\]", ebpf_src, flags=re.M)) == 4)
+check("v0.5.4：Global 例外在播种/热重载/scope 服务/摘要四处同源",
+      all(x in mon_src for x in (
+          "current_umount_excluded_uids()", "umount_exclude_path", "b'X'",
+          "umount_exclude_scope_count()", "umount_exclude_scope={umount_exclude_scope}",
+      )))
+check("v0.5.4：私有 ELF 头擦除有动态段重叠校验且清空完整 ehdr",
+      "fn safe_private_elf_header_addr" in elf_src
+      and "dynamic_vaddr" in elf_src
+      and "std::ptr::write_bytes(addr as *mut u8, 0, ehdr_size)" in elf_src
+      and "load_erases_elf_magic_but_keeps_dynamic_metadata" in elf_src)
+check("v0.5.4 R1：撤除 SIGSTOP 前置 detach、保留 inject_avg_us 与防复发单测",
+      "detach_once_rejects_stop_signal_before_ptrace" in ldr_src
+      and "match tracee.detach_once" not in ldr_src
+      and "fn detach_once" in ldr_src
+      and "note_inject_avg_us" in ldr_src
+      and "inject_avg_us=" in mon_src
+      and "inject_avg_us()" in mon_src)
+check("v0.5.4：WebUI 双清单读写与升级保留覆盖",
+      "umount_exclude.list" in web and "UMX|" in web
+      and "umountExcludeScope" in web and "umount_exclude_scope=" in web
+      and "umount_exclude.list" in cz
+      and "umount_exclude.list" in open(os.path.join(SRC_ROOT, "tools/test_customize_preserve.sh"), encoding="utf-8").read())
 
 if fails:
     print(f"!! {len(fails)} FAILED:")

@@ -55,7 +55,7 @@ const BOOTLOOP_DETECT_THRESHOLD: usize = 3;
 // 非主动软重启的同批成对退出另用 3 秒防抖，避免一次重启被算成两次崩溃。
 const SOFT_REBOOT_GRACE_SECS: u64 = 20;
 const ZYGOTE_CRASH_PAIR_DEBOUNCE: Duration = Duration::from_secs(3);
-const RUNTIME_VERSION: &str = "v0.5.3";
+const RUNTIME_VERSION: &str = "v0.5.4";
 
 /// v0.5.3 R2：启动时读一次 sysconf(_SC_PAGESIZE)，之后只读缓存。
 static RUNTIME_PAGE_SIZE: OnceLock<u32> = OnceLock::new();
@@ -144,13 +144,18 @@ static SCOPE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static SCOPE_COUNT_READY: AtomicBool = AtomicBool::new(false);
 /// v0.4.7：umount.list 生效 UID 集合；默认空集，行为与 v0.4.6 完全一致。
 static UMOUNT_UID_CACHE: OnceLock<Arc<RwLock<HashSet<i32>>>> = OnceLock::new();
+static UMOUNT_EXCLUDE_UID_CACHE: OnceLock<Arc<RwLock<HashSet<i32>>>> = OnceLock::new();
 static UMOUNT_SCOPE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static UMOUNT_EXCLUDE_SCOPE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static UMOUNT_OK_COUNT: AtomicUsize = AtomicUsize::new(0);
 static UMOUNT_CHECKED_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// v0.5.3：零锁零堆分配的卸载耗时累计。平均值由 total/count 现算，
 /// 不新增独立浮点/格式化缓冲区，也不新增任何磁盘统计文件。
 static UMOUNT_TOTAL_US: AtomicU64 = AtomicU64::new(0);
 static UMOUNT_TIMED_COUNT: AtomicU64 = AtomicU64::new(0);
+/// v0.5.4：ptrace attach→detach 的注入窗口耗时，零锁零堆分配。
+static INJECT_TOTAL_US: AtomicU64 = AtomicU64::new(0);
+static INJECT_TIMED_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// v0.5.2：三态卸载模式。持久化在 `{state_dir}/umount.mode`，缺失/非法一律 fail-closed 到 Off。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,7 +222,7 @@ pub(crate) fn should_umount_uid(uid: i32) -> bool {
     match current_umount_mode() {
         UmountMode::Off => false,
         UmountMode::Custom => is_umount_uid(uid),
-        UmountMode::Global => true,
+        UmountMode::Global => !is_umount_excluded_uid(uid),
     }
 }
 /// v0.2.8：lifecycle 状态机。只允许任务书定义的 6 个取值。
@@ -371,11 +376,12 @@ fn runtime_state_body(
     mode: &str, loader_mode: &str, circuit: bool, crash_count: usize,
     scope_count: usize, lifecycle: &str, nested_zygote_skipped: usize,
     reload_count: usize, zn_modules: usize, btf: bool,
-    umount_mode: &str, umount_scope: usize, umount_checked: usize, umount_ok: usize,
-    umount_worker: &str, umount_avg_us: u64, quarantined: usize,
+    umount_mode: &str, umount_scope: usize, umount_exclude_scope: usize,
+    umount_checked: usize, umount_ok: usize,
+    umount_worker: &str, umount_avg_us: u64, inject_avg_us: u64, quarantined: usize,
 ) -> String {
     format!(
-        "version={RUNTIME_VERSION}\nmode={mode}\nloader_mode={loader_mode}\nbtf={}\npage_size={}\ncircuit_open={}\nscope_count={scope_count}\nzn_modules={zn_modules}\n{}crash_count={crash_count}\nlifecycle={lifecycle}\nnested_zygote_skipped={nested_zygote_skipped}\nreload_count={reload_count}\numount_mode={umount_mode}\numount_scope={umount_scope}\numount_checked={umount_checked}\numount_ok={umount_ok}\numount_worker={umount_worker}\numount_avg_us={umount_avg_us}\nquarantined_count={quarantined}\nupdated_at={}\n",
+        "version={RUNTIME_VERSION}\nmode={mode}\nloader_mode={loader_mode}\nbtf={}\npage_size={}\ncircuit_open={}\nscope_count={scope_count}\nzn_modules={zn_modules}\n{}crash_count={crash_count}\nlifecycle={lifecycle}\nnested_zygote_skipped={nested_zygote_skipped}\nreload_count={reload_count}\numount_mode={umount_mode}\numount_scope={umount_scope}\numount_exclude_scope={umount_exclude_scope}\numount_checked={umount_checked}\numount_ok={umount_ok}\numount_worker={umount_worker}\numount_avg_us={umount_avg_us}\ninject_avg_us={inject_avg_us}\nquarantined_count={quarantined}\nupdated_at={}\n",
         if btf { 1 } else { 0 }, runtime_page_size(), if circuit { 1 } else { 0 }, telem_line(), unix_epoch()
     )
 }
@@ -392,10 +398,12 @@ pub(crate) fn publish_runtime_state() {
         RELOAD_COUNT.load(Ordering::Relaxed), ZN_COUNT.load(Ordering::Relaxed),
         BTF_READY.load(Ordering::Relaxed),
         umount_mode_label(current_umount_mode()), umount_scope_count(),
+        umount_exclude_scope_count(),
         UMOUNT_CHECKED_COUNT.load(Ordering::Relaxed),
         UMOUNT_OK_COUNT.load(Ordering::Relaxed),
         crate::umount::umount_worker_mode().label(),
         umount_avg_us(),
+        inject_avg_us(),
         crate::quarantine::count(),
     );
     write_atomic(&format!("{}/runtime_state", state_dir()), &body);
@@ -1258,8 +1266,19 @@ fn umount_list_path() -> String {
     format!("{}/umount.list", state_dir())
 }
 
+fn umount_exclude_list_path() -> String {
+    format!("{}/umount_exclude.list", state_dir())
+}
+
 fn current_umount_uids() -> HashSet<i32> {
     UMOUNT_UID_CACHE
+        .get()
+        .map(|c| c.read().unwrap_or_else(|e| e.into_inner()).clone())
+        .unwrap_or_default()
+}
+
+fn current_umount_excluded_uids() -> HashSet<i32> {
+    UMOUNT_EXCLUDE_UID_CACHE
         .get()
         .map(|c| c.read().unwrap_or_else(|e| e.into_inner()).clone())
         .unwrap_or_default()
@@ -1281,8 +1300,27 @@ pub(crate) fn is_umount_uid(uid: i32) -> bool {
         .unwrap_or(false)
 }
 
+pub(crate) fn is_umount_excluded_uid(uid: i32) -> bool {
+    if uid < 0 {
+        return false;
+    }
+    UMOUNT_EXCLUDE_UID_CACHE
+        .get()
+        .map(|cache| {
+            cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&uid)
+        })
+        .unwrap_or(false)
+}
+
 pub(crate) fn umount_scope_count() -> usize {
     UMOUNT_SCOPE_COUNT.load(Ordering::Relaxed)
+}
+
+pub(crate) fn umount_exclude_scope_count() -> usize {
+    UMOUNT_EXCLUDE_SCOPE_COUNT.load(Ordering::Relaxed)
 }
 
 pub(crate) fn note_umount_checked(elapsed_us: u64) {
@@ -1306,6 +1344,20 @@ pub(crate) fn note_umount_success(count: usize) {
     }
 }
 
+/// v0.5.4：一次 attach→detach 的注入窗口耗时，单位微秒。
+pub(crate) fn note_inject_avg_us(elapsed_us: u64) {
+    INJECT_TOTAL_US.fetch_add(elapsed_us, Ordering::Relaxed);
+    INJECT_TIMED_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn inject_avg_us() -> u64 {
+    let count = INJECT_TIMED_COUNT.load(Ordering::Relaxed);
+    if count == 0 {
+        return 0;
+    }
+    INJECT_TOTAL_US.load(Ordering::Relaxed) / count
+}
+
 fn install_umount_uids(uids: Vec<i32>) -> usize {
     let n = uids.len();
     let set: HashSet<i32> = uids.into_iter().collect();
@@ -1317,26 +1369,51 @@ fn install_umount_uids(uids: Vec<i32>) -> usize {
     n
 }
 
+fn install_umount_excluded_uids(uids: Vec<i32>) -> usize {
+    let n = uids.len();
+    let set: HashSet<i32> = uids.into_iter().collect();
+    *UMOUNT_EXCLUDE_UID_CACHE
+        .get_or_init(|| Arc::new(RwLock::new(HashSet::new())))
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = set;
+    UMOUNT_EXCLUDE_SCOPE_COUNT.store(n, Ordering::Relaxed);
+    n
+}
+
 fn umount_has_wildcard(text: &str) -> bool {
     text.lines()
         .any(|line| line.split('#').next().unwrap_or("").trim() == "*")
 }
 
-/// 启动/热更新共用：读取 umount.list + packages.list，解析成 UID 集合。
+/// 启动/热更新共用：读取 umount.list / umount_exclude.list + packages.list，
+/// 分别解析成 UID 集合并刷新缓存。
 pub(crate) fn refresh_umount_manifest() -> usize {
     let path = umount_list_path();
     let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let exclude_path = umount_exclude_list_path();
+    let exclude_text = std::fs::read_to_string(&exclude_path).unwrap_or_default();
     let packages = std::fs::read_to_string(PACKAGES_LIST).unwrap_or_default();
     if umount_has_wildcard(&text) {
         warn!("umount.list 含 *，通配符不安全，已忽略");
     }
+    if umount_has_wildcard(&exclude_text) {
+        warn!("umount_exclude.list 含 *，通配符不安全，已忽略");
+    }
     let entries = crate::umount::parse_umount_list(&text);
     let uids = crate::umount::resolve_umount_uids(&entries, &packages);
     let n = install_umount_uids(uids);
+    let exclude_entries = crate::umount::parse_umount_list(&exclude_text);
+    let exclude_uids = crate::umount::resolve_umount_uids(&exclude_entries, &packages);
+    let exclude_n = install_umount_excluded_uids(exclude_uids);
     if n > 0 {
         info!("umount.list: scope={n} (默认关；仅显式 opt-in 的普通 App 生效)");
     } else {
         debug!("umount.list: scope=0，umount 全关");
+    }
+    if exclude_n > 0 {
+        info!("umount_exclude.list: excluded={exclude_n} (仅 Global 模式生效)");
+    } else {
+        debug!("umount_exclude.list: excluded=0");
     }
     n
 }
@@ -1584,10 +1661,10 @@ fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<HashSet<i32>> {
     } else {
         let _ = zygotes.remove(&ALLOW_ALL_KEY);
     }
-    let umount_uids: HashSet<i32> = if umount_mode == UmountMode::Custom {
-        current_umount_uids()
-    } else {
-        HashSet::new()
+    let umount_uids: HashSet<i32> = match umount_mode {
+        UmountMode::Custom => current_umount_uids(),
+        UmountMode::Global => current_umount_excluded_uids(),
+        UmountMode::Off => HashSet::new(),
     };
     let mut umount_seeded = 0usize;
     for uid in &umount_uids {
@@ -1599,7 +1676,7 @@ fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<HashSet<i32>> {
         }
     }
     if !umount_uids.is_empty() {
-        info!("umount.list seeded {umount_seeded}/{} uid(s)", umount_uids.len());
+        info!("umount mode {} seeded {umount_seeded}/{} uid(s)", umount_mode_label(umount_mode), umount_uids.len());
         report.push_str(&format!("umount scope = {} (seeded {umount_seeded})\n", umount_uids.len()));
     } else if umount_mode == UmountMode::Global {
         report.push_str("umount mode = global (ALLOW_ALL_KEY 0x80)\n");
@@ -2327,10 +2404,10 @@ fn refresh_scope_from_disk(reason: &str) -> Result<(usize, usize, usize)> {
     refresh_umount_mode();
     refresh_umount_manifest();
     let umount_mode = current_umount_mode();
-    let umount_keys: HashSet<i32> = if umount_mode == UmountMode::Custom {
-        current_umount_uids().iter().map(|uid| *uid | UID_KEY_TAG).collect()
-    } else {
-        HashSet::new()
+    let umount_keys: HashSet<i32> = match umount_mode {
+        UmountMode::Custom => current_umount_uids().iter().map(|uid| *uid | UID_KEY_TAG).collect(),
+        UmountMode::Global => current_umount_excluded_uids().iter().map(|uid| *uid | UID_KEY_TAG).collect(),
+        UmountMode::Off => HashSet::new(),
     };
     let (added, removed, total) = {
         let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
@@ -2423,7 +2500,8 @@ fn fnv1a64_field(mut hash: u64, label: u8, bytes: &[u8]) -> u64 {
 
 fn hotreload_digest(
     allow_text: &str, packages_text: &str, enabled_text: &str,
-    deny_text: &str, umount_text: &str, umount_mode_text: &str,
+    deny_text: &str, umount_text: &str, umount_exclude_text: &str,
+    umount_mode_text: &str,
     expand_external: bool, omk_expand: bool, allow_all_flag: bool,
 ) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
@@ -2432,6 +2510,7 @@ fn hotreload_digest(
     hash = fnv1a64_field(hash, b'E', enabled_text.as_bytes());
     hash = fnv1a64_field(hash, b'D', deny_text.as_bytes());
     hash = fnv1a64_field(hash, b'U', umount_text.as_bytes());
+    hash = fnv1a64_field(hash, b'X', umount_exclude_text.as_bytes());
     hash = fnv1a64_field(hash, b'M', umount_mode_text.as_bytes());
     let flags = (expand_external as u8) | ((omk_expand as u8) << 1) | ((allow_all_flag as u8) << 2);
     fnv1a64_update(hash, &[b'F', flags])
@@ -2449,6 +2528,7 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
     let allow_all_path = format!("{state}/allow_all.flag");
     let enabled_path = format!("{state}/enabled_modules.list");
     let umount_path = format!("{state}/umount.list");
+    let umount_exclude_path = format!("{state}/umount_exclude.list");
     let umount_mode_path = format!("{state}/umount.mode");
     let log_path = format!("{state}/seed.log");
 
@@ -2471,6 +2551,7 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
         allow_all_path.clone(),
         enabled_path.clone(),
         umount_path.clone(),
+        umount_exclude_path.clone(),
         umount_mode_path.clone(),
     ];
     let initial_modules = enabled_module_ids();
@@ -2575,6 +2656,7 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
         let packages_text = std::fs::read_to_string(PACKAGES_LIST).unwrap_or_default();
         let deny_text = std::fs::read_to_string(&deny_path).unwrap_or_default();
         let umount_text = std::fs::read_to_string(&umount_path).unwrap_or_default();
+        let umount_exclude_text = std::fs::read_to_string(&umount_exclude_path).unwrap_or_default();
         let umount_mode_text = std::fs::read_to_string(&umount_mode_path).unwrap_or_default();
         let expand_external = std::path::Path::new(&expand_path).exists()
             || common::scope::expand_flag_present(common::scope::AUTO_EXPAND_EXTERNAL_FLAG);
@@ -2592,7 +2674,8 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
         let enabled_text = format!("{}\n--\n{}\n--\n{}", modules.join("\n"), extra, categories_text);
         let sig = hotreload_digest(
             &allow_text, &packages_text, &enabled_text, &deny_text,
-            &umount_text, &umount_mode_text, expand_external, omk_expand, allow_all_flag,
+            &umount_text, &umount_exclude_text, &umount_mode_text,
+            expand_external, omk_expand, allow_all_flag,
         );
 
         if last_sig == Some(sig) {
@@ -2608,9 +2691,15 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
         if umount_has_wildcard(&umount_text) {
             warn!("umount.list 含 *，通配符不安全，已忽略");
         }
+        if umount_has_wildcard(&umount_exclude_text) {
+            warn!("umount_exclude.list 含 *，通配符不安全，已忽略");
+        }
         let umount_entries = crate::umount::parse_umount_list(&umount_text);
         let umount_uids = crate::umount::resolve_umount_uids(&umount_entries, &packages_text);
         let umount_scope = install_umount_uids(umount_uids);
+        let exclude_entries = crate::umount::parse_umount_list(&umount_exclude_text);
+        let exclude_uids = crate::umount::resolve_umount_uids(&exclude_entries, &packages_text);
+        let exclude_scope = install_umount_excluded_uids(exclude_uids);
         let mode = parse_umount_mode(&umount_mode_text);
         UMOUNT_MODE.store(mode as u8, Ordering::Relaxed);
         if mode == UmountMode::Off {
@@ -2618,10 +2707,10 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
             // 助手退出窗口；交给 blocking pool，避免占死仅剩 2 条 worker 线程。
             let _ = tokio::task::spawn_blocking(crate::umount::shutdown_worker);
         }
-        let umount_keys: HashSet<i32> = if mode == UmountMode::Custom {
-            current_umount_uids().iter().map(|uid| *uid | UID_KEY_TAG).collect()
-        } else {
-            HashSet::new()
+        let umount_keys: HashSet<i32> = match mode {
+            UmountMode::Custom => current_umount_uids().iter().map(|uid| *uid | UID_KEY_TAG).collect(),
+            UmountMode::Global => current_umount_excluded_uids().iter().map(|uid| *uid | UID_KEY_TAG).collect(),
+            UmountMode::Off => HashSet::new(),
         };
         // 锁内只做同步 map 操作，不跨 await
         let (added, removed, total) = {
@@ -2635,7 +2724,7 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
         // 共用同一份 umount_mode/scope/checked/ok，不再等 5 秒节流而滞后。
         publish_runtime_state();
         log(format!(
-            "applied: added={added} removed={removed} total={total} allow_all={want_allow_all} umount_mode={} umount_scope={umount_scope} uids={} denied={} expand_external={} ({backend})",
+            "applied: added={added} removed={removed} total={total} allow_all={want_allow_all} umount_mode={} umount_scope={umount_scope} umount_exclude_scope={exclude_scope} uids={} denied={} expand_external={} ({backend})",
             umount_mode_label(mode), wanted_keys.len(), plan.denied.len(), plan.expand_external
         ));
         for d in &plan.denied {
@@ -2859,10 +2948,10 @@ async fn spawn_scope_server(map: std::sync::Arc<std::sync::Mutex<ScopeMap>>) {
         refresh_umount_mode();
         refresh_umount_manifest();
         let mode = current_umount_mode();
-        let umount_keys: HashSet<i32> = if mode == UmountMode::Custom {
-            current_umount_uids().iter().map(|uid| *uid | UID_KEY_TAG).collect()
-        } else {
-            HashSet::new()
+        let umount_keys: HashSet<i32> = match mode {
+            UmountMode::Custom => current_umount_uids().iter().map(|uid| *uid | UID_KEY_TAG).collect(),
+            UmountMode::Global => current_umount_excluded_uids().iter().map(|uid| *uid | UID_KEY_TAG).collect(),
+            UmountMode::Off => HashSet::new(),
         };
         let (added, removed, total) = {
             let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
@@ -4283,39 +4372,41 @@ mod runtime_state_tests {
     fn hotreload_digest_stable_and_field_sensitive() {
         let base = hotreload_digest(
             "allow.a\n", "pkg.a 10001 0 /data/user/0/pkg.a\n", "m1\n--\n--\n",
-            "deny\n", "uid:10001\n", "custom\n", false, false, false,
+            "deny\n", "uid:10001\n", "", "custom\n", false, false, false,
         );
         let same = hotreload_digest(
             "allow.a\n", "pkg.a 10001 0 /data/user/0/pkg.a\n", "m1\n--\n--\n",
-            "deny\n", "uid:10001\n", "custom\n", false, false, false,
+            "deny\n", "uid:10001\n", "", "custom\n", false, false, false,
         );
         assert_eq!(base, same);
         for changed in [
             hotreload_digest("allow.b\n", "pkg.a 10001 0 /data/user/0/pkg.a\n", "m1\n--\n--\n",
-                "deny\n", "uid:10001\n", "custom\n", false, false, false),
+                "deny\n", "uid:10001\n", "", "custom\n", false, false, false),
             hotreload_digest("allow.a\n", "pkg.b 10002 0 /data/user/0/pkg.b\n", "m1\n--\n--\n",
-                "deny\n", "uid:10001\n", "custom\n", false, false, false),
+                "deny\n", "uid:10001\n", "", "custom\n", false, false, false),
             hotreload_digest("allow.a\n", "pkg.a 10001 0 /data/user/0/pkg.a\n", "m2\n--\n--\n",
-                "deny\n", "uid:10001\n", "custom\n", false, false, false),
+                "deny\n", "uid:10001\n", "", "custom\n", false, false, false),
             hotreload_digest("allow.a\n", "pkg.a 10001 0 /data/user/0/pkg.a\n", "m1\n--\n--\n",
-                "deny2\n", "uid:10001\n", "custom\n", false, false, false),
+                "deny2\n", "uid:10001\n", "", "custom\n", false, false, false),
             hotreload_digest("allow.a\n", "pkg.a 10001 0 /data/user/0/pkg.a\n", "m1\n--\n--\n",
-                "deny\n", "uid:10002\n", "custom\n", false, false, false),
+                "deny\n", "uid:10002\n", "", "custom\n", false, false, false),
             hotreload_digest("allow.a\n", "pkg.a 10001 0 /data/user/0/pkg.a\n", "m1\n--\n--\n",
-                "deny\n", "uid:10001\n", "global\n", false, false, false),
+                "deny\n", "uid:10001\n", "uid:10002\n", "custom\n", false, false, false),
             hotreload_digest("allow.a\n", "pkg.a 10001 0 /data/user/0/pkg.a\n", "m1\n--\n--\n",
-                "deny\n", "uid:10001\n", "custom\n", true, false, false),
+                "deny\n", "uid:10001\n", "", "global\n", false, false, false),
             hotreload_digest("allow.a\n", "pkg.a 10001 0 /data/user/0/pkg.a\n", "m1\n--\n--\n",
-                "deny\n", "uid:10001\n", "custom\n", false, true, false),
+                "deny\n", "uid:10001\n", "", "custom\n", true, false, false),
             hotreload_digest("allow.a\n", "pkg.a 10001 0 /data/user/0/pkg.a\n", "m1\n--\n--\n",
-                "deny\n", "uid:10001\n", "custom\n", false, false, true),
+                "deny\n", "uid:10001\n", "", "custom\n", false, true, false),
+            hotreload_digest("allow.a\n", "pkg.a 10001 0 /data/user/0/pkg.a\n", "m1\n--\n--\n",
+                "deny\n", "uid:10001\n", "", "custom\n", false, false, true),
         ] {
             assert_ne!(base, changed, "any field change must change the digest");
         }
         // 字段边界不会被拼接吞掉：A 的尾部内容不能等于 B 的开头。
         assert_ne!(
-            hotreload_digest("ab", "", "", "", "", "", false, false, false),
-            hotreload_digest("a", "b", "", "", "", "", false, false, false),
+            hotreload_digest("ab", "", "", "", "", "", "", false, false, false),
+            hotreload_digest("a", "b", "", "", "", "", "", false, false, false),
         );
     }
 
@@ -4342,14 +4433,16 @@ mod runtime_state_tests {
     fn runtime_state_formats_lifecycle_and_reload_counters() {
         let body = runtime_state_body(
             "tracepoint", "elf_loader", false, 2, 7, LIFECYCLE_LATE_LOAD, 3, 4, 1, true,
-            "custom", 2, 11, 9, "persistent", 123, 1,
+            "custom", 2, 0, 11, 9, "persistent", 123, 0, 1,
         );
         for line in [
-            "version=v0.5.3", "mode=tracepoint", "loader_mode=elf_loader", "btf=1",
+            "version=v0.5.4", "mode=tracepoint", "loader_mode=elf_loader", "btf=1",
             "circuit_open=0", "scope_count=7", "zn_modules=1", "crash_count=2",
             "lifecycle=late_load", "nested_zygote_skipped=3", "reload_count=4",
-            "umount_mode=custom", "umount_scope=2", "umount_checked=11", "umount_ok=9",
-            "umount_worker=persistent", "umount_avg_us=123", "quarantined_count=1",
+            "umount_mode=custom", "umount_scope=2", "umount_exclude_scope=0",
+            "umount_checked=11", "umount_ok=9",
+            "umount_worker=persistent", "umount_avg_us=123", "inject_avg_us=0",
+            "quarantined_count=1",
         ] {
             assert!(body.lines().any(|l| l == line), "missing {line}: {body}");
         }
@@ -4360,22 +4453,24 @@ mod runtime_state_tests {
         for mode in ["fexit", "kretprobe"] {
             let exact = runtime_state_body(
                 mode, "default", false, 0, 0, LIFECYCLE_ACTIVE, 0, 0, 0, true,
-                "off", 0, 0, 0, "idle", 0, 0,
+                "off", 0, 0, 0, 0, "idle", 0, 0, 0,
             );
             assert!(exact.lines().any(|l| l == format!("mode={mode}")), "missing mode={mode}: {exact}");
         }
         let open = runtime_state_body(
             "uprobe_fallback", "default", true, 9, 0, LIFECYCLE_CIRCUIT_OPEN, 0, 1, 0, false,
-            "global", 0, 0, 0, "fork", 77, 0,
+            "global", 0, 3, 0, 0, "fork", 77, 42, 0,
         );
         assert!(open.contains("circuit_open=1"));
         assert!(open.contains("lifecycle=circuit_open"));
         assert!(open.contains("btf=0"));
         assert!(open.lines().any(|l| l == "umount_worker=fork"));
         assert!(open.lines().any(|l| l == "umount_avg_us=77"));
+        assert!(open.lines().any(|l| l == "umount_exclude_scope=3"));
+        assert!(open.lines().any(|l| l == "inject_avg_us=42"));
         let uprobe = runtime_state_body(
             "uprobe", "default", false, 0, 0, LIFECYCLE_ACTIVE, 0, 0, 0, true,
-            "off", 0, 0, 0, "idle", 0, 0,
+            "off", 0, 0, 0, 0, "idle", 0, 0, 0,
         );
         assert!(uprobe.lines().any(|l| l == "mode=uprobe"));
         assert!(uprobe.lines().any(|l| l == "btf=1"));
@@ -4400,6 +4495,9 @@ mod runtime_state_tests {
     fn should_umount_uid_is_tri_state_and_rejects_system_or_isolated() {
         let cache = UMOUNT_UID_CACHE.get_or_init(|| Arc::new(RwLock::new(HashSet::new())));
         *cache.write().unwrap_or_else(|e| e.into_inner()) = [10_123, 20_456].into_iter().collect();
+        let exclude = UMOUNT_EXCLUDE_UID_CACHE
+            .get_or_init(|| Arc::new(RwLock::new(HashSet::new())));
+        *exclude.write().unwrap_or_else(|e| e.into_inner()) = [20_456].into_iter().collect();
         UMOUNT_MODE.store(UmountMode::Off as u8, Ordering::Relaxed);
         assert!(!should_umount_uid(10_123));
         UMOUNT_MODE.store(UmountMode::Custom as u8, Ordering::Relaxed);
@@ -4409,6 +4507,7 @@ mod runtime_state_tests {
         assert!(!should_umount_uid(99_001));
         UMOUNT_MODE.store(UmountMode::Global as u8, Ordering::Relaxed);
         assert!(should_umount_uid(30_789));
+        assert!(!should_umount_uid(20_456), "Global 例外清单必须跳过卸载");
         assert!(!should_umount_uid(1_000));
         assert!(!should_umount_uid(99_001));
         UMOUNT_MODE.store(UmountMode::Off as u8, Ordering::Relaxed);
@@ -4425,9 +4524,9 @@ mod runtime_state_tests {
             assert!(!inotify_name_relevant(name), "must ignore: {}", String::from_utf8_lossy(name));
         }
         for name in [
-            b"allow.list".as_slice(), b"deny.list", b"umount.list", b"umount.mode",
-            b"packages.list", b"enabled_modules.list", b"scopes", b"com.example.list",
-            b"use_uprobe.flag",
+            b"allow.list".as_slice(), b"deny.list", b"umount.list", b"umount_exclude.list",
+            b"umount.mode", b"packages.list", b"enabled_modules.list", b"scopes",
+            b"com.example.list", b"use_uprobe.flag",
         ] {
             assert!(inotify_name_relevant(name), "must keep: {}", String::from_utf8_lossy(name));
         }

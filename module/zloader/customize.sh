@@ -351,7 +351,7 @@ if [ -d "$VAR_DIR" ] || [ -d "$OLD_CONFIG/scopes" ]; then
 fi
 
 # 固定配置文件：VAR_DIR 已有就原样保留；只有缺失时才从旧模块目录补。
-for _base in allow.list deny.list umount.list umount.mode enabled_modules.list use_system_linker.flag no_self_unload.flag legacy_sock.flag force_uprobe.flag zn_modules.list; do
+for _base in allow.list deny.list umount.list umount_exclude.list umount.mode enabled_modules.list use_system_linker.flag no_self_unload.flag legacy_sock.flag force_uprobe.flag zn_modules.list; do
     if [ -f "$VAR_DIR/$_base" ]; then
         _zl_preserved=$((_zl_preserved + 1))
     else
@@ -389,7 +389,7 @@ done
 
 if [ "$_zl_overlay" = "1" ]; then
     ui_print "- Preserved existing scope: $_zl_preserved file(s), migrated $_zl_migrated"
-    for _base in allow.list deny.list umount.list umount.mode enabled_modules.list zn_modules.list; do
+    for _base in allow.list deny.list umount.list umount_exclude.list umount.mode enabled_modules.list zn_modules.list; do
         if [ -f "$VAR_DIR/$_base" ]; then
             ui_print "  $_base: $(_zl_count_lines "$VAR_DIR/$_base") entries"
         else

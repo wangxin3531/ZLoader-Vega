@@ -32,7 +32,7 @@ and recorded in `primary_framework.id`.
    five-framework detection result flows through scripts, Rust status, and WebUI.
 5. **Tri-state silent umount and dynamic SELinux**: `off / custom / global`,
    default `off`; custom uses explicit `umount.list`, global covers ordinary
-   apps with UID 10000–89999 only; `*` is forbidden. All modes pass UID
+   apps with UID 10000–89999 and supports an `umount_exclude.list`; `*` is forbidden. All modes pass UID
    eligibility, mount-baseline comparison, and path-depth ordering guardrails.
    `execmem` is patched only when an enabled module actually targets
    `system_server`; otherwise the log records `sepolicy=skipped_not_needed`.
@@ -100,13 +100,14 @@ Release artifacts and history:
 
 ## Installation and usage
 
-1. Flash `ZLoader-Vega-v0.5.3.zip` in KernelSU / SukiSU / APatch / Magisk.
+1. Flash `ZLoader-Vega-v0.5.4.zip` in KernelSU / SukiSU / APatch / Magisk.
    After reboot, `post-fs-data.sh` deploys the payload and starts the daemon.
 2. Open the module WebUI and select apps by package name or UID in "Scope".
    With no selection the default is `off`; no process mount namespace is touched.
 3. To use silent umount, choose "Custom" or "Global" on the umount page.
    Custom handles only ordinary apps listed in `umount.list`; Global covers
-   UID 10000–89999 and always excludes system and isolated processes. Switching
+   UID 10000–89999, with selected exceptions written to `umount_exclude.list`,
+   and always excludes system and isolated processes. Switching
    back to `off` stops the persistent helper immediately with no leftover process.
 
 ## Building from source
@@ -116,7 +117,7 @@ cd zloader
 ZL_CARGO_BIN=/path/to/cargo bash scripts/build_linux.sh all release
 ZL_CARGO_BIN=/path/to/cargo bash scripts/build_armv7_linux.sh
 cd ..
-python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.3.zip
+python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.4.zip
 ```
 
 The build requires the Android NDK, Rust nightly, and `bpf-linker`. SHA-256

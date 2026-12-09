@@ -970,6 +970,9 @@ struct Parsed {
     /// PT_GNU_EH_FRAME / PT_ARM_EXIDX 的 (vaddr, size)，加载后加 bias。
     eh_frame_hdr: Option<(usize, usize)>,
     exidx: Option<(usize, usize)>,
+    /// v0.5.4：PT_DYNAMIC 的 vaddr/filesz，用于 ELF 头擦除的重叠校验。
+    dynamic_vaddr: usize,
+    dynamic_size: usize,
 }
 
 fn rd16(b: &[u8], o: usize) -> Result<u16> {
@@ -1081,6 +1084,8 @@ fn parse_elf(bytes: &[u8]) -> Result<Parsed> {
     let Some(d) = dynamic_seg else {
         return Err(ElfLoadError::NoDynamic.into());
     };
+    out.dynamic_vaddr = d.vaddr;
+    out.dynamic_size = d.filesz;
     let entsz = if cfg!(target_pointer_width = "64") { 16 } else { 8 };
     let mut off = d.offset;
     while off + entsz <= d.offset + d.filesz {
@@ -1603,6 +1608,35 @@ fn relro_bounds(relro: Option<Segment>, loads: &[Segment], bias: usize, ps: usiz
         return None;
     }
     Some((bias + start, bias + end))
+}
+
+/// v0.5.4：返回可安全擦除 ELF 头魔数的运行时地址。
+///
+/// 只接受 `vaddr == 0`、可容纳完整 ELF 头、且非 PF_X 的首个 PT_LOAD；
+/// 头区间与动态链接元数据任一重叠时直接跳过，宁可留魔数也不破坏重定位/异常展开。
+fn safe_private_elf_header_addr(parsed: &Parsed, loads: &[Segment], bias: usize, ptr_sz: usize) -> Option<usize> {
+    let ehdr_size = if ptr_sz == 8 { 64 } else { 52 };
+    let _ = loads.iter().find(|s| {
+        s.vaddr == 0
+            && s.filesz >= ehdr_size
+            && s.memsz >= ehdr_size
+            && s.flags & PF_X == 0
+    })?;
+    let overlaps = |vaddr: usize, size: usize| -> bool {
+        size > 0 && vaddr < ehdr_size && vaddr.saturating_add(size) > 0
+    };
+    if (parsed.syment > 0 && overlaps(parsed.symtab_vaddr, parsed.syment))
+        || (parsed.strtab_size > 0 && overlaps(parsed.strtab_vaddr, parsed.strtab_size))
+        || (parsed.dynamic_size > 0 && overlaps(parsed.dynamic_vaddr, parsed.dynamic_size))
+        || parsed.relr.map_or(false, |v| overlaps(v, parsed.relr_sz))
+        || parsed.android_relr.map_or(false, |v| overlaps(v, parsed.android_relr_sz))
+        || parsed.android_rel.map_or(false, |v| overlaps(v, parsed.android_rel_sz))
+        || parsed.eh_frame_hdr.map_or(false, |(v, n)| overlaps(v, n))
+        || parsed.exidx.map_or(false, |(v, n)| overlaps(v, n))
+    {
+        return None;
+    }
+    Some(bias)
 }
 
 /// 按平台 ABI 调一个 IFUNC resolver。AArch64 Android 30+ 必须传两个参数：
@@ -2953,6 +2987,13 @@ pub fn load(bytes: &[u8]) -> Result<CustomLibraryHandle> {
         |t| in_range(t, ptr_sz) && t % ptr_sz == 0,
         |r| unsafe { call_ifunc_resolver(r) },
     )?;
+    // v0.5.4：重定位与 IFUNC 全部完成后，才清零私有映射里的完整 ELF 头。
+    // 该段此时仍是 fill 阶段的 RW，直接写即可；不把只读页改回可写。
+    // 写前先确认头区间不覆盖 .dynsym/.dynstr/.dynamic/reloc/.eh_frame_hdr。
+    if let Some(addr) = safe_private_elf_header_addr(&parsed, &loads, bias, ptr_sz) {
+        let ehdr_size = if ptr_sz == 8 { 64 } else { 52 };
+        unsafe { std::ptr::write_bytes(addr as *mut u8, 0, ehdr_size); }
+    }
     // 第三步：RELRO 与非执行段收口。
     if let Some((start, end)) = relro_range {
         mprotect(start, end, libc::PROT_READ)?;
@@ -3460,7 +3501,7 @@ mod tests {
         b[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
         b[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
         b[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
-        b[56..58].copy_from_slice(&3u16.to_le_bytes()); // e_phnum
+        b[56..58].copy_from_slice(&4u16.to_le_bytes()); // e_phnum
         let mut ph = |i: usize, t: u32, fl: u32, off: usize, va: usize, fsz: usize, msz: usize| {
             let o = 64 + i * 56;
             b[o..o + 4].copy_from_slice(&t.to_le_bytes());
@@ -3476,6 +3517,7 @@ mod tests {
         ph(0, PT_LOAD, 4, 0, 0, 0x800, 0x800);            // R：头/dynstr/dynsym/gnu.hash
         ph(1, PT_LOAD, 6, 0x800, 0x800, 0x100, 0x100);    // RW：foo 符号所在段，共享同一页
         ph(2, PT_DYNAMIC, 6, 0x200, 0x200, 0x60, 0x60);   // 动态段落在 R 段里
+        ph(3, PT_GNU_EH_FRAME, 4, 0x500, 0x500, 0x20, 0x20); // 头擦除后必须仍保留
         let entries: [(i64, u64); 6] = [
             (DT_STRTAB, 0x300), (DT_SYMTAB, 0x380), (DT_GNU_HASH, 0x400),
             (DT_STRSZ, 8), (DT_SYMENT, 24), (DT_NULL, 0),
@@ -3581,6 +3623,42 @@ mod tests {
         let p = handle.find_symbol("foo").expect("exported foo");
         assert!(!p.is_null(), "foo 的地址不能是 null");
         unsafe { handle.unload() };
+    }
+
+    /// v0.5.4：装载后首 4 字节魔数必须消失，但导出符号、phdr 快照与
+    /// EH_FRAME 元数据仍完整；证明擦除只碰头，不碰动态链接数据。
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn load_erases_elf_magic_but_keeps_dynamic_metadata() {
+        let bytes = minimal_elf64_with_gnu_hash();
+        let handle = load(&bytes).expect("minimal ELF load");
+        let base = handle.base;
+        let magic = unsafe { std::slice::from_raw_parts(base as *const u8, 4) };
+        assert_ne!(magic, b"\x7fELF", "ELF 魔数必须已擦除");
+        assert_eq!(magic, &[0u8; 4], "首 4 字节必须是零");
+        let ehdr = unsafe { std::slice::from_raw_parts(base as *const u8, 64) };
+        assert!(ehdr.iter().all(|b| *b == 0), "完整 ELF 头必须清零");
+        assert!(handle.find_symbol("foo").is_some(), "符号表必须仍可解析");
+        let snap = private_modules_snapshot();
+        let row = snap.iter().find(|s| s.0 == base).expect("模块快照必须存在");
+        assert!(row.5.is_some(), "phdr_copy 必须保留");
+        assert!(row.6.is_some(), "eh_frame_hdr 必须保留");
+        unsafe { handle.unload() };
+    }
+
+    #[test]
+    fn elf_header_erase_refuses_exec_or_short_first_load_and_metadata_overlap() {
+        let mut parsed = Parsed::default();
+        let exec_first = [Segment { vaddr: 0, filesz: 64, memsz: 64, flags: PF_X, ..Default::default() }];
+        assert_eq!(safe_private_elf_header_addr(&parsed, &exec_first, 0, 8), None);
+        let short_first = [Segment { vaddr: 0, filesz: 63, memsz: 64, flags: 4, ..Default::default() }];
+        assert_eq!(safe_private_elf_header_addr(&parsed, &short_first, 0, 8), None);
+        let good = [Segment { vaddr: 0, filesz: 0x800, memsz: 0x800, flags: 4, ..Default::default() }];
+        assert_eq!(safe_private_elf_header_addr(&parsed, &good, 0x1000, 8), Some(0x1000));
+        parsed.dynamic_vaddr = 0;
+        parsed.dynamic_size = 0x40;
+        assert_eq!(safe_private_elf_header_addr(&parsed, &good, 0x1000, 8), None,
+            "头区间与 PT_DYNAMIC 重叠时必须跳过");
     }
 
     /// 纯字节切片解析：这段 ELF 从未被 mmap，解析过程不允许碰任何进程内地址。

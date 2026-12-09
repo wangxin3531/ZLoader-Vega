@@ -1,3 +1,11 @@
+## v0.5.4 深度无痕与全局卸载例外 (versionCode=504)
+
+- **全局卸载例外清单**：新增 `umount_exclude.list`，Global 模式下 `BIT_UMOUNT` 改为反义例外位；eBPF 复用 `VAL_UMOUNT_ALL` + 同一 `ZYGOTE_PID` Map，零新增 Map / 线程 / 位标志。Custom 仍为纳入语义，Global 为排除语义，热重载、播种、scope.sock、runtime_state 四处同源刷新。
+- **WebUI 双清单**：Global 页改为可勾选例外并写入 `umount_exclude.list`，切模式后重新载入对应清单；概览与卸载页新增 `umount_exclude_scope`，四语言文案同步。
+- **ELF 头魔数擦除**：私有 ELF 重定位与 IFUNC 完成后，仅对 `vaddr=0`、非 PF_X、可容纳 ELF 头的首段清零完整 ELF 头（`0..ehdr_size`，ELF64 64 字节 / ELF32 52 字节）；擦除前校验不与 `.dynsym/.dynstr/.dynamic/reloc/.eh_frame_hdr/.ARM.exidx` 重叠，失败即跳过，保留全部动态链接元数据。
+- **ptrace 窗口压缩（R1 紧急止血）**：撤除 `PTRACE_DETACH(SIGSTOP)` 前置逻辑，避免内核暂存 SIGSTOP 与随后 `SIGCONT` 竞态导致目标永久 `TASK_STOPPED`；注入成功后直接在 `TASK_TRACED` 暂停态完成 umount，再由 `Tracee::drop()` 的 `detach(None)` 统一放行。正常路径仍不回读 `/proc/<pid>/status`，`inject_avg_us` 遥测保留；`detach_once` 增加停止信号运行时禁令与防复发单测。
+- **升级与门禁**：`customize.sh` 覆盖保留 `umount_exclude.list`；宿主测试新增 ELF 头擦除、Global 反义判定、双清单摘要字段覆盖；版本统一 `v0.5.4` / `504`。
+
 ## v0.5.3 R2 误熔断修复与 16 KB 兼容收口 (versionCode=503)
 
 - **ColorOS 16 误熔断 P0**：eBPF `task_rename` / `sched_process_exit` 强制 `tid == tgid == event.pid`，只允许线程组主进程写/删 `ZYGOTE_PID`；用户态新增 `/proc/<pid>/status` 的 `PPid==1 && Uid==0 && Tgid==pid` 主 Zygote 白名单，未核验的启动立即摘表，未在白名单内的退出事件绝不累计 `crash_count`。

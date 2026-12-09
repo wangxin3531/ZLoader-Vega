@@ -366,6 +366,21 @@ struct Tracee {
     arch: Arch,
     /// v0.3.4：eBPF SIGSTOP 时刻（CLOCK_MONOTONIC 毫秒）。0 表示非 Zygote 路径。
     stop_ms: u32,
+    /// v0.5.4：detach 成功后置位，Drop 不再二次 detach。
+    detached: std::sync::atomic::AtomicBool,
+    /// v0.5.4：attach 起点（微秒），用于 inject_avg_us；0 表示尚未 attach。
+    attach_us: std::sync::atomic::AtomicU64,
+    attached_ok: std::sync::atomic::AtomicBool,
+}
+
+fn monotonic_us() -> u64 {
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if rc != 0 {
+        return 0;
+    }
+    (ts.tv_sec as u64).saturating_mul(1_000_000)
+        .saturating_add((ts.tv_nsec as u64) / 1_000)
 }
 
 fn monotonic_ms() -> u64 {
@@ -388,10 +403,14 @@ impl Tracee {
             pid: Pid::from_raw(pid),
             arch: if is_32bit(pid) { Arch::A32 } else { Arch::A64 },
             stop_ms,
+            detached: std::sync::atomic::AtomicBool::new(false),
+            attach_us: std::sync::atomic::AtomicU64::new(0),
+            attached_ok: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     fn attach(&self) -> Result<()> {
+        self.attach_us.store(monotonic_us(), Ordering::Relaxed);
         ptrace::attach(self.pid)?;
 
         loop {
@@ -407,7 +426,55 @@ impl Tracee {
         kill(self.pid, Signal::SIGCONT)?;
         ptrace::cont(self.pid, None)?;
         waitpid(self.pid, Some(WaitPidFlag::__WALL))?;
+        self.attached_ok.store(true, Ordering::Relaxed);
 
+        Ok(())
+    }
+
+    /// v0.5.4：统一 detach 入口。成功只记一次注入窗口耗时；失败时按调用方
+    /// 要求回读 TracerPid。正常成功路径不读 `/proc/<pid>/status`。
+    ///
+    /// # R1 安全约束
+    ///
+    /// 只允许 `signal=None`。`PTRACE_DETACH(..., Some(SIGSTOP))` 与随后的
+    /// `SIGCONT` 存在内核信号丢失竞态，严禁在 `ResumeGuard` 兜底链路上使用。
+    fn detach_once(&self, signal: Option<Signal>, verify_error: bool) -> Result<()> {
+        if signal.is_some() {
+            bail!("PTRACE_DETACH with a stop signal is forbidden: SIGCONT race");
+        }
+        if self.detached.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if let Err(err) = ptrace::detach(self.pid, signal) {
+            if verify_error || common::logcfg::debug_enabled() {
+                match tracer_pid_of(self.pid.as_raw()) {
+                    Some(pid) => tlog(format!(
+                        "[{}] detach 失败后 TracerPid={pid}: {err}",
+                        self.pid
+                    )),
+                    None => tlog(format!("[{}] detach 失败（TracerPid 不可读）: {err}", self.pid)),
+                }
+            }
+            return Err(err.into());
+        }
+        self.detached.store(true, Ordering::Release);
+        if self.attached_ok.swap(false, Ordering::Relaxed) {
+            let start = self.attach_us.swap(0, Ordering::Relaxed);
+            if start != 0 {
+                let now = monotonic_us();
+                if now >= start {
+                    crate::monitor::note_inject_avg_us(now - start);
+                }
+            }
+        }
+        // v0.3.4：detach 恢复即端到端注入结束；内核 SIGSTOP 时刻来自
+        // ZYGOTE_CHILDREN 高 32 位，同源 CLOCK_MONOTONIC，误差只在用户态调度。
+        if self.stop_ms != 0 {
+            let now = monotonic_ms();
+            if now >= self.stop_ms as u64 {
+                crate::monitor::note_inject_latency(now - self.stop_ms as u64);
+            }
+        }
         Ok(())
     }
 
@@ -888,32 +955,23 @@ impl Tracee {
 impl Drop for Tracee {
     fn drop(&mut self) {
         debug!("[{}] detaching...", self.pid);
-        
-        if let Err(err) = ptrace::detach(self.pid, None) {
-           error!("[{}] failed to detach: {}", self.pid, err);
-           return
+
+        if let Err(err) = self.detach_once(None, false) {
+            error!("[{}] failed to detach: {}", self.pid, err);
+            return
         }
 
-        // v0.3.4：detach 恢复即端到端注入结束；内核 SIGSTOP 时刻来自
-        // ZYGOTE_CHILDREN 高 32 位，同源 CLOCK_MONOTONIC，误差只在用户态调度。
-        if self.stop_ms != 0 {
-            let now = monotonic_ms();
-            if now >= self.stop_ms as u64 {
-                crate::monitor::note_inject_latency(now - self.stop_ms as u64);
+        // v0.5.4：正常成功路径不再回读 /proc/<pid>/status，TracerPid 只在
+        // detach 失败或 debug 模式下取证，压缩瞬态痕迹窗口与一次文件读取。
+        if common::logcfg::debug_enabled() {
+            match tracer_pid_of(self.pid.as_raw()) {
+                Some(0) => {}
+                Some(other) => tlog(format!(
+                    "[{}] 调试核验：detach 后 TracerPid={other}（有其它 tracer 叠加）",
+                    self.pid
+                )),
+                None => {}
             }
-        }
-
-        // v0.2：`TracerPid` 是内核根据 ptrace 关系**实时生成**的字段，
-        // 不是可写文件，也没有任何 eBPF 钩子能改（详见交付报告 §TracerPid）。
-        // 唯一让它归零的动作就是 detach —— 这里读回状态做自证：
-        // 仍然非 0 说明另有 tracer 叠在上面（风控/调试器/别的框架），留痕备查。
-        match tracer_pid_of(self.pid.as_raw()) {
-            Some(0) => {}
-            Some(other) => tlog(format!(
-                "[{}] 警告：detach 后 TracerPid 仍为 {other}（有其它 tracer 叠加，注入器无法清除）",
-                self.pid
-            )),
-            None => {}
         }
     }
 }
@@ -4510,6 +4568,14 @@ fn is_32bit(pid: i32) -> bool {
 ///
 /// 用 Drop 兜底：无论 handle_proc 从哪条路退出，都会补一次 SIGCONT。
 /// 对已经在跑的进程多发一次 SIGCONT 是无害的空操作。
+///
+/// # 安全约束（v0.5.4 R1）
+///
+/// 严禁在本 guard 的兜底链路上调用 `PTRACE_DETACH(..., Some(Signal::SIGSTOP))`。
+/// 内核会把 `SIGSTOP` 暂存在 ptrace `exit_code` 中并唤醒目标；若目标尚未排上
+/// CPU 执行 `do_signal_stop()`，紧随其后的 `SIGCONT` 会打空，随后目标永久停在
+/// `TASK_STOPPED`，直到 AMS 启动超时被杀。需要卸载时应在 `TASK_TRACED` 暂停态
+/// 直接完成，最后由 `Tracee::drop()` 的 `detach(None)` 统一放行。
 struct ResumeGuard {
     pid: i32
 }
@@ -4569,6 +4635,10 @@ pub fn handle_proc(pid: i32, config: &BridgeConfig, stop_ms: u32) -> Result<()> 
             debug!("[{pid}] 32 位进程，但未配置 32 位载荷，跳过");
             return Ok(());
         }
+    } else if !config.library.is_empty() && use_elf_loader_enabled() {
+        // v0.5.4：把私有载荷的读盘 + ELF 解析预热到 attach 之前；命中缓存后
+        // 注入窗口只做远程寄存器/内存操作。失败保持静默，后面的正式路径仍可回退。
+        let _ = cached_bridge(&config.library);
     }
 
     let tracee = Tracee::new_at(pid, stop_ms);
@@ -4911,9 +4981,10 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
     let injected_ok = res.is_ok();
     let _ = tracee.set_regs(&backup);
 
-    // v0.4.8：同一 UID 同时带 BIT_INJECT|BIT_UMOUNT 时，注入成功后、
-    // Tracee::drop 发 SIGCONT 之前，统一走 maybe_umount_for_uid。
-    // 失败只记日志，绝不影响已经完成的注入。
+    // v0.5.4 R1：严禁在这里先 detach(SIGSTOP) 再卸载。目标此时仍处于
+    // TASK_TRACED 暂停态，直接完成 mount namespace 卸载，随后由 Tracee::drop()
+    // 的 detach(None) 统一解除 ptrace 并放行；ResumeGuard 只在异常退出时兜底
+    // SIGCONT，绝不与 PTRACE_DETACH(SIGSTOP) 形成信号竞态。
     if injected_ok {
         maybe_umount_for_uid(pid, uid, is_server, "post_inject");
     }
@@ -6180,5 +6251,22 @@ mod v049_hotpath_tests {
         assert!(!old_text.contains("after-rotate"));
         assert_eq!(old_text.lines().count(), 64);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod v054_r1_guard_tests {
+    use super::*;
+
+    /// v0.5.4 R1：ResumeGuard 兜底链路严禁 PTRACE_DETACH(SIGSTOP)。
+    /// 该调用必须在触达内核前被拒绝，避免 SIGCONT 与暂存 SIGSTOP 的丢失竞态。
+    #[test]
+    fn detach_once_rejects_stop_signal_before_ptrace() {
+        let tracee = Tracee::new(std::process::id() as i32);
+        let err = tracee
+            .detach_once(Some(Signal::SIGSTOP), false)
+            .expect_err("stop signal must be rejected")
+            .to_string();
+        assert!(err.contains("SIGCONT race"), "unexpected error: {err}");
     }
 }
