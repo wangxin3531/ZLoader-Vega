@@ -6,6 +6,7 @@ set -u
 
 ROOT=${1:-$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)}
 SRC="$ROOT/module/zloader/customize.sh"
+SRC_DIR="$ROOT/module/zloader"
 ZLOADER_NO_AUTOSTART=1
 export ZLOADER_NO_AUTOSTART
 # 旧 29 项安装保留回归不准备 verify.sha256；只在本测试进程显式跳过。
@@ -748,7 +749,43 @@ if ( MODPATH="$v30/mp"; unset ZLOADER_SKIP_VERIFY; . "$TMP/verify_fn.sh"; verify
     fail "30-C 缺失清单未被拦截"
 fi
 grep -Fq 'Integrity manifest missing' "$v30/c.log" || fail "30-C 缺少缺失清单回显"
-ok "verify.sha256 自校验：合法/篡改/缺失三路均正确"
+
+# 30-D：$ZIPFILE 内 META-INF 单字节篡改必须被流式拦截。
+v30d="$v30/d"
+mkdir -p "$v30d/mp" "$v30d/x/META-INF/com/google/android"
+printf 'alpha\n' > "$v30d/mp/payload-a.bin"
+printf 'beta\n' > "$v30d/mp/payload-b.bin"
+( cd "$v30d/mp" && sha256sum payload-a.bin payload-b.bin > verify.sha256 )
+cp "$SRC_DIR/META-INF/com/google/android/update-binary" "$v30d/x/META-INF/com/google/android/update-binary"
+cp "$SRC_DIR/META-INF/com/google/android/updater-script" "$v30d/x/META-INF/com/google/android/updater-script"
+( cd "$v30d/x" && sha256sum META-INF/com/google/android/update-binary META-INF/com/google/android/updater-script > "$v30d/mp/verify.meta.sha256" )
+make_meta_zip() {
+    _out=$1
+    rm -f "$_out"
+    if command -v python3 >/dev/null 2>&1; then
+        ( cd "$v30d/x" && python3 -m zipfile -c "$_out" META-INF ) \
+            || fail "30-D python3 -m zipfile 构造失败"
+    elif command -v zip >/dev/null 2>&1; then
+        ( cd "$v30d/x" && zip -q "$_out" \
+            META-INF/com/google/android/update-binary \
+            META-INF/com/google/android/updater-script ) \
+            || fail "30-D zip 构造失败"
+    else
+        fail "30-D 需要 python3 -m zipfile 或 zip 构造模拟包"
+    fi
+}
+make_meta_zip "$v30d/pkg.zip"
+( MODPATH="$v30d/mp"; ZIPFILE="$v30d/pkg.zip"; unset ZLOADER_SKIP_VERIFY; . "$TMP/verify_fn.sh"; verify_package_integrity ) > "$v30d/ok.log" 2>&1 \
+    || fail "30-D 合法 ZIP 未通过"
+grep -Fq 'Integrity check passed' "$v30d/ok.log" || fail "30-D 合法 ZIP 缺少通过回显"
+
+printf 'X' >> "$v30d/x/META-INF/com/google/android/update-binary"
+make_meta_zip "$v30d/pkg.zip"
+if ( MODPATH="$v30d/mp"; ZIPFILE="$v30d/pkg.zip"; unset ZLOADER_SKIP_VERIFY; . "$TMP/verify_fn.sh"; verify_package_integrity ) > "$v30d/bad.log" 2>&1; then
+    fail "30-D META-INF 单字节篡改未被拦截"
+fi
+grep -Fq 'update-binary' "$v30d/bad.log" || fail "30-D 未指出被篡改的 META-INF 文件"
+ok "verify.sha256 / verify.meta.sha256 自校验：合法/篡改/缺失/META 拦截均正确"
 
 # v0.5.0 用例 29：10 条不变量文档存在且编号完整。
 DOC="$ROOT/docs/INVARIANTS.md"

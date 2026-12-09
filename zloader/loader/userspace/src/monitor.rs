@@ -54,7 +54,7 @@ const BOOTLOOP_DETECT_THRESHOLD: usize = 3;
 // 非主动软重启的同批成对退出另用 3 秒防抖，避免一次重启被算成两次崩溃。
 const SOFT_REBOOT_GRACE_SECS: u64 = 20;
 const ZYGOTE_CRASH_PAIR_DEBOUNCE: Duration = Duration::from_secs(3);
-const RUNTIME_VERSION: &str = "v0.5.0";
+const RUNTIME_VERSION: &str = "v0.5.1";
 
 // v0.2.2 三端统一状态源（runtime_state，key=value）。
 static RUNTIME_MODE: OnceLock<String> = OnceLock::new();
@@ -3853,7 +3853,7 @@ mod runtime_state_tests {
             2, 9,
         );
         for line in [
-            "version=v0.5.0", "mode=tracepoint", "loader_mode=elf_loader", "btf=1",
+            "version=v0.5.1", "mode=tracepoint", "loader_mode=elf_loader", "btf=1",
             "circuit_open=0", "scope_count=7", "zn_modules=1", "crash_count=2",
             "lifecycle=late_load", "nested_zygote_skipped=3", "reload_count=4",
             "umount_scope=2", "umount_ok=9",

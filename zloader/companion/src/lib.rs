@@ -2059,7 +2059,7 @@ fn serve_persistent_worker(path: &str, ctrl_fd: c_int) -> i32 {
 // ---------------------------------------------------------------------------
 
 pub fn start() {
-    log("=== zloader companion start (v0.5.0 内置 broker + 临时 Root 单守护) ===");
+    log("=== zloader companion start (v0.5.1 内置 broker + 临时 Root 单守护) ===");
     // 记下自己的域：万一 sockcreate 失败，排查 sepolicy 时需要知道 socket 实际落在哪个域
     if let Ok(ctx) = fs::read_to_string("/proc/self/context") {
         log(&format!("self context: {}", ctx.trim()));

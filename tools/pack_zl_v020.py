@@ -5,7 +5,7 @@
 用法：
     python3 tools/pack_zl_v020.py <源码根> <基线模块包.zip> <输出.zip>
 
-脚本负责：生成 25 条目模块包、校验版本/脚本/WebUI、执行源码红线门禁、
+脚本负责：生成 26 条目模块包、校验版本/脚本/WebUI、执行源码红线门禁、
 扫描五份 AArch64 产物的 BTI 着陆垫，任一断言失败即中止。
 """
 import hashlib
@@ -25,9 +25,9 @@ MOD = os.path.join(SRC_ROOT, "module/zloader")
 RUST = os.path.join(SRC_ROOT, "zloader")
 A64 = os.path.join(RUST, "target/aarch64-linux-android/release")
 ARM32 = os.path.join(RUST, "target/armv7-linux-androideabi/release")
-VER = "v0.5.0"
-PKG_VER = "v0.5.0"
-VCODE = "500"
+VER = "v0.5.1"
+PKG_VER = "v0.5.1"
+VCODE = "501"
 
 BINS = {
     "bin/zloader": f"{A64}/zloader",
@@ -285,6 +285,14 @@ _verify_lines = [
 ]
 new["verify.sha256"] = "".join(_verify_lines).encode("utf-8")
 
+# v0.5.1：META-INF 不落在 $MODPATH，单独内置 verify.meta.sha256 供 customize 流式校验 $ZIPFILE。
+_meta_paths = sorted(n for n in new if n.startswith("META-INF/"))
+_meta_lines = [
+    f"{hashlib.sha256(new[n]).hexdigest()}  {n}\n"
+    for n in _meta_paths
+]
+new["verify.meta.sha256"] = "".join(_meta_lines).encode("utf-8")
+
 os.makedirs(os.path.dirname(OUT) or ".", exist_ok=True)
 with zipfile.ZipFile(OUT, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
     for n in sorted(new):
@@ -301,27 +309,58 @@ z = zipfile.ZipFile(OUT)
 names = z.namelist()
 print("[*] assertions")
 
-check("v0.5.0-R3 成品包条目数 = 25（22 载荷 + 2 META-INF + verify.sha256）",
-      len(names) == 25, f"{len(names)}")
+check("v0.5.1 成品包条目数 = 26（22 载荷 + 2 META-INF + verify.sha256 + verify.meta.sha256）",
+      len(names) == 26, f"{len(names)}")
 _verify = new["verify.sha256"].decode("utf-8")
 _verify_rows = [ln for ln in z.read("verify.sha256").decode("utf-8").splitlines()
                 if ln.strip() and not ln.startswith("#")]
-check("v0.5.0-R3 verify.sha256 纯 LF、条目数 22、逐行哈希与 zip 实际字节匹配",
+check("v0.5.1 verify.sha256 纯 LF、条目数 22、逐行哈希与 zip 实际字节匹配",
       b"\r" not in z.read("verify.sha256")
       and len(_verify_rows) == 22
       and all(ln.split("  ", 1)[0] == hashlib.sha256(z.read(ln.split("  ", 1)[1])).hexdigest()
               for ln in _verify_rows)
       and "verify.sha256" not in [ln.split("  ", 1)[1] for ln in _verify_rows]
       and not any(ln.split("  ", 1)[1].startswith("META-INF/") for ln in _verify_rows))
-check("v0.5.0-R3 META-INF 引导文件权限与纯 LF",
+check("v0.5.1 META-INF 引导文件权限与纯 LF",
       z.getinfo("META-INF/com/google/android/update-binary").external_attr >> 16 & 0o777 == 0o755
       and z.getinfo("META-INF/com/google/android/updater-script").external_attr >> 16 & 0o777 == 0o644
       and z.getinfo("verify.sha256").external_attr >> 16 & 0o777 == 0o644
+      and z.getinfo("verify.meta.sha256").external_attr >> 16 & 0o777 == 0o644
       and b"\r" not in z.read("META-INF/com/google/android/update-binary")
       and b"\r" not in z.read("META-INF/com/google/android/updater-script")
       and b"\r" not in z.read("verify.sha256"))
+_meta_rows = [ln for ln in z.read("verify.meta.sha256").decode("utf-8").splitlines()
+              if ln.strip() and not ln.startswith("#")]
+check("v0.5.1 verify.meta.sha256 纯 LF、2 条 META-INF、逐行哈希与 zip 实际字节匹配",
+      b"\r" not in z.read("verify.meta.sha256")
+      and len(_meta_rows) == 2
+      and all(ln.split("  ", 1)[1].startswith("META-INF/")
+              and hashlib.sha256(z.read(ln.split("  ", 1)[1])).hexdigest() == ln.split("  ", 1)[0]
+              for ln in _meta_rows))
 _r = subprocess.run(["sh", "-n", os.path.join(MOD, "META-INF/com/google/android/update-binary")], capture_output=True, text=True)
-check("v0.5.0-R3 update-binary sh -n", _r.returncode == 0, (_r.stderr or "")[:120])
+check("v0.5.1 update-binary sh -n", _r.returncode == 0, (_r.stderr or "")[:120])
+_web_r2 = new["webroot/index.html"].decode()
+check("v0.5.1-R2：四预设深/浅双态变量、彩色首字兜底与真机图标管线",
+      all(x in _web_r2 for x in (
+          'html[data-theme="dark"][data-preset="night"]',
+          'html[data-theme="light"][data-preset="night"]',
+          'html[data-theme="dark"][data-preset="glass"]',
+          'html[data-theme="light"][data-preset="glass"]',
+          'html[data-theme="dark"][data-preset="monet"]',
+          'html[data-theme="light"][data-preset="monet"]',
+          'html[data-theme="dark"][data-preset="compact"]',
+          'html[data-theme="light"][data-preset="compact"]',
+          "--bg:#0a0f0d", "--card:#161c19", "--bg:#f3f6fa", "--text:#111827",
+          "--text:#f3f5f8", "--text-2:#9ca6b8", "--glass-bar:rgba(19,22,27,0.92)",
+          "--glass-sheet:rgba(24,28,35,0.96)",
+          ".app-icon-fallback{display:flex", "naturalWidth === 0", "getPackagesIcon",
+          "window.zlIconLoaded = zlIconLoaded", "appearance:none", "ICON_TONES"))
+      and "scope-selected-chips" not in _web_r2
+      and "scopeSelectedChips" not in _web_r2
+      and "?fallback=1" not in _web_r2
+      and 'themeDark:"深色 (暗夜翡翠)"' in _web_r2)
+check("v0.5.1-R3：WebUI 外观偏好双层持久化（localStorage + webui_prefs.conf）",
+      all(x in _web_r2 for x in ("webui_prefs.conf", "loadDiskPrefs", "saveDiskPrefs", "_prefsDirty")))
 _sh = [new[x].decode("utf-8", "replace") for x in ("post-fs-data.sh", "start_standalone.sh", "bin/reload_zloader.sh", "bin/soft_reboot_prep.sh")]
 check("v0.5.0 五脚本 + service 统一 source common_lib、五脚本总行数 ≤1650",
       "bin/common_lib.sh" in names
@@ -906,7 +945,7 @@ check("module.prop version/versionCode", f"version={PKG_VER}" in mp and f"versio
 for n, src in TEXT.items():
     if n.endswith(".sh"):
         r = subprocess.run(["sh", "-n", src], capture_output=True, text=True)
-        check(f"v0.3.0：{n} sh -n", r.returncode == 0, (_r.stderr or "")[:120])
+        check(f"v0.3.0：{n} sh -n", r.returncode == 0, (r.stderr or "")[:120])
 _js_parts = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", web, re.S)
 _js_tmp = tempfile.NamedTemporaryFile(suffix=".js", delete=False)
 _js_tmp.write(("\n".join(_js_parts)).encode())
@@ -1283,11 +1322,11 @@ check("v0.2.6 B：多 Xposed 框架冲突拦截与 conflict.state",
       all(x in pfs for x in ("vector_zd", "zygisk_lsposed", "lsposed", "jingmatrix_lsposed"))
       and "conflict.state" in pfs and "type=xp_framework" in pfs and "modules=%s" in pfs
       and "Multiple Xposed frameworks active" in pfs)
-check("v0.3.2 B：成品包含 0644 的 zygiskd.compat 且 25 条目",
+check("v0.3.2 B：成品包含 0644 的 zygiskd.compat 且 26 条目",
       "config/zygiskd.compat" in names
       and ((z.getinfo("config/zygiskd.compat").external_attr >> 16) & 0o777) == 0o644
       and new["config/zygiskd.compat"] == b"# ZLoader-Vega zygisk-compat installer marker\n"
-      and len(names) == 25)
+      and len(names) == 26)
 check("v0.2.6 C：monitor 元数据防抖（len,mtime）且不再每轮读 packages",
       "struct FileStamp" in monitor_src and "struct HotreloadWatch" in monitor_src
       and "md.len()" in monitor_src and "md.modified()" in monitor_src
@@ -1322,7 +1361,7 @@ check("v0.2.7 WebUI 保留 MIUIX · Monet 品牌层", "MIUIX · Monet" in web)
 m3_hits = web.count('html[data-ui="m3"]')
 check("v0.2.7 WebUI M3 选择器 36 处", m3_hits == 36, f"{m3_hits}")
 backdrop_hits = web.count("backdrop-filter:none")
-check("v0.2.7 WebUI M3 关闭毛玻璃 4 处", backdrop_hits == 4, f"{backdrop_hits}")
+check("v0.2.7 WebUI M3 关闭毛玻璃（全屏页新增 4 处）", backdrop_hits >= 4, f"{backdrop_hits}")
 check("v0.2.7 WebUI M3 全宽底栏规则",
       "left:0;right:0;bottom:0;transform:none;width:100%;max-width:none;" in web
       and 'html[data-ui="m3"] .tabbar{' in web)
@@ -1701,7 +1740,7 @@ check("v0.3.0 webui-media：四语言标签与炭灰夜景主题不回退纯黑"
       and "Storage / MediaProvider" in web
       and "--bg:#1b1d22" in web and "--card-solid:#262930" in web
       and "--bg:#1d2026" in web and "--card-solid:#272b33" in web
-      and "--bg:#000000" not in web)
+      and "--bg:#0a0f0d" in web and "--card-solid:#1a221e" in web)
 check("v0.3.0 ksu-auto：zl_scope_sync 只读桥接与路径/符号链接防护",
       all(x in zs for x in ("bridge_external_module_scope", "scope_pkg_is_valid",
                              "scope_uid_value", "module_id_is_safe", "read_external_file",
@@ -1799,8 +1838,7 @@ check("v0.3.0 webui：中文应用名显示、双字段搜索与 ksu 包信息�
       and "loadModuleAppLabels" in web and "moduleAppSorted" in web
       and 'listPackages("user")' in web and "ksu.getPackagesInfo" in web
       and "i += 80" in web and "pm list packages -3" in web
-      and all(x in web for x in ("scope-chip-sub", "title=",
-                                 "搜索应用名或包名…", "搜尋應用名稱或包名…",
+      and all(x in web for x in ("搜索应用名或包名…", "搜尋應用名稱或包名…",
                                  "Search app name or package…", "アプリ名またはパッケージ名を検索…"))
       and web.count("scopeSearchApp:") == 4)
 check("v0.3.0 post-fs-data：镜像前零窗口期自动分类，且失败不阻断开机",
@@ -2273,7 +2311,7 @@ check("v0.3.8：BUILTINS 单文件解析并硬校验存在",
       "head -n 1" in bti_build and '[ -f "$BUILTINS" ]' in bti_build)
 
 # 三个随包交付的 A64 产物从 new 校验；zygiskd / libzygisk_compat.so 是
-# 同一次 A64 构建的完整产物，包内 25 条目布局，但必须扫到。
+# 同一次 A64 构建的完整产物，包内 26 条目布局，但必须扫到。
 BTI_A64_FILES = (
     ("bin/zloader", f"{A64}/zloader", True),
     ("bin/zl_scope_sync", f"{A64}/zl_scope_sync", True),
@@ -2417,7 +2455,7 @@ with zipfile.ZipFile(_src_out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as _z
         _zi = zipfile.ZipInfo(f"ZLoader-Vega/{_rel}", date_time=(2026, 12, 4, 0, 0, 0))
         _zi.compress_type = zipfile.ZIP_DEFLATED
         _zi.create_system = 3
-        _zi.external_attr = (0o100755 if _rel.endswith(".sh") else 0o100644) << 16
+        _zi.external_attr = (0o100755 if (_rel.endswith(".sh") or _rel.endswith("META-INF/com/google/android/update-binary")) else 0o100644) << 16
         with open(_p, "rb") as _f:
             _z.writestr(_zi, _f.read())
 print(f"[*] wrote {_src_out}  {os.path.getsize(_src_out)} B  "

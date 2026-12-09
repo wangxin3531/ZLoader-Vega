@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" data-ui="miuix" data-theme="dark" data-style="TonalSpot">
+<html lang="zh-CN" data-ui="miuix" data-theme="dark" data-style="TonalSpot" data-preset="night" data-motion="spring" data-density="comfortable">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
@@ -416,11 +416,6 @@ html[data-ui="m3"] .switch.on::after{transform:translateX(22px);width:24px;heigh
 .scope-app .scope-body{flex:1}
 .scope-app input{width:18px;height:18px;accent-color:var(--accent);flex:0 0 auto}
 .scope-empty{padding:16px;text-align:center;color:var(--text-3);font-size:13px}
-.scope-selected-chips{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0 12px}
-.scope-chip{display:inline-flex;align-items:center;gap:5px;padding:5px 8px;border-radius:9px;background:var(--accent-soft);color:var(--accent);font-family:var(--font);font-size:11px;border:1px solid var(--accent-border);max-width:100%}
-.scope-chip-label{font-weight:600}
-.scope-chip-sub{font-family:var(--mono);font-size:9.5px;color:var(--text-3);max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.scope-chip button{border:none;background:none;color:inherit;cursor:pointer;font-size:13px;line-height:1;padding:0}
 .scope-save-row{display:flex;gap:8px;margin-top:14px}
 .scope-save-row .btn{flex:1}
 
@@ -544,7 +539,331 @@ html[data-ui="m3"] .switch.on::after{transform:translateX(22px);width:24px;heigh
   transition:opacity .2s ease,transform .2s ease;max-width:calc(100% - 32px);text-align:center;
 }
 .toast.show{opacity:1;transform:translate(-50%,0)}
+/* ================= v0.5.1 Night Emerald / Full-screen Pages ================= */
+/* v0.5.1-R2：四套预设均按深/浅双态显式补齐 17 项变量，深色不再使用纯黑。 */
+html[data-theme="dark"][data-preset="night"]{
+  --bg:#0a0f0d;
+  --bg-ambient-1:rgba(34,197,94,0.13);
+  --bg-ambient-2:rgba(16,185,129,0.08);
+  --card:#161c19;
+  --card-solid:#1a221e;
+  --card-hover:#1e2722;
+  --card-border:rgba(255,255,255,0.075);
+  --card-rim:inset 0 1px 0 rgba(255,255,255,0.06);
+  --glass-bar:rgba(10,15,13,0.88);
+  --glass-sheet:rgba(14,20,17,0.96);
+  --text:#f3f7f4;
+  --text-2:#a7b8ae;
+  --text-3:rgba(167,184,174,0.55);
+  --divider:rgba(255,255,255,0.075);
+  --input-bg:rgba(255,255,255,0.055);
+  --chip-bg:rgba(255,255,255,0.07);
+  --accent:#22c55e;
+  --accent-2:#10b981;
+  --accent-soft:rgba(34,197,94,0.14);
+  --accent-border:rgba(34,197,94,0.30);
+}
+html[data-theme="light"][data-preset="night"]{
+  --bg:#f3f6fa;
+  --bg-ambient-1:rgba(5,150,105,0.10);
+  --bg-ambient-2:rgba(13,148,136,0.07);
+  --card:rgba(255,255,255,0.84);
+  --card-solid:#ffffff;
+  --card-hover:#f8fbff;
+  --card-border:rgba(15,23,42,0.075);
+  --card-rim:inset 0 1px 0 rgba(255,255,255,0.94);
+  --glass-bar:rgba(255,255,255,0.86);
+  --glass-sheet:rgba(250,252,255,0.96);
+  --text:#111827;
+  --text-2:#4b5563;
+  --text-3:rgba(75,85,99,0.55);
+  --divider:rgba(15,23,42,0.075);
+  --input-bg:rgba(15,23,42,0.045);
+  --chip-bg:rgba(15,23,42,0.06);
+  --accent:#059669;
+  --accent-2:#0d9488;
+  --accent-soft:rgba(5,150,105,0.11);
+  --accent-border:rgba(5,150,105,0.28);
+}
+html[data-theme="dark"][data-preset="glass"]{
+  --bg:#0c1020;
+  --bg-ambient-1:rgba(110,168,255,0.16);
+  --bg-ambient-2:rgba(139,92,246,0.10);
+  --card:rgba(255,255,255,0.08);
+  --card-solid:#1a2035;
+  --card-hover:rgba(255,255,255,0.12);
+  --card-border:rgba(148,163,255,0.18);
+  --card-rim:inset 0 1px 0 rgba(255,255,255,0.10);
+  --glass-bar:rgba(12,16,32,0.82);
+  --glass-sheet:rgba(16,21,42,0.94);
+  --text:#f4f7ff;
+  --text-2:#aab6d8;
+  --text-3:rgba(170,182,216,0.55);
+  --divider:rgba(255,255,255,0.08);
+  --input-bg:rgba(255,255,255,0.07);
+  --chip-bg:rgba(255,255,255,0.09);
+  --accent:#6ea8ff;
+  --accent-2:#8b5cf6;
+  --accent-soft:rgba(110,168,255,0.16);
+  --accent-border:rgba(110,168,255,0.34);
+}
+html[data-theme="light"][data-preset="glass"]{
+  --bg:#eef4ff;
+  --bg-ambient-1:rgba(52,130,255,0.12);
+  --bg-ambient-2:rgba(99,102,241,0.08);
+  --card:rgba(255,255,255,0.86);
+  --card-solid:#ffffff;
+  --card-hover:#f6f9ff;
+  --card-border:rgba(52,130,255,0.12);
+  --card-rim:inset 0 1px 0 rgba(255,255,255,0.94);
+  --glass-bar:rgba(255,255,255,0.88);
+  --glass-sheet:rgba(248,251,255,0.96);
+  --text:#111827;
+  --text-2:#4b5563;
+  --text-3:rgba(75,85,99,0.55);
+  --divider:rgba(52,130,255,0.10);
+  --input-bg:rgba(52,130,255,0.05);
+  --chip-bg:rgba(52,130,255,0.07);
+  --accent:#2563eb;
+  --accent-2:#7c3aed;
+  --accent-soft:rgba(37,99,235,0.10);
+  --accent-border:rgba(37,99,235,0.28);
+}
+html[data-theme="dark"][data-preset="monet"]{
+  --bg:#151822;
+  --bg-ambient-1:rgba(168,199,250,0.14);
+  --bg-ambient-2:rgba(197,139,215,0.09);
+  --card:#212534;
+  --card-solid:#262b3b;
+  --card-hover:#2a3042;
+  --card-border:rgba(255,255,255,0.075);
+  --card-rim:inset 0 1px 0 rgba(255,255,255,0.07);
+  --glass-bar:rgba(21,24,34,0.88);
+  --glass-sheet:rgba(25,29,42,0.96);
+  --text:#f3f4f8;
+  --text-2:#a6afc4;
+  --text-3:rgba(166,175,196,0.55);
+  --divider:rgba(255,255,255,0.075);
+  --input-bg:rgba(255,255,255,0.06);
+  --chip-bg:rgba(255,255,255,0.075);
+  --accent:#a8c7fa;
+  --accent-2:#c58bd7;
+  --accent-soft:rgba(168,199,250,0.14);
+  --accent-border:rgba(168,199,250,0.30);
+}
+html[data-theme="light"][data-preset="monet"]{
+  --bg:#f7f4fb;
+  --bg-ambient-1:rgba(124,58,237,0.10);
+  --bg-ambient-2:rgba(197,139,215,0.08);
+  --card:rgba(255,255,255,0.86);
+  --card-solid:#ffffff;
+  --card-hover:#fbf8ff;
+  --card-border:rgba(124,58,237,0.10);
+  --card-rim:inset 0 1px 0 rgba(255,255,255,0.94);
+  --glass-bar:rgba(255,255,255,0.88);
+  --glass-sheet:rgba(251,248,255,0.96);
+  --text:#111827;
+  --text-2:#4b5563;
+  --text-3:rgba(75,85,99,0.55);
+  --divider:rgba(124,58,237,0.10);
+  --input-bg:rgba(124,58,237,0.05);
+  --chip-bg:rgba(124,58,237,0.07);
+  --accent:#7c3aed;
+  --accent-2:#c58bd7;
+  --accent-soft:rgba(124,58,237,0.10);
+  --accent-border:rgba(124,58,237,0.28);
+}
+html[data-theme="dark"][data-preset="compact"]{
+  --bg:#13161b;
+  --bg-ambient-1:rgba(34,197,94,0.10);
+  --bg-ambient-2:rgba(16,185,129,0.06);
+  --card:#1d222a;
+  --card-solid:#222833;
+  --card-hover:#252c36;
+  --card-border:rgba(255,255,255,0.08);
+  --card-rim:inset 0 1px 0 rgba(255,255,255,0.07);
+  --glass-bar:rgba(19,22,27,0.92);
+  --glass-sheet:rgba(24,28,35,0.96);
+  --text:#f3f5f8;
+  --text-2:#9ca6b8;
+  --text-3:rgba(156,166,184,0.55);
+  --divider:rgba(255,255,255,0.08);
+  --input-bg:rgba(255,255,255,0.065);
+  --chip-bg:rgba(255,255,255,0.08);
+  --accent:#22c55e;
+  --accent-2:#10b981;
+  --accent-soft:rgba(34,197,94,0.14);
+  --accent-border:rgba(34,197,94,0.32);
+  --radius-card:14px;
+  --radius-hero:16px;
+}
+html[data-theme="light"][data-preset="compact"]{
+  --bg:#f1f4f8;
+  --bg-ambient-1:rgba(5,150,105,0.08);
+  --bg-ambient-2:rgba(13,148,136,0.06);
+  --card:rgba(255,255,255,0.84);
+  --card-solid:#ffffff;
+  --card-hover:#f8fafc;
+  --card-border:rgba(15,23,42,0.08);
+  --card-rim:inset 0 1px 0 rgba(255,255,255,0.94);
+  --glass-bar:rgba(255,255,255,0.86);
+  --glass-sheet:rgba(250,252,255,0.96);
+  --text:#111827;
+  --text-2:#4b5563;
+  --text-3:rgba(75,85,99,0.55);
+  --divider:rgba(15,23,42,0.08);
+  --input-bg:rgba(15,23,42,0.04);
+  --chip-bg:rgba(15,23,42,0.06);
+  --accent:#059669;
+  --accent-2:#0d9488;
+  --accent-soft:rgba(5,150,105,0.10);
+  --accent-border:rgba(5,150,105,0.26);
+  --radius-card:14px;
+  --radius-hero:16px;
+}
+html[data-theme="dark"][data-preset="night"] body::before{background:radial-gradient(circle,#143320 0,transparent 68%)}
+html[data-theme="light"][data-preset="night"] body::before{background:radial-gradient(circle,#d8f3e4 0,transparent 68%)}
+html[data-theme="dark"][data-preset="night"] .hero{
+  background:linear-gradient(135deg,#143320,#0b1f15 72%);
+  border-color:rgba(34,197,94,0.22);
+}
+html[data-theme="light"][data-preset="night"] .hero{
+  background:linear-gradient(135deg,#e6f7ed,#ffffff 72%);
+  border-color:rgba(5,150,105,0.20);
+}
+html[data-theme="dark"][data-preset="night"] .hero::after{
+  content:"✓";position:absolute;right:-8px;bottom:-34px;color:#22c55e;opacity:.14;
+  font:800 108px/1 var(--font);pointer-events:none;transform:rotate(-7deg);
+}
+html[data-theme="light"][data-preset="night"] .hero::after{
+  content:"✓";position:absolute;right:-8px;bottom:-34px;color:#059669;opacity:.10;
+  font:800 108px/1 var(--font);pointer-events:none;transform:rotate(-7deg);
+}
+html[data-theme="dark"][data-preset="night"] .hero.breaker::after{content:"!";color:#f59e0b;opacity:.18}
+html[data-theme="dark"][data-preset="night"] .hero.stopped::after{content:"×";color:#ef4444;opacity:.18}
+html[data-theme="light"][data-preset="night"] .hero.breaker::after{content:"!";color:#d97706;opacity:.16}
+html[data-theme="light"][data-preset="night"] .hero.stopped::after{content:"×";color:#dc2626;opacity:.16}
+html[data-density="compact"] .row{padding:10px 14px}
+html[data-density="compact"] .app-row{padding:6px 9px}
+html[data-density="compact"] .metric{padding:10px 12px}
+html[data-motion="reduced"] *,
+html[data-motion="reduced"] *::before,
+html[data-motion="reduced"] *::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
+@media (prefers-reduced-motion: reduce){
+  *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
+}
+
+/* Full-screen secondary page: replaces the old 78vh sheet */
+.overlay{
+  inset:0;padding:0;align-items:stretch;background:rgba(0,0,0,0.28);
+  backdrop-filter:none;-webkit-backdrop-filter:none;
+}
+.overlay.show,.overlay.closing{display:flex}
+.sheet{
+  width:100%;max-width:none;height:100%;max-height:none;border:0;border-radius:0;
+  background:var(--bg);box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none;
+  transform:translate3d(100%,0,0);transition:transform 260ms cubic-bezier(0.22,1,0.36,1);
+  animation:none;overflow:hidden;
+}
+.overlay.show .sheet{transform:translate3d(0,0,0)}
+.overlay.closing .sheet{transform:translate3d(100%,0,0)}
+.sheet-head{
+  min-height:56px;padding:calc(env(safe-area-inset-top,0px) + 8px) 12px 8px;
+  background:var(--bg);border-bottom:1px solid var(--divider);
+  position:sticky;top:0;z-index:3;
+}
+.sheet-close{
+  width:38px;height:38px;border-radius:12px;background:var(--chip-bg);color:var(--text);
+  font-size:19px;order:0;flex:0 0 auto;
+}
+.sheet-title{flex:1;margin-left:4px;font-size:14.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sheet-action{
+  display:none;border:1px solid transparent;border-radius:12px;padding:8px 11px;
+  background:var(--accent);color:var(--accent-fg);font-family:var(--font);font-size:12px;font-weight:700;
+  white-space:nowrap;cursor:pointer;
+}
+.sheet-action.show{display:inline-flex;align-items:center;gap:4px}
+.sheet-action.dirty{box-shadow:0 0 0 3px var(--accent-soft)}
+.sheet-body{flex:1;padding:14px 16px calc(env(safe-area-inset-bottom,12px) + 22px);overflow-y:auto}
+.overlay .tabbar{display:none}
+.page-kicker{font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--text-3);font-weight:700}
+.page-title{font-size:20px;font-weight:750;letter-spacing:-.3px;margin-top:3px}
+.page-sub{font-size:12.5px;line-height:1.45;color:var(--text-2);margin-top:4px}
+.page-mode-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:5px;padding:4px;border-radius:14px;background:var(--input-bg);border:1px solid var(--card-border);margin-top:13px}
+.page-mode{
+  border:0;border-radius:10px;background:transparent;color:var(--text-2);font:600 11px/1.25 var(--font);
+  padding:9px 3px;cursor:pointer;min-height:40px;
+}
+.page-mode.active{background:var(--accent);color:var(--accent-fg);box-shadow:0 3px 10px var(--accent-soft)}
+.page-mode-desc{font-size:11.5px;line-height:1.5;color:var(--text-3);margin:8px 1px 2px}
+.search-tools{display:flex;align-items:center;gap:6px;margin-top:14px}
+.search-tools .search-wrap{flex:1;margin:0;position:relative;min-width:0}
+.search-tools .search-input{padding:9px 12px 9px 34px;border-radius:12px;font-size:12.5px;background:var(--card)}
+.search-tools .search-ico{left:11px;width:15px;height:15px}
+.tool-plus{
+  width:37px;height:37px;border-radius:12px;border:1px solid var(--card-border);background:var(--card);
+  color:var(--accent);font-size:20px;font-weight:700;cursor:pointer;flex:0 0 auto;
+}
+.filter-row{display:flex;gap:6px;margin:8px 0 10px;overflow-x:auto;scrollbar-width:none}
+.filter-pill{border:1px solid var(--card-border);background:var(--chip-bg);color:var(--text-2);border-radius:999px;padding:5px 10px;font:600 11px var(--font);white-space:nowrap;cursor:pointer}
+.filter-pill.active{background:var(--accent-soft);border-color:var(--accent-border);color:var(--accent)}
+.manual-row{display:flex;gap:6px;margin:8px 0 0}
+.manual-row .search-input{flex:1;padding:9px 12px;border-radius:11px;font-size:12.5px;background:var(--card)}
+.app-list-head{display:flex;justify-content:space-between;align-items:center;margin:8px 1px 6px;font-size:11px;color:var(--text-3)}
+.app-list{display:flex;flex-direction:column;gap:4px}
+.app-row{
+  display:flex;align-items:center;gap:9px;min-height:62px;padding:8px 9px;border-radius:13px;
+  background:var(--card);border:1px solid var(--card-border);transition:background .15s ease,transform .12s ease;
+}
+.app-row:active{transform:scale(.99);background:var(--card-hover)}
+.app-icon-box{
+  width:40px;height:40px;border-radius:12px;flex:0 0 40px;position:relative;overflow:hidden;
+  background:var(--card-solid);border:1px solid var(--card-border);
+  display:flex;align-items:center;justify-content:center;font-weight:800;font-size:13px;color:#fff;
+}
+.app-icon{position:absolute;inset:0;z-index:1;width:100%;height:100%;object-fit:cover;display:block;opacity:0;transform:scale(.86);transition:opacity .18s ease,transform .18s cubic-bezier(.2,1.6,.4,1)}
+.app-icon-box.icon-loaded .app-icon{opacity:1;transform:scale(1)}
+.app-icon-fallback{display:flex;position:absolute;inset:0;z-index:0;width:100%;height:100%;align-items:center;justify-content:center;background:linear-gradient(135deg,#64748b,#475569);color:#fff;font-weight:800;font-size:15px;letter-spacing:.02em;text-shadow:0 1px 2px rgba(0,0,0,.28);transition:opacity .18s ease}
+.app-icon-box.icon-loaded .app-icon-fallback{opacity:0}
+.app-icon-box .gear{width:23px;height:23px;stroke:currentColor;fill:none;stroke-width:1.8;color:var(--accent)}
+.app-main{flex:1;min-width:0}
+.app-name-row{display:flex;align-items:center;gap:5px;min-width:0}
+.app-name{font-size:13px;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.uid-pill{font:600 9.5px/1 var(--mono);color:var(--text-2);padding:3px 5px;border-radius:6px;background:var(--chip-bg);white-space:nowrap;flex:0 0 auto}
+.same-uid{font-size:9px;color:var(--warn);border:1px solid rgba(245,158,11,.25);border-radius:6px;padding:2px 4px;white-space:nowrap}
+.app-pkg{font:10.5px/1.25 var(--mono);color:var(--text-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.app-check{
+  -webkit-appearance:none;appearance:none;width:20px;height:20px;flex:0 0 auto;margin:0 2px;
+  padding:0;box-sizing:border-box;background:transparent;border:2px solid var(--text-3);
+  border-radius:7px;cursor:pointer;outline:none;
+  background-position:center;background-repeat:no-repeat;background-size:12px 12px;
+  transition:background-color .15s ease,border-color .15s ease,box-shadow .15s ease;
+}
+.app-check:checked{
+  background-color:var(--accent);border-color:var(--accent);
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23ffffff' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 12l4 4 10-10'/%3E%3C/svg%3E");
+}
+.app-check:focus-visible{box-shadow:0 0 0 3px var(--accent-soft)}
+.scope-app-list{max-height:none;border:0;border-radius:0}
+.scope-restore-row{margin-top:16px}
+.scope-save-row{display:none}
+.app-list-empty{padding:28px 12px;text-align:center;color:var(--text-3);font-size:12.5px}
+.preset-grid{display:grid;grid-template-columns:1fr 1fr;gap:7px;padding:2px 16px 14px}
+.preset-btn{border:1px solid var(--card-border);border-radius:12px;background:var(--chip-bg);color:var(--text);font:600 11.5px var(--font);padding:10px 8px;text-align:left;cursor:pointer}
+.preset-btn.active{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
+.preset-swatch{display:block;height:5px;border-radius:4px;margin-bottom:6px;background:linear-gradient(90deg,#143320,#22c55e)}
+.preset-btn[data-preset="glass"] .preset-swatch{background:linear-gradient(90deg,#6ea8ff,#8b5cf6)}
+.preset-btn[data-preset="monet"] .preset-swatch{background:linear-gradient(90deg,#a8c7fa,#c58bd7)}
+.preset-btn[data-preset="compact"] .preset-swatch{background:linear-gradient(90deg,#222,#22c55e)}
+.umount-hero{padding:13px 14px;border-radius:16px;background:linear-gradient(135deg,var(--accent-soft),var(--card));border:1px solid var(--accent-border);margin-bottom:12px}
+.umount-hero b{font-size:13px}.umount-hero span{display:block;font-size:11.5px;color:var(--text-2);margin-top:3px;line-height:1.4}
+.shimmer{background:linear-gradient(90deg,var(--card) 25%,var(--card-hover) 37%,var(--card) 63%);background-size:400% 100%;animation:shimmer 1.3s ease infinite;border-radius:12px;height:62px;margin-bottom:4px}
+@keyframes shimmer{0%{background-position:100% 0}100%{background-position:-100% 0}}
+.hero-orb.running::after{content:"";position:absolute;width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 4px var(--ok-soft);animation:breathe 2s ease-in-out infinite}
+@keyframes breathe{50%{transform:scale(1.18);opacity:.7}}
+.hero-orb{position:relative}
 </style>
+
 </head>
 <body>
 <div class="app-shell">
@@ -557,7 +876,7 @@ html[data-ui="m3"] .switch.on::after{transform:translateX(22px);width:24px;heigh
       </div>
     </div>
     <div class="top-actions">
-      <span class="ver-pill" id="ver-pill">v0.5.0</span>
+      <span class="ver-pill" id="ver-pill">v0.5.1</span>
       <button class="icon-btn" id="btn-refresh" aria-label="Refresh" title="Refresh">
         <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
       </button>
@@ -620,7 +939,7 @@ html[data-ui="m3"] .switch.on::after{transform:translateX(22px);width:24px;heigh
         <div class="metric-v" id="home-boot">0</div>
         <div class="metric-sub" id="home-circuit">--</div>
       </div>
-      <div class="metric metric-wide">
+      <div class="metric metric-wide clickable" id="metric-umount" role="button" tabindex="0">
         <div class="metric-k" data-i18n="umountTitle">精准卸载</div>
         <div class="metric-v" id="home-umount">精准卸载：默认关闭</div>
         <div class="metric-sub" id="home-umount-sub">umount.list 未生效</div>
@@ -707,7 +1026,7 @@ html[data-ui="m3"] .switch.on::after{transform:translateX(22px);width:24px;heigh
       <div class="row clickable" id="row-theme-mode">
         <div class="row-left">
           <div class="row-label" data-i18n="themeMode">深浅模式</div>
-          <div class="row-sub" data-i18n="themeModeHint">跟随系统、OLED 纯黑或冰川浅色</div>
+          <div class="row-sub" data-i18n="themeModeHint">跟随系统、暗夜翡翠或冰川浅色</div>
         </div>
         <div class="row-chevron"><span id="val-theme-mode">跟随系统</span><svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg></div>
       </div>
@@ -725,6 +1044,27 @@ html[data-ui="m3"] .switch.on::after{transform:translateX(22px);width:24px;heigh
         <div class="row-val" id="val-accent-name">MIUIX Blue</div>
       </div>
       <div class="swatches" id="accent-swatches"></div>
+    </div>
+
+    <div class="sec-head">
+      <span class="sec-title" data-i18n="scenePreset">场景预设</span>
+      <span class="sec-meta" data-i18n="scenePresetHint">四套一键夜景/通透/莫奈/极客主题</span>
+    </div>
+    <div class="card">
+      <div class="preset-grid" id="preset-grid">
+        <button class="preset-btn active" data-preset="night"><span class="preset-swatch"></span><span data-i18n="presetNight">暗夜翡翠</span></button>
+        <button class="preset-btn" data-preset="glass"><span class="preset-swatch"></span><span data-i18n="presetGlass">澎湃通透</span></button>
+        <button class="preset-btn" data-preset="monet"><span class="preset-swatch"></span><span data-i18n="presetMonet">莫奈静谧</span></button>
+        <button class="preset-btn" data-preset="compact"><span class="preset-swatch"></span><span data-i18n="presetCompact">极客紧凑</span></button>
+      </div>
+      <div class="row clickable" id="row-motion">
+        <div class="row-left"><div class="row-label" data-i18n="motionLevel">动效档位</div><div class="row-sub" data-i18n="motionHint">弹簧 / 简洁 / 减弱，尊重系统减少动效</div></div>
+        <div class="row-chevron"><span id="val-motion">灵动弹簧</span><svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg></div>
+      </div>
+      <div class="row clickable" id="row-density">
+        <div class="row-left"><div class="row-label" data-i18n="densityLevel">列表紧凑度</div><div class="row-sub" data-i18n="densityHint">舒适留白或一屏看全</div></div>
+        <div class="row-chevron"><span id="val-density">舒适</span><svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg></div>
+      </div>
     </div>
 
     <div class="sec-head">
@@ -829,8 +1169,9 @@ html[data-ui="m3"] .switch.on::after{transform:translateX(22px);width:24px;heigh
 <div class="overlay" id="sheet-overlay">
   <div class="sheet" role="dialog" aria-modal="true">
     <div class="sheet-head">
+      <button class="sheet-close" id="sheet-close" aria-label="Back">←</button>
       <div class="sheet-title" id="sheet-title">Details</div>
-      <button class="sheet-close" id="sheet-close" aria-label="Close">×</button>
+      <button class="sheet-action" id="sheet-action" hidden></button>
     </div>
     <div class="sheet-body" id="sheet-body"></div>
   </div>
@@ -844,6 +1185,7 @@ html[data-ui="m3"] .switch.on::after{transform:translateX(22px);width:24px;heigh
 
 var VARDIR = "/data/adb/zloader-vector";
 var MODDIR = "/data/adb/modules/zloader_core";
+var PREFS_CONF = VARDIR + "/webui_prefs.conf";
 var LIST = VARDIR + "/enabled_modules.list";
 var REPO_VEGA = "https://github.com/wangxin3531/ZLoader-Vega";
 var REPO_VECTOR = "https://github.com/wangxin3531/Vector-ZD";
@@ -922,13 +1264,13 @@ var I18N = {
     scopeRestoreAuto:"恢复自动归类", scopeRestoreHint:"删除当前手工作用域，按分类规则重新生成。", scopeRestoreDone:"已恢复自动归类并热刷", scopeRestoreFail:"恢复自动归类失败：",
     catKeymint:"密钥/系统", catApplist:"隐藏列表", catSeccomp:"Seccomp 过滤", catMedia:"存储路径 / MediaProvider", catGeneric:"通用模块",
     scopeEntriesHint:"点击只读查看当前生效作用域", umountTitle:"精准卸载", umountDefault:"精准卸载：默认关闭", umountWhitelist:"精准卸载：白名单 ", umountCount:" · 已卸载 ", umountTimes:" 次", umountHintOff:"umount.list 未生效", umountHintOn:"白名单卸载已生效", scopeActiveUnit:"条生效", noMatch:"没有匹配结果", emptyList:"列表为空",
-    scopeReadonly:"只读", scopeReadonlyHint:"数据来自 root 侧 scope_detail.state，仅供查看，不支持增删改。", scopeUid:"UID",
+    scopeReadonly:"只读", scopeReadonlyHint:"数据来自 root 侧 scope_detail.state，仅供查看，不支持增删改。", scopeUid:"UID", uidShort:"UID", sameUid:"同 UID", filterAll:"全部", filterSelected:"已选", filterUser:"用户应用", manualToggle:"手动输入", manualHint:"包名或 uid:xxxx", uidSearchHint:"搜索应用名、包名或 UID…", scenePreset:"场景预设", scenePresetHint:"四套一键夜景 / 通透 / 莫奈 / 极客主题", presetNight:"暗夜翡翠", presetGlass:"澎湃通透", presetMonet:"莫奈静谧", presetCompact:"极客紧凑", motionLevel:"动效档位", motionHint:"弹簧 / 简洁 / 减弱，尊重系统减少动效", motionSpring:"灵动弹簧", motionSimple:"简洁过渡", motionReduced:"减弱动效", densityLevel:"列表紧凑度", densityHint:"舒适留白或一屏看全", densityComfort:"舒适", densityCompact:"紧凑", umountPageTitle:"白名单卸载", umountPageHint:"只允许 UID 10000–89999 的普通应用；禁止 * 与系统 UID", umountSelected:"已选", umountHotDone:"已即时热生效", umountNoApps:"没有符合安全护栏的应用",
     scopeSyncTitle:"作用域同步", expandExternal:"自动同步外部模块作用域", expandExternalHint:"开启后同步第三方模块配置的普通 App；关闭时仅同步 Vector 作用域", expandExternalSaved:"已切换并触发零中断热刷", expandExternalFail:"切换失败：",
     syncScope:"一键同步并热刷", syncing:"正在同步作用域...", syncDone:"作用域已同步并热刷", syncFail:"同步失败：",
     diagExport:"导出诊断包", diagExporting:"正在生成脱敏诊断包...", diagExported:"已导出至", diagExportFail:"导出失败：", diagPrivacy:"不含序列号、IMEI、MAC 等个人标识",
     appearance:"外观与色彩引擎", uiStyle:"UI 风格", uiStyleHint:"默认 MIUIX 高通透玻璃风格，可切换 Material 3",
-    themeMode:"深浅模式", themeModeHint:"跟随系统、OLED 纯黑或冰川浅色",
-    themeSystem:"跟随系统", themeDark:"深色 (OLED)", themeLight:"浅色",
+    themeMode:"深浅模式", themeModeHint:"跟随系统、暗夜翡翠或冰川浅色",
+    themeSystem:"跟随系统", themeDark:"深色 (暗夜翡翠)", themeLight:"浅色",
     colorStyle:"色彩风格", colorStyleHint:"动态色相与通透氛围策略", accentColor:"强调色",
     general:"通用与安全", language:"界面语言", languageHint:"简体中文 / 繁體中文 / English / 日本語",
     bootGuard:"单次开机失败自动终止", bootGuardHint:"由 boot_guard.cnt 与 disable 文件共同保证",
@@ -987,13 +1329,13 @@ var I18N = {
     scopeRestoreAuto:"恢復自動歸類", scopeRestoreHint:"刪除目前手動作用域，依分類規則重新產生。", scopeRestoreDone:"已恢復自動歸類並熱刷", scopeRestoreFail:"恢復自動歸類失敗：",
     catKeymint:"密鑰/系統", catApplist:"隱藏清單", catSeccomp:"Seccomp 過濾", catMedia:"儲存路徑 / MediaProvider", catGeneric:"通用模組",
     scopeEntriesHint:"點擊以唯讀方式查看目前生效作用域", umountTitle:"精準卸載", umountDefault:"精準卸載：預設關閉", umountWhitelist:"精準卸載：白名單 ", umountCount:" · 已卸載 ", umountTimes:" 次", umountHintOff:"umount.list 未生效", umountHintOn:"白名單卸載已生效", scopeActiveUnit:"條生效", noMatch:"沒有符合的結果", emptyList:"清單為空",
-    scopeReadonly:"唯讀", scopeReadonlyHint:"資料來自 root 側 scope_detail.state，僅供檢視，不支援增刪改。", scopeUid:"UID",
+    scopeReadonly:"唯讀", scopeReadonlyHint:"資料來自 root 側 scope_detail.state，僅供檢視，不支援增刪改。", scopeUid:"UID", uidShort:"UID", sameUid:"同 UID", filterAll:"全部", filterSelected:"已選", filterUser:"使用者應用", manualToggle:"手動輸入", manualHint:"套件名或 uid:xxxx", uidSearchHint:"搜尋應用名稱、套件名或 UID…", scenePreset:"場景預設", scenePresetHint:"四套一鍵夜景 / 通透 / 莫奈 / 極客主題", presetNight:"暗夜翡翠", presetGlass:"澎湃通透", presetMonet:"莫奈靜謐", presetCompact:"極客緊湊", motionLevel:"動效檔位", motionHint:"彈簧 / 簡潔 / 減弱，尊重系統減少動效", motionSpring:"靈動彈簧", motionSimple:"簡潔過渡", motionReduced:"減弱動效", densityLevel:"清單緊湊度", densityHint:"舒適留白或一屏看全", densityComfort:"舒適", densityCompact:"緊湊", umountPageTitle:"白名單卸載", umountPageHint:"只允許 UID 10000–89999 的普通應用；禁止 * 與系統 UID", umountSelected:"已選", umountHotDone:"已即時熱生效", umountNoApps:"沒有符合安全護欄的應用",
     scopeSyncTitle:"作用域同步", expandExternal:"自動同步外部模組作用域", expandExternalHint:"開啟後同步第三方模組設定的普通 App；關閉時僅同步 Vector 作用域", expandExternalSaved:"已切換並觸發零中斷熱刷", expandExternalFail:"切換失敗：",
     syncScope:"一鍵同步並熱刷", syncing:"正在同步作用域...", syncDone:"作用域已同步並熱刷", syncFail:"同步失敗：",
     diagExport:"匯出診斷包", diagExporting:"正在產生脫敏診斷包...", diagExported:"已匯出至", diagExportFail:"匯出失敗：", diagPrivacy:"不含序號、IMEI、MAC 等個人識別",
     appearance:"外觀與色彩引擎", uiStyle:"UI 風格", uiStyleHint:"預設 MIUIX 高通透玻璃風格，可切換 Material 3",
-    themeMode:"深淺模式", themeModeHint:"跟隨系統、OLED 純黑或淺色",
-    themeSystem:"跟隨系統", themeDark:"深色 (OLED)", themeLight:"淺色",
+    themeMode:"深淺模式", themeModeHint:"跟隨系統、暗夜翡翠或冰川淺色",
+    themeSystem:"跟隨系統", themeDark:"深色 (暗夜翡翠)", themeLight:"淺色",
     colorStyle:"色彩風格", colorStyleHint:"動態色相與通透氛圍策略", accentColor:"強調色",
     general:"一般與安全", language:"介面語言", languageHint:"简体中文 / 繁體中文 / English / 日本語",
     bootGuard:"單次開機失敗自動終止", bootGuardHint:"由 boot_guard.cnt 與 disable 檔案共同保證",
@@ -1052,13 +1394,13 @@ var I18N = {
     scopeRestoreAuto:"Restore auto-classification", scopeRestoreHint:"Delete the manual scope file and regenerate it from classification rules.", scopeRestoreDone:"Auto-classification restored and hot-applied", scopeRestoreFail:"Restore auto-classification failed: ",
     catKeymint:"Keymint/System", catApplist:"App list hide", catSeccomp:"Seccomp filter", catMedia:"Storage / MediaProvider", catGeneric:"Generic module",
     scopeEntriesHint:"Tap to view the active scope (read-only)", umountTitle:"Precise umount", umountDefault:"Precise umount: disabled by default", umountWhitelist:"Precise umount: whitelist ", umountCount:" · unmounted ", umountTimes:" times", umountHintOff:"umount.list is not active", umountHintOn:"Whitelist umount is active", scopeActiveUnit:"active", noMatch:"No matching entries", emptyList:"List is empty",
-    scopeReadonly:"Read-only", scopeReadonlyHint:"Sourced from root-side scope_detail.state. View only; no add, edit, or delete.", scopeUid:"UID",
+    scopeReadonly:"Read-only", scopeReadonlyHint:"Sourced from root-side scope_detail.state. View only; no add, edit, or delete.", scopeUid:"UID", uidShort:"UID", sameUid:"Same UID", filterAll:"All", filterSelected:"Selected", filterUser:"User apps", manualToggle:"Manual", manualHint:"package or uid:xxxx", uidSearchHint:"Search app name, package, or UID…", scenePreset:"Scene presets", scenePresetHint:"Four one-tap night, glass, Monet, and compact themes", presetNight:"Night Emerald", presetGlass:"MIUIX Glass", presetMonet:"Material You", presetCompact:"Compact Pro", motionLevel:"Motion level", motionHint:"Spring, simple, or reduced; respects system reduced motion", motionSpring:"Spring", motionSimple:"Simple", motionReduced:"Reduced", densityLevel:"List density", densityHint:"Comfortable whitespace or more on one screen", densityComfort:"Comfortable", densityCompact:"Compact", umountPageTitle:"Umount whitelist", umountPageHint:"Only ordinary apps with UID 10000–89999; * and system UIDs are forbidden", umountSelected:"Selected", umountHotDone:"Applied instantly", umountNoApps:"No app matches the safety guard",
     scopeSyncTitle:"Scope Sync", expandExternal:"Auto-sync external module scopes", expandExternalHint:"When on, sync ordinary apps configured by third-party modules; when off, sync Vector scopes only", expandExternalSaved:"Toggled; zero-downtime reload triggered", expandExternalFail:"Toggle failed: ",
     syncScope:"Sync & Hot Reload", syncing:"Synchronizing scope...", syncDone:"Scope synced and hot-reloaded", syncFail:"Sync failed: ",
     diagExport:"Export diagnostics", diagExporting:"Building sanitized diagnostics...", diagExported:"Saved to", diagExportFail:"Export failed: ", diagPrivacy:"No serial, IMEI, MAC, or other personal identifiers",
     appearance:"Appearance & Color Engine", uiStyle:"UI Style", uiStyleHint:"MIUIX translucent glass by default, Material 3 optional",
-    themeMode:"Theme Mode", themeModeHint:"Follow system, OLED dark, or light",
-    themeSystem:"System", themeDark:"Dark (OLED)", themeLight:"Light",
+    themeMode:"Theme Mode", themeModeHint:"Follow system, Night Emerald, or light",
+    themeSystem:"System", themeDark:"Dark (Night Emerald)", themeLight:"Light",
     colorStyle:"Color Style", colorStyleHint:"Dynamic hue and translucent atmosphere", accentColor:"Accent Color",
     general:"General & Safety", language:"Language", languageHint:"简体中文 / 繁體中文 / English / 日本語",
     bootGuard:"Auto-disable after one failed boot", bootGuardHint:"Enforced by boot_guard.cnt and the disable file",
@@ -1117,13 +1459,13 @@ var I18N = {
     scopeRestoreAuto:"自動分類に戻す", scopeRestoreHint:"現在の手動スコープを削除し、分類ルールで再生成します。", scopeRestoreDone:"自動分類に戻し、反映しました", scopeRestoreFail:"自動分類への復元失敗: ",
     catKeymint:"鍵/システム", catApplist:"アプリ非表示", catSeccomp:"Seccomp フィルタ", catMedia:"ストレージ / MediaProvider", catGeneric:"汎用モジュール",
     scopeEntriesHint:"タップして現在の有効スコープを読み取り専用で表示", umountTitle:"精密アンマウント", umountDefault:"精密アンマウント：既定で無効", umountWhitelist:"精密アンマウント：ホワイトリスト ", umountCount:" · アンマウント ", umountTimes:" 回", umountHintOff:"umount.list は未適用", umountHintOn:"ホワイトリストアンマウント有効", scopeActiveUnit:"件有効", noMatch:"一致する項目がありません", emptyList:"リストは空です",
-    scopeReadonly:"読み取り専用", scopeReadonlyHint:"root 側の scope_detail.state を参照。閲覧のみで、追加・編集・削除はできません。", scopeUid:"UID",
+    scopeReadonly:"読み取り専用", scopeReadonlyHint:"root 側の scope_detail.state を参照。閲覧のみで、追加・編集・削除はできません。", scopeUid:"UID", uidShort:"UID", sameUid:"同一 UID", filterAll:"すべて", filterSelected:"選択済み", filterUser:"ユーザーアプリ", manualToggle:"手動入力", manualHint:"パッケージ名または uid:xxxx", uidSearchHint:"アプリ名・パッケージ名・UID を検索…", scenePreset:"シーンプリセット", scenePresetHint:"夜景・透過・モネ・コンパクトの4テーマ", presetNight:"ナイトエメラルド", presetGlass:"MIUIX Glass", presetMonet:"Material You", presetCompact:"Compact Pro", motionLevel:"モーション", motionHint:"スプリング / シンプル / 低減。システム設定を尊重", motionSpring:"スプリング", motionSimple:"シンプル", motionReduced:"低減", densityLevel:"リスト密度", densityHint:"ゆったり、または一画面に多く", densityComfort:"ゆったり", densityCompact:"コンパクト", umountPageTitle:"アンマウント許可リスト", umountPageHint:"UID 10000–89999 の一般アプリのみ。* とシステム UID は禁止", umountSelected:"選択済み", umountHotDone:"即時反映済み", umountNoApps:"安全ガードに合うアプリがありません",
     scopeSyncTitle:"スコープ同期", expandExternal:"外部モジュールのスコープを自動同期", expandExternalHint:"有効時はサードパーティモジュールが設定した通常アプリも同期し、無効時は Vector スコープのみ同期します", expandExternalSaved:"切替済み。無停止リロードを実行しました", expandExternalFail:"切替失敗: ",
     syncScope:"同期してホットリロード", syncing:"スコープを同期中...", syncDone:"スコープを同期しホットリロードしました", syncFail:"同期失敗: ",
     diagExport:"診断パッケージを出力", diagExporting:"マスク済み診断を生成中...", diagExported:"保存先", diagExportFail:"出力失敗: ", diagPrivacy:"シリアル・IMEI・MAC などの個人識別子を含みません",
     appearance:"外観とカラーエンジン", uiStyle:"UI スタイル", uiStyleHint:"既定は MIUIX 透過ガラス、Material 3 へ切替可能",
-    themeMode:"テーマ", themeModeHint:"システム連動・OLED ダーク・ライト",
-    themeSystem:"システム連動", themeDark:"ダーク (OLED)", themeLight:"ライト",
+    themeMode:"テーマ", themeModeHint:"システム連動・ナイトエメラルド・ライト",
+    themeSystem:"システム連動", themeDark:"ダーク (ナイトエメラルド)", themeLight:"ライト",
     colorStyle:"カラー展開", colorStyleHint:"動的色相と透過アンビエント設定", accentColor:"アクセント色",
     general:"一般と保護", language:"表示言語", languageHint:"简体中文 / 繁體中文 / English / 日本語",
     bootGuard:"起動失敗 1 回で自動停止", bootGuardHint:"boot_guard.cnt と disable ファイルで制御",
@@ -1149,6 +1491,16 @@ var STATE = {
   accent: "blue",
   scopeQuery: "",
   pkgMap: {},
+  uidMap: {},
+  iconMap: {},
+  preset: "night",
+  motion: "spring",
+  density: "comfortable",
+  _lastDark: null,
+  _prefsDirty: false,
+  _prefsLoading: false,
+  _prefsApplying: false,
+  umount: null,
   home: null,
   modules: null,
   scope: null,
@@ -1160,7 +1512,7 @@ var STATE = {
   scopeStamp: []
 };
 
-var execSeq = 0;
+var execSeq = 0, uidPromise = null;
 var toastTimer = null;
 
 function lsGet(k, def){
@@ -1168,6 +1520,101 @@ function lsGet(k, def){
 }
 function lsSet(k, v){
   try { localStorage.setItem(k, v); } catch(e) {}
+}
+
+/* v0.5.1-R3：WebUI 外观偏好双层持久化（localStorage L1 + /data/adb/zloader-vector/webui_prefs.conf L2） */
+var PREF_KEYS = ["lang", "ui_style", "theme", "color_style", "accent", "preset", "motion", "density"];
+var PREF_STATE = {
+  lang: "lang", ui_style: "uiStyle", theme: "themeMode", color_style: "colorStyle",
+  accent: "accent", preset: "preset", motion: "motion", density: "density"
+};
+var PREF_LS = {
+  lang: "zl_lang", ui_style: "zl_ui_style", theme: "zl_theme", color_style: "zl_color_style",
+  accent: "zl_accent", preset: "zl_preset", motion: "zl_motion", density: "zl_density"
+};
+var _prefsWriteChain = Promise.resolve();
+
+function hasRootBridge(){
+  try { return typeof ksu !== "undefined" && ksu && typeof ksu.exec === "function"; }
+  catch(e) { return false; }
+}
+function prefValueOk(key, v){
+  if (typeof v !== "string" || !/^[A-Za-z0-9_-]+$/.test(v)) return false;
+  if (key === "lang") return !!I18N[v];
+  if (key === "ui_style") return v === "miuix" || v === "m3";
+  if (key === "theme") return v === "dark" || v === "light" || v === "system";
+  if (key === "color_style") return COLOR_STYLES.some(function(s){ return s.id === v; });
+  if (key === "accent") return ACCENTS.some(function(a){ return a.id === v; });
+  if (key === "preset") return v === "night" || v === "glass" || v === "monet" || v === "compact";
+  if (key === "motion") return v === "spring" || v === "simple" || v === "subtle" || v === "reduced";
+  if (key === "density") return v === "comfortable" || v === "compact";
+  return false;
+}
+function prefsSnapshot(){
+  var p = {};
+  PREF_KEYS.forEach(function(k){ p[k] = String(STATE[PREF_STATE[k]]); });
+  /* 磁盘契约使用 subtle；前端历史值 simple 归一化写入，读取时再还原。 */
+  if (p.motion === "simple") p.motion = "subtle";
+  return p;
+}
+function prefsValid(p){
+  return !!p && PREF_KEYS.every(function(k){ return prefValueOk(k, p[k]); });
+}
+function writeDiskPrefs(p){
+  if (!hasRootBridge()) return Promise.resolve(false);
+  var fmt = "lang=%s\\nui_style=%s\\ntheme=%s\\ncolor_style=%s\\naccent=%s\\npreset=%s\\nmotion=%s\\ndensity=%s\\n";
+  var args = PREF_KEYS.map(function(k){ return "'" + p[k] + "'"; }).join(" ");
+  var tmp = PREFS_CONF + ".tmp";
+  var cmd = "mkdir -p '" + VARDIR + "' && printf '" + fmt + "' " + args +
+    " > '" + tmp + "' && chmod 0644 '" + tmp + "' && mv -f '" + tmp + "' '" + PREFS_CONF + "'";
+  return sh(cmd).then(function(r){ return r.errno === 0; }).catch(function(){ return false; });
+}
+function saveDiskPrefs(){
+  STATE._prefsDirty = true;
+  if (!hasRootBridge()) return Promise.resolve(false);
+  var p = prefsSnapshot();
+  if (!prefsValid(p)) return Promise.resolve(false);
+  _prefsWriteChain = _prefsWriteChain.then(function(){ return writeDiskPrefs(p); },
+                                           function(){ return writeDiskPrefs(p); });
+  return _prefsWriteChain;
+}
+function loadDiskPrefs(){
+  if (STATE._prefsLoading || !hasRootBridge()) return Promise.resolve(false);
+  STATE._prefsLoading = true;
+  return sh("cat '" + PREFS_CONF + "' 2>/dev/null || true").then(function(r){
+    STATE._prefsLoading = false;
+    if (STATE._prefsDirty || !r || r.errno !== 0) return false;
+    var disk = {};
+    String(r.stdout || "").split(/\r?\n/).forEach(function(line){
+      var pos = line.indexOf("=");
+      if (pos <= 0) return;
+      var k = line.slice(0, pos), v = line.slice(pos + 1).trim();
+      if (PREF_KEYS.indexOf(k) < 0 || !prefValueOk(k, v)) return;
+      disk[k] = v;
+    });
+    if (!Object.keys(disk).length) return false;
+    STATE._prefsApplying = true;
+    try {
+      PREF_KEYS.forEach(function(k){
+        if (!disk[k]) return;
+        var v = disk[k];
+        if (k === "motion" && v === "subtle") v = "simple";
+        STATE[PREF_STATE[k]] = v;
+        lsSet(PREF_LS[k], v);
+      });
+      /* 先同步上次深浅态，避免回填 theme=dark + preset=glass 时误触发自动 night。 */
+      STATE._lastDark = resolveDark();
+      applyI18n();
+      applyAppearance();
+      if (STATE.settings) renderSettings(STATE.settings);
+    } finally {
+      STATE._prefsApplying = false;
+    }
+    return true;
+  }).catch(function(){
+    STATE._prefsLoading = false;
+    return false;
+  });
 }
 
 function detectLang(){
@@ -1230,8 +1677,14 @@ function resolveDark(){
 }
 
 function applyAppearance(){
+  var _presetBefore = STATE.preset;
   var isDark = resolveDark();
   var root = document.documentElement;
+  if (STATE._lastDark !== null && isDark && !STATE._lastDark) {
+    STATE.preset = "night";
+    lsSet("zl_preset", "night");
+  }
+  STATE._lastDark = isDark;
   root.setAttribute("data-ui", STATE.uiStyle);
   root.setAttribute("data-theme", isDark ? "dark" : "light");
   root.setAttribute("data-style", STATE.colorStyle);
@@ -1288,7 +1741,46 @@ function applyAppearance(){
   var lnEl = document.getElementById("val-lang");
   if (lnEl) lnEl.textContent = LANG_NAMES[STATE.lang] || STATE.lang;
 
+  root.setAttribute("data-preset", STATE.preset || "night");
+  root.setAttribute("data-motion", STATE.motion || "spring");
+  root.setAttribute("data-density", STATE.density || "comfortable");
+  var moEl = document.getElementById("val-motion");
+  if (moEl) moEl.textContent = STATE.motion === "reduced" ? t("motionReduced") : (STATE.motion === "simple" ? t("motionSimple") : t("motionSpring"));
+  var deEl = document.getElementById("val-density");
+  if (deEl) deEl.textContent = STATE.density === "compact" ? t("densityCompact") : t("densityComfort");
+
   renderSwatches();
+  renderPresets();
+  if (_presetBefore !== STATE.preset && !STATE._prefsApplying) saveDiskPrefs();
+}
+
+function renderPresets(){
+  var nodes = document.querySelectorAll("#preset-grid .preset-btn");
+  for (var i = 0; i < nodes.length; i++) nodes[i].classList.toggle("active", nodes[i].getAttribute("data-preset") === STATE.preset);
+}
+
+function setPreset(id){
+  STATE.preset = id;
+  lsSet("zl_preset", id);
+  applyAppearance();
+  saveDiskPrefs();
+  toast(t("saved"));
+}
+
+function setMotion(id){
+  STATE.motion = id;
+  lsSet("zl_motion", id);
+  applyAppearance();
+  saveDiskPrefs();
+  toast(t("saved"));
+}
+
+function setDensity(id){
+  STATE.density = id;
+  lsSet("zl_density", id);
+  applyAppearance();
+  saveDiskPrefs();
+  toast(t("saved"));
 }
 
 function renderSwatches(){
@@ -1345,7 +1837,17 @@ function sh(cmd){
   });
 }
 
-/* ================= Modal Sheet ================= */
+/* ================= Full-screen secondary page ================= */
+var _pageOpen = false, _pagePushed = false;
+function setPageAction(label, fn, dirty){
+  STATE.pageAction = fn || null;
+  var btn = document.getElementById("sheet-action");
+  if (!btn) return;
+  btn.hidden = !fn;
+  btn.classList.toggle("show", !!fn);
+  btn.classList.toggle("dirty", !!dirty);
+  btn.textContent = label || t("scopeSave");
+}
 function openSheet(title, htmlOrText, isHtml){
   document.getElementById("sheet-title").textContent = title;
   var body = document.getElementById("sheet-body");
@@ -1354,13 +1856,34 @@ function openSheet(title, htmlOrText, isHtml){
   body.onchange = null;
   if (isHtml) body.innerHTML = htmlOrText;
   else body.innerHTML = '<pre class="sheet-pre">' + esc(htmlOrText) + '</pre>';
-  document.getElementById("sheet-overlay").classList.add("show");
+  setPageAction(null);
+  var ov = document.getElementById("sheet-overlay");
+  ov.classList.remove("closing");
+  ov.classList.add("show");
+  _pageOpen = true;
+  if (!_pagePushed && window.history && history.pushState) {
+    try { history.pushState({ zlPage: 1 }, "", ""); _pagePushed = true; } catch(e) {}
+  }
 }
-function closeSheet(){
-  document.getElementById("sheet-overlay").classList.remove("show");
+function closeSheet(fromHistory){
+  var ov = document.getElementById("sheet-overlay");
+  if (!_pageOpen) { ov.classList.remove("show", "closing"); return; }
+  _pageOpen = false;
+  ov.classList.remove("show");
+  ov.classList.add("closing");
+  setTimeout(function(){ if (!_pageOpen) ov.classList.remove("closing"); }, 260);
   STATE.scopeQuery = "";
   STATE.moduleScope = null;
+  STATE.umount = null;
+  setPageAction(null);
+  if (!fromHistory && _pagePushed) {
+    _pagePushed = false;
+    try { history.back(); } catch(e) {}
+  }
 }
+window.addEventListener("popstate", function(){
+  if (_pageOpen) closeSheet(true);
+});
 
 /* ================= 1. Home ================= */
 function homeCmd(){
@@ -1401,7 +1924,7 @@ function parseHome(out){
     running:false, disabled:false, watchdog:false, trying:false,
     bootGuard:0, bootTrip:false, conflict:false, conflictMods:"",
     useSysFlag:false, mode:"unknown", circuit:false, scopeCount:0,
-    crashCount:0, loaderMode:"elf_loader", version:"v0.5.0", uprobe:false, arch:"64",
+    crashCount:0, loaderMode:"elf_loader", version:"v0.5.1", uprobe:false, arch:"64",
     lifecycle:"unknown", reloadCount:0, nestedSkipped:0,
     telemRaw:"", telem:parseTelem(""),
     umountScope:0, umountOk:0,
@@ -1424,7 +1947,7 @@ function parseHome(out){
     d.scopeCount = parseInt(f[11], 10) || 0;
     d.crashCount = parseInt(f[12], 10) || 0;
     d.loaderMode = f[13] || "elf_loader";
-    d.version = f[14] || "v0.5.0";
+    d.version = f[14] || "v0.5.1";
     d.uprobe = f[15] === "1";
     d.arch = f[16] === "32" ? "64+32-bit" : "64-bit";
     d.lifecycle = f[17] || "unknown";
@@ -1523,7 +2046,7 @@ function renderHome(d){
   }
   document.getElementById("hero-orb").innerHTML = orbSvg;
   document.getElementById("hero-title").textContent = title;
-  document.getElementById("hero-meta").textContent = (d.version || "v0.5.0") + " · " + d.arch + " · " + (d.mode || "tracepoint")
+  document.getElementById("hero-meta").textContent = (d.version || "v0.5.1") + " · " + d.arch + " · " + (d.mode || "tracepoint")
       + " · " + (d.lifecycle || "unknown") + " · reload=" + (d.reloadCount || 0) + " · nested=" + (d.nestedSkipped || 0);
 
   var modeText = d.mode || "tracepoint";
@@ -1591,7 +2114,7 @@ function loadManagerStatus(){
 function loadHome(){
   return sh(homeCmd()).then(function(r){
     if (r.errno === 127) {
-      STATE.home = { running:true, disabled:false, watchdog:false, trying:false, bootGuard:0, bootTrip:false, conflict:false, conflictMods:"", useSysFlag:false, mode:"tracepoint", circuit:false, scopeCount:28, crashCount:0, loaderMode:"elf_loader", version:"v0.5.0", uprobe:false, arch:"64+32-bit",
+      STATE.home = { running:true, disabled:false, watchdog:false, trying:false, bootGuard:0, bootTrip:false, conflict:false, conflictMods:"", useSysFlag:false, mode:"tracepoint", circuit:false, scopeCount:28, crashCount:0, loaderMode:"elf_loader", version:"v0.5.1", uprobe:false, arch:"64+32-bit",
         lifecycle:"unknown", reloadCount:0, nestedSkipped:0, telemRaw:"", telem:parseTelem(""), forceUprobe:false, forceUprobeReason:"" };
       renderHome(STATE.home);
       loadManagerStatus();
@@ -2041,13 +2564,6 @@ function scopeModeButton(mode, s){
     '<b>' + esc(label) + '</b><span>' + esc(scopeModeDesc(mode)) + '</span></button>';
 }
 
-function scopeChip(label, kind, value, sub){
-  return '<span class="scope-chip" title="' + esc(sub || value || label) + '">' +
-    '<span class="scope-chip-label">' + esc(label) + '</span>' +
-    (sub ? '<span class="scope-chip-sub">' + esc(sub) + '</span>' : '') +
-    '<button data-module-scope-remove="' + esc(kind) + '" data-module-scope-value="' + esc(value) + '" aria-label="remove">×</button></span>';
-}
-
 function appLabelForPkg(pkg, list){
   var p = String(pkg || "");
   var arr = list || [];
@@ -2060,15 +2576,42 @@ function appLabelForPkg(pkg, list){
 
 function moduleAppList(s){
   var out = [];
-  function add(pkg, label){
+  function add(pkg, label, uid){
     if (!validScopePkg(pkg)) return;
     for (var i = 0; i < out.length; i++) if (out[i].pkg === pkg) return;
-    out.push({ pkg:pkg, label:String(label || appLabelForPkg(pkg, s.appList) || pkg) });
+    out.push({ pkg:pkg, label:String(label || appLabelForPkg(pkg, s.appList) || pkg), uid:String(uid || STATE.uidMap[pkg] || "") });
   }
-  (s.appList || []).forEach(function(x){ if (x && x.pkg) add(x.pkg, x.label); });
+  (s.appList || []).forEach(function(x){ if (x && x.pkg) add(x.pkg, x.label, x.uid); });
   (s.apps || []).forEach(function(p){ add(p, appLabelForPkg(p, s.appList)); });
   (s.packages || []).forEach(function(p){ add(p, appLabelForPkg(p, s.appList)); });
   return out;
+}
+
+function appUidOf(pkg, list){
+  if (pkg === "system_server") return "1000";
+  var arr = list || [];
+  for (var i = 0; i < arr.length; i++) if (arr[i] && arr[i].pkg === pkg && arr[i].uid) return String(arr[i].uid);
+  return String(STATE.uidMap[pkg] || "");
+}
+
+function uidCountMap(list){
+  var m = {};
+  (list || []).forEach(function(a){ var u = String(a.uid || ""); if (u) m[u] = (m[u] || 0) + 1; });
+  return m;
+}
+
+function appRowHtml(a, selected, s, systemRow){
+  var pkg = a.pkg, label = a.label || pkg, uid = a.uid || appUidOf(pkg, s._allApps);
+  var shared = !systemRow && uid && s._uids[uid] > 1;
+  var icon = appIconHtml(pkg, label);
+  var check = systemRow
+    ? '<input class="app-check" type="checkbox" data-scope-system="1"' + (selected ? ' checked' : '') + '>'
+    : '<input class="app-check" type="checkbox" data-scope-pkg="' + esc(pkg) + '"' + (selected ? ' checked' : '') + '>';
+  return '<label class="app-row" data-pkg="' + esc(pkg) + '">' + icon +
+    '<div class="app-main"><div class="app-name-row"><span class="app-name">' + esc(label) + '</span>' +
+      (uid ? '<span class="uid-pill">' + esc(t("uidShort")) + ' ' + esc(uid) + '</span>' : '') +
+      (shared ? '<span class="same-uid">' + esc(t("sameUid")) + '</span>' : '') +
+    '</div><div class="app-pkg">' + esc(pkg) + '</div></div>' + check + '</label>';
 }
 
 function moduleAppSorted(list, selected){
@@ -2083,97 +2626,101 @@ function moduleAppSorted(list, selected){
   });
 }
 
-function scopeSelectedChips(s){
-  var chips = [];
-  s.packages.forEach(function(p){
-    var label = appLabelForPkg(p, s.appList);
-    chips.push(scopeChip(label, "pkg", p, label !== p ? p : ""));
-  });
-  if (s.system) chips.push(scopeChip(t("scopeSystemServer"), "system", "", ""));
-  s.extras.forEach(function(u){ chips.push(scopeChip(u, "uid", u, "")); });
-  return chips.length ? '<div class="scope-selected-chips">' + chips.join("") + '</div>' : '';
-}
-
 function scopeAppsInner(s){
   var all = moduleAppSorted(moduleAppList(s), s.packages);
+  s._allApps = all;
+  s._uids = uidCountMap(all);
   var q = (s.query || "").trim().toLowerCase();
-  var shown = all.filter(function(a){
-    return !q || String(a.label || "").toLowerCase().indexOf(q) >= 0 || String(a.pkg || "").toLowerCase().indexOf(q) >= 0;
-  });
-  var html = "";
-  if (s.mode === "scoped" || s.mode === "system") {
-    html += '<div class="scope-app">' +
-      '<input type="checkbox" data-scope-system="1"' + (s.system || s.mode === "system" ? ' checked' : '') + '>' +
-      '<div class="scope-body"><div class="scope-name">' + esc(t("scopeSystemServer")) + '</div>' +
-      '<div class="scope-pkg">system_server · uid:1000</div></div></div>';
+  var filter = s.filter || "all";
+  var rows = [];
+  var systemPkg = { pkg:"system_server", label:t("scopeSystemServer"), uid:"1000" };
+  var match = function(a){
+    var uid = String(a.uid || appUidOf(a.pkg, all));
+    return !q || String(a.label || "").toLowerCase().indexOf(q) >= 0
+      || String(a.pkg || "").toLowerCase().indexOf(q) >= 0
+      || uid.toLowerCase().indexOf(q.replace(/^uid:/, "")) >= 0;
+  };
+  if (s.mode === "system" || s.mode === "scoped") {
+    if (filter !== "user" && match(systemPkg)) rows.push(appRowHtml(systemPkg, s.system || s.mode === "system", s, true));
   }
   if (s.mode === "scoped") {
-    shown.forEach(function(a){
-      var pkg = a.pkg, label = a.label || pkg;
-      html += '<label class="scope-app"><input type="checkbox" data-scope-pkg="' + esc(pkg) + '"' +
-        (s.packages.indexOf(pkg) >= 0 ? ' checked' : '') + '>' +
-        '<div class="scope-body"><div class="scope-name">' + esc(label) + '</div>' +
-        (label !== pkg ? '<div class="scope-pkg">' + esc(pkg) + '</div>' : '') +
-        '</div></label>';
-    });
-    if (!shown.length && !s.appsLoading) {
-      html += '<div class="scope-empty">' + esc(all.length ? t("noMatch") : t("scopeNoApps")) + '</div>';
-    }
-    if (s.appsLoading) html += '<div class="scope-empty">' + esc(t("scopeAppsLoading")) + '</div>';
+    all.filter(function(a){
+      if (filter === "selected" && s.packages.indexOf(a.pkg) < 0) return false;
+      return match(a);
+    }).forEach(function(a){ rows.push(appRowHtml(a, s.packages.indexOf(a.pkg) >= 0, s, false)); });
   }
-  return html;
+  if (!rows.length && !s.appsLoading) return '<div class="app-list-empty">' + esc(all.length ? t("noMatch") : t("scopeNoApps")) + '</div>';
+  return rows.join("");
 }
-
 function renderModuleScopeApps(){
   var el = document.getElementById("scope-app-list");
   if (!el || !STATE.moduleScope) return;
-  el.innerHTML = scopeAppsInner(STATE.moduleScope);
+  var s = STATE.moduleScope;
+  el.innerHTML = scopeAppsInner(s);
+  var head = document.getElementById("scope-list-count");
+  if (head) head.textContent = (s.filter === "selected" ? t("filterSelected") : t("filterAll")) + " · " + (s._allApps || []).length;
+  observeIcons();
+}
+
+function pageModeLabel(mode){
+  if (mode === "system") return t("scopeSystem");
+  if (mode === "scoped") return t("scopeScoped");
+  if (mode === "none") return t("scopeNone");
+  return t("scopeGlobal");
 }
 
 function renderModuleScope(){
   var s = STATE.moduleScope;
   if (!s) return;
-  var body = document.getElementById("sheet-body");
-  var editor = "";
-  if (s.mode === "scoped") {
-    editor = scopeSelectedChips(s) +
-      '<div class="scope-tools"><input class="search-input" id="scope-app-search" type="search" autocomplete="off" placeholder="' +
-        esc(t("scopeSearchApp")) + '" value="' + esc(s.query || "") + '"></div>' +
-      '<div class="scope-manual"><input class="search-input" id="scope-manual-pkg" type="text" autocomplete="off" placeholder="' +
-        esc(t("scopeManualPkg")) + '"><button class="btn soft sm" id="scope-add-pkg">' + esc(t("scopeAddPkg")) + '</button></div>' +
-      '<div class="scope-app-list" id="scope-app-list">' + scopeAppsInner(s) + '</div>';
-  } else if (s.mode === "system") {
-    editor = '<div class="scope-app-list" id="scope-app-list">' + scopeAppsInner(s) + '</div>';
+  s.filter = s.filter || "all";
+  var selected = s.packages.length + (s.system ? 1 : 0) + s.extras.length;
+  setPageAction(t("scopeSave") + (selected ? " · " + selected : ""), saveModuleScope, selected > 0);
+  var modes = ["global","system","scoped","none"].map(function(mode){
+    return '<button class="page-mode' + (s.mode === mode ? ' active' : '') + '" data-scope-mode="' + mode + '">' + esc(pageModeLabel(mode)) + '</button>';
+  }).join("");
+  var tools = "";
+  if (s.mode === "scoped" || s.mode === "system") {
+    tools = '<div class="search-tools"><div class="search-wrap">' +
+      '<svg class="search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>' +
+      '<input class="search-input" id="scope-app-search" type="search" autocomplete="off" placeholder="' + esc(t("uidSearchHint")) + '" value="' + esc(s.query || "") + '"></div>' +
+      '<button class="tool-plus" id="scope-manual-toggle" aria-label="' + esc(t("manualToggle")) + '">+</button></div>' +
+      '<div class="filter-row"><button class="filter-pill' + (s.filter === "all" ? ' active' : '') + '" data-scope-filter="all">' + esc(t("filterAll")) + '</button>' +
+      '<button class="filter-pill' + (s.filter === "selected" ? ' active' : '') + '" data-scope-filter="selected">' + esc(t("filterSelected")) + '</button>' +
+      '<button class="filter-pill' + (s.filter === "user" ? ' active' : '') + '" data-scope-filter="user">' + esc(t("filterUser")) + '</button></div>' +
+      (s.manualOpen ? '<div class="manual-row"><input class="search-input" id="scope-manual-pkg" type="text" autocomplete="off" placeholder="' + esc(t("manualHint")) + '"><button class="btn soft sm" id="scope-add-pkg">' + esc(t("scopeAddPkg")) + '</button></div>' : '');
   }
-  body.innerHTML = '<div class="scope-readonly-hint">' + esc(s.id) + ' · ' + esc(scopeModeDesc(s.mode)) + '</div>' +
-    '<div class="scope-mode-grid">' + scopeModeButton("global", s) + scopeModeButton("system", s) +
-      scopeModeButton("scoped", s) + scopeModeButton("none", s) + '</div>' + editor +
+  var content = "";
+  if (s.mode === "scoped" || s.mode === "system") {
+    content = tools +
+      '<div class="app-list-head"><span id="scope-list-count">' + esc(s.filter === "selected" ? t("filterSelected") : t("filterAll")) + '</span><span>' + (s.mode === "system" ? esc(t("scopeSystemHint")) : esc(t("scopeScopedHint"))) + '</span></div>' +
+      '<div class="app-list scope-app-list" id="scope-app-list">' + (s.appsLoading ? '<div class="shimmer"></div><div class="shimmer"></div><div class="shimmer"></div>' : scopeAppsInner(s)) + '</div>';
+  } else {
+    content = '<div class="umount-hero"><b>' + esc(pageModeLabel(s.mode)) + '</b><span>' + esc(scopeModeDesc(s.mode)) + '</span></div>' +
+      '<div class="app-list-empty">' + esc(s.mode === "none" ? t("scopeNoneHint") : t("scopeGlobalHint")) + '</div>';
+  }
+  var body = document.getElementById("sheet-body");
+  body.innerHTML = '<div class="page-kicker">ZLoader-Vega · Scope</div><div class="page-title">' + esc(s.id) + '</div>' +
+    '<div class="page-sub">' + esc(scopeModeDesc(s.mode)) + '</div>' +
+    '<div class="page-mode-grid">' + modes + '</div>' +
+    content +
     '<div class="scope-restore-row"><div class="scope-restore-hint">' + esc(t("scopeRestoreHint")) + '</div>' +
-      '<button class="btn sm" id="scope-restore-auto">' + esc(t("scopeRestoreAuto")) + '</button></div>' +
-    '<div class="scope-save-row"><button class="btn primary" id="scope-save-btn">' + esc(t("scopeSave")) +
-      '</button><button class="btn" id="scope-cancel-btn">' + esc(t("cancel")) + '</button></div>';
-
+      '<button class="btn sm" id="scope-restore-auto">' + esc(t("scopeRestoreAuto")) + '</button></div>';
   body.onclick = function(ev){
     var mb = ev.target.closest("[data-scope-mode]");
     if (mb) { s.mode = mb.getAttribute("data-scope-mode"); renderModuleScope(); return; }
-    var rm = ev.target.closest("[data-module-scope-remove]");
-    if (rm) {
-      var kind = rm.getAttribute("data-module-scope-remove"), val = rm.getAttribute("data-module-scope-value");
-      if (kind === "pkg") s.packages = s.packages.filter(function(p){ return p !== val; });
-      else if (kind === "uid") s.extras = s.extras.filter(function(u){ return u !== val; });
-      else s.system = false;
-      renderModuleScope();
-      return;
-    }
+    var fb = ev.target.closest("[data-scope-filter]");
+    if (fb) { s.filter = fb.getAttribute("data-scope-filter"); renderModuleScope(); return; }
+    if (ev.target.closest("#scope-manual-toggle")) { s.manualOpen = !s.manualOpen; renderModuleScope(); return; }
     if (ev.target.closest("#scope-add-pkg")) {
       var inp = document.getElementById("scope-manual-pkg");
-      var pkg = inp ? inp.value.trim() : "";
-      if (!validScopePkg(pkg)) return toast(t("scopeInvalidPkg"));
-      if (s.packages.indexOf(pkg) < 0) s.packages.push(pkg);
-      renderModuleScope();
-      return;
+      var val = inp ? inp.value.trim() : "";
+      if (validScopeUid(val)) {
+        if (s.extras.indexOf(val) < 0) s.extras.push(val);
+      } else if (validScopePkg(val)) {
+        if (s.packages.indexOf(val) < 0) s.packages.push(val);
+      } else return toast(t("scopeInvalidPkg"));
+      s.manualOpen = false; renderModuleScope(); return;
     }
-    if (ev.target.closest("#scope-save-btn")) return saveModuleScope();
     if (ev.target.closest("#scope-restore-auto")) return restoreAutoScope(s.id);
     if (ev.target.closest("#scope-cancel-btn")) return closeSheet();
   };
@@ -2187,8 +2734,7 @@ function renderModuleScope(){
     if (ev.target.hasAttribute("data-scope-system")) {
       if (s.mode === "system") { s.mode = "scoped"; s.system = true; }
       else s.system = ev.target.checked;
-      renderModuleScope();
-      return;
+      renderModuleScope(); return;
     }
     var pkg = ev.target.getAttribute && ev.target.getAttribute("data-scope-pkg");
     if (pkg) {
@@ -2197,54 +2743,116 @@ function renderModuleScope(){
       renderModuleScope();
     }
   };
+  observeIcons();
 }
 
 function packageEntriesFromInfo(info){
   var arr = normalizePkgList(info), out = [];
+  if (!arr && info && typeof info === "object" && info.packages) arr = normalizePkgList(info.packages);
   (arr || []).forEach(function(x){
     var p = typeof x === "string" ? x : (x && (x.packageName || x.pkg || x.name));
     var label = (x && typeof x === "object") ? (x.appLabel || x.label || x.appName || "") : "";
+    var uid = (x && typeof x === "object") ? (x.uid || x.uidOf || x.userId || "") : "";
+    var icon = (x && typeof x === "object") ? iconSrc(x.icon || x.iconBase64 || x.appIcon || x.iconData) : "";
     if (!validScopePkg(p)) return;
-    for (var i = 0; i < out.length; i++) if (out[i].pkg === p) return;
-    out.push({ pkg:p, label:String(label || "") });
+    for (var i = 0; i < out.length; i++) if (out[i].pkg === p) {
+      if (!out[i].uid && uid) out[i].uid = String(uid);
+      if (!out[i].label && label) out[i].label = String(label);
+      if (!out[i].icon && icon) out[i].icon = String(icon);
+      return;
+    }
+    out.push({ pkg:p, label:String(label || ""), uid:String(uid || ""), icon:icon || "" });
   });
   return out;
 }
 
+function validAppUid(uid){
+  uid = String(uid || "");
+  if (!/^[0-9]+$/.test(uid)) return false;
+  var n = +uid;
+  return n >= 10000 && n <= 99999;
+}
+
+function parseUidMapOutput(out){
+  var map = {};
+  (out || "").split("\n").forEach(function(line){
+    var l = line.trim();
+    if (!l) return;
+    if (l.indexOf("PKG|") === 0) {
+      var p = l.split("|");
+      if (p.length >= 3 && validScopePkg(p[1]) && validAppUid(p[2])) map[p[1]] = String(p[2]);
+      return;
+    }
+    if (l.indexOf("package:") === 0) l = l.slice(8);
+    var uidm = l.match(/\buid:(\d+)\b/);
+    if (!uidm) return;
+    var pkg = l.split(/\s+/)[0];
+    if (validScopePkg(pkg) && validAppUid(uidm[1])) map[pkg] = uidm[1];
+  });
+  return map;
+}
+
+function loadUidMap(force){
+  if (uidPromise && !force) return uidPromise;
+  uidPromise = new Promise(function(resolve){
+    var cmd = "pm list packages -U -3 2>/dev/null; if [ -r /data/system/packages.list ]; then while read -r _p _u _r; do echo \"PKG|$_p|$_u\"; done < /data/system/packages.list; fi";
+    sh(cmd).then(function(r){
+      var map = parseUidMapOutput(r.stdout || "");
+      for (var p in map) if (map.hasOwnProperty(p)) STATE.uidMap[p] = map[p];
+      resolve(map);
+    }).catch(function(){ resolve({}); });
+  });
+  return uidPromise;
+}
+
 function modulePmEntries(){
-  return new Promise(function(resolve){
-    sh("pm list packages -3").then(function(r){
-      var entries = [];
-      (r.stdout || "").split("\n").forEach(function(line){
-        var l = line.trim();
-        if (l.indexOf("package:") === 0) l = l.slice(8);
-        if (validScopePkg(l)) {
-          var exists = false;
-          for (var i = 0; i < entries.length; i++) if (entries[i].pkg === l) { exists = true; break; }
-          if (!exists) entries.push({ pkg:l, label:"" });
-        }
-      });
+  return loadUidMap(true).then(function(map){
+    var entries = [];
+    for (var p in map) if (map.hasOwnProperty(p) && validScopePkg(p) && validAppUid(map[p])) {
+      entries.push({ pkg:p, label:"", uid:String(map[p]) });
+    }
+    if (entries.length) {
       entries.sort(function(a, b){ return a.pkg < b.pkg ? -1 : a.pkg > b.pkg ? 1 : 0; });
-      resolve(entries);
-    }).catch(function(){ resolve([]); });
+      return entries;
+    }
+    return new Promise(function(resolve){
+      sh("pm list packages -3").then(function(r){
+        var out = [];
+        (r.stdout || "").split("\n").forEach(function(line){
+          var l = line.trim();
+          if (l.indexOf("package:") === 0) l = l.slice(8);
+          if (validScopePkg(l)) out.push({ pkg:l, label:"", uid:String(STATE.uidMap[l] || "") });
+        });
+        resolve(out);
+      }).catch(function(){ resolve([]); });
+    });
   });
 }
 
 function moduleUserPackages(){
   var api = null;
   try { api = (typeof ksu !== "undefined" && ksu) ? ksu : (window.ksu || null); } catch(e) {}
-  if (api && typeof api.getPackagesInfo === "function" && typeof api.listPackages === "function") {
-    try {
-      var direct = api.listPackages("user");
-      return Promise.resolve(direct).then(function(raw){
-        var entries = packageEntriesFromInfo(raw);
-        return entries.length ? entries : modulePmEntries();
-      }).catch(function(){ return modulePmEntries(); });
-    } catch(e) {}
+  var direct = null;
+  if (api && typeof api.getPackagesInfo === "function") {
+    try { direct = api.getPackagesInfo(); } catch(e) {}
+  }
+  if (!direct && api && typeof api.listPackages === "function") {
+    try { direct = api.listPackages("user"); } catch(e) {}
+  }
+  if (direct) {
+    return Promise.resolve(direct).then(function(raw){
+      var entries = packageEntriesFromInfo(raw);
+      if (!entries.length) return modulePmEntries();
+      return loadUidMap().then(function(map){
+        entries.forEach(function(e){
+          if (!e.uid) e.uid = String((map && map[e.pkg]) || STATE.uidMap[e.pkg] || "");
+        });
+        return entries;
+      });
+    }).catch(function(){ return modulePmEntries(); });
   }
   return modulePmEntries();
 }
-
 function loadModuleAppLabels(pkgs){
   var need = (pkgs || []).filter(function(p){ return validScopePkg(p) && !STATE.pkgMap[p]; });
   if (!need.length) return Promise.resolve([]);
@@ -2257,7 +2865,9 @@ function loadModuleAppLabels(pkgs){
       if (!p) return;
       var name = p.packageName || p.pkg || p.name || "";
       var label = p.appLabel || p.label || p.appName || "";
+      var icon = iconSrc(p.icon || p.iconBase64 || p.appIcon || p.iconData);
       if (name && label) STATE.pkgMap[name] = String(label);
+      if (name && icon) STATE.iconMap[name] = icon;
     });
     return infos;
   });
@@ -2282,12 +2892,16 @@ function loadModuleScopeApps(){
       for (var i = 0; i < all.length; i++) if (all[i].pkg === p) { exists = true; break; }
       if (!exists) all.push({ pkg:p, label:"" });
     });
-    all.forEach(function(x){ if (x && x.pkg && x.label) STATE.pkgMap[x.pkg] = String(x.label); });
+    all.forEach(function(x){
+      if (!x || !x.pkg) return;
+      if (x.label) STATE.pkgMap[x.pkg] = String(x.label);
+      if (x.icon) STATE.iconMap[x.pkg] = iconSrc(x.icon);
+    });
     var names = all.map(function(x){ return x.pkg; });
     return loadModuleAppLabels(names).then(function(){
       var list = all.map(function(x){
         var label = appLabelForPkg(x.pkg, [{ pkg:x.pkg, label:x.label }]);
-        return { pkg:x.pkg, label:label };
+        return { pkg:x.pkg, label:label, uid:String(x.uid || STATE.uidMap[x.pkg] || "") };
       });
       list = moduleAppSorted(list, s.packages);
       STATE.moduleApps = list;
@@ -2308,7 +2922,7 @@ function loadModuleScopeApps(){
 function openModuleScope(id){
   if (!MOD_ID_RE.test(id)) return toast(t("badModuleId"));
   var m = STATE.modules && STATE.modules.mods.filter(function(x){ return x.id === id; })[0];
-  var s = { id:id, mode:"global", packages:[], extras:[], system:false, apps:[], appList:(STATE.moduleApps || []), appsLoading:false, query:"", origin:(m ? (m.scopeOrigin || "") : "") };
+  var s = { id:id, mode:"global", packages:[], extras:[], system:false, apps:[], appList:(STATE.moduleApps || []), appsLoading:false, query:"", filter:"all", manualOpen:false, origin:(m ? (m.scopeOrigin || "") : "") };
   STATE.moduleScope = s;
   openSheet((m ? m.name : id) + " · " + t("scopePanelTitle"), '<div class="empty">' + esc(t("loading")) + '</div>', true);
   sh(moduleScopeCmd(id)).then(function(r){
@@ -2355,13 +2969,14 @@ function saveModuleScope(){
   var bad = entries.filter(function(e){ return !(validScopePkg(e) || validScopeUid(e) || e === "system_server" || e === "@none"); });
   if (bad.length) return toast(t("scopeInvalidPkg"));
   toast(t("syncing"));
+  var started = Date.now(), applied = entries.length;
   sh(scopeSaveCmd(s.id, s.mode, entries)).then(function(r){
     if (r.errno === 127) return toast(t("noBridge"));
     if (r.errno !== 0 || (r.stdout || "").indexOf("SCOPE_OK") === -1) {
       return toast(t("scopeSaveFail") + (r.stderr || r.stdout || ""));
     }
     closeSheet();
-    toast(t("scopeSaved"));
+    toast(t("scopeSaved") + " · " + applied + " · " + (Date.now() - started) + "ms");
     loadScopeInit();
     loadModules();
     loadHome();
@@ -2464,15 +3079,243 @@ function appInitial(label, pkg){
   return w.slice(0, 2).toUpperCase();
 }
 
+/* v0.5.1-R2：首字徽章默认可见，8 组柔和渐变由包名稳定散列。 */
+var ICON_TONES = [
+  "linear-gradient(135deg,#6474ff,#8b5cf6)",
+  "linear-gradient(135deg,#34d399,#059669)",
+  "linear-gradient(135deg,#fbbf24,#f97316)",
+  "linear-gradient(135deg,#22d3ee,#3b82f6)",
+  "linear-gradient(135deg,#f472b6,#c084fc)",
+  "linear-gradient(135deg,#fb7185,#f43f5e)",
+  "linear-gradient(135deg,#a78bfa,#6366f1)",
+  "linear-gradient(135deg,#94a3b8,#64748b)"
+];
+function appIconTone(pkg){
+  var s = String(pkg || ""), h = 0;
+  for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return ICON_TONES[h % ICON_TONES.length];
+}
+function iconSrc(v){
+  if (typeof v !== "string") return "";
+  v = v.trim();
+  if (!v) return "";
+  if (v.indexOf("data:image/") === 0) return v;
+  if (/^(https?:\/\/|ksu:\/\/|file:\/\/|content:\/\/)/.test(v)) return v;
+  if (v.indexOf("base64:") === 0) v = v.slice(7);
+  var b64 = v.replace(/^data:.*?base64,/, "").replace(/\s+/g, "");
+  if (b64.length > 80 && /^[A-Za-z0-9+/=]+$/.test(b64)) return "data:image/png;base64," + b64;
+  return "";
+}
+function zlKsuApi(){
+  try { return (typeof ksu !== "undefined" && ksu) ? ksu : (window.ksu || null); } catch(e) { return null; }
+}
+
 function appIconHtml(pkg, label){
   var init = esc(appInitial(label, pkg));
-  if (!pkg || pkg === "*" || pkg.indexOf("uid:") === 0) {
-    return '<div class="app-icon-box">' + init + '</div>';
+  var tone = appIconTone(pkg);
+  if (pkg === "system_server" || pkg === "uid:1000") {
+    return '<div class="app-icon-box" title="system_server"><svg class="gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></div>';
   }
-  return '<div class="app-icon-box">' +
-    '<img class="app-icon" src="ksu://icon/' + encodeURIComponent(pkg) + '" loading="lazy" alt="" onerror="this.style.display=\'none\';this.nextElementSibling.style.display=\'flex\'">' +
-    '<span style="display:none;align-items:center;justify-content:center;width:100%;height:100%">' + init + '</span>' +
+  if (!pkg || pkg === "*" || pkg.indexOf("uid:") === 0) {
+    return '<div class="app-icon-box"><span class="app-icon-fallback" style="background:' + tone + '">' + init + '</span></div>';
+  }
+  var native = iconSrc(STATE.iconMap && STATE.iconMap[pkg]);
+  var stage = native ? "native" : "pending";
+  return '<div class="app-icon-box" data-pkg="' + esc(pkg) + '">' +
+    '<img class="app-icon" data-pkg="' + esc(pkg) + '" data-icon-stage="' + stage + '"' +
+      (native ? ' src="' + esc(native) + '"' : '') + ' loading="lazy" alt="" onload="zlIconLoaded(this)" onerror="zlIconFallback(this)">' +
+    '<span class="app-icon-fallback" style="background:' + tone + '">' + init + '</span>' +
   '</div>';
+}
+
+function clearIconTimer(img){
+  if (img && img._zlIconTimer) { clearTimeout(img._zlIconTimer); img._zlIconTimer = null; }
+}
+function setIconSrc(img, src, stage){
+  src = iconSrc(src);
+  if (!src) return false;
+  clearIconTimer(img);
+  img.setAttribute("data-icon-stage", stage);
+  img.style.display = "";
+  img.src = src;
+  if (stage === "ksu") {
+    img._zlIconTimer = setTimeout(function(){
+      if (img.getAttribute("data-icon-stage") === "ksu" && (!img.complete || img.naturalWidth === 0)) zlIconFallback(img);
+    }, 1500);
+  }
+  return true;
+}
+function finalIconFallback(img){
+  clearIconTimer(img);
+  img.setAttribute("data-icon-stage", "failed");
+  img.style.display = "none";
+  var box = img.parentNode;
+  if (box) box.classList.remove("icon-loaded");
+}
+function setKsuIcon(img){
+  var pkg = img.getAttribute("data-pkg") || "";
+  if (!pkg) { finalIconFallback(img); return; }
+  setIconSrc(img, "ksu://icon/" + encodeURIComponent(pkg), "ksu");
+}
+function tryPackageManagerIcon(img){
+  var pkg = img.getAttribute("data-pkg") || "";
+  try {
+    var api = window.$packageManager;
+    if (api && typeof api.getApplicationIcon === "function") {
+      var icon = api.getApplicationIcon(pkg);
+      if (icon && typeof icon.toDataURL === "function") icon = icon.toDataURL();
+      if (setIconSrc(img, iconSrc(icon), "pm")) return;
+    }
+  } catch(e) {}
+  setKsuIcon(img);
+}
+function zlIconLoaded(img){
+  if (!img || !img.complete || img.naturalWidth === 0) { zlIconFallback(img); return; }
+  clearIconTimer(img);
+  var box = img.parentNode;
+  if (box) box.classList.add("icon-loaded");
+}
+function zlIconFallback(img){
+  if (!img) return;
+  clearIconTimer(img);
+  var stage = img.getAttribute("data-icon-stage") || "";
+  if (stage === "native") { tryPackageManagerIcon(img); return; }
+  if (stage === "pm") { setKsuIcon(img); return; }
+  finalIconFallback(img);
+}
+/* 内联 onload/onerror 只能访问全局函数，显式导出闭包回调。 */
+window.zlIconLoaded = zlIconLoaded;
+window.zlIconFallback = zlIconFallback;
+function parseIconPayload(res, pkgs){
+  var out = {};
+  function add(p, v){ var s = iconSrc(v); if (p && s && validScopePkg(p)) out[p] = s; }
+  var obj = res;
+  if (typeof obj === "string") {
+    var direct = iconSrc(obj);
+    if (direct && pkgs.length === 1) { out[pkgs[0]] = direct; return out; }
+    try { obj = JSON.parse(obj); } catch(e) { return out; }
+  }
+  if (obj && obj.packages) obj = obj.packages;
+  if (Array.isArray(obj)) {
+    obj.forEach(function(x){
+      if (!x) return;
+      if (typeof x === "string") { if (pkgs.length === 1) add(pkgs[0], x); return; }
+      add(x.packageName || x.pkg || x.name, x.icon || x.iconBase64 || x.appIcon || x.iconData || x.data);
+    });
+    return out;
+  }
+  if (obj && typeof obj === "object") {
+    if (pkgs.length === 1 && (obj.icon || obj.iconBase64 || obj.appIcon)) {
+      add(pkgs[0], obj.icon || obj.iconBase64 || obj.appIcon);
+    }
+    Object.keys(obj).forEach(function(k){
+      var v = obj[k];
+      if (typeof v === "string") {
+        if (pkgs.indexOf(k) >= 0 || validScopePkg(k)) add(k, v);
+      } else if (v && typeof v === "object") {
+        add(v.packageName || v.pkg || k, v.icon || v.iconBase64 || v.appIcon || v.iconData || v.data);
+      }
+    });
+  }
+  return out;
+}
+function requestPackagesIcons(pkgs){
+  return new Promise(function(resolve){
+    var api = zlKsuApi();
+    if (!api || typeof api.getPackagesIcon !== "function") { resolve({}); return; }
+    var cbName = "_zl_icon_" + (++execSeq), done = false, tm = null;
+    function finish(res){
+      if (done) return;
+      done = true;
+      if (tm) clearTimeout(tm);
+      try { delete window[cbName]; } catch(e) {}
+      resolve(parseIconPayload(res, pkgs));
+    }
+    try {
+      var sync = api.getPackagesIcon(JSON.stringify(pkgs));
+      if (sync && typeof sync.then === "function") { sync.then(finish).catch(function(){ finish({}); }); return; }
+      if (sync) { finish(sync); return; }
+    } catch(e) {}
+    try {
+      var arr = api.getPackagesIcon(pkgs);
+      if (arr && typeof arr.then === "function") { arr.then(finish).catch(function(){ finish({}); }); return; }
+      if (arr) { finish(arr); return; }
+    } catch(e) {}
+    tm = setTimeout(function(){ finish({}); }, 1800);
+    window[cbName] = finish;
+    try { api.getPackagesIcon(JSON.stringify(pkgs), cbName); }
+    catch(e) { if (tm) clearTimeout(tm); finish({}); }
+  });
+}
+var _iconQueue = {};
+var _iconQueueTimer = null;
+function flushIconQueue(){
+  _iconQueueTimer = null;
+  var pkgs = Object.keys(_iconQueue).slice(0, 120);
+  if (!pkgs.length) return;
+  requestPackagesIcons(pkgs).then(function(map){
+    pkgs.forEach(function(pkg){
+      var imgs = _iconQueue[pkg] || [];
+      delete _iconQueue[pkg];
+      imgs.forEach(function(img){
+        if (map && map[pkg]) {
+          STATE.iconMap[pkg] = map[pkg];
+          setIconSrc(img, map[pkg], "native");
+        } else {
+          tryPackageManagerIcon(img);
+        }
+      });
+    });
+    if (Object.keys(_iconQueue).length) _iconQueueTimer = setTimeout(flushIconQueue, 80);
+  }).catch(function(){
+    pkgs.forEach(function(pkg){
+      var imgs = _iconQueue[pkg] || [];
+      delete _iconQueue[pkg];
+      imgs.forEach(tryPackageManagerIcon);
+    });
+  });
+}
+function queueNativeIcon(img){
+  var pkg = img.getAttribute("data-pkg") || "";
+  if (!pkg) { tryPackageManagerIcon(img); return; }
+  var known = iconSrc(STATE.iconMap && STATE.iconMap[pkg]);
+  if (known) { setIconSrc(img, known, "native"); return; }
+  _iconQueue[pkg] = _iconQueue[pkg] || [];
+  if (_iconQueue[pkg].indexOf(img) < 0) _iconQueue[pkg].push(img);
+  if (!_iconQueueTimer) _iconQueueTimer = setTimeout(flushIconQueue, 80);
+}
+function loadIconForImage(img){
+  if (!img || img.getAttribute("data-icon-begun")) return;
+  img.setAttribute("data-icon-begun", "1");
+  var pkg = img.getAttribute("data-pkg") || "";
+  if (!pkg) { finalIconFallback(img); return; }
+  var known = iconSrc(STATE.iconMap && STATE.iconMap[pkg]);
+  if (known) { setIconSrc(img, known, "native"); return; }
+  queueNativeIcon(img);
+}
+var _iconObserver = null;
+function observeIcons(){
+  if (!window.IntersectionObserver) {
+    var all = document.querySelectorAll(".app-icon[data-pkg]");
+    for (var j = 0; j < all.length; j++) loadIconForImage(all[j]);
+    return;
+  }
+  if (!_iconObserver) {
+    _iconObserver = new IntersectionObserver(function(entries){
+      entries.forEach(function(entry){
+        if (!entry.isIntersecting) return;
+        loadIconForImage(entry.target);
+        _iconObserver.unobserve(entry.target);
+      });
+    }, { rootMargin: "120px" });
+  }
+  var imgs = document.querySelectorAll(".app-icon[data-pkg]");
+  for (var i = 0; i < imgs.length; i++) {
+    if (!imgs[i].getAttribute("data-observed")) {
+      imgs[i].setAttribute("data-observed", "1");
+      _iconObserver.observe(imgs[i]);
+    }
+  }
 }
 
 function scopeRowLabel(r){
@@ -2515,6 +3358,7 @@ function renderScopeSheet(){
       '</div>' +
     '</div>';
   }).join("");
+  observeIcons();
 }
 
 function openScopeDetail(){
@@ -2794,6 +3638,147 @@ function switchTab(name){
   else if (name === "settings") loadSettings();
 }
 
+/* ================= 3b. Umount whitelist ================= */
+function umountReadCmd(){
+  return "V=" + VARDIR + "; if [ -r \"$V/umount.list\" ]; then while IFS= read -r _l; do [ -n \"$_l\" ] && echo \"UM|$_l\"; done < \"$V/umount.list\"; fi";
+}
+function parseUmount(out){
+  var pkgs = {}, uids = {};
+  (out || "").split("\n").forEach(function(line){
+    if (line.indexOf("UM|") !== 0) return;
+    var v = line.slice(3).trim();
+    if (/^uid:[0-9]+$/.test(v)) {
+      var n = v.slice(4);
+      if (validAppUid(n)) uids[n] = true;
+    } else if (validScopePkg(v)) pkgs[v] = true;
+  });
+  return { pkgs:pkgs, uids:uids };
+}
+function umountRowHtml(a, selected, s){
+  var uid = String(a.uid || "");
+  var shared = uid && s._uids[uid] > 1;
+  var icon = appIconHtml(a.pkg, a.label || a.pkg);
+  return '<label class="app-row" data-pkg="' + esc(a.pkg) + '">' + icon +
+    '<div class="app-main"><div class="app-name-row"><span class="app-name">' + esc(a.label || a.pkg) + '</span>' +
+      (uid ? '<span class="uid-pill">' + esc(t("uidShort")) + ' ' + esc(uid) + '</span>' : '') +
+      (shared ? '<span class="same-uid">' + esc(t("sameUid")) + '</span>' : '') +
+    '</div><div class="app-pkg">' + esc(a.pkg) + '</div></div>' +
+    '<input class="app-check" type="checkbox" data-umount-pkg="' + esc(a.pkg) + '" data-umount-uid="' + esc(uid) + '"' + (selected ? ' checked' : '') + '></label>';
+}
+function umountVisible(s){
+  var q = (s.query || "").trim().toLowerCase(), filter = s.filter || "all";
+  var rows = [];
+  var head = {};
+  (s.apps || []).forEach(function(a){
+    var uid = String(a.uid || STATE.uidMap[a.pkg] || "");
+    if (!validAppUid(uid)) return;
+    if (!q || String(a.label || "").toLowerCase().indexOf(q) >= 0 || String(a.pkg).toLowerCase().indexOf(q) >= 0 || uid.indexOf(q.replace(/^uid:/, "")) >= 0) {
+      if (filter === "selected" && !s.selectedPkgs[a.pkg] && !s.selectedUids[uid]) return;
+      head[uid] = (head[uid] || 0) + 1;
+      rows.push(a);
+    }
+  });
+  s._uids = head;
+  return rows;
+}
+function renderUmountPage(){
+  var s = STATE.umount;
+  if (!s) return;
+  var selectedCount = Object.keys(s.selectedPkgs).length + Object.keys(s.selectedUids).length;
+  setPageAction(t("scopeSave") + (selectedCount ? " · " + selectedCount : ""), saveUmount, selectedCount > 0);
+  var rows = umountVisible(s);
+  var body = document.getElementById("sheet-body");
+  body.innerHTML = '<div class="page-kicker">ZLoader-Vega · UMOUNT</div><div class="page-title">' + esc(t("umountPageTitle")) + '</div>' +
+    '<div class="page-sub">' + esc(t("umountPageHint")) + '</div>' +
+    '<div class="search-tools"><div class="search-wrap">' +
+      '<svg class="search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>' +
+      '<input class="search-input" id="umount-search" type="search" autocomplete="off" placeholder="' + esc(t("uidSearchHint")) + '" value="' + esc(s.query || "") + '"></div></div>' +
+    '<div class="filter-row"><button class="filter-pill' + (s.filter === "all" ? ' active' : '') + '" data-umount-filter="all">' + esc(t("filterAll")) + '</button>' +
+      '<button class="filter-pill' + (s.filter === "selected" ? ' active' : '') + '" data-umount-filter="selected">' + esc(t("filterSelected")) + '</button></div>' +
+    '<div class="app-list-head"><span id="umount-count">' + selectedCount + ' ' + esc(t("umountSelected")) + ' · ' + rows.length + '</span><span>UID 10000–89999</span></div>' +
+    '<div class="app-list" id="umount-list">' + (s.appsLoading ? '<div class="shimmer"></div><div class="shimmer"></div><div class="shimmer"></div>' : (rows.length ? rows.map(function(a){ return umountRowHtml(a, s.selectedPkgs[a.pkg] || s.selectedUids[String(a.uid)], s); }).join("") : '<div class="app-list-empty">' + esc(t("umountNoApps")) + '</div>')) + '</div>' +
+    '<div class="umount-foot">' + esc(t("umountHotDone")) + ' · LF · 0644</div>';
+  body.oninput = function(ev){
+    if (!ev.target || ev.target.id !== "umount-search") return;
+    s.query = ev.target.value;
+    var list = document.getElementById("umount-list");
+    if (list) list.innerHTML = umountVisible(s).length ? umountVisible(s).map(function(a){ return umountRowHtml(a, s.selectedPkgs[a.pkg] || s.selectedUids[String(a.uid)], s); }).join("") : '<div class="app-list-empty">' + esc(t("umountNoApps")) + '</div>';
+    observeIcons();
+  };
+  body.onclick = function(ev){
+    var fb = ev.target.closest("[data-umount-filter]");
+    if (fb) { s.filter = fb.getAttribute("data-umount-filter"); renderUmountPage(); }
+  };
+  body.onchange = function(ev){
+    var pkg = ev.target.getAttribute && ev.target.getAttribute("data-umount-pkg");
+    if (!pkg) return;
+    var uid = ev.target.getAttribute("data-umount-uid") || "";
+    if (ev.target.checked) s.selectedPkgs[pkg] = true; else delete s.selectedPkgs[pkg];
+    if (uid && validAppUid(uid)) { if (ev.target.checked) s.selectedUids[uid] = true; else delete s.selectedUids[uid]; }
+    renderUmountPage();
+  };
+  observeIcons();
+}
+function openUmountPage(){
+  var s = { query:"", filter:"all", apps:[], appList:[], appsLoading:true, selectedPkgs:{}, selectedUids:{} };
+  STATE.umount = s;
+  openSheet(t("umountPageTitle"), '<div class="empty">' + esc(t("loading")) + '</div>', true);
+  setPageAction(t("scopeSave"), saveUmount, false);
+  Promise.all([sh(umountReadCmd()), moduleUserPackages()]).then(function(res){
+    if (STATE.umount !== s) return;
+    var parsed = parseUmount(res[0] && res[0].stdout);
+    s.selectedPkgs = parsed.pkgs; s.selectedUids = parsed.uids;
+    s.apps = (res[1] || []).filter(function(a){ return a && validScopePkg(a.pkg) && validAppUid(a.uid || STATE.uidMap[a.pkg]); });
+    var allowed = {};
+    s.apps.forEach(function(a){ allowed[a.pkg] = true; });
+    Object.keys(s.selectedPkgs).forEach(function(p){ if (!allowed[p]) delete s.selectedPkgs[p]; });
+    var names = s.apps.map(function(a){ return a.pkg; });
+    return loadModuleAppLabels(names).then(function(){
+      s.apps.forEach(function(a){ a.label = appLabelForPkg(a.pkg, [{ pkg:a.pkg, label:a.label }]); });
+      s.appsLoading = false;
+      if (STATE.umount === s) renderUmountPage();
+    });
+  }).catch(function(){
+    if (STATE.umount === s) { s.appsLoading = false; renderUmountPage(); }
+  });
+}
+function umountSaveCmd(entries){
+  var args = entries.map(function(e){ return "'" + e + "'"; }).join(" ");
+  return "V=" + VARDIR + "; M=" + MODDIR + "; R=\"$V/umount.list\"; " +
+    "mkdir -p \"$V\" 2>/dev/null; T=\"${R}.tmp.$$\"; : > \"$T\" || { echo UMOUNT_FAIL; exit 6; }; " +
+    "for _p in " + (args || ":") + "; do case \"$_p\" in system_server|android) continue;; uid:*) _u=${_p#uid:}; case \"$_u\" in *[!0-9]*|'') continue;; esac; [ \"$_u\" -ge 10000 ] && [ \"$_u\" -le 89999 ] || continue; printf '%s\\n' \"$_p\" >> \"$T\";; *) case \"$_p\" in *[!A-Za-z0-9._-]*|'') continue;; esac; printf '%s\\n' \"$_p\" >> \"$T\";; esac; done; " +
+    "chmod 0644 \"$T\" 2>/dev/null; T0=$(date +%s%N 2>/dev/null); case \"$T0\" in ''|*[!0-9]*) T0=$(date +%s);; esac; " +
+    "mv -f \"$T\" \"$R\" || { echo UMOUNT_FAIL; exit 6; }; chmod 0644 \"$R\" 2>/dev/null; N=$(wc -l < \"$R\" 2>/dev/null | tr -d ' '); " +
+    "if [ -x \"$M/bin/on_scope_change.sh\" ]; then \"$M/bin/on_scope_change.sh\" --soft >/dev/null 2>&1 || true; fi; " +
+    "P=$(cat \"$V/zloader.pid\" 2>/dev/null); [ -n \"$P\" ] && kill -USR1 \"$P\" 2>/dev/null; " +
+    "T1=$(date +%s%N 2>/dev/null); case \"$T1\" in ''|*[!0-9]*) T1=$(date +%s);; esac; " +
+    "if [ ${#T0} -ge 13 ]; then MS=$(( (T1-T0)/1000000 )); else MS=$(( (T1-T0)*1000 )); fi; echo \"UMOUNT_OK|$N|$MS\"";
+}
+function updateUmountCard(n){
+  var el = document.getElementById("home-umount"), sub = document.getElementById("home-umount-sub");
+  if (el) el.textContent = t("umountTitle") + "：" + (n ? n + " 个 UID 生效" : "默认关闭");
+  if (sub) sub.textContent = n ? "umount.list 已加载 · 普通 App" : "umount.list 未生效";
+}
+function saveUmount(){
+  var s = STATE.umount;
+  if (!s) return;
+  var entries = [];
+  Object.keys(s.selectedPkgs).forEach(function(p){ if (validScopePkg(p)) entries.push(p); });
+  Object.keys(s.selectedUids).forEach(function(u){ if (validAppUid(u)) entries.push("uid:" + u); });
+  var started = Date.now();
+  toast(t("syncing"));
+  sh(umountSaveCmd(entries)).then(function(r){
+    var line = (r.stdout || "").trim().split("\n").pop();
+    if (r.errno === 127) return toast(t("noBridge"));
+    if (r.errno !== 0 || line.indexOf("UMOUNT_OK|") !== 0) return toast(t("scopeSaveFail") + (r.stderr || r.stdout || ""));
+    var parts = line.split("|"), n = parts[1] || entries.length, ms = parts[2] || (Date.now() - started);
+    closeSheet();
+    updateUmountCard(+n || 0);
+    toast(t("umountHotDone") + " · " + n + " 项 · " + ms + "ms");
+    loadHome();
+  });
+}
+
 function openPicker(title, options, currentVal, onPick){
   var html = options.map(function(o){
     var sel = o.val === currentVal;
@@ -2914,10 +3899,10 @@ document.getElementById("btn-export-diag-home").addEventListener("click", export
 
 document.getElementById("row-ui-style").addEventListener("click", function(){
   openPicker(t("uiStyle"), [
-    { val:"miuix", label:"MIUIX", sub:"Translucent glass & OLED contrast" },
+    { val:"miuix", label:"MIUIX", sub:"Translucent glass & deep contrast" },
     { val:"m3",    label:"Material 3", sub:"Tonal surfaces & pill indicators" }
   ], STATE.uiStyle, function(v){
-    STATE.uiStyle = v; lsSet("zl_ui_style", v); applyAppearance(); toast(t("saved"));
+    STATE.uiStyle = v; lsSet("zl_ui_style", v); applyAppearance(); saveDiskPrefs(); toast(t("saved"));
   });
 });
 
@@ -2927,7 +3912,7 @@ document.getElementById("row-theme-mode").addEventListener("click", function(){
     { val:"dark",   label:t("themeDark") },
     { val:"light",  label:t("themeLight") }
   ], STATE.themeMode, function(v){
-    STATE.themeMode = v; lsSet("zl_theme", v); applyAppearance(); toast(t("saved"));
+    STATE.themeMode = v; lsSet("zl_theme", v); applyAppearance(); saveDiskPrefs(); toast(t("saved"));
   });
 });
 
@@ -2935,7 +3920,7 @@ document.getElementById("row-color-style").addEventListener("click", function(){
   openPicker(t("colorStyle"), COLOR_STYLES.map(function(s){
     return { val:s.id, label:s.id, sub:s.desc };
   }), STATE.colorStyle, function(v){
-    STATE.colorStyle = v; lsSet("zl_color_style", v); applyAppearance(); toast(t("saved"));
+    STATE.colorStyle = v; lsSet("zl_color_style", v); applyAppearance(); saveDiskPrefs(); toast(t("saved"));
   });
 });
 
@@ -2945,6 +3930,7 @@ document.getElementById("accent-swatches").addEventListener("click", function(ev
   STATE.accent = sw.getAttribute("data-accent");
   lsSet("zl_accent", STATE.accent);
   applyAppearance();
+  saveDiskPrefs();
 });
 
 document.getElementById("row-lang").addEventListener("click", function(){
@@ -2960,6 +3946,7 @@ document.getElementById("row-lang").addEventListener("click", function(){
     if (STATE.modules) renderModules(STATE.modules);
     if (document.getElementById("scope-sheet-list")) renderScopeSheet();
     if (STATE.settings) renderSettings(STATE.settings);
+    saveDiskPrefs();
     toast(t("saved"));
   });
 });
@@ -3003,10 +3990,32 @@ document.getElementById("sw-expand-external").addEventListener("click", function
 document.getElementById("btn-gh-vega").addEventListener("click", function(){ openUrl(REPO_VEGA); });
 document.getElementById("btn-gh-vector").addEventListener("click", function(){ openUrl(REPO_VECTOR); });
 
-document.getElementById("sheet-close").addEventListener("click", closeSheet);
+document.getElementById("sheet-close").addEventListener("click", function(){ closeSheet(); });
+document.getElementById("sheet-action").addEventListener("click", function(){
+  if (typeof STATE.pageAction === "function") STATE.pageAction();
+});
 document.getElementById("sheet-overlay").addEventListener("click", function(ev){
   if (ev.target === this) closeSheet();
 });
+document.getElementById("preset-grid").addEventListener("click", function(ev){
+  var b = ev.target.closest("[data-preset]");
+  if (b) setPreset(b.getAttribute("data-preset"));
+});
+document.getElementById("row-motion").addEventListener("click", function(){
+  openPicker(t("motionLevel"), [
+    { val:"spring", label:t("motionSpring") },
+    { val:"simple", label:t("motionSimple") },
+    { val:"reduced", label:t("motionReduced") }
+  ], STATE.motion, setMotion);
+});
+document.getElementById("row-density").addEventListener("click", function(){
+  openPicker(t("densityLevel"), [
+    { val:"comfortable", label:t("densityComfort") },
+    { val:"compact", label:t("densityCompact") }
+  ], STATE.density, setDensity);
+});
+document.getElementById("metric-umount").addEventListener("click", openUmountPage);
+document.getElementById("metric-umount").addEventListener("keydown", function(ev){ if (ev.key === "Enter" || ev.key === " ") openUmountPage(); });
 
 if (window.matchMedia) {
   try {
@@ -3019,11 +4028,15 @@ if (window.matchMedia) {
 /* ================= Init ================= */
 STATE.lang = detectLang();
 STATE.uiStyle = lsGet("zl_ui_style", "miuix");
-STATE.themeMode = lsGet("zl_theme", "system");
+STATE.themeMode = lsGet("zl_theme", "dark");
 STATE.colorStyle = lsGet("zl_color_style", "TonalSpot");
 STATE.accent = lsGet("zl_accent", "blue");
+STATE.preset = lsGet("zl_preset", "night");
+STATE.motion = lsGet("zl_motion", "spring");
+STATE.density = lsGet("zl_density", "comfortable");
 applyI18n();
 switchTab("home");
+loadDiskPrefs();
 })();
 </script>
 </body>

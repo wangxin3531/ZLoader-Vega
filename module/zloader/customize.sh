@@ -274,6 +274,27 @@ verify_package_integrity() {
         _zl_verify_count=$((_zl_verify_count + 1))
     done < "$MODPATH/verify.sha256"
 
+    # v0.5.1：再校验 $ZIPFILE 内的 META-INF；该目录不会被安装器解压到 $MODPATH。
+    if [ -n "${ZIPFILE:-}" ] && [ -r "$ZIPFILE" ] && command -v unzip >/dev/null 2>&1; then
+        [ -s "$MODPATH/verify.meta.sha256" ] \
+            || abort "! Integrity manifest missing: verify.meta.sha256"
+        while IFS= read -r _zl_line; do
+            [ -n "$_zl_line" ] || continue
+            case "$_zl_line" in
+                \#*) continue ;;
+            esac
+            _zl_hash=${_zl_line%%  *}
+            _zl_rel=${_zl_line#*  }
+            [ "$_zl_hash" != "$_zl_line" ] && [ -n "$_zl_hash" ] && [ -n "$_zl_rel" ] \
+                || abort "! Integrity manifest malformed: $_zl_line"
+            _zl_actual=$(unzip -p "$ZIPFILE" "$_zl_rel" 2>/dev/null | sha256sum)
+            _zl_actual=${_zl_actual%% *}
+            [ "$_zl_actual" = "$_zl_hash" ] \
+                || abort "! Integrity check FAILED: $_zl_rel"
+            _zl_verify_count=$((_zl_verify_count + 1))
+        done < "$MODPATH/verify.meta.sha256"
+    fi
+
     [ "$_zl_verify_count" -gt 0 ] \
         || abort "! Integrity check FAILED: no files verified"
     ui_print "- Integrity check passed ($_zl_verify_count files verified)"

@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.5.1 (versionCode=501)
+
+- **WebUI 全屏二级页**：取消半屏 sheet，统一 `←` 返回、标题与右侧“保存并热生效”；`history.pushState/popstate` 接管 Android 返回，四模式压缩为单行分段条，搜索/筛选/`+` 合并单行，列表占满剩余高度。
+- **应用图标三层管线**：优先 `ksu.getPackagesIcon` 批量 Base64 与 `getPackagesInfo` 自带 icon 字段，其次 `$packageManager.getApplicationIcon`，最后 1500ms 超时的 `ksu://icon/<pkg>`；彩色首字徽章默认可见，`system_server (uid:1000)` 使用专属齿轮 SVG；`IntersectionObserver` 懒加载，禁止裂图与空白。
+- **真实 UID 全链路**：优先 `ksu.getPackagesInfo` 的 `uid`；缺失时仅用一次 `pm list packages -U` 或只读 `/data/system/packages.list` 建立映射，禁止逐包循环；应用行显示 `UID 10352`，支持中文名/包名/纯数字 UID/`uid:xxxx` 搜索，`sharedUserId` 显示“同 UID”。
+- **Night Emerald 与四套预设**：深墨绿 `#0a0f0d` 底、`#161c19` 卡片、22px 圆角、深翠绿 Hero 渐变与 `#22C55E` 水印；四套 Night Emerald / MIUIX Glass / Material You / Compact Pro 均按深/浅双态补齐 17 项变量；night 浅色为 `#f3f6fa` / 纯白卡片 / `#111827` 深色文字，glass/monet/compact 使用各自浅色变体，无深底串色；动效档位（灵动弹簧/简洁过渡/减弱动效）与列表紧凑度（舒适/紧凑）持久化并尊重 `prefers-reduced-motion`。
+- **v0.5.1-R2 真机修复**：移除作用域页重复的已选芯片条；原生复选框改为自定义圆角勾选；修复深色 `compact` 黑底黑字与浅色深底串色；图标内联 `onload/onerror` 回调显式导出到 `window`，真图加载后正确隐藏首字；源码包 `update-binary` 保持 `0755`；`pack_zl_v020.py` 修正 `stderr` 变量，脚本回归 30-D 兼容无 `zip` 的最小宿主。
+- **`umount.list` 可视化热生效**：新增全屏白名单页，只展示 UID 10000–89999 普通 App，禁止 `*` 与系统 UID；保存后原子写 `$VARDIR/umount.list`（纯 LF、0644），触发 `on_scope_change.sh --soft` / `SIGUSR1`，Toast 显示“已即时热生效 · N 项 · xxms”，首页 `umount_scope` 即时更新；单模块作用域同样返回耗时回执。
+- **防篡改补全**：新增 `verify.meta.sha256`（2 条 `META-INF` 条目，纯 LF/0644），模块包 25 → 26；`customize.sh` 在 22 项载荷校验后流式校验 `$ZIPFILE` 内 `META-INF/*`，缺失或单字节篡改立即 abort，最终输出 `Integrity check passed (N files verified)`；脚本回归 ≥30 项。
+
 ## v0.5.0 (versionCode=500)
 
 - **终极收口里程碑**：汇总自 v0.4.6 以来的四级精准触发引擎、v0.4.7 安全版白名单精准 Umount、v0.4.8 Shell `common_lib.sh` 大瘦身与确定性属性测试、v0.4.9 六项热路径缓存与 WebUI/双语 README，完成 v0.5.0 最后四项用户态收口。
