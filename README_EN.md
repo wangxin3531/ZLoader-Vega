@@ -94,39 +94,36 @@ ZLoader-Vega/
 └── update.json
 ```
 
-## Installation
+Release artifacts and history:
+[GitHub Releases](https://github.com/wangxin3531/ZLoader-Vega/releases) ·
+[CHANGELOG.md](CHANGELOG.md).
 
-1. Download the latest `ZLoader-Vega-vX.Y.Z.zip` and `SHA256SUMS` from
-   [GitHub Releases](https://github.com/wangxin3531/ZLoader-Vega/releases); the current
-   release is `v0.5.2` (`versionCode=502`).
-2. Verify integrity:
+## Installation and usage
 
-   ```sh
-   sha256sum -c SHA256SUMS
-   ```
-
-3. Flash the zip in KernelSU / SukiSU / APatch / Magisk and reboot. Install-time checks
-   validate kernel capabilities and re-verify SHA-256 of all 24 packaged files, aborting
-   on any mismatch.
-4. Open the module WebUI:
-   - **Scope**: tap "Add app" to select targets; both localized app names and package
-     names are searchable; changes hot-apply on save.
-   - **Tri-state umount**: choose `Off` (default) / `Custom whitelist` (via `umount.list`) /
-     `Global` (UID 10000–89999 normal apps only). Switch anytime without rebooting.
-   - **Logs**: set size limits and boot-time cleanup, and export a redacted diagnostics bundle.
+1. Flash `ZLoader-Vega-v0.5.3.zip` in KernelSU / SukiSU / APatch / Magisk.
+   After reboot, `post-fs-data.sh` deploys the payload and starts the daemon.
+2. Open the module WebUI and select apps by package name or UID in "Scope".
+   With no selection the default is `off`; no process mount namespace is touched.
+3. To use silent umount, choose "Custom" or "Global" on the umount page.
+   Custom handles only ordinary apps listed in `umount.list`; Global covers
+   UID 10000–89999 and always excludes system and isolated processes. Switching
+   back to `off` stops the persistent helper immediately with no leftover process.
 
 ## Building from source
 
-- **Toolchain**: Rust `nightly`, targets `aarch64-linux-android` and `armv7-linux-androideabi`,
-  `bpf-linker`, Android NDK.
-- Under `zloader/`, run `scripts/build_linux.sh ebpf|userspace|all release` and
-  `scripts/build_armv7_linux.sh` (`ZL_NDK` / `ZL_CARGO_BIN` override paths).
-- Package with `tools/pack_zl_v020.py` (includes the static gate) and run
-  `tools/test_customize_preserve.sh` for installer regression; any failed assertion aborts.
+```bash
+cd zloader
+ZL_CARGO_BIN=/path/to/cargo bash scripts/build_linux.sh all release
+ZL_CARGO_BIN=/path/to/cargo bash scripts/build_armv7_linux.sh
+cd ..
+python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.3.zip
+```
 
-## Credits
+The build requires the Android NDK, Rust nightly, and `bpf-linker`. SHA-256
+values for the module and source packages are recorded in the development receipt.
 
-- Original injection base author: [Mufanc/z-loader](https://github.com/Mufanc/z-loader)
-  (GPL-3.0 authorization confirmed in [Issue #7](https://github.com/Mufanc/z-loader/issues/7))
-- Upstream eBPF framework: [aya](https://github.com/aya-rs/aya) (Apache-2.0 / MIT)
-- Released under **GPL-3.0** — see [LICENSE](LICENSE).
+## Acknowledgements
+
+Thanks to Mufanc for the original Zygisk injection work, to the aya project for
+the eBPF userspace framework, and to the KernelSU / SukiSU / APatch / Magisk
+communities for module loading and debugging support.

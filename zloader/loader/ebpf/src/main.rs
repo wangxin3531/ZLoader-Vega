@@ -367,18 +367,29 @@ pub fn handle_task_task_rename(ctx: TracePointContext) -> u32 {
         // verifier 会报 "dereference of modified ctx ptr ... disallowed"。
         let pid = event.pid;
 
+        // v0.5.3 R2：只有线程组主进程改名才可能是主 zygote。子线程（
+        // WebView/ART 线程）改名成 zygote64 时 event.pid 是 tid，绝不能写表。
+        let pid_tgid = helpers::bpf_get_current_pid_tgid();
+        let tgid = (pid_tgid >> 32) as i32;
+        let tid = pid_tgid as i32;
+        if tid != tgid || pid != tgid {
+            return 0
+        }
+
         if IS_DEBUG {
             debug!(&ctx, "zygote (re)started: {}", pid);
         }
 
-        if !emit(&ctx, EbpfEvent::ZygoteStarted(pid)) && IS_DEBUG {
-            error!(&ctx, "failed to notify zygote start");
-        }
-
+        // 先写表再发事件：用户态收到 ZygoteStarted 后若核验失败会立即从表里
+        // 删除该 pid；反序会产生“先删后插”的竞态并留下幽灵 zygote。
         unsafe {
             if ZYGOTE_PID.insert(&pid, &VAL_ZYGOTE, BPF_ANY as _).is_err() && IS_DEBUG {
                 error!(&ctx, "failed to record zygote pid");
             }
+        }
+
+        if !emit(&ctx, EbpfEvent::ZygoteStarted(pid)) && IS_DEBUG {
+            error!(&ctx, "failed to notify zygote start");
         }
 
         return 0
@@ -459,13 +470,20 @@ pub fn handle_sched_sched_process_exit(ctx: TracePointContext) -> u32 {
     let event: &ProcessExitEvent = ctx.as_event();
     
     let pid = event.pid;
+
+    // v0.5.3 R2：只有线程组主进程退出才可能是主 zygote 崩溃。子线程退出
+    // 不能触发 ZygoteCrashed，否则 ColorOS 16 上会被累计成误熔断。
+    let pid_tgid = helpers::bpf_get_current_pid_tgid();
+    let tgid = (pid_tgid >> 32) as i32;
+    let tid = pid_tgid as i32;
+    let process_main_exit = tid == tgid && pid == tgid;
     
     unsafe {
         // v1.3.2 P0：只清理 value==1 的 zygote pid。过去用 is_some()，
         // 当退出进程 pid 与白名单 uid 的裸 key 碰撞时会把白名单条目误删，
         // 导致运行十余分钟后白名单逐个失效。uid key 现已抬到 uid|UID_KEY_TAG，
         // 与 pid 键空间隔离，这里的严格判断是第二道保险。
-        if ZYGOTE_PID.get(&pid).map_or(false, |v| v & VAL_ZYGOTE != 0) {
+        if process_main_exit && ZYGOTE_PID.get(&pid).map_or(false, |v| v & VAL_ZYGOTE != 0) {
             if IS_DEBUG {
                 debug!(&ctx, "zygote crashed ({})", pid);
             }

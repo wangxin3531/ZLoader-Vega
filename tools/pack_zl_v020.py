@@ -25,9 +25,9 @@ MOD = os.path.join(SRC_ROOT, "module/zloader")
 RUST = os.path.join(SRC_ROOT, "zloader")
 A64 = os.path.join(RUST, "target/aarch64-linux-android/release")
 ARM32 = os.path.join(RUST, "target/armv7-linux-androideabi/release")
-VER = "v0.5.2"
-PKG_VER = "v0.5.2"
-VCODE = "502"
+VER = "v0.5.3"
+PKG_VER = "v0.5.3"
+VCODE = "503"
 
 BINS = {
     "bin/zloader": f"{A64}/zloader",
@@ -90,6 +90,29 @@ def elf_has_aarch64_bti(path):
         return False
     low = out.lower()
     return "aarch64 feature:" in low and "bti" in low
+
+
+def elf64_load_aligns(b):
+    """返回 AArch64 ELF64 的全部 PT_LOAD p_align；非 AArch64 返回 None。
+
+    16 KB 页设备要求每个 PT_LOAD 的 p_align >= 0x4000，否则系统 linker
+    会拒绝或错位映射。这里直接读程序头，不依赖 readelf 文本。
+    """
+    if len(b) < 64 or b[:4] != b"\x7fELF" or b[4] != 2 or b[5] != 1:
+        return None
+    if struct.unpack_from("<H", b, 18)[0] != 183:  # EM_AARCH64
+        return None
+    phoff, = struct.unpack_from("<Q", b, 32)
+    es, n = struct.unpack_from("<HH", b, 54)
+    if es < 56 or phoff + es * n > len(b):
+        raise ValueError("invalid program header table")
+    aligns = []
+    for i in range(n):
+        p_type, _flags, _off, _va, _pa, _fs, _ms, p_align = struct.unpack_from(
+            "<IIQQQQQQ", b, phoff + i * es)
+        if p_type == 1:  # PT_LOAD
+            aligns.append(p_align)
+    return aligns
 
 
 def elf_phdrs(b):
@@ -1209,11 +1232,13 @@ check("v0.2.3 E：seed.log 首行 scope policy 与三类来源标注",
       and "ScopeOrigin::System" in monitor_src
       and "ScopeOrigin::External" in monitor_src
       and 'denied:' in monitor_src)
-check("v0.2.3 E：热重载签名纳入 deny.list、umount.list 与 umount.mode",
-      "let sig = (allow_text.clone(), packages_text.clone(), enabled_text," in monitor_src
-      and "deny_text, umount_text.clone(), umount_mode_text.clone()," in monitor_src
-      and "expand_external, omk_expand, allow_all_flag" in monitor_src
-      and "Option<(String, String, String, String, String, String, bool, bool, bool)>" in monitor_src)
+check("v0.2.3 E（v0.5.3 迁移）：热重载摘要纳入 deny.list、umount.list 与 umount.mode",
+      "hotreload_digest(" in monitor_src
+      and "fnv1a64_field(hash, b'D', deny_text.as_bytes())" in monitor_src
+      and "fnv1a64_field(hash, b'U', umount_text.as_bytes())" in monitor_src
+      and "fnv1a64_field(hash, b'M', umount_mode_text.as_bytes())" in monitor_src
+      and "let mut last_sig: Option<u64>" in monitor_src
+      and "expand_external, omk_expand, allow_all_flag" in monitor_src)
 
 # ---------------- v0.2.4：ELF 装载器健壮性修复与 dladdr 支持 ----------------
 ldr_remote = ldr_src.split("fn remote_elf_load", 1)[-1].split("/// bridge 自己的 cxa", 1)[0]
@@ -2358,6 +2383,33 @@ check("v0.3.8：bti-report=error 仍在链接参数中，且五个产物带 GNU_
           "zloader", "zl_scope_sync", "liblsposed_loader.so",
           "zygiskd", "libzygisk_compat.so")))
 
+# v0.5.3 R2：16 KB page-size 全链路门禁。模块包内每一份 AArch64 ELF64
+# 的每一条 PT_LOAD 都必须 p_align >= 0x4000（不依赖 readelf 文本格式）。
+align_results = {}
+align_error = None
+try:
+    for _label, _blob in new.items():
+        _aligns = elf64_load_aligns(_blob)
+        if _aligns is not None:
+            if not _aligns:
+                raise ValueError(f"{_label}: no PT_LOAD")
+            align_results[_label] = (min(_aligns), len(_aligns))
+except Exception as _e:  # noqa: BLE001 - 门禁异常必须 FAIL 而不是崩
+    align_error = repr(_e)
+
+for _label, (_min_align, _count) in sorted(align_results.items()):
+    print(f"  16K   {_label}: min_p_align=0x{_min_align:x} loads={_count}")
+
+align_ok = (
+    align_error is None
+    and bool(align_results)
+    and all(_min_align >= 0x4000 for _min_align, _ in align_results.values())
+)
+check("v0.5.3 R2：AArch64 ELF 全部 PT_LOAD p_align >= 0x4000",
+      align_ok, align_error or "")
+check("v0.5.3 R2：build_linux.sh 显式传 -Wl,-z,max-page-size=16384",
+      "-Wl,-z,max-page-size=16384" in bti_build)
+
 # v0.4.9 热路径提速与收口
 check("v0.4.9：packages 缓存按 mtime/len 校验并按 app_id 兜底",
       "PACKAGES_CACHE: OnceLock<RwLock<PackagesCache>>" in ldr_src
@@ -2504,45 +2556,107 @@ check("v0.5.2 不变量扩至 12 条且含 ModuleQuarantine / verify.meta.sha256
 check("v0.5.2 README 精简为 7 条核心特性",
       "核心特性（7 条）" in _readme and _readme.count("\n1. **") >= 1
       and _readme.count("\n7. **") == 1)
+check("v0.5.3 README 三节齐全且无内部研发边界话术",
+      all(x in _readme for x in ["## 安装与使用", "## 从源码构建", "## 致谢"])
+      and all(x in open(os.path.join(SRC_ROOT, "README_EN.md"), encoding="utf-8").read()
+              for x in ["## Installation and usage", "## Building from source", "## Acknowledgements"])
+      and all(x not in _readme for x in ["只做本地构建", "不执行 push", "不执行 tag", "模块包外不单独发布"])
+      and all(x not in open(os.path.join(SRC_ROOT, "README_EN.md"), encoding="utf-8").read()
+              for x in ["only performs local builds", "does not push", "standalone `SHA256SUMS`"]))
 _prop = open(os.path.join(MOD, "module.prop"), encoding="utf-8").read()
 _upd = open(os.path.join(SRC_ROOT, "update.json"), encoding="utf-8").read()
 _legacy_ver = "v0.5.2-" + "r2"
-check("v0.5.2 正式版：版本号统一 502 / v0.5.2，旧 R2 串 0 残留",
-      "version=v0.5.2" in _prop and "versionCode=502" in _prop
-      and 'VER = "v0.5.2"' in open(os.path.join(SRC_ROOT, "tools/pack_zl_v020.py"), encoding="utf-8").read()
-      and 'PKG_VER = "v0.5.2"' in open(os.path.join(SRC_ROOT, "tools/pack_zl_v020.py"), encoding="utf-8").read()
-      and '"version": "v0.5.2"' in _upd
-      and "/v0.5.2/ZLoader-Vega-v0.5.2.zip" in _upd
-      and 'RUNTIME_VERSION: &str = "v0.5.2"' in mon_src
-      and 'version:"v0.5.2"' in web
+check("v0.5.3 正式版：版本号统一 503 / v0.5.3，旧 R2 串 0 残留",
+      "version=v0.5.3" in _prop and "versionCode=503" in _prop
+      and 'VER = "v0.5.3"' in open(os.path.join(SRC_ROOT, "tools/pack_zl_v020.py"), encoding="utf-8").read()
+      and 'PKG_VER = "v0.5.3"' in open(os.path.join(SRC_ROOT, "tools/pack_zl_v020.py"), encoding="utf-8").read()
+      and '"version": "v0.5.3"' in _upd and '"versionCode": 503' in _upd
+      and "/v0.5.3/ZLoader-Vega-v0.5.3.zip" in _upd
+      and 'RUNTIME_VERSION: &str = "v0.5.3"' in mon_src
+      and 'version:"v0.5.3"' in web
       and _legacy_ver not in web and _legacy_ver not in _prop)
-check("v0.5.2 正式版：三态卸载后端 / 全局位 / 独立信号量 / 运行态字段",
-      "VAL_UMOUNT_ALL: u8 = 0x80" in ebpf_common_src
-      and "VAL_UMOUNT_ALL" in ebpf_src
-      and "UmountMode" in mon_src and "parse_umount_mode" in mon_src
-      and "should_umount_uid" in mon_src
-      and "MAX_INFLIGHT_UMOUNT: usize = 6" in mon_src
-      and "publish_runtime_state_for_umount" in mon_src
-      and "umount_mode={umount_mode}" in mon_src)
-check("v0.5.2 正式版：热重载同步 umount.mode + 运行态输出 inotify 过滤",
-      "umount_mode_path()" in mon_src and "umount_all: bool" in mon_src
-      and "inotify_name_relevant" in mon_src
-      and "runtime_state" in mon_src and "*.log" in mon_src)
-check("v0.5.2 正式版：六项优化落地（自适应退避 / mount 基准缓存 / pidfd+poll）",
-      "syscall_stop_backoff_us" in ldr_src and "[100, 500, 1_000, 2_000]" in ldr_src
-      and "MountBaseline" in _um_src and "cached_mount_baselines" in _um_src
-      and "MOUNT_BASELINES" in _um_src and "SYS_PIDFD_OPEN" in _um_src
-      and "libc::poll" in _um_src and "POLLIN" in _um_src)
-check("v0.5.2 正式版：WebUI 三态按钮 / 统一统计 / 概览与卸载页同源字段",
-      "data-umount-mode" in web and "umountModeOff" in web
-      and "umountModeCustom" in web and "umountModeGlobal" in web
-      and "UMSTAT|" in web and "umount_mode=" in web
-      and "umountHomeSummary" in web and "umountPageStats" in web
-      and "setUmountMode" in web and "refreshUmountState" in web)
-check("v0.5.2 正式版：升级保留 umount.mode 且有回归断言",
-      "umount.mode" in open(os.path.join(MOD, "customize.sh"), encoding="utf-8").read()
-      and "umount.mode" in open(os.path.join(SRC_ROOT, "tools/test_customize_preserve.sh"), encoding="utf-8").read()
-      and "customize.sh" in open(os.path.join(SRC_ROOT, "tools/test_customize_preserve.sh"), encoding="utf-8").read())
+check("v0.5.3：单二进制常驻极简卸载助手入口在 Tokio/logger 之前",
+      "umount::maybe_run_umount_worker()" in main_rs
+      and main_rs.index("umount::maybe_run_umount_worker()") < main_rs.index("tokio::runtime::Builder")
+      and "std::process::exit(code)" in main_rs)
+check("v0.5.3：Tokio 2 worker / 8 blocking / 15s keepalive / 512KB stack",
+      "worker_threads(2)" in main_rs and "max_blocking_threads(8)" in main_rs
+      and "thread_keep_alive(std::time::Duration::from_secs(15))" in main_rs
+      and "thread_stack_size(512 * 1024)" in main_rs)
+check("v0.5.3：socketpair(SOCK_SEQPACKET)+SCM_RIGHTS+pidfd 常驻助手全链路",
+      "UMOUNT_WORKER_FLAG" in _um_src and "SOCK_SEQPACKET" in _um_src
+      and "SCM_RIGHTS" in _um_src and "sendmsg" in _um_src and "recvmsg" in _um_src
+      and "SYS_PIDFD_OPEN" in _um_src and "open_orig_mount_namespace" in _um_src
+      and "libc::setns" in _um_src and "libc::MNT_DETACH" in _um_src
+      and "UMOUNT_WORKER_ORIG_NS_FAILED" in _um_src
+      and "UMOUNT_WORKER_REQUEST_BYTES: usize = 8 + 4 * 16" in _um_src
+      and "UMOUNT_WORKER_REPLY_BYTES: usize = 16" in _um_src)
+check("v0.5.3：懒启动 / 单 worker 串行 / 500ms 超时 / 断连回退 fork / Off 关闭",
+      "ensure_worker" in _um_src and "worker_slot" in _um_src and "Mutex" in _um_src
+      and "try_persistent_umount" in _um_src and "UMOUNT_TIMEOUT" in _um_src
+      and "fallback_to_fork" in _um_src and "shutdown_worker" in _um_src
+      and "umount_worker_mode" in _um_src
+      and "mode == UmountMode::Off" in mon_src
+      and "crate::umount::shutdown_worker()" in mon_src)
+check("v0.5.3：热重载 last_sig 为 FNV-1a 64 摘要，不再常驻全文元组",
+      "hotreload_digest" in mon_src and "fnv1a64_field" in mon_src
+      and "let mut last_sig: Option<u64>" in mon_src
+      and "Option<(String, String, String, String, String, String, bool, bool, bool)>" not in mon_src
+      and "sig = hotreload_digest(" in mon_src)
+check("v0.5.3：umount_worker / umount_avg_us 轻量遥测随 runtime_state 透出",
+      "UMOUNT_TOTAL_US" in mon_src and "UMOUNT_TIMED_COUNT" in mon_src
+      and "umount_avg_us()" in mon_src
+      and "umount_worker={umount_worker}" in mon_src
+      and "umount_avg_us={umount_avg_us}" in mon_src
+      and "umount_worker=" in web and "umount_avg_us=" in web
+      and "umountStatAvg" in web and "avg_us" in web)
+check("v0.5.3：常驻助手测试覆盖 SCM_RIGHTS / 超时 / 断连回退 / 归位保护",
+      "worker_scm_rights_carries_a_real_fd_end_to_end" in _um_src
+      and "worker_timeout_and_disconnect_are_distinct_failures" in _um_src
+      and "worker_disconnect_fallback_reaps_and_switches_to_fork" in _um_src
+      and "UMOUNT_WORKER_ORIG_NS_FAILED" in _um_src
+      and "hotreload_digest_stable_and_field_sensitive" in mon_src
+      and "runtime_state_formats_lifecycle_and_reload_counters" in mon_src)
+
+# v0.5.3 R2：ColorOS 16 误熔断 P0 + 并发/死代码逐项静态门禁。
+_ebpf_src = open(os.path.join(RUST, "loader/ebpf/src/main.rs"), encoding="utf-8").read()
+check("v0.5.3 R2 P0：eBPF 只允许线程组主进程写/删 ZYGOTE_PID",
+      "let pid_tgid = helpers::bpf_get_current_pid_tgid();" in _ebpf_src
+      and "if tid != tgid || pid != tgid {" in _ebpf_src
+      and "let process_main_exit = tid == tgid && pid == tgid;" in _ebpf_src
+      and "if process_main_exit && ZYGOTE_PID.get(&pid)" in _ebpf_src
+      and _ebpf_src.count("let pid_tgid = helpers::bpf_get_current_pid_tgid();") == 2)
+check("v0.5.3 R2 P0：用户态 MAIN_ZYGOTE 白名单三条件核验与未命中不计熔断",
+      "fn status_is_main_zygote" in mon_src
+      and "fn is_main_zygote_pid" in mon_src
+      and "tgid == Some(pid) && ppid == Some(1) && uid == Some(0)" in mon_src
+      and "if !is_main_zygote_pid(pid)" in mon_src
+      and "remove_zygote_pid_from_map(pid)" in mon_src
+      and "fn take_main_zygote_crash" in mon_src
+      and "if !take_main_zygote_crash(&mut main_zygote_pids, pid)" in mon_src
+      and "zygote crash ignored (not a verified main zygote)" in mon_src
+      and "note_nested_zygote_skip();" in mon_src)
+check("v0.5.3 R2：umount send/recv 防持锁死锁与锁外回收",
+      "libc::MSG_NOSIGNAL" in _um_src
+      and "libc::SO_SNDTIMEO" in _um_src
+      and "fn fallback_to_fork(mut guard: MutexGuard" in _um_src
+      and "let mut old = guard.take();" in _um_src
+      and "drop(guard);" in _um_src
+      and "let mut old = {" in _um_src
+      and "fcntl_set_cloexec" not in _um_src
+      and "command.pre_exec(move ||" in _um_src)
+check("v0.5.3 R2：热重载 Off 走 spawn_blocking，绝不同步阻塞 Tokio worker",
+      "tokio::task::spawn_blocking(crate::umount::shutdown_worker)" in mon_src)
+check("v0.5.3 R2：loader.rs 过时 dead_code 辅助函数已删除",
+      "should_umount_on_skip" not in ldr_src
+      and "供属性测试与后续路径复用" not in ldr_src)
+check("v0.5.3 R2：16KB 专项测试与动态页边界断言齐全",
+      "let page = common::conceal::page_size();" in abi_src
+      and "sixteen_k_aligned_elf_loads_and_bounds" in elf_src
+      and "four_k_legacy_segments_degrade_to_misaligned_on_16k" in elf_src
+      and "fn runtime_page_size()" in mon_src
+      and "page_size={}" in mon_src
+      and "RingBuf::with_byte_size(0x10000, 0)" in _ebpf_src)
 
 if fails:
     print(f"!! {len(fails)} FAILED:")

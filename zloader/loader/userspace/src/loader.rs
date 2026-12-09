@@ -4526,19 +4526,6 @@ impl Drop for ResumeGuard {
     }
 }
 
-/// v0.4.8：uprobe / tracepoint 空派发路径的纯判定入口。
-/// 只有非 system_server、普通 App UID 且命中 umount.list 才允许卸载。
-#[allow(dead_code)] // 供属性测试与后续路径复用；生产由 is_umount_uid 直接判集合。
-pub(crate) fn should_umount_on_skip(
-    uid: u32,
-    is_server: bool,
-    umount_uids: &HashSet<i32>,
-) -> bool {
-    !is_server
-        && ebpf_common::is_umount_eligible_uid(uid)
-        && umount_uids.contains(&(uid as i32))
-}
-
 /// v0.4.8：注入成功或空派发放行前的统一 umount 收口。
 /// 失败只记日志，绝不影响已经完成的注入 / 放行。
 fn maybe_umount_for_uid(pid: i32, uid: u32, is_server: bool, tag: &str) {
@@ -4546,7 +4533,8 @@ fn maybe_umount_for_uid(pid: i32, uid: u32, is_server: bool, tag: &str) {
         return;
     }
     match crate::umount::umount_process_mounts(pid, uid) {
-        Ok(outcome) => {
+        Ok(report) => {
+            let outcome = report.outcome;
             let checked = matches!(
                 outcome,
                 crate::umount::UmountOutcome::NothingToUmount
@@ -4554,7 +4542,7 @@ fn maybe_umount_for_uid(pid: i32, uid: u32, is_server: bool, tag: &str) {
             );
             let ok = outcome.succeeded();
             if checked {
-                crate::monitor::note_umount_checked();
+                crate::monitor::note_umount_checked(report.elapsed_us);
             }
             if ok > 0 {
                 crate::monitor::note_umount_success(ok);
@@ -4562,7 +4550,7 @@ fn maybe_umount_for_uid(pid: i32, uid: u32, is_server: bool, tag: &str) {
             if checked || ok > 0 {
                 crate::monitor::publish_runtime_state_for_umount();
             }
-            tlog(format!("[{pid}] umount ({tag}): uid={uid} outcome={outcome:?}"));
+            tlog(format!("[{pid}] umount ({tag}): uid={uid} outcome={outcome:?} worker={} elapsed_us={}", report.worker.label(), report.elapsed_us));
         }
         Err(err) => {
             tlog(format!("[{pid}] umount ({tag}) failed: uid={uid} {err:#}"));

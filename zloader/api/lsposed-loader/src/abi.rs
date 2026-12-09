@@ -1382,7 +1382,7 @@ mod hook_jni_tests {
     }
     #[test]
     fn cstr_accepts_short_read_at_page_boundary() {
-        let page = 4096usize;
+        let page = common::conceal::page_size();
         let addr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),

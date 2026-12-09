@@ -84,36 +84,34 @@ ZLoader-Vega/
 └── update.json
 ```
 
+发布产物与版本记录见 [GitHub Releases](https://github.com/wangxin3531/ZLoader-Vega/releases)
+与 [CHANGELOG.md](CHANGELOG.md)。
+
 ## 安装与使用
 
-1. 前往 [GitHub Releases](https://github.com/wangxin3531/ZLoader-Vega/releases) 下载最新的
-   `ZLoader-Vega-vX.Y.Z.zip` 与 `SHA256SUMS`；当前版本为 `v0.5.2`（`versionCode=502`）。
-2. 校验文件完整性：
-
-   ```sh
-   sha256sum -c SHA256SUMS
-   ```
-
-3. 在 KernelSU / SukiSU / APatch / Magisk 中刷入该 zip 并重启；安装期会自动执行内核能力
-   门禁与包内 24 个文件的 SHA-256 复核，任一不符即中止刷入。
-4. 打开模块 WebUI：
-   - **作用域**：点「+ 选择应用」勾选目标应用，支持中文应用名与包名双字段搜索，保存后热刷生效。
-   - **三态卸载**：在卸载页选择 `关闭`（默认）/ `自定义白名单`（填 `umount.list`）/ `全局卸载`
-     （仅覆盖 UID 10000–89999 普通应用），三者随时切换，无需重启。
-   - **运行日志**：可设置日志上限与开机清理策略，一键导出脱敏诊断包。
+1. 在 KernelSU / SukiSU / APatch / Magisk 中刷入
+   `ZLoader-Vega-v0.5.3.zip`，重启后由 `post-fs-data.sh` 部署载荷并启动守护进程。
+2. 打开模块 WebUI，在「作用域」中按包名或 UID 选择应用；未选择时保持默认
+   `off`，不会改动任何进程的 mount namespace。
+3. 需要无痕卸载时，在卸载页选择「自定义」或「全局卸载」。自定义模式只处理
+   `umount.list` 中的普通应用；全局模式覆盖 UID 10000–89999，系统进程与
+   孤立进程始终排除。切回 `off` 后常驻助手立即退出，不留下后台进程。
 
 ## 从源码构建
 
-- **工具链**：Rust `nightly`，target `aarch64-linux-android` 与 `armv7-linux-androideabi`，
-  `bpf-linker`，Android NDK。
-- 在 `zloader/` 下执行 `scripts/build_linux.sh ebpf|userspace|all release` 与
-  `scripts/build_armv7_linux.sh`（可用 `ZL_NDK` / `ZL_CARGO_BIN` 覆盖路径）。
-- 用 `tools/pack_zl_v020.py` 打包并跑静态门禁，`tools/test_customize_preserve.sh` 跑安装脚本
-  回归；任一断言失败即中止。
+```bash
+cd zloader
+ZL_CARGO_BIN=/path/to/cargo bash scripts/build_linux.sh all release
+ZL_CARGO_BIN=/path/to/cargo bash scripts/build_armv7_linux.sh
+cd ..
+python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.3.zip
+```
+
+构建需要 Android NDK、Rust nightly 与 `bpf-linker`；模块包与源码包的
+SHA-256 记录在对应开发回执中。
 
 ## 致谢
 
-- 注入底座原作者：[Mufanc/z-loader](https://github.com/Mufanc/z-loader)
-  （GPL-3.0 授权确认见 [Issue #7](https://github.com/Mufanc/z-loader/issues/7)）
-- 上游 eBPF 框架：[aya](https://github.com/aya-rs/aya)（Apache-2.0 / MIT）
-- 本项目以 **GPL-3.0** 发布，详见 [LICENSE](LICENSE)。
+感谢 Mufanc 在 Zygisk 注入与原项目上的工作，感谢 aya 项目提供的 eBPF
+用户态框架，以及 KernelSU / SukiSU / APatch / Magisk 社区对模块加载与
+调试能力的支持。

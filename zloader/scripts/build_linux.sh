@@ -68,7 +68,7 @@ build_userspace() {
     # v0.3.7：显式取单个存在文件，避免多版本 clang 的 glob 展开成多个路径。
     BUILTINS="$(ls "$PREBUILT"/../lib/clang/*/lib/linux/libclang_rt.builtins-aarch64-android.a 2>/dev/null | head -n 1)"
     [ -f "$BUILTINS" ] || { echo "!! compiler-rt builtins not found"; return 1; }
-    export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-Z branch-protection=bti -C link-arg=--target=aarch64-linux-android26 -C link-arg=-Wl,--rosegment -C link-arg=$BUILTINS -C link-arg=-Wl,-z,bti-report=error"
+    export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-Z branch-protection=bti -C link-arg=--target=aarch64-linux-android26 -C link-arg=-Wl,--rosegment -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=$BUILTINS -C link-arg=-Wl,-z,bti-report=error"
     export CC_aarch64_linux_android="$CLANG"
     export CFLAGS_aarch64_linux_android='--target=aarch64-linux-android26 -mbranch-protection=bti'
     export AR_aarch64_linux_android="$AR"

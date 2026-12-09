@@ -55,7 +55,17 @@ const BOOTLOOP_DETECT_THRESHOLD: usize = 3;
 // 非主动软重启的同批成对退出另用 3 秒防抖，避免一次重启被算成两次崩溃。
 const SOFT_REBOOT_GRACE_SECS: u64 = 20;
 const ZYGOTE_CRASH_PAIR_DEBOUNCE: Duration = Duration::from_secs(3);
-const RUNTIME_VERSION: &str = "v0.5.2";
+const RUNTIME_VERSION: &str = "v0.5.3";
+
+/// v0.5.3 R2：启动时读一次 sysconf(_SC_PAGESIZE)，之后只读缓存。
+static RUNTIME_PAGE_SIZE: OnceLock<u32> = OnceLock::new();
+
+fn runtime_page_size() -> u32 {
+    *RUNTIME_PAGE_SIZE.get_or_init(|| {
+        let v = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if v == 16384 { 16384 } else { 4096 }
+    })
+}
 
 /// v0.5.2：冷启动注入的有界并发上限。tokio 任务不是常驻线程；信号量只在
 /// 有事件时占用，空闲时没有任何轮询或额外唤醒。
@@ -137,6 +147,10 @@ static UMOUNT_UID_CACHE: OnceLock<Arc<RwLock<HashSet<i32>>>> = OnceLock::new();
 static UMOUNT_SCOPE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static UMOUNT_OK_COUNT: AtomicUsize = AtomicUsize::new(0);
 static UMOUNT_CHECKED_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// v0.5.3：零锁零堆分配的卸载耗时累计。平均值由 total/count 现算，
+/// 不新增独立浮点/格式化缓冲区，也不新增任何磁盘统计文件。
+static UMOUNT_TOTAL_US: AtomicU64 = AtomicU64::new(0);
+static UMOUNT_TIMED_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// v0.5.2：三态卸载模式。持久化在 `{state_dir}/umount.mode`，缺失/非法一律 fail-closed 到 Off。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,6 +201,10 @@ fn refresh_umount_mode() -> UmountMode {
     let text = std::fs::read_to_string(umount_mode_path()).unwrap_or_default();
     let mode = parse_umount_mode(&text);
     UMOUNT_MODE.store(mode as u8, Ordering::Relaxed);
+    // v0.5.3：切回 Off 立即关父端 socket，助手 EOF 退出，零残留进程。
+    if mode == UmountMode::Off {
+        crate::umount::shutdown_worker();
+    }
     mode
 }
 
@@ -353,11 +371,12 @@ fn runtime_state_body(
     mode: &str, loader_mode: &str, circuit: bool, crash_count: usize,
     scope_count: usize, lifecycle: &str, nested_zygote_skipped: usize,
     reload_count: usize, zn_modules: usize, btf: bool,
-    umount_mode: &str, umount_scope: usize, umount_checked: usize, umount_ok: usize, quarantined: usize,
+    umount_mode: &str, umount_scope: usize, umount_checked: usize, umount_ok: usize,
+    umount_worker: &str, umount_avg_us: u64, quarantined: usize,
 ) -> String {
     format!(
-        "version={RUNTIME_VERSION}\nmode={mode}\nloader_mode={loader_mode}\nbtf={}\ncircuit_open={}\nscope_count={scope_count}\nzn_modules={zn_modules}\n{}crash_count={crash_count}\nlifecycle={lifecycle}\nnested_zygote_skipped={nested_zygote_skipped}\nreload_count={reload_count}\numount_mode={umount_mode}\numount_scope={umount_scope}\numount_checked={umount_checked}\numount_ok={umount_ok}\nquarantined_count={quarantined}\nupdated_at={}\n",
-        if btf { 1 } else { 0 }, if circuit { 1 } else { 0 }, telem_line(), unix_epoch()
+        "version={RUNTIME_VERSION}\nmode={mode}\nloader_mode={loader_mode}\nbtf={}\npage_size={}\ncircuit_open={}\nscope_count={scope_count}\nzn_modules={zn_modules}\n{}crash_count={crash_count}\nlifecycle={lifecycle}\nnested_zygote_skipped={nested_zygote_skipped}\nreload_count={reload_count}\numount_mode={umount_mode}\numount_scope={umount_scope}\numount_checked={umount_checked}\numount_ok={umount_ok}\numount_worker={umount_worker}\numount_avg_us={umount_avg_us}\nquarantined_count={quarantined}\nupdated_at={}\n",
+        if btf { 1 } else { 0 }, runtime_page_size(), if circuit { 1 } else { 0 }, telem_line(), unix_epoch()
     )
 }
 
@@ -374,7 +393,10 @@ pub(crate) fn publish_runtime_state() {
         BTF_READY.load(Ordering::Relaxed),
         umount_mode_label(current_umount_mode()), umount_scope_count(),
         UMOUNT_CHECKED_COUNT.load(Ordering::Relaxed),
-        UMOUNT_OK_COUNT.load(Ordering::Relaxed), crate::quarantine::count(),
+        UMOUNT_OK_COUNT.load(Ordering::Relaxed),
+        crate::umount::umount_worker_mode().label(),
+        umount_avg_us(),
+        crate::quarantine::count(),
     );
     write_atomic(&format!("{}/runtime_state", state_dir()), &body);
 }
@@ -1263,8 +1285,19 @@ pub(crate) fn umount_scope_count() -> usize {
     UMOUNT_SCOPE_COUNT.load(Ordering::Relaxed)
 }
 
-pub(crate) fn note_umount_checked() {
+pub(crate) fn note_umount_checked(elapsed_us: u64) {
     UMOUNT_CHECKED_COUNT.fetch_add(1, Ordering::Relaxed);
+    UMOUNT_TOTAL_US.fetch_add(elapsed_us, Ordering::Relaxed);
+    UMOUNT_TIMED_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 累计微秒 / 检查次数；零检查返回 0，不做浮点除法。
+pub(crate) fn umount_avg_us() -> u64 {
+    let count = UMOUNT_TIMED_COUNT.load(Ordering::Relaxed);
+    if count == 0 {
+        return 0;
+    }
+    UMOUNT_TOTAL_US.load(Ordering::Relaxed) / count
 }
 
 pub(crate) fn note_umount_success(count: usize) {
@@ -1308,7 +1341,46 @@ pub(crate) fn refresh_umount_manifest() -> usize {
     n
 }
 
-fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<()> {
+/// 从 `/proc/<pid>/status` 严格核验线程组主进程身份。
+///
+/// 只接受 `PPid == 1 && Uid == 0 && Tgid == pid`：这同时排除 AppZygote、
+/// WebViewZygote、被 app 进程拉起的 zygote 仿冒者，以及普通子线程。
+fn status_is_main_zygote(pid: i32, status: &str) -> bool {
+    let mut ppid = None;
+    let mut uid = None;
+    let mut tgid = None;
+    for line in status.lines() {
+        if let Some(v) = line.strip_prefix("PPid:") {
+            ppid = v.split_whitespace().next().and_then(|s| s.parse::<i32>().ok());
+        } else if let Some(v) = line.strip_prefix("Tgid:") {
+            tgid = v.split_whitespace().next().and_then(|s| s.parse::<i32>().ok());
+        } else if let Some(v) = line.strip_prefix("Uid:") {
+            uid = v.split_whitespace().next().and_then(|s| s.parse::<u32>().ok());
+        }
+    }
+    tgid == Some(pid) && ppid == Some(1) && uid == Some(0)
+}
+
+fn is_main_zygote_pid(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .map(|s| status_is_main_zygote(pid, &s))
+        .unwrap_or(false)
+}
+
+/// 只有白名单命中一次才允许计入熔断；同一 pid 的重复退出事件必须为 false。
+fn take_main_zygote_crash(main_zygote_pids: &mut HashSet<i32>, pid: i32) -> bool {
+    main_zygote_pids.remove(&pid)
+}
+
+/// 非主 zygote 的 ZYGOTE_PID 条目必须立刻摘除，避免后续 task_newtask 继续
+/// 把它当 fork 源；SCOPE_MAP 在事件循环开始时已经接管 map 句柄。
+fn remove_zygote_pid_from_map(pid: i32) {
+    let Some(shared) = SCOPE_MAP.get() else { return };
+    let mut map = shared.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = map.remove(&pid);
+}
+
+fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<HashSet<i32>> {
     // 用 map_mut 而不是 take_map：take 会把 map 从集合里摘掉，
     // 而后面 uprobe.load() 还要解析这个 map 的引用。
     // eBPF 侧 ZYGOTE_PID 是 BPF_MAP_TYPE_LRU_HASH（type=9）。
@@ -1319,6 +1391,7 @@ fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<()> {
     let mut zygotes: aya::maps::HashMap<_, i32, u8> = aya::maps::HashMap::try_from(&mut *map)?;
 
     let mut seeded = 0;
+    let mut main_zygote_pids = HashSet::new();
 
     for entry in std::fs::read_dir("/proc")? {
         let Ok(entry) = entry else { continue };
@@ -1352,10 +1425,11 @@ fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<()> {
         let argv0 = cmdline.split(|b| *b == 0).next().unwrap_or(&[]);
         let comm_is_main = comm == "zygote64" || comm == "zygote"
             || (comm == "main" && (argv0 == b"zygote64" || argv0 == b"zygote"));
-        if comm_is_main {
+        if comm_is_main && is_main_zygote_pid(pid) {
             // v1.3.2 P2：只做 map seeding，不再在此 spawn catch-up 注入实验线程。
             // 真正的注入由 ZygoteStarted 事件 + uprobe 全局钩子负责，避免开机期重复 ptrace。
             zygotes.insert(pid, VAL_ZYGOTE, 0)?;
+            main_zygote_pids.insert(pid);
             seeded += 1;
         } else if argv0.starts_with(b"zygote") {
             // 历史 prefix 判定只作为诊断，不再写 map；避免 `zygote64_foo` 误入。
@@ -1533,7 +1607,7 @@ fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<()> {
 
     let _ = std::fs::write(format!("{}/seed.log", state_dir()), &report);
 
-    Ok(())
+    Ok(main_zygote_pids)
 }
 
 /// v1.3.2 P0-B：allow.list 白名单热更新（零重启生效）。
@@ -2330,6 +2404,39 @@ fn handle_sigterm() {
     std::thread::sleep(Duration::from_millis(150));
 }
 
+/// v0.5.3：FNV-1a 64-bit 轻量摘要。热重载防抖只需要稳定指纹，不再把
+/// allow/packages/deny/umount 全文常驻在 `last_sig` 里；内容字符串在本轮
+/// 解析结束后立即释放。标签与长度前缀避免不同字段拼接碰撞。
+fn fnv1a64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    hash
+}
+
+fn fnv1a64_field(mut hash: u64, label: u8, bytes: &[u8]) -> u64 {
+    hash = fnv1a64_update(hash, &[label]);
+    hash = fnv1a64_update(hash, &(bytes.len() as u64).to_le_bytes());
+    fnv1a64_update(hash, bytes)
+}
+
+fn hotreload_digest(
+    allow_text: &str, packages_text: &str, enabled_text: &str,
+    deny_text: &str, umount_text: &str, umount_mode_text: &str,
+    expand_external: bool, omk_expand: bool, allow_all_flag: bool,
+) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    hash = fnv1a64_field(hash, b'A', allow_text.as_bytes());
+    hash = fnv1a64_field(hash, b'P', packages_text.as_bytes());
+    hash = fnv1a64_field(hash, b'E', enabled_text.as_bytes());
+    hash = fnv1a64_field(hash, b'D', deny_text.as_bytes());
+    hash = fnv1a64_field(hash, b'U', umount_text.as_bytes());
+    hash = fnv1a64_field(hash, b'M', umount_mode_text.as_bytes());
+    let flags = (expand_external as u8) | ((omk_expand as u8) << 1) | ((allow_all_flag as u8) << 2);
+    fnv1a64_update(hash, &[b'F', flags])
+}
+
 async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap>>) {
     const DEBOUNCE: Duration = Duration::from_millis(300);
     const FALLBACK_INTERVAL: Duration = Duration::from_secs(30);
@@ -2405,9 +2512,9 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
     };
     log(format!("backend: ({backend})"));
 
-    // 记录上一次已经应用的 (allow, packages, enabled, deny, expand_external, omk_expand, allow_all_flag)。
-    // 内容签名仍保留：WebUI 原子替换文件时 mtime 可能不变，签名能防抖去重。
-    let mut last_sig: Option<(String, String, String, String, String, String, bool, bool, bool)> = None;
+    // v0.5.3：记录上一次应用的 FNV-1a 64 位摘要，不再常驻 allow/packages/
+    // deny/umount 全文。WebUI 原子替换文件时 mtime 可能不变，摘要仍能防抖。
+    let mut last_sig: Option<u64> = None;
     // WebUI 的「装载路径」也要跟开关文件联动，不能只在启动时 publish 一次。
     let mut last_loader_mode = loader::use_elf_loader_enabled();
 
@@ -2483,12 +2590,13 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
             format!("{state}/module_categories.state"),
         ).unwrap_or_default();
         let enabled_text = format!("{}\n--\n{}\n--\n{}", modules.join("\n"), extra, categories_text);
-        let sig = (allow_text.clone(), packages_text.clone(), enabled_text,
-                   deny_text, umount_text.clone(), umount_mode_text.clone(),
-                   expand_external, omk_expand, allow_all_flag);
+        let sig = hotreload_digest(
+            &allow_text, &packages_text, &enabled_text, &deny_text,
+            &umount_text, &umount_mode_text, expand_external, omk_expand, allow_all_flag,
+        );
 
-        if last_sig.as_ref() == Some(&sig) {
-            continue; // 内容没变，不写 map、不写日志
+        if last_sig == Some(sig) {
+            continue; // 内容没变，不写 map、不写日志；本轮全文字符串在此释放
         }
 
         let plan = scope_plan(&allow_text, expand_external);
@@ -2505,6 +2613,11 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
         let umount_scope = install_umount_uids(umount_uids);
         let mode = parse_umount_mode(&umount_mode_text);
         UMOUNT_MODE.store(mode as u8, Ordering::Relaxed);
+        if mode == UmountMode::Off {
+            // v0.5.3 R2：热重载协程本身是 Tokio 任务，不能同步等待 80ms
+            // 助手退出窗口；交给 blocking pool，避免占死仅剩 2 条 worker 线程。
+            let _ = tokio::task::spawn_blocking(crate::umount::shutdown_worker);
+        }
         let umount_keys: HashSet<i32> = if mode == UmountMode::Custom {
             current_umount_uids().iter().map(|uid| *uid | UID_KEY_TAG).collect()
         } else {
@@ -3024,6 +3137,8 @@ fn start_kretprobe_engine(
 
 pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> Result<()> {
     bump_rlimit();
+    // v0.5.3 R2：页大小只读一次，后续 runtime_state 直接取缓存。
+    let _ = runtime_page_size();
     init_lifecycle();
     init_reload_count();
     // ZN 清单必须在 eBPF 前置挂载前扫描，决定是否挂 sched_process_exec。
@@ -3184,8 +3299,8 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
     // 但**不能 take_map**：uprobe 程序现在也引用 ZYGOTE_PID，
     // take_map 会把它从 Ebpf 的 map 集合里移走，之后 uprobe.load() 解析不到，
     // 往指令里塞无效 fd → "fd 13 is not pointing to valid bpf_map / processed 0 insns"。
-    // 所以这里用 map_mut 借用，map 留在集合里。
-    seed_existing_zygotes(&mut ebpf)?;
+    // 所以这里用 map_mut 借用，map 留在集合里。返回值是已核验的主 zygote 集合。
+    let mut main_zygote_pids = seed_existing_zygotes(&mut ebpf)?;
 
     // 全局挂一次（pid=None），不按进程逐个 attach。
     // 这样不需要"先停住所有 fork、再挂 uprobe、再放行"那一套，
@@ -3686,17 +3801,38 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
         let res: Result<()> = try {
             match event {
                 EbpfEvent::ZygoteStarted(pid) => {
-                    // v1.3.2 P2：移除了历史上的 zygote 探针/自检/注入实验线程
-                    // （zygote_selftest / zygote_inject / probe_zygote）。
-                    // 真正的注入统一由全局 uprobe 的 RequireInject 事件驱动，
-                    // 这里只记录事件，避免对每个 zygote 反复 ptrace 造成开机期副作用。
-                    info!("zygote (re)started: {pid}");
-                    crate::loader::tlog(format!("[zygote-event] started pid={pid} (no probe thread)"));
+                    // v0.5.3 R2：eBPF 已校验 tid==tgid==event.pid；用户态再用
+                    // PPid/Uid/Tgid 三条件复核，挡住 AppZygote/WebViewZygote 与仿冒者。
+                    if !is_main_zygote_pid(pid) {
+                        remove_zygote_pid_from_map(pid);
+                        main_zygote_pids.remove(&pid);
+                        note_nested_zygote_skip();
+                        debug!("zygote start rejected (not main zygote): {pid}");
+                        crate::loader::tlog(format!(
+                            "[zygote-event] rejected non-main zygote pid={pid}; removed from ZYGOTE_PID"
+                        ));
+                    } else {
+                        main_zygote_pids.insert(pid);
+                        // v1.3.2 P2：移除了历史上的 zygote 探针/自检/注入实验线程
+                        // （zygote_selftest / zygote_inject / probe_zygote）。
+                        // 真正的注入统一由全局 uprobe 的 RequireInject 事件驱动，
+                        // 这里只记录事件，避免对每个 zygote 反复 ptrace 造成开机期副作用。
+                        info!("zygote (re)started: {pid}");
+                        crate::loader::tlog(format!(
+                            "[zygote-event] started pid={pid} (verified main zygote)"
+                        ));
+                    }
                 }
                 EbpfEvent::ZygoteForked(pid) => {
                     debug!("zygote forked: {pid}");
                 }
                 EbpfEvent::ZygoteCrashed(pid) => {
+                    // v0.5.3 R2：只有真正被核验过的主 zygote 退出才计入熔断。
+                    // 子线程/AppZygote/仿冒者的退出事件在这里被硬丢弃，绝不累计 crash_count。
+                    if !take_main_zygote_crash(&mut main_zygote_pids, pid) {
+                        debug!("zygote crash ignored (not a verified main zygote): {pid}");
+                        continue;
+                    }
                     let now = Instant::now();
                     if is_recent_soft_reboot(state_dir(), unix_now_secs()) {
                         // R6：主动软重启后 20 秒窗口内旧/新 zygote 成对退出，不累计熔断。
@@ -3887,7 +4023,8 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                                 crate::umount::umount_process_mounts(pid, uid as u32)
                             }).await;
                             match result {
-                                Ok(Ok(outcome)) => {
+                                Ok(Ok(report)) => {
+                                    let outcome = report.outcome;
                                     let checked = matches!(
                                         outcome,
                                         crate::umount::UmountOutcome::NothingToUmount
@@ -3895,7 +4032,7 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                                     );
                                     let ok = outcome.succeeded();
                                     if checked {
-                                        note_umount_checked();
+                                        note_umount_checked(report.elapsed_us);
                                     }
                                     if ok > 0 {
                                         note_umount_success(ok);
@@ -3905,7 +4042,8 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                                         publish_runtime_state_for_umount();
                                     }
                                     crate::loader::tlog(format!(
-                                        "[{pid}] umount uid={uid} outcome={outcome:?}"
+                                        "[{pid}] umount uid={uid} outcome={outcome:?} worker={} elapsed_us={}",
+                                        report.worker.label(), report.elapsed_us
                                     ));
                                     if matches!(outcome, crate::umount::UmountOutcome::Done { .. }) {
                                         info!("[{pid}] umount done: {outcome:?}");
@@ -4083,10 +4221,14 @@ system_server
         std::fs::rename(&tmp, &target).expect("rename");
         assert!(wait_inotify(fd.as_raw_fd()), "原子改名必须触发唤醒");
 
-        // RAII 回收：drop 后原 fd 必须已 close（fcntl 返回 EBADF）。
+        // RAII 回收：drop 后原 fd 必须已 close。并行测试可能复用 fd 号，
+        // 因此按 /proc/self/fd 的真实指向判断是否仍是 inotify，避免误报。
         let raw = fd.as_raw_fd();
         drop(fd);
-        assert_eq!(unsafe { libc::fcntl(raw, libc::F_GETFD) }, -1, "inotify fd 泄漏");
+        let still_inotify = std::fs::read_link(format!("/proc/self/fd/{raw}"))
+            .map(|p| p.to_string_lossy().contains("inotify"))
+            .unwrap_or(false);
+        assert!(!still_inotify, "inotify fd 泄漏");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4138,38 +4280,102 @@ mod runtime_state_tests {
     use super::*;
 
     #[test]
+    fn hotreload_digest_stable_and_field_sensitive() {
+        let base = hotreload_digest(
+            "allow.a\n", "pkg.a 10001 0 /data/user/0/pkg.a\n", "m1\n--\n--\n",
+            "deny\n", "uid:10001\n", "custom\n", false, false, false,
+        );
+        let same = hotreload_digest(
+            "allow.a\n", "pkg.a 10001 0 /data/user/0/pkg.a\n", "m1\n--\n--\n",
+            "deny\n", "uid:10001\n", "custom\n", false, false, false,
+        );
+        assert_eq!(base, same);
+        for changed in [
+            hotreload_digest("allow.b\n", "pkg.a 10001 0 /data/user/0/pkg.a\n", "m1\n--\n--\n",
+                "deny\n", "uid:10001\n", "custom\n", false, false, false),
+            hotreload_digest("allow.a\n", "pkg.b 10002 0 /data/user/0/pkg.b\n", "m1\n--\n--\n",
+                "deny\n", "uid:10001\n", "custom\n", false, false, false),
+            hotreload_digest("allow.a\n", "pkg.a 10001 0 /data/user/0/pkg.a\n", "m2\n--\n--\n",
+                "deny\n", "uid:10001\n", "custom\n", false, false, false),
+            hotreload_digest("allow.a\n", "pkg.a 10001 0 /data/user/0/pkg.a\n", "m1\n--\n--\n",
+                "deny2\n", "uid:10001\n", "custom\n", false, false, false),
+            hotreload_digest("allow.a\n", "pkg.a 10001 0 /data/user/0/pkg.a\n", "m1\n--\n--\n",
+                "deny\n", "uid:10002\n", "custom\n", false, false, false),
+            hotreload_digest("allow.a\n", "pkg.a 10001 0 /data/user/0/pkg.a\n", "m1\n--\n--\n",
+                "deny\n", "uid:10001\n", "global\n", false, false, false),
+            hotreload_digest("allow.a\n", "pkg.a 10001 0 /data/user/0/pkg.a\n", "m1\n--\n--\n",
+                "deny\n", "uid:10001\n", "custom\n", true, false, false),
+            hotreload_digest("allow.a\n", "pkg.a 10001 0 /data/user/0/pkg.a\n", "m1\n--\n--\n",
+                "deny\n", "uid:10001\n", "custom\n", false, true, false),
+            hotreload_digest("allow.a\n", "pkg.a 10001 0 /data/user/0/pkg.a\n", "m1\n--\n--\n",
+                "deny\n", "uid:10001\n", "custom\n", false, false, true),
+        ] {
+            assert_ne!(base, changed, "any field change must change the digest");
+        }
+        // 字段边界不会被拼接吞掉：A 的尾部内容不能等于 B 的开头。
+        assert_ne!(
+            hotreload_digest("ab", "", "", "", "", "", false, false, false),
+            hotreload_digest("a", "b", "", "", "", "", false, false, false),
+        );
+    }
+
+    #[test]
+    fn main_zygote_status_requires_init_uid0_and_tgid_self() {
+        let good = "Name:\tzygote64\nTgid:\t321\nPPid:\t1\nUid:\t0\t0\t0\t0\n";
+        assert!(status_is_main_zygote(321, good));
+
+        let app_zygote = "Name:\tzygote64\nTgid:\t321\nPPid:\t100\nUid:\t0\t0\t0\t0\n";
+        assert!(!status_is_main_zygote(321, app_zygote), "PPid!=1 must be rejected");
+        let non_root = "Name:\tzygote64\nTgid:\t321\nPPid:\t1\nUid:\t10123\t10123\t10123\t10123\n";
+        assert!(!status_is_main_zygote(321, non_root), "non-root Uid must be rejected");
+        let thread = "Name:\tzygote64\nTgid:\t322\nPPid:\t1\nUid:\t0\t0\t0\t0\n";
+        assert!(!status_is_main_zygote(321, thread), "Tgid!=pid must be rejected");
+        assert!(!status_is_main_zygote(321, "garbage"), "missing fields must be rejected");
+
+        let mut set = HashSet::from([321]);
+        assert!(take_main_zygote_crash(&mut set, 321), "白名单命中必须计一次");
+        assert!(!take_main_zygote_crash(&mut set, 321), "同一 pid 重复退出不得再计");
+        assert!(!take_main_zygote_crash(&mut set, 999), "非白名单 pid 绝不累计");
+    }
+
+    #[test]
     fn runtime_state_formats_lifecycle_and_reload_counters() {
         let body = runtime_state_body(
             "tracepoint", "elf_loader", false, 2, 7, LIFECYCLE_LATE_LOAD, 3, 4, 1, true,
-            "custom", 2, 11, 9, 1,
+            "custom", 2, 11, 9, "persistent", 123, 1,
         );
         for line in [
-            "version=v0.5.2", "mode=tracepoint", "loader_mode=elf_loader", "btf=1",
+            "version=v0.5.3", "mode=tracepoint", "loader_mode=elf_loader", "btf=1",
             "circuit_open=0", "scope_count=7", "zn_modules=1", "crash_count=2",
             "lifecycle=late_load", "nested_zygote_skipped=3", "reload_count=4",
-            "umount_mode=custom", "umount_scope=2", "umount_checked=11", "umount_ok=9", "quarantined_count=1",
+            "umount_mode=custom", "umount_scope=2", "umount_checked=11", "umount_ok=9",
+            "umount_worker=persistent", "umount_avg_us=123", "quarantined_count=1",
         ] {
             assert!(body.lines().any(|l| l == line), "missing {line}: {body}");
         }
+        let page_line = format!("page_size={}", runtime_page_size());
+        assert!(body.lines().any(|l| l == page_line), "missing {page_line}: {body}");
         assert!(body.lines().any(|l| l.starts_with("updated_at=")));
         assert!(body.lines().any(|l| l.starts_with("telem=") && l.contains("kb=") && l.contains("eb=")));
         for mode in ["fexit", "kretprobe"] {
             let exact = runtime_state_body(
                 mode, "default", false, 0, 0, LIFECYCLE_ACTIVE, 0, 0, 0, true,
-                "off", 0, 0, 0, 0,
+                "off", 0, 0, 0, "idle", 0, 0,
             );
             assert!(exact.lines().any(|l| l == format!("mode={mode}")), "missing mode={mode}: {exact}");
         }
         let open = runtime_state_body(
             "uprobe_fallback", "default", true, 9, 0, LIFECYCLE_CIRCUIT_OPEN, 0, 1, 0, false,
-            "global", 0, 0, 0, 0,
+            "global", 0, 0, 0, "fork", 77, 0,
         );
         assert!(open.contains("circuit_open=1"));
         assert!(open.contains("lifecycle=circuit_open"));
         assert!(open.contains("btf=0"));
+        assert!(open.lines().any(|l| l == "umount_worker=fork"));
+        assert!(open.lines().any(|l| l == "umount_avg_us=77"));
         let uprobe = runtime_state_body(
             "uprobe", "default", false, 0, 0, LIFECYCLE_ACTIVE, 0, 0, 0, true,
-            "off", 0, 0, 0, 0,
+            "off", 0, 0, 0, "idle", 0, 0,
         );
         assert!(uprobe.lines().any(|l| l == "mode=uprobe"));
         assert!(uprobe.lines().any(|l| l == "btf=1"));

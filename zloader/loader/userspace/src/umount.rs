@@ -6,13 +6,27 @@
 
 use std::collections::HashSet;
 use std::ffi::c_char;
-use std::sync::OnceLock;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use ebpf_common::is_umount_eligible_uid;
 
 const UMOUNT_TIMEOUT: Duration = Duration::from_millis(500);
+/// v0.5.3：常驻无痕卸载助手。参数与响应都走固定小端二进制，避免
+/// SOCK_SEQPACKET 上出现长度不定的 serde 协议。
+const UMOUNT_WORKER_FLAG: &str = "--umount-worker";
+const UMOUNT_WORKER_MAGIC: u32 = 0x5A4D_5531; // "ZMU1"
+const UMOUNT_WORKER_REQUEST_BYTES: usize = 8 + 4 * 16;
+const UMOUNT_WORKER_REPLY_BYTES: usize = 16;
+const UMOUNT_WORKER_MAX_BASELINES: usize = 4;
+const UMOUNT_WORKER_SHUTDOWN_GRACE: Duration = Duration::from_millis(80);
+const UMOUNT_WORKER_ORIG_NS_FAILED: i32 = 2;
+/// Android libc 未导出 `PR_SET_NAME`，Linux 通用值为 15。
+const PR_SET_NAME: libc::c_int = 15;
 const UMOUNT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const UMOUNT_MAX_TARGETS: usize = 254;
 const UMOUNT_MAX_COMMAND_BYTES: usize = 32 * 1024;
@@ -91,6 +105,39 @@ impl UmountOutcome {
             Self::Done { succeeded, .. } => *succeeded,
             _ => 0,
         }
+    }
+}
+
+/// v0.5.3：本次卸载实际使用的执行路径。`Idle` 只出现在 Off 模式或
+/// 尚未发生卸载请求时；对重载/卸载页遥测只读，不触发任何启动。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UmountWorkerMode {
+    Idle,
+    Persistent,
+    Fork,
+}
+
+impl UmountWorkerMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Persistent => "persistent",
+            Self::Fork => "fork",
+        }
+    }
+}
+
+/// 一次卸载的完整回报：结果 + 本次耗时 + 实际执行路径。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UmountReport {
+    pub outcome: UmountOutcome,
+    pub elapsed_us: u64,
+    pub worker: UmountWorkerMode,
+}
+
+impl UmountReport {
+    fn new(outcome: UmountOutcome, elapsed_us: u64, worker: UmountWorkerMode) -> Self {
+        Self { outcome, elapsed_us, worker }
     }
 }
 
@@ -624,12 +671,568 @@ fn scan_zygote_mountinfo(exclude_pid: i32) -> Option<String> {
     None
 }
 
+// ---------------------------------------------------------------------------
+// v0.5.3：零 fork 常驻卸载助手
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct UmountWorker {
+    sock: i32,
+    child: Child,
+}
+
+static UMOUNT_WORKER_SLOT: OnceLock<Mutex<Option<UmountWorker>>> = OnceLock::new();
+static UMOUNT_WORKER_MODE: AtomicU8 = AtomicU8::new(0);
+
+fn worker_slot() -> &'static Mutex<Option<UmountWorker>> {
+    UMOUNT_WORKER_SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn set_worker_mode(mode: UmountWorkerMode) {
+    let value = match mode {
+        UmountWorkerMode::Idle => 0,
+        UmountWorkerMode::Persistent => 1,
+        UmountWorkerMode::Fork => 2,
+    };
+    UMOUNT_WORKER_MODE.store(value, Ordering::Relaxed);
+}
+
+/// 只读当前执行路径，不启动/不唤醒任何进程。
+pub fn umount_worker_mode() -> UmountWorkerMode {
+    match UMOUNT_WORKER_MODE.load(Ordering::Relaxed) {
+        1 => UmountWorkerMode::Persistent,
+        2 => UmountWorkerMode::Fork,
+        _ => UmountWorkerMode::Idle,
+    }
+}
+
+fn worker_send_timeout(fd: i32) -> Result<()> {
+    let tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: UMOUNT_TIMEOUT.as_micros() as libc::suseconds_t,
+    };
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDTIMEO,
+            &tv as *const libc::timeval as *const libc::c_void,
+            std::mem::size_of::<libc::timeval>() as libc::c_uint,
+        )
+    };
+    if rc != 0 {
+        bail!("setsockopt(SO_SNDTIMEO, fd={fd}) failed: {}", std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn create_worker_socketpair() -> Result<(i32, i32)> {
+    let mut fds = [-1i32; 2];
+    let rc = unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+            0,
+            fds.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        bail!("socketpair(SOCK_SEQPACKET) failed: {}", std::io::Error::last_os_error());
+    }
+    // 父端（fds[0]）发送请求绝不能无限期阻塞；500ms 后 sendmsg 返回 EAGAIN，
+    // 调用方在释放 UMOUNT_WORKER_SLOT 锁后再回收助手。
+    if let Err(err) = worker_send_timeout(fds[0]) {
+        close_fd(fds[0]);
+        close_fd(fds[1]);
+        return Err(err);
+    }
+    Ok((fds[0], fds[1]))
+}
+
+fn terminate_worker(worker: &mut UmountWorker) {
+    close_fd(worker.sock);
+    worker.sock = -1;
+    // 先关父端 socket，让单线程助手在 recvmsg 上看到 EOF 自行退出；
+    // 给 80ms 优雅窗口，超时才 SIGKILL，任何路径都必须 waitpid 收尸。
+    let deadline = Instant::now() + UMOUNT_WORKER_SHUTDOWN_GRACE;
+    loop {
+        match worker.child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            _ => break,
+        }
+    }
+    let _ = worker.child.kill();
+    let _ = worker.child.wait();
+}
+
+/// 助手传输层失败的统一收口：先在锁内 take 并立即释放 UMOUNT_WORKER_SLOT，
+/// 再在锁外 SIGKILL+waitpid 回收损坏助手，避免 80ms 优雅窗口拖死其他卸载线程。
+fn fallback_to_fork(mut guard: MutexGuard<'_, Option<UmountWorker>>) {
+    let mut old = guard.take();
+    drop(guard);
+    if let Some(worker) = old.as_mut() {
+        terminate_worker(worker);
+    }
+    set_worker_mode(UmountWorkerMode::Fork);
+}
+
+fn spawn_worker() -> Result<UmountWorker> {
+    let (parent_sock, child_sock) = create_worker_socketpair()?;
+
+    let mut command = Command::new("/proc/self/exe");
+    command
+        .arg(UMOUNT_WORKER_FLAG)
+        .arg(child_sock.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // socketpair 两端默认 SOCK_CLOEXEC。父进程提前清 child_sock 的
+    // FD_CLOEXEC 会给并发 fork 的无关子进程留下继承窗口；只在 exec 目标
+    // 子进程的 pre_exec 钩子里清除，父进程自身永远保持 CLOEXEC。
+    unsafe {
+        command.pre_exec(move || {
+            let flags = libc::fcntl(child_sock, libc::F_GETFD);
+            if flags < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::fcntl(child_sock, libc::F_SETFD, flags & !libc::FD_CLOEXEC) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            close_fd(parent_sock);
+            close_fd(child_sock);
+            bail!("spawn persistent umount worker failed: {err}");
+        }
+    };
+    // 子进程已经继承 child_sock；父端这份必须立刻关掉。
+    close_fd(child_sock);
+    set_worker_mode(UmountWorkerMode::Persistent);
+    Ok(UmountWorker { sock: parent_sock, child })
+}
+
+fn ensure_worker(slot: &mut Option<UmountWorker>) -> bool {
+    if slot.is_some() {
+        return true;
+    }
+    match spawn_worker() {
+        Ok(worker) => {
+            *slot = Some(worker);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// 关闭常驻助手；只在 Off 模式或进程退出时调用。幂等，绝不残留子进程。
+pub fn shutdown_worker() {
+    set_worker_mode(UmountWorkerMode::Idle);
+    let slot = worker_slot();
+    // 先在锁内 take，立即释放 UMOUNT_WORKER_SLOT；80ms 优雅退出窗口在锁外等待。
+    let mut old = {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    };
+    if let Some(worker) = old.as_mut() {
+        terminate_worker(worker);
+    }
+}
+
+fn open_orig_mount_namespace() -> i32 {
+    unsafe {
+        libc::open(
+            b"/proc/self/ns/mnt\0".as_ptr() as *const c_char,
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    }
+}
+
+fn put_u32_le(buf: &mut [u8], offset: usize, value: u32) {
+    buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64_le(buf: &mut [u8], offset: usize, value: u64) {
+    buf[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn get_u32_le(buf: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([
+        buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3],
+    ])
+}
+
+fn get_u64_le(buf: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes([
+        buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3],
+        buf[offset + 4], buf[offset + 5], buf[offset + 6], buf[offset + 7],
+    ])
+}
+
+/// 请求头只含魔法、基准数量和至多 4 组 `(root_mount_id, data_mount_id)`。
+/// 不含路径、不含 uid、不含完整 mountinfo，单条固定 72B。
+fn encode_worker_request(baselines: &[MountBaseline]) -> Result<[u8; UMOUNT_WORKER_REQUEST_BYTES]> {
+    if baselines.len() > UMOUNT_WORKER_MAX_BASELINES {
+        bail!("umount worker baseline count {} exceeds {}", baselines.len(), UMOUNT_WORKER_MAX_BASELINES);
+    }
+    let mut buf = [0u8; UMOUNT_WORKER_REQUEST_BYTES];
+    put_u32_le(&mut buf, 0, UMOUNT_WORKER_MAGIC);
+    put_u32_le(&mut buf, 4, baselines.len() as u32);
+    for (index, baseline) in baselines.iter().enumerate() {
+        let offset = 8 + index * 16;
+        put_u64_le(&mut buf, offset, baseline.root);
+        put_u64_le(&mut buf, offset + 8, baseline.data.unwrap_or(u64::MAX));
+    }
+    Ok(buf)
+}
+
+fn decode_worker_request(buf: &[u8]) -> Result<Vec<MountBaseline>> {
+    if buf.len() != UMOUNT_WORKER_REQUEST_BYTES {
+        bail!("worker request length {} != {}", buf.len(), UMOUNT_WORKER_REQUEST_BYTES);
+    }
+    if get_u32_le(buf, 0) != UMOUNT_WORKER_MAGIC {
+        bail!("worker request magic mismatch");
+    }
+    let count = get_u32_le(buf, 4) as usize;
+    if count > UMOUNT_WORKER_MAX_BASELINES {
+        bail!("worker request baseline count {count} exceeds limit");
+    }
+    let mut out = Vec::with_capacity(count);
+    for index in 0..count {
+        let offset = 8 + index * 16;
+        let root = get_u64_le(buf, offset);
+        let data = get_u64_le(buf, offset + 8);
+        out.push(MountBaseline {
+            root,
+            data: if data == u64::MAX { None } else { Some(data) },
+        });
+    }
+    Ok(out)
+}
+
+fn cmsg_space_for_one_fd() -> usize {
+    unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) as usize }
+}
+
+/// 父端发送：固定 72B 请求头 + 一个 SCM_RIGHTS pidfd。返回时调用方负责
+/// 关闭自己持有的 pidfd；成功投递后接收方复制 fd 的生命周期独立。
+fn send_worker_request(sock: i32, pidfd: i32, baselines: &[MountBaseline]) -> Result<()> {
+    let request = encode_worker_request(baselines)?;
+    let mut iov = libc::iovec {
+        iov_base: request.as_ptr() as *mut libc::c_void,
+        iov_len: request.len(),
+    };
+    let control_len = cmsg_space_for_one_fd();
+    let mut control = vec![0u8; control_len];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = control.len();
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        if cmsg.is_null() {
+            bail!("CMSG_FIRSTHDR returned null");
+        }
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as _;
+        *(libc::CMSG_DATA(cmsg) as *mut libc::c_int) = pidfd;
+        msg.msg_controllen = libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) as _;
+        let rc = libc::sendmsg(sock, &msg, libc::MSG_NOSIGNAL);
+        if rc < 0 {
+            bail!("sendmsg worker request failed: {}", std::io::Error::last_os_error());
+        }
+        if rc as usize != request.len() {
+            bail!("sendmsg worker request short write: {rc}");
+        }
+    }
+    Ok(())
+}
+
+/// 助手接收：一次 SOCK_SEQPACKET 消息，必须恰好 72B 且恰好带一个 fd。
+fn recv_worker_request(sock: i32) -> Result<Option<(Vec<MountBaseline>, i32)>> {
+    let mut request = [0u8; UMOUNT_WORKER_REQUEST_BYTES];
+    let control_len = cmsg_space_for_one_fd();
+    let mut control = vec![0u8; control_len];
+    let mut iov = libc::iovec {
+        iov_base: request.as_mut_ptr() as *mut libc::c_void,
+        iov_len: request.len(),
+    };
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = control.len();
+    let rc = unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            return recv_worker_request(sock);
+        }
+        bail!("recvmsg worker request failed: {err}");
+    }
+    if rc == 0 {
+        return Ok(None); // 父端关闭 socket：助手零残留退出。
+    }
+    if rc as usize != UMOUNT_WORKER_REQUEST_BYTES {
+        bail!("worker request size {rc} != {UMOUNT_WORKER_REQUEST_BYTES}");
+    }
+    let pidfd;
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        if cmsg.is_null()
+            || (*cmsg).cmsg_level != libc::SOL_SOCKET
+            || (*cmsg).cmsg_type != libc::SCM_RIGHTS
+            || (*cmsg).cmsg_len < libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as _
+        {
+            bail!("worker request missing SCM_RIGHTS fd");
+        }
+        pidfd = *(libc::CMSG_DATA(cmsg) as *const libc::c_int);
+    }
+    let baselines = match decode_worker_request(&request) {
+        Ok(v) => v,
+        Err(err) => {
+            close_fd(pidfd);
+            return Err(err);
+        }
+    };
+    Ok(Some((baselines, pidfd)))
+}
+
+fn encode_worker_reply(outcome: u32, attempted: usize, succeeded: usize, elapsed_us: u64) -> [u8; UMOUNT_WORKER_REPLY_BYTES] {
+    let mut buf = [0u8; UMOUNT_WORKER_REPLY_BYTES];
+    put_u32_le(&mut buf, 0, outcome);
+    put_u32_le(&mut buf, 4, attempted.min(u32::MAX as usize) as u32);
+    put_u32_le(&mut buf, 8, succeeded.min(u32::MAX as usize) as u32);
+    put_u32_le(&mut buf, 12, elapsed_us.min(u32::MAX as u64) as u32);
+    buf
+}
+
+fn decode_worker_reply(buf: &[u8]) -> Option<(u32, usize, usize, u64)> {
+    if buf.len() != UMOUNT_WORKER_REPLY_BYTES {
+        return None;
+    }
+    Some((
+        get_u32_le(buf, 0),
+        get_u32_le(buf, 4) as usize,
+        get_u32_le(buf, 8) as usize,
+        get_u32_le(buf, 12) as u64,
+    ))
+}
+
+fn send_worker_reply(sock: i32, outcome: u32, attempted: usize, succeeded: usize, elapsed_us: u64) -> Result<()> {
+    let reply = encode_worker_reply(outcome, attempted, succeeded, elapsed_us);
+    let rc = unsafe {
+        libc::send(sock, reply.as_ptr() as *const libc::c_void, reply.len(), libc::MSG_NOSIGNAL)
+    };
+    if rc < 0 {
+        bail!("send worker reply failed: {}", std::io::Error::last_os_error());
+    }
+    if rc as usize != reply.len() {
+        bail!("send worker reply short write: {rc}");
+    }
+    Ok(())
+}
+
+/// 已在目标 namespace 内：读自己的 mountinfo，过共享 namespace 护栏，
+/// 再逐条 `umount2(MNT_DETACH)`。返回 `(outcome_code, attempted, succeeded)`。
+/// 0=共享拒绝，1=无目标，2=读取/setns 失败，3=已执行。
+fn umount_in_current_namespace(baselines: &[MountBaseline]) -> (u32, usize, usize) {
+    let mountinfo = match std::fs::read_to_string("/proc/self/mountinfo") {
+        Ok(text) => text,
+        Err(_) => return (2, 0, 0),
+    };
+    if !mount_namespace_is_private(&mountinfo, baselines) {
+        return (0, 0, 0);
+    }
+    let targets = select_safe_umount_targets(&mountinfo);
+    let (commands, attempted) = encode_umount_commands(&targets);
+    if attempted == 0 {
+        return (1, 0, 0);
+    }
+    let mut succeeded = 0usize;
+    let mut start = 0usize;
+    for index in 0..commands.len() {
+        if commands[index] != 0 {
+            continue;
+        }
+        if index > start && commands[start] == b'/' {
+            let path = unsafe { commands.as_ptr().add(start) } as *const c_char;
+            if unsafe { libc::umount2(path, libc::MNT_DETACH) } == 0 {
+                succeeded += 1;
+            }
+        }
+        start = index + 1;
+    }
+    let count = attempted.min(UMOUNT_MAX_TARGETS);
+    (3, count, succeeded.min(count))
+}
+
+fn serve_umount_worker(ctrl_fd: i32, orig_mnt_ns: i32) -> i32 {
+    loop {
+        let (baselines, pidfd) = match recv_worker_request(ctrl_fd) {
+            Ok(Some(value)) => value,
+            Ok(None) => return 0,
+            Err(_) => return 2,
+        };
+        let started = Instant::now();
+        let entered = unsafe { libc::setns(pidfd, libc::CLONE_NEWNS) } == 0;
+        close_fd(pidfd);
+        let (outcome, attempted, succeeded) = if entered {
+            umount_in_current_namespace(&baselines)
+        } else {
+            (2, 0, 0)
+        };
+        // 无条件归位；失败绝不能在目标 namespace 里继续存活。
+        if unsafe { libc::setns(orig_mnt_ns, libc::CLONE_NEWNS) } != 0 {
+            unsafe { libc::_exit(UMOUNT_WORKER_ORIG_NS_FAILED) };
+        }
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        if send_worker_reply(ctrl_fd, outcome, attempted, succeeded, elapsed_us).is_err() {
+            return 2;
+        }
+    }
+}
+
+/// 单二进制入口：必须早于 Tokio / logger 初始化。返回 Some(code) 时
+/// `main()` 直接退出；返回 None 表示这是普通 zloader 守护进程。
+pub fn maybe_run_umount_worker() -> Option<i32> {
+    if std::env::args().nth(1).as_deref() != Some(UMOUNT_WORKER_FLAG) {
+        return None;
+    }
+    let ctrl_fd = match std::env::args().nth(2).and_then(|v| v.parse::<i32>().ok()) {
+        Some(fd) if fd >= 0 => fd,
+        _ => return Some(2),
+    };
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        libc::prctl(PR_SET_NAME, b"zl-umount\0".as_ptr() as *const c_char, 0, 0, 0);
+    }
+    let orig_mnt_ns = open_orig_mount_namespace();
+    if orig_mnt_ns < 0 {
+        close_fd(ctrl_fd);
+        return Some(UMOUNT_WORKER_ORIG_NS_FAILED);
+    }
+    let code = serve_umount_worker(ctrl_fd, orig_mnt_ns);
+    close_fd(orig_mnt_ns);
+    close_fd(ctrl_fd);
+    Some(code)
+}
+
+fn open_process_pidfd(pid: i32) -> Result<i32> {
+    let pidfd = unsafe {
+        libc::syscall(SYS_PIDFD_OPEN, pid as libc::c_int, 0 as libc::c_uint)
+    } as i32;
+    if pidfd < 0 {
+        bail!("pidfd_open({pid}) failed: {}", std::io::Error::last_os_error());
+    }
+    Ok(pidfd)
+}
+
+fn recv_worker_reply(sock: i32, timeout: Duration) -> Result<Option<(u32, usize, usize, u64)>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let timeout_ms = remaining_millis(deadline);
+        if timeout_ms == 0 {
+            return Ok(None);
+        }
+        let mut pfd = libc::pollfd { fd: sock, events: libc::POLLIN, revents: 0 };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            bail!("poll worker reply failed: {err}");
+        }
+        if rc == 0 {
+            return Ok(None);
+        }
+        let mut buf = [0u8; UMOUNT_WORKER_REPLY_BYTES];
+        let n = unsafe { libc::recv(sock, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            bail!("recv worker reply failed: {err}");
+        }
+        if n == 0 {
+            bail!("persistent umount worker disconnected");
+        }
+        if n as usize != UMOUNT_WORKER_REPLY_BYTES {
+            bail!("worker reply size {n} != {UMOUNT_WORKER_REPLY_BYTES}");
+        }
+        return match decode_worker_reply(&buf) {
+            Some(value) => Ok(Some(value)),
+            None => bail!("worker reply decode failed"),
+        };
+    }
+}
+
+/// 尝试常驻助手。返回 None 表示传输层失败，调用方必须回退到 fork；
+/// 返回 Some 表示拿到了助手的有效语义结果（共享/无目标/进入失败/已卸载）。
+fn try_persistent_umount(pid: i32, baselines: &[MountBaseline]) -> Option<(UmountOutcome, u64)> {
+    let pidfd = open_process_pidfd(pid).ok()?;
+    let slot = worker_slot();
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if !ensure_worker(&mut guard) {
+        close_fd(pidfd);
+        set_worker_mode(UmountWorkerMode::Fork);
+        return None;
+    }
+    let worker = guard.as_mut()?;
+    let started = Instant::now();
+    let sent = send_worker_request(worker.sock, pidfd, baselines);
+    close_fd(pidfd);
+    if sent.is_err() {
+        fallback_to_fork(guard);
+        return None;
+    }
+    let reply = match recv_worker_reply(worker.sock, UMOUNT_TIMEOUT) {
+        Ok(Some(value)) => value,
+        Ok(None) | Err(_) => {
+            fallback_to_fork(guard);
+            return None;
+        }
+    };
+    let (outcome_code, attempted, succeeded, elapsed_us) = reply;
+    let outcome = match outcome_code {
+        0 => UmountOutcome::SkippedSharedNamespace,
+        1 => UmountOutcome::NothingToUmount,
+        2 => UmountOutcome::NamespaceEnterFailed,
+        3 => UmountOutcome::Done {
+            attempted: attempted.min(UMOUNT_MAX_TARGETS),
+            succeeded: succeeded.min(UMOUNT_MAX_TARGETS),
+        },
+        _ => {
+            fallback_to_fork(guard);
+            return None;
+        }
+    };
+    let elapsed = if elapsed_us > 0 {
+        elapsed_us
+    } else {
+        started.elapsed().as_micros() as u64
+    };
+    Some((outcome, elapsed))
+}
+
 /// 真实执行入口：父进程只用 pidfd_open 拿目标句柄，辅助子进程用
 /// `setns(pidfd, CLONE_NEWNS)` 切 namespace 并读自己的 `/proc/self/mountinfo`。
 /// 父进程全程不打开任何 `/proc/{target_pid}/...`，避免提前实例化 procfs inode。
-pub fn umount_process_mounts(pid: i32, uid: u32) -> Result<UmountOutcome> {
+pub fn umount_process_mounts(pid: i32, uid: u32) -> Result<UmountReport> {
     if !is_umount_eligible_uid(uid) {
-        return Ok(UmountOutcome::SkippedIneligibleUid);
+        return Ok(UmountReport::new(
+            UmountOutcome::SkippedIneligibleUid, 0, umount_worker_mode(),
+        ));
     }
     if pid <= 0 {
         bail!("invalid pid: {pid}");
@@ -637,15 +1240,25 @@ pub fn umount_process_mounts(pid: i32, uid: u32) -> Result<UmountOutcome> {
 
     let baselines = cached_mount_baselines(pid);
     if baselines.is_empty() {
-        return Ok(UmountOutcome::SkippedSharedNamespace);
+        return Ok(UmountReport::new(
+            UmountOutcome::SkippedSharedNamespace, 0, umount_worker_mode(),
+        ));
     }
 
-    let pidfd = unsafe {
-        libc::syscall(SYS_PIDFD_OPEN, pid as libc::c_int, 0 as libc::c_uint)
-    } as i32;
-    if pidfd < 0 {
-        bail!("pidfd_open({pid}) failed: {}", std::io::Error::last_os_error());
+    if let Some((outcome, elapsed_us)) = try_persistent_umount(pid, baselines) {
+        return Ok(UmountReport::new(outcome, elapsed_us, UmountWorkerMode::Persistent));
     }
+
+    set_worker_mode(UmountWorkerMode::Fork);
+    let started = Instant::now();
+    let outcome = fork_umount_process_mounts(pid, baselines)?;
+    Ok(UmountReport::new(
+        outcome, started.elapsed().as_micros() as u64, UmountWorkerMode::Fork,
+    ))
+}
+
+fn fork_umount_process_mounts(pid: i32, baselines: &[MountBaseline]) -> Result<UmountOutcome> {
+    let pidfd = open_process_pidfd(pid)?;
 
     let (mi_read, mi_write) = match create_pipe() {
         Ok(v) => v,
@@ -1242,27 +1855,7 @@ mod property_tests {
             let mut unique = targets.clone();
             unique.sort();
             unique.dedup();
-            assert_eq!(unique.len(), targets.len(), "duplicate output: {targets:?}");
-        }
-
-        // empty_dispatch 的纯判定：普通 App 命中才 true；system_server/系统 UID 恒 false。
-        for _ in 0..500 {
-            let mut set = HashSet::new();
-            for _ in 0..8 {
-                let uid = 10_000 + (rng.next_u64() % 80_000) as u32;
-                set.insert(uid as i32);
-            }
-            let uid = 10_000 + (rng.next_u64() % 80_000) as u32;
-            let server = rng.next_u64() % 2 == 0;
-            assert_eq!(
-                crate::loader::should_umount_on_skip(uid, server, &set),
-                !server && set.contains(&(uid as i32)),
-                "skip decision mismatch uid={uid} server={server}"
-            );
-            let system_uid = [0u32, 1000, 2000, 9000, 99_001][
-                (rng.next_u64() as usize) % 5];
-            assert!(!crate::loader::should_umount_on_skip(system_uid, false, &set),
-                    "system uid must never umount: {system_uid}");
+            assert!(unique.len() == targets.len(), "duplicate output: {targets:?}");
         }
     }
 
@@ -1318,5 +1911,115 @@ mod property_tests {
             assert_eq!(resolved, resolve_umount_uids(&parse_umount_list(&with_star), &packages),
                        "star must not add uids");
         }
+    }
+
+    #[test]
+    fn worker_request_header_roundtrip_is_exactly_72_bytes() {
+        let baselines = [
+            MountBaseline { root: 0x1122_3344_5566_7788, data: Some(0x99aa_bbcc_ddee_ff00) },
+            MountBaseline { root: 0x0102_0304_0506_0708, data: None },
+        ];
+        let encoded = encode_worker_request(&baselines).expect("encode");
+        assert_eq!(encoded.len(), UMOUNT_WORKER_REQUEST_BYTES);
+        let decoded = decode_worker_request(&encoded).expect("decode");
+        assert_eq!(decoded, baselines);
+        assert_eq!(get_u32_le(&encoded, 4), 2);
+        assert_eq!(get_u64_le(&encoded, 8 + 16 + 8), u64::MAX);
+
+        let too_many = [
+            MountBaseline { root: 1, data: None }, MountBaseline { root: 2, data: None },
+            MountBaseline { root: 3, data: None }, MountBaseline { root: 4, data: None },
+            MountBaseline { root: 5, data: None },
+        ];
+        assert!(encode_worker_request(&too_many).is_err());
+        let mut corrupt = encoded;
+        corrupt[0] ^= 0xff;
+        assert!(decode_worker_request(&corrupt).is_err());
+    }
+
+    #[test]
+    fn worker_reply_is_fixed_16_bytes_and_clamps_counts() {
+        let reply = encode_worker_reply(3, 254, 254, 1234);
+        assert_eq!(reply.len(), UMOUNT_WORKER_REPLY_BYTES);
+        assert_eq!(decode_worker_reply(&reply), Some((3, 254, 254, 1234)));
+        assert_eq!(decode_worker_reply(&reply[..8]), None);
+    }
+
+    #[test]
+    fn worker_scm_rights_carries_a_real_fd_end_to_end() {
+        use std::os::unix::io::IntoRawFd;
+        let (parent_sock, child_sock) = create_worker_socketpair().expect("socketpair");
+        let baselines = vec![MountBaseline { root: 44, data: Some(45) }];
+        let expected = baselines.clone();
+        let passed_fd = std::fs::File::open("/dev/null").expect("/dev/null").into_raw_fd();
+        let worker = std::thread::spawn(move || {
+            let (request, received_fd) = recv_worker_request(child_sock)
+                .expect("recv request")
+                .expect("not EOF");
+            assert_eq!(request, expected);
+            assert!(received_fd >= 0);
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::fstat(received_fd, &mut stat) }, 0,
+                       "SCM_RIGHTS must deliver a live fd");
+            close_fd(received_fd);
+            send_worker_reply(child_sock, 3, 1, 1, 77).expect("reply");
+            close_fd(child_sock);
+        });
+        send_worker_request(parent_sock, passed_fd, &baselines).expect("send request");
+        close_fd(passed_fd);
+        let reply = recv_worker_reply(parent_sock, Duration::from_millis(200))
+            .expect("recv reply").expect("reply present");
+        assert_eq!(reply, (3, 1, 1, 77));
+        worker.join().expect("worker thread");
+        close_fd(parent_sock);
+    }
+
+    #[test]
+    fn worker_timeout_and_disconnect_are_distinct_failures() {
+        let (parent_sock, child_sock) = create_worker_socketpair().expect("socketpair");
+        let started = Instant::now();
+        let timeout = recv_worker_reply(parent_sock, Duration::from_millis(30))
+            .expect("poll timeout must be Ok(None)");
+        assert!(timeout.is_none());
+        assert!(started.elapsed() >= Duration::from_millis(25));
+        assert!(started.elapsed() < Duration::from_millis(300));
+
+        close_fd(child_sock);
+        let err = recv_worker_reply(parent_sock, Duration::from_millis(50))
+            .expect_err("EOF must be an error, never a silent success");
+        assert!(format!("{err:#}").contains("disconnected"));
+        close_fd(parent_sock);
+    }
+
+    #[test]
+    fn worker_bad_or_truncated_message_never_returns_a_fake_reply() {
+        let (parent_sock, child_sock) = create_worker_socketpair().expect("socketpair");
+        let payload = [0u8; 7];
+        let rc = unsafe {
+            libc::send(child_sock, payload.as_ptr() as *const libc::c_void, payload.len(), 0)
+        };
+        assert_eq!(rc as usize, payload.len());
+        let err = recv_worker_reply(parent_sock, Duration::from_millis(30))
+            .expect_err("7-byte reply must be rejected");
+        assert!(format!("{err:#}").contains("size"));
+        close_fd(parent_sock);
+        close_fd(child_sock);
+    }
+
+    #[test]
+    fn worker_disconnect_fallback_reaps_and_switches_to_fork() {
+        let (parent_sock, child_sock) = create_worker_socketpair().expect("socketpair");
+        close_fd(child_sock); // 模拟助手异常退出：父端 socket 已断连。
+        let child = Command::new("sleep").arg("2").spawn().expect("spawn fake worker");
+        let slot = Mutex::new(Some(UmountWorker { sock: parent_sock, child }));
+        {
+            let guard = slot.lock().expect("slot");
+            fallback_to_fork(guard);
+        }
+        assert!(slot.lock().expect("slot").is_none(), "损坏助手必须被 take 并回收");
+        assert_eq!(umount_worker_mode(), UmountWorkerMode::Fork);
+        shutdown_worker();
+        shutdown_worker();
+        assert_eq!(umount_worker_mode(), UmountWorkerMode::Idle);
     }
 }

@@ -1,3 +1,18 @@
+## v0.5.3 R2 误熔断修复与 16 KB 兼容收口 (versionCode=503)
+
+- **ColorOS 16 误熔断 P0**：eBPF `task_rename` / `sched_process_exit` 强制 `tid == tgid == event.pid`，只允许线程组主进程写/删 `ZYGOTE_PID`；用户态新增 `/proc/<pid>/status` 的 `PPid==1 && Uid==0 && Tgid==pid` 主 Zygote 白名单，未核验的启动立即摘表，未在白名单内的退出事件绝不累计 `crash_count`。
+- **16 KB Page Size 全链路**：AArch64 链接显式 `-Wl,-z,max-page-size=16384`；打包脚本逐条检查模块包内 AArch64 ELF 的 `PT_LOAD p_align >= 0x4000`；`abi.rs` 页边界测试改用运行时 `page_size()`，ELF 加载补齐 `ps=16384` 的 `select_loads` / `relro_bounds` / `exec_cache_ranges` 与 4 KB 旧库 `MisalignedSegment` 降级测试；`runtime_state` 透出缓存的 `page_size`。
+- **并发与 FD 竞态清零**：助手请求/回包统一 `MSG_NOSIGNAL`，父端 `SO_SNDTIMEO=500ms`；`shutdown_worker` / `fallback_to_fork` 先 take 并释放 `UMOUNT_WORKER_SLOT`，锁外回收子进程；热重载切 Off 改走 `spawn_blocking`；`child_sock` 仅在目标子进程 `pre_exec` 内清 `FD_CLOEXEC`；删除 `loader.rs` 过时 dead_code 辅助函数。
+- **交付**：标准 `v0.5.3` / `503`，模块包 26 文件、24/24 内置 SHA-256，BTI 5/5 `MISSING=0`，`sepolicy.rule` 0 条有效规则，全量 LF / `update-binary` 0755 / WebUI `node --check` 通过。
+
+## v0.5.3 常驻极简卸载助手与守护进程瘦身 (versionCode=503)
+
+- **零 fork 常驻卸载助手**：单二进制 `--umount-worker`，懒启动、单线程同步循环；父进程用 `socketpair(SOCK_SEQPACKET)` + `SCM_RIGHTS` 传 pidfd，助手只做 `setns → 读 mountinfo → 护栏筛选 → umount2(MNT_DETACH) → 无条件归位`。断连/超时/损坏自动 SIGKILL+waitpid 并回退既有 fork 路径；Off 模式关闭父端 socket，助手 EOF 零残留退出。
+- **Tokio 运行时瘦身**：8 核设备默认 worker 线程 8 → 2，阻塞线程上限 8、15 秒回收、线程栈 2MB → 512KB；既有注入/卸载并发预算不变。
+- **热重载摘要防抖**：`last_sig` 从 9 元组全文改为 FNV-1a 64-bit 摘要，allow/packages/deny/umount 原文不再常驻。
+- **轻量遥测**：`runtime_state` 新增 `umount_worker=persistent|fork|idle` 与 `umount_avg_us`，零磁盘新文件；WebUI 卸载页副文案展示平均耗时。
+- **工程收口**：`module.prop` / `update.json` / WebUI / 打包脚本 / 体检文本统一 `v0.5.3`、`503`；模块包继续 26 文件、24/24 内置 SHA-256，BTI 5/5 `MISSING=0`，`sepolicy.rule` 0 条有效静态规则。
+
 ## v0.5.2 正式版收口 (versionCode=502)
 
 - **无痕卸载**：`umount_process_mounts` 改为 `pidfd_open + setns(pidfd, CLONE_NEWNS)` 的短命辅助子进程模型；父进程不再读取目标 `/proc/{pid}/ns/mnt`、`mountinfo`、`status`，改由子进程读取自己的 `/proc/self/mountinfo`，从源头避免提前实例化目标 procfs inode。

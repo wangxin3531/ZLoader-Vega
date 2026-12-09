@@ -3869,6 +3869,49 @@ mod tests {
         assert!(select_loads(&parsed, 0x1000).is_ok());
     }
 
+    /// v0.5.3 R2：16 KB 对齐 ELF 在 ps=16384 下必须可映射，且 RELRO/I-cache
+    /// 区间全部按 16 KB 页边界收口；段表用 0x4000 对齐的 R/RX/RW 三段。
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn sixteen_k_aligned_elf_loads_and_bounds() {
+        let ps = 0x4000usize;
+        let loads = vec![
+            Segment { offset: 0, vaddr: 0, filesz: 0x1000, memsz: 0x1000, flags: 4, align: 0x4000 },
+            Segment { offset: 0x4000, vaddr: 0x4000, filesz: 0x2000, memsz: 0x2000, flags: PF_X, align: 0x4000 },
+            Segment { offset: 0x8000, vaddr: 0x8000, filesz: 0x1000, memsz: 0x1000, flags: PF_W, align: 0x4000 },
+        ];
+        let parsed = Parsed { segments: loads.clone(), ..Default::default() };
+        let selected = select_loads(&parsed, ps).expect("16 KB aligned ELF must load on 16 KB pages");
+        assert_eq!(selected.len(), 3, "全部 memsz>0 的 PT_LOAD 都要保留");
+
+        let bias = 0x7000_0000usize;
+        let ranges = exec_cache_ranges(&selected, bias, ps);
+        assert_eq!(ranges, vec![(bias + 0x4000, bias + 0x8000)],
+                   "PF_X 段按 16 KB 向上取整，不能扫到邻段");
+
+        let relro = Segment { vaddr: 0x4000, memsz: 0x1000, ..Default::default() };
+        assert_eq!(relro_bounds(Some(relro), &selected, bias, ps),
+                   Some((bias + 0x4000, bias + 0x8000)),
+                   "RELRO 尾页必须按 16 KB 页收口");
+    }
+
+    /// v0.5.3 R2：4 KB 旧库在 16 KB 页上必须优雅降级为 MisalignedSegment，
+    /// 不能进入映射阶段。这里用纯段表覆盖 offset/vaddr 模 0x4000 不一致。
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn four_k_legacy_segments_degrade_to_misaligned_on_16k() {
+        let parsed = Parsed {
+            segments: vec![
+                Segment { offset: 0, vaddr: 0, filesz: 0x1000, memsz: 0x1000, flags: 4, align: 0x1000 },
+                Segment { offset: 0x1000, vaddr: 0x2000, filesz: 0x1000, memsz: 0x1000, flags: PF_X, align: 0x1000 },
+            ],
+            ..Default::default()
+        };
+        let err = select_loads(&parsed, 0x4000).expect_err("4 KB legacy must be rejected on 16 KB");
+        assert_eq!(err.downcast::<ElfLoadError>().unwrap(), ElfLoadError::MisalignedSegment);
+        assert!(select_loads(&parsed, 0x1000).is_ok(), "4 KB 设备上同一段表仍可加载");
+    }
+
     /// DT_VERDEF 精确版本：默认导出可命中，VERSYM_HIDDEN 历史版本默认跳过，
     /// 但显式 want_ver 仍能按版本名精确命中。
     #[cfg(target_pointer_width = "64")]

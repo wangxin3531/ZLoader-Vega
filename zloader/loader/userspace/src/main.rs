@@ -92,13 +92,25 @@ core::arch::global_asm!(
 );
 
 fn main() -> Result<()> {
+    // v0.5.3：常驻极简卸载助手入口必须排在最前，早于 companion / Tokio /
+    // logger。助手是纯单线程同步循环，不初始化任何运行时。
+    if let Some(code) = umount::maybe_run_umount_worker() {
+        std::process::exit(code);
+    }
+
     // v0.3.1 热修：内部 short-lived companion worker 入口必须在 tokio / logger
     // 初始化之前处理。worker 由 fork+execve 重新进入本二进制，保持单 bin。
     if let Some(code) = companion::maybe_run_companion_worker() {
         std::process::exit(code);
     }
 
+    // v0.5.3：8 核设备不再默认起 8 条 Tokio worker；2 条足够覆盖
+    // MAX_INFLIGHT_INJECT=4 / MAX_INFLIGHT_UMOUNT=6 的既有并发预算。
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(8)
+        .thread_keep_alive(std::time::Duration::from_secs(15))
+        .thread_stack_size(512 * 1024)
         .enable_all()
         .build()?;
     rt.block_on(async_main())
