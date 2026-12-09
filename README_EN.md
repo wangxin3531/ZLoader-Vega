@@ -94,8 +94,39 @@ ZLoader-Vega/
 └── update.json
 ```
 
-Release artifacts and history:
-[GitHub Releases](https://github.com/wangxin3531/ZLoader-Vega/releases) ·
-[CHANGELOG.md](CHANGELOG.md). This repository only performs local builds, host
-tests, and local packaging; it does not push, tag, or publish Releases, and no
-standalone `SHA256SUMS` is published outside the module package.
+## Installation
+
+1. Download the latest `ZLoader-Vega-vX.Y.Z.zip` and `SHA256SUMS` from
+   [GitHub Releases](https://github.com/wangxin3531/ZLoader-Vega/releases); the current
+   release is `v0.5.2` (`versionCode=502`).
+2. Verify integrity:
+
+   ```sh
+   sha256sum -c SHA256SUMS
+   ```
+
+3. Flash the zip in KernelSU / SukiSU / APatch / Magisk and reboot. Install-time checks
+   validate kernel capabilities and re-verify SHA-256 of all 24 packaged files, aborting
+   on any mismatch.
+4. Open the module WebUI:
+   - **Scope**: tap "Add app" to select targets; both localized app names and package
+     names are searchable; changes hot-apply on save.
+   - **Tri-state umount**: choose `Off` (default) / `Custom whitelist` (via `umount.list`) /
+     `Global` (UID 10000–89999 normal apps only). Switch anytime without rebooting.
+   - **Logs**: set size limits and boot-time cleanup, and export a redacted diagnostics bundle.
+
+## Building from source
+
+- **Toolchain**: Rust `nightly`, targets `aarch64-linux-android` and `armv7-linux-androideabi`,
+  `bpf-linker`, Android NDK.
+- Under `zloader/`, run `scripts/build_linux.sh ebpf|userspace|all release` and
+  `scripts/build_armv7_linux.sh` (`ZL_NDK` / `ZL_CARGO_BIN` override paths).
+- Package with `tools/pack_zl_v020.py` (includes the static gate) and run
+  `tools/test_customize_preserve.sh` for installer regression; any failed assertion aborts.
+
+## Credits
+
+- Original injection base author: [Mufanc/z-loader](https://github.com/Mufanc/z-loader)
+  (GPL-3.0 authorization confirmed in [Issue #7](https://github.com/Mufanc/z-loader/issues/7))
+- Upstream eBPF framework: [aya](https://github.com/aya-rs/aya) (Apache-2.0 / MIT)
+- Released under **GPL-3.0** — see [LICENSE](LICENSE).
