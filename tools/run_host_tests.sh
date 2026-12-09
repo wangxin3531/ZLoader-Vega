@@ -22,6 +22,6 @@ gcc -shared -fPIC -o "$STUB/liblogstub.so" "$STUB/stub.c" -ldl
 cd "$SRC"
 export RUSTFLAGS="-C link-arg=$STUB/liblogstub.so"
 [ -n "$ELF" ] && export ZL_TEST_ELF64="$ELF"
-cargo test --offline -p lsposed-loader --lib
+cargo test --offline -p lsposed-loader --lib -- --test-threads=1
 # Build5：扁平布局回归（from_with_sdk 契约）
-cargo test --offline -p common --lib
+cargo test --offline -p common --lib -- --test-threads=1

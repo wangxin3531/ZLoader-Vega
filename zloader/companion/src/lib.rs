@@ -2059,7 +2059,7 @@ fn serve_persistent_worker(path: &str, ctrl_fd: c_int) -> i32 {
 // ---------------------------------------------------------------------------
 
 pub fn start() {
-    log("=== zloader companion start (v0.5.1 内置 broker + 临时 Root 单守护) ===");
+    log("=== zloader companion start (v0.5.2 内置 broker + 临时 Root 单守护) ===");
     // 记下自己的域：万一 sockcreate 失败，排查 sepolicy 时需要知道 socket 实际落在哪个域
     if let Ok(ctx) = fs::read_to_string("/proc/self/context") {
         log(&format!("self context: {}", ctx.trim()));
@@ -2383,6 +2383,16 @@ mod tests {
 
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn companion_timeouts_are_finite_bounded_and_ordered() {
+        // v0.5.2：peek 只用于判别首字节，必须明显短于完整请求；
+        // 两者都必须远小于目标 App 的 SIGCONT 容忍窗口，超时只返回失败给模块。
+        assert_eq!(PEEK_TIMEOUT_MS, 500);
+        assert_eq!(REQ_TIMEOUT_MS, 1_500);
+        assert!(PEEK_TIMEOUT_MS > 0 && PEEK_TIMEOUT_MS < REQ_TIMEOUT_MS);
+        assert!(REQ_TIMEOUT_MS <= 2_000, "REQ timeout must stay bounded");
     }
 
     // ---- 模块 ID 语法：路径穿越与怪字符必须死 ----

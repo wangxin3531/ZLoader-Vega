@@ -1,6 +1,6 @@
-# ZLoader-Vega 核心不变量清单（v0.5.0）
+# ZLoader-Vega 核心不变量清单（v0.5.2）
 
-本文件把散落在代码、测试与打包门禁中的隐含约束固化为 10 条可复核的不变量。每条均给出声明、前置条件与断言、证明/反例排查，以及至少一项自动化测试或静态门禁的 1-to-1 映射。测试名可在对应 Rust 文件中直接检索；门禁名可在 `tools/pack_zl_v020.py` 中直接检索。
+本文件把散落在代码、测试与打包门禁中的隐含约束固化为 12 条可复核的不变量。每条均给出声明、前置条件与断言、证明/反例排查，以及至少一项自动化测试或静态门禁的 1-to-1 映射。测试名可在对应 Rust 文件中直接检索；门禁名可在 `tools/pack_zl_v020.py` 中直接检索。
 
 ## INV-01 eBPF 六键空间绝对不相交
 
@@ -204,3 +204,43 @@
 - `zloader/api/lsposed-loader/src/lib.rs::after_specialize_invalid_and_repeated_close_is_idempotent`
 - `tools/pack_zl_v020.py::sepolicy 无 execmem（忽略注释行）`
 - `tools/pack_zl_v020.py::v0.5.0：升级保留与零静态 SELinux 门禁`
+
+## INV-11 `ModuleQuarantine` 单模块隔离绝不连坐核心框架
+
+**声明**：隔离状态只按 `(module_id, uid)` 记录第三方模块；`LSPosed` / `Vector-ZD` / `zygisk_lsposed` / `vector_zd` / `zloader` 等核心 ID 永不进入隔离表。第三方模块连续失败 3 次后仅从该 UID 的 `ZLB_ENABLED_MODS_BUF` 清单中移除，同进程其他健康模块与核心框架照常派发。
+
+**前置条件与断言**：
+
+- `is_core_framework_id()` 先于任何计数执行；核心 ID 失败只进入独立 `core_streak`，不写 `entries`。
+- `filter_modules_for_process_cached()` 在 scope 过滤之后调用隔离过滤；隔离项不改变全局 `enabled_modules.list`。
+- `SIGUSR1` 热重载调用 `reset()`，清空全部隔离项与计数，供用户修好模块后立即重试。
+- 断言：核心模块即使连续失败 100 次，`quarantined_count` 仍为 0；同 UID 的健康模块始终保留；隔离只影响对应 UID。
+
+**证明要点 / 边界反例**：以核心白名单短路 + 每 UID 独立 Key 证明；反例是把核心失败计入第三方 streak、隔离后修改全局 enabled 清单、`SIGUSR1` 后仍残留熔断锁存。
+
+**1-to-1 自动化映射**：
+
+- `zloader/loader/userspace/src/quarantine.rs::core_framework_is_never_counted_or_quarantined`
+- `zloader/loader/userspace/src/quarantine.rs::threshold_three_latches_only_target_uid`
+- `zloader/loader/userspace/src/quarantine.rs::filter_preserves_comments_order_and_other_modules`
+- `zloader/loader/userspace/src/quarantine.rs::reset_clears_latches_and_counters`
+
+## INV-12 `verify.meta.sha256` 全量覆盖 META-INF 且与包内字节逐一对齐
+
+**声明**：模块包的 `verify.sha256` 覆盖 22 个载荷条目，`verify.meta.sha256` 覆盖 2 个 `META-INF` 引导文件；两条清单均为纯 LF，哈希按 ZIP 实际解压字节计算，任一文件缺失、篡改或换行污染都必须被 `customize.sh` 与打包门禁双重拦截。
+
+**前置条件与断言**：
+
+- 成品包条目数恒为 26（22 载荷 + 2 `META-INF` + `verify.sha256` + `verify.meta.sha256`）。
+- `verify.sha256` 22 行、`verify.meta.sha256` 2 行，均为小写 SHA-256 + 两个空格 + 相对路径。
+- `customize.sh` 在安装期读取 `$ZIPFILE` 内两条清单并逐条比对；`META-INF` 不落入 `$MODPATH` 后仍可校验。
+- 断言：任意一条哈希被替换、文件被追加 CR、条目缺失，安装器必须 `abort`；正常包全量比对通过。
+
+**证明要点 / 边界反例**：以 ZIP 条目枚举 + 逐条哈希复算证明；反例是 `META-INF` 被安装器解压后路径变化、用 mtime 代替内容哈希、清单自身被 `verify.sha256` 自引用。
+
+**1-to-1 自动化映射**：
+
+- `tools/pack_zl_v020.py::v0.5.2 成品包条目数 = 26`
+- `tools/pack_zl_v020.py::v0.5.2 verify.sha256 纯 LF、条目数 22`
+- `tools/pack_zl_v020.py::v0.5.2 verify.meta.sha256 纯 LF、2 条 META-INF`
+- `tools/test_customize_preserve.sh` 用例：`verify.sha256 / verify.meta.sha256 自校验：合法/篡改/缺失/META 拦截均正确`

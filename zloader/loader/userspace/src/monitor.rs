@@ -5,7 +5,7 @@ use std::ffi::{c_char, CString};
 use std::mem::size_of;
 
 use std::sync::{Arc, OnceLock, RwLock};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::os::unix::fs::MetadataExt;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
@@ -35,6 +35,7 @@ use tokio::task;
 
 use ebpf_common::{EbpfEvent, UID_KEY_TAG, ALLOW_ALL_KEY,
                   VAL_ZYGOTE, BIT_INJECT, BIT_LOAD_PRIMARY, BIT_UMOUNT, VAL_ALLOW_ALL,
+                  VAL_UMOUNT_ALL, is_umount_eligible_uid,
                   BIT_NATIVE_ARMED, BIT_NATIVE_INJECT, NATIVE_ARMED_KEY,
                   fnv1a_comm, native_hash_key,
                   TELEM_ZYGOTE_FORK, TELEM_TP_HIT, TELEM_TP_SKIP_UID,
@@ -54,7 +55,74 @@ const BOOTLOOP_DETECT_THRESHOLD: usize = 3;
 // 非主动软重启的同批成对退出另用 3 秒防抖，避免一次重启被算成两次崩溃。
 const SOFT_REBOOT_GRACE_SECS: u64 = 20;
 const ZYGOTE_CRASH_PAIR_DEBOUNCE: Duration = Duration::from_secs(3);
-const RUNTIME_VERSION: &str = "v0.5.1";
+const RUNTIME_VERSION: &str = "v0.5.2";
+
+/// v0.5.2：冷启动注入的有界并发上限。tokio 任务不是常驻线程；信号量只在
+/// 有事件时占用，空闲时没有任何轮询或额外唤醒。
+const MAX_INFLIGHT_INJECT: usize = 4;
+/// v0.5.2：卸载与 ptrace 注入彻底解耦，全局卸载高峰不挤占注入配额。
+const MAX_INFLIGHT_UMOUNT: usize = 6;
+
+#[derive(Default)]
+struct InFlightRegistry {
+    pids: std::sync::Mutex<HashSet<i32>>,
+}
+
+impl InFlightRegistry {
+    fn try_begin(&self, pid: i32) -> bool {
+        self.pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pid)
+    }
+
+    fn end(&self, pid: i32) {
+        self.pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pid);
+    }
+}
+
+struct InFlightGuard {
+    pid: i32,
+}
+
+impl InFlightGuard {
+    fn new(pid: i32) -> Self {
+        Self { pid }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        inflight_registry().end(self.pid);
+    }
+}
+
+static INFLIGHT_INJECT: OnceLock<InFlightRegistry> = OnceLock::new();
+static INJECT_PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+static UMOUNT_PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+
+fn inflight_registry() -> &'static InFlightRegistry {
+    INFLIGHT_INJECT.get_or_init(InFlightRegistry::default)
+}
+
+fn begin_inflight(pid: i32) -> bool {
+    inflight_registry().try_begin(pid)
+}
+
+fn inject_permits() -> Arc<tokio::sync::Semaphore> {
+    INJECT_PERMITS
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_INJECT)))
+        .clone()
+}
+
+fn umount_permits() -> Arc<tokio::sync::Semaphore> {
+    UMOUNT_PERMITS
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_UMOUNT)))
+        .clone()
+}
 
 // v0.2.2 三端统一状态源（runtime_state，key=value）。
 static RUNTIME_MODE: OnceLock<String> = OnceLock::new();
@@ -68,6 +136,72 @@ static SCOPE_COUNT_READY: AtomicBool = AtomicBool::new(false);
 static UMOUNT_UID_CACHE: OnceLock<Arc<RwLock<HashSet<i32>>>> = OnceLock::new();
 static UMOUNT_SCOPE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static UMOUNT_OK_COUNT: AtomicUsize = AtomicUsize::new(0);
+static UMOUNT_CHECKED_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// v0.5.2：三态卸载模式。持久化在 `{state_dir}/umount.mode`，缺失/非法一律 fail-closed 到 Off。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UmountMode {
+    Off = 0,
+    Custom = 1,
+    Global = 2,
+}
+
+static UMOUNT_MODE: AtomicU8 = AtomicU8::new(UmountMode::Off as u8);
+static UMOUNT_STATE_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static MONO_START: OnceLock<Instant> = OnceLock::new();
+
+fn monotonic_millis() -> u64 {
+    MONO_START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn parse_umount_mode(text: &str) -> UmountMode {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "custom" => UmountMode::Custom,
+        "global" => UmountMode::Global,
+        _ => UmountMode::Off,
+    }
+}
+
+fn umount_mode_path() -> String {
+    format!("{}/umount.mode", state_dir())
+}
+
+pub(crate) fn current_umount_mode() -> UmountMode {
+    match UMOUNT_MODE.load(Ordering::Relaxed) {
+        1 => UmountMode::Custom,
+        2 => UmountMode::Global,
+        _ => UmountMode::Off,
+    }
+}
+
+fn umount_mode_label(mode: UmountMode) -> &'static str {
+    match mode {
+        UmountMode::Off => "off",
+        UmountMode::Custom => "custom",
+        UmountMode::Global => "global",
+    }
+}
+
+/// 每次热重载/启动读取一次；只做 trim + lowercase，非法值绝不猜。
+fn refresh_umount_mode() -> UmountMode {
+    let text = std::fs::read_to_string(umount_mode_path()).unwrap_or_default();
+    let mode = parse_umount_mode(&text);
+    UMOUNT_MODE.store(mode as u8, Ordering::Relaxed);
+    mode
+}
+
+/// 双路径统一判定：eBPF RequireUmount 与注入后卸载都必须走这里，
+/// 避免「全局卸载 + 已注入 App」在 loader 侧漏执行或漏计数。
+pub(crate) fn should_umount_uid(uid: i32) -> bool {
+    if uid < 0 || !is_umount_eligible_uid(uid as u32) {
+        return false;
+    }
+    match current_umount_mode() {
+        UmountMode::Off => false,
+        UmountMode::Custom => is_umount_uid(uid),
+        UmountMode::Global => true,
+    }
+}
 /// v0.2.8：lifecycle 状态机。只允许任务书定义的 6 个取值。
 static LIFECYCLE: OnceLock<std::sync::Mutex<String>> = OnceLock::new();
 static RELOAD_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -219,10 +353,10 @@ fn runtime_state_body(
     mode: &str, loader_mode: &str, circuit: bool, crash_count: usize,
     scope_count: usize, lifecycle: &str, nested_zygote_skipped: usize,
     reload_count: usize, zn_modules: usize, btf: bool,
-    umount_scope: usize, umount_ok: usize,
+    umount_mode: &str, umount_scope: usize, umount_checked: usize, umount_ok: usize, quarantined: usize,
 ) -> String {
     format!(
-        "version={RUNTIME_VERSION}\nmode={mode}\nloader_mode={loader_mode}\nbtf={}\ncircuit_open={}\nscope_count={scope_count}\nzn_modules={zn_modules}\n{}crash_count={crash_count}\nlifecycle={lifecycle}\nnested_zygote_skipped={nested_zygote_skipped}\nreload_count={reload_count}\numount_scope={umount_scope}\numount_ok={umount_ok}\nupdated_at={}\n",
+        "version={RUNTIME_VERSION}\nmode={mode}\nloader_mode={loader_mode}\nbtf={}\ncircuit_open={}\nscope_count={scope_count}\nzn_modules={zn_modules}\n{}crash_count={crash_count}\nlifecycle={lifecycle}\nnested_zygote_skipped={nested_zygote_skipped}\nreload_count={reload_count}\numount_mode={umount_mode}\numount_scope={umount_scope}\numount_checked={umount_checked}\numount_ok={umount_ok}\nquarantined_count={quarantined}\nupdated_at={}\n",
         if btf { 1 } else { 0 }, if circuit { 1 } else { 0 }, telem_line(), unix_epoch()
     )
 }
@@ -237,10 +371,32 @@ pub(crate) fn publish_runtime_state() {
         mode, loader_mode, circuit, crash_count, current_scope_count(),
         &lifecycle_value(), NESTED_ZYGOTE_SKIPPED.load(Ordering::Relaxed),
         RELOAD_COUNT.load(Ordering::Relaxed), ZN_COUNT.load(Ordering::Relaxed),
-        BTF_READY.load(Ordering::Relaxed), umount_scope_count(),
-        UMOUNT_OK_COUNT.load(Ordering::Relaxed),
+        BTF_READY.load(Ordering::Relaxed),
+        umount_mode_label(current_umount_mode()), umount_scope_count(),
+        UMOUNT_CHECKED_COUNT.load(Ordering::Relaxed),
+        UMOUNT_OK_COUNT.load(Ordering::Relaxed), crate::quarantine::count(),
     );
     write_atomic(&format!("{}/runtime_state", state_dir()), &body);
+}
+
+/// v0.5.2：卸载检查/成功的状态发布。Custom 立即刷新；Global 用单调时钟
+/// 2 秒节流合并落盘，避免后台多 App 拉起时写临时文件 + rename 的风暴。
+pub(crate) fn publish_runtime_state_for_umount() {
+    if current_umount_mode() == UmountMode::Custom {
+        publish_runtime_state();
+        return;
+    }
+    let now = monotonic_millis();
+    let last = UMOUNT_STATE_LAST_MS.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < 2_000 {
+        return;
+    }
+    if UMOUNT_STATE_LAST_MS
+        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        publish_runtime_state();
+    }
 }
 
 fn write_circuit_state(crash_count: usize) {
@@ -1107,6 +1263,10 @@ pub(crate) fn umount_scope_count() -> usize {
     UMOUNT_SCOPE_COUNT.load(Ordering::Relaxed)
 }
 
+pub(crate) fn note_umount_checked() {
+    UMOUNT_CHECKED_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
 pub(crate) fn note_umount_success(count: usize) {
     if count > 0 {
         UMOUNT_OK_COUNT.fetch_add(count, Ordering::Relaxed);
@@ -1237,6 +1397,7 @@ fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<()> {
         Some(v) => Ok(v.replace(',', "\n")),
         None => std::fs::read_to_string(allow_list),
     };
+    let mut seed_allow_all = false;
 
     match allow_text {
         Ok(text) => {
@@ -1283,7 +1444,7 @@ fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<()> {
             // allow.list 里写一个 * 表示"放行所有 App uid"（key=ALLOW_ALL_KEY, value=3）。
             // 阶段 2 注入框架时用；默认不开，避免又退回"停所有进程"。
             if wanted.iter().any(|w| w == "*") {
-                zygotes.insert(ALLOW_ALL_KEY, VAL_ALLOW_ALL, 0)?;
+                seed_allow_all = true;
                 info!("allow.list 含 *：放行所有 App uid");
                 report.push_str("allow all app uids\n");
                 wanted.retain(|w| w != "*");
@@ -1339,9 +1500,21 @@ fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<()> {
         }
     }
 
-    // v0.4.7：把 umount.list 的 BIT_UMOUNT 合并进同一张 ZYGOTE_PID。
-    // 即便 allow.list 为空，umount 目标也必须能独立置位；默认空集时零改动。
-    let umount_uids = current_umount_uids();
+    // v0.5.2：ALLOW_ALL_KEY 的两个正交位先合并再写；Off/Global 模式不写
+    // 任何 per-UID BIT_UMOUNT，切回 Custom 时再按保留的 umount.list 恢复。
+    let umount_mode = current_umount_mode();
+    let allow_val = (if seed_allow_all { VAL_ALLOW_ALL } else { 0 })
+        | (if umount_mode == UmountMode::Global { VAL_UMOUNT_ALL } else { 0 });
+    if allow_val != 0 {
+        zygotes.insert(ALLOW_ALL_KEY, allow_val, 0)?;
+    } else {
+        let _ = zygotes.remove(&ALLOW_ALL_KEY);
+    }
+    let umount_uids: HashSet<i32> = if umount_mode == UmountMode::Custom {
+        current_umount_uids()
+    } else {
+        HashSet::new()
+    };
     let mut umount_seeded = 0usize;
     for uid in &umount_uids {
         let key = *uid | UID_KEY_TAG;
@@ -1354,6 +1527,8 @@ fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<()> {
     if !umount_uids.is_empty() {
         info!("umount.list seeded {umount_seeded}/{} uid(s)", umount_uids.len());
         report.push_str(&format!("umount scope = {} (seeded {umount_seeded})\n", umount_uids.len()));
+    } else if umount_mode == UmountMode::Global {
+        report.push_str("umount mode = global (ALLOW_ALL_KEY 0x80)\n");
     }
 
     let _ = std::fs::write(format!("{}/seed.log", state_dir()), &report);
@@ -1699,6 +1874,11 @@ fn batch_update_scope<M: IterableMap<i32, u8>>(
 
 /// v0.4.7：BIT_INJECT / BIT_UMOUNT 正交合并；保留 VAL_ALLOW_ALL 与历史 BIT_LOAD_PRIMARY。
 /// 返回 0 表示该 UID key 已无任何作用，应删除。
+fn allow_all_value(want_allow_all: bool, umount_all: bool) -> u8 {
+    (if want_allow_all { VAL_ALLOW_ALL } else { 0 })
+        | (if umount_all { VAL_UMOUNT_ALL } else { 0 })
+}
+
 fn merge_scope_bits(cur: u8, want_inject: bool, want_umount: bool) -> u8 {
     let mut next = cur & (VAL_ALLOW_ALL | BIT_LOAD_PRIMARY);
     if want_inject {
@@ -1718,20 +1898,29 @@ fn apply_scope_map(
     wanted_keys: &HashSet<i32>,
     want_allow_all: bool,
     umount_keys: &HashSet<i32>,
+    umount_all: bool,
 ) -> (usize, usize, usize) {
+    // ALLOW_ALL_KEY 承载两个正交位：放行全部 App（VAL_ALLOW_ALL）与全局卸载
+    // （VAL_UMOUNT_ALL）。必须先合并再写，任何一边单独开关都不能互相覆盖。
+    let desired_allow = allow_all_value(want_allow_all, umount_all);
+    let cur_allow = map.get(&ALLOW_ALL_KEY, 0).unwrap_or(0);
+    if desired_allow == 0 {
+        if cur_allow != 0 && map.remove(&ALLOW_ALL_KEY).is_ok() {
+            // 仅统计影响注入的 ALLOW_ALL，避免把 umount 位变化混入 added/removed。
+        }
+    } else if cur_allow != desired_allow {
+        let _ = map.insert(ALLOW_ALL_KEY, &desired_allow, 0);
+    }
+
     let existing: Vec<i32> = map.keys().filter_map(|k| k.ok()).collect();
     let mut added = 0usize;
     let mut removed = 0usize;
 
     for key in existing {
-        let value = map.get(&key, 0).unwrap_or(0);
         if key == ALLOW_ALL_KEY {
-            let keep = want_allow_all && value & VAL_ALLOW_ALL != 0;
-            if !keep && map.remove(&key).is_ok() {
-                removed += 1;
-            }
             continue;
         }
+        let value = map.get(&key, 0).unwrap_or(0);
         // 只处理 UID key；zygote pid、原生负 key 与遥测负 key 绝不触碰。
         if key & UID_KEY_TAG == 0 || key < 0 {
             continue;
@@ -1971,10 +2160,38 @@ fn add_inotify_watch(fd: RawFd, dir: &str) -> bool {
     wd >= 0
 }
 
-/// 非阻塞排空 inotify 缓冲区。返回本批读到的总字节数。
+/// 运行态输出文件不参与热重载。inotify 监听整个 state 目录时，
+/// `runtime_state`（含 .tmp + rename）、`*.log`、`scope_detail` 等写盘会
+/// 反过来唤醒自己，形成自唤醒风暴；这里按事件文件名直接丢弃。
+fn inotify_name_relevant(name: &[u8]) -> bool {
+    if name.is_empty() {
+        return true;
+    }
+    let name = match name.iter().position(|b| *b == 0) {
+        Some(pos) => &name[..pos],
+        None => name,
+    };
+    let text = String::from_utf8_lossy(name);
+    if text.contains(".tmp") {
+        return false;
+    }
+    const IGNORED_PREFIXES: &[&str] = &[
+        "runtime_state", "scope_detail", "quarantine.state",
+        "circuit_open.state", "reload_count", "lsposed_uids.list",
+        "zn_modules.list", "seed.log", "hotreload.log",
+    ];
+    if IGNORED_PREFIXES.iter().any(|p| text.starts_with(p)) {
+        return false;
+    }
+    !text.ends_with(".log")
+}
+
+/// 非阻塞排空 inotify 缓冲区。返回本批"真实配置"事件数；
+/// 纯运行态输出事件被过滤，调用方据此直接 `continue`，不触发防抖与重算。
 fn drain_inotify(fd: RawFd) -> usize {
-    let mut total = 0usize;
+    let mut relevant = 0usize;
     let mut buf = [0u8; 4096];
+    let header = std::mem::size_of::<libc::inotify_event>();
     loop {
         let n = unsafe {
             libc::read(
@@ -1986,9 +2203,27 @@ fn drain_inotify(fd: RawFd) -> usize {
         if n <= 0 {
             break;
         }
-        total += n as usize;
+        let mut off = 0usize;
+        while off + header <= n as usize {
+            let ev = unsafe { &*(buf.as_ptr().add(off) as *const libc::inotify_event) };
+            let name_len = ev.len as usize;
+            let name_start = off + header;
+            let name_end = name_start.saturating_add(name_len);
+            if name_len > 0 && name_end <= n as usize {
+                let name = unsafe {
+                    std::slice::from_raw_parts(buf.as_ptr().add(name_start), name_len)
+                };
+                if inotify_name_relevant(name) {
+                    relevant += 1;
+                }
+            } else if name_len == 0 {
+                relevant += 1;
+            }
+            off = name_end;
+            off = (off + 3) & !3;
+        }
     }
-    total
+    relevant
 }
 
 
@@ -2015,12 +2250,18 @@ fn refresh_scope_from_disk(reason: &str) -> Result<(usize, usize, usize)> {
     write_scope_detail(&plan, &packages_text);
     let (wanted_keys, mut want_allow_all) = parse_scope_keys(&plan.merged, &packages_text);
     want_allow_all |= allow_all_flag;
+    refresh_umount_mode();
     refresh_umount_manifest();
-    let umount_keys: HashSet<i32> = current_umount_uids()
-        .iter().map(|uid| *uid | UID_KEY_TAG).collect();
+    let umount_mode = current_umount_mode();
+    let umount_keys: HashSet<i32> = if umount_mode == UmountMode::Custom {
+        current_umount_uids().iter().map(|uid| *uid | UID_KEY_TAG).collect()
+    } else {
+        HashSet::new()
+    };
     let (added, removed, total) = {
         let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-        apply_scope_map(&mut guard, &wanted_keys, want_allow_all, &umount_keys)
+        apply_scope_map(&mut guard, &wanted_keys, want_allow_all, &umount_keys,
+                        umount_mode == UmountMode::Global)
     };
 
     let log_path = format!("{state}/seed.log");
@@ -2050,6 +2291,10 @@ fn init_reload_count() {
 
 fn handle_soft_reload() {
     let n = bump_reload_count();
+    let cleared = crate::quarantine::reset();
+    if cleared > 0 {
+        crate::loader::tlog(format!("[sigusr1] quarantine cleared: {cleared} entry(s)"));
+    }
     refresh_zn_manifest();
     set_lifecycle(LIFECYCLE_RELOADING);
     publish_runtime_state();
@@ -2097,6 +2342,7 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
     let allow_all_path = format!("{state}/allow_all.flag");
     let enabled_path = format!("{state}/enabled_modules.list");
     let umount_path = format!("{state}/umount.list");
+    let umount_mode_path = format!("{state}/umount.mode");
     let log_path = format!("{state}/seed.log");
 
     let log = |line: String| {
@@ -2118,6 +2364,7 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
         allow_all_path.clone(),
         enabled_path.clone(),
         umount_path.clone(),
+        umount_mode_path.clone(),
     ];
     let initial_modules = enabled_module_ids();
     watch_paths.extend(module_scope_watch_paths(&initial_modules));
@@ -2160,7 +2407,7 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
 
     // 记录上一次已经应用的 (allow, packages, enabled, deny, expand_external, omk_expand, allow_all_flag)。
     // 内容签名仍保留：WebUI 原子替换文件时 mtime 可能不变，签名能防抖去重。
-    let mut last_sig: Option<(String, String, String, String, String, bool, bool, bool)> = None;
+    let mut last_sig: Option<(String, String, String, String, String, String, bool, bool, bool)> = None;
     // WebUI 的「装载路径」也要跟开关文件联动，不能只在启动时 publish 一次。
     let mut last_loader_mode = loader::use_elf_loader_enabled();
 
@@ -2221,6 +2468,7 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
         let packages_text = std::fs::read_to_string(PACKAGES_LIST).unwrap_or_default();
         let deny_text = std::fs::read_to_string(&deny_path).unwrap_or_default();
         let umount_text = std::fs::read_to_string(&umount_path).unwrap_or_default();
+        let umount_mode_text = std::fs::read_to_string(&umount_mode_path).unwrap_or_default();
         let expand_external = std::path::Path::new(&expand_path).exists()
             || common::scope::expand_flag_present(common::scope::AUTO_EXPAND_EXTERNAL_FLAG);
         let omk_expand = common::scope::expand_flag_present(common::scope::OMK_EXPAND_FLAG);
@@ -2236,7 +2484,8 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
         ).unwrap_or_default();
         let enabled_text = format!("{}\n--\n{}\n--\n{}", modules.join("\n"), extra, categories_text);
         let sig = (allow_text.clone(), packages_text.clone(), enabled_text,
-                   deny_text, umount_text.clone(), expand_external, omk_expand, allow_all_flag);
+                   deny_text, umount_text.clone(), umount_mode_text.clone(),
+                   expand_external, omk_expand, allow_all_flag);
 
         if last_sig.as_ref() == Some(&sig) {
             continue; // 内容没变，不写 map、不写日志
@@ -2254,23 +2503,32 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
         let umount_entries = crate::umount::parse_umount_list(&umount_text);
         let umount_uids = crate::umount::resolve_umount_uids(&umount_entries, &packages_text);
         let umount_scope = install_umount_uids(umount_uids);
-        let umount_keys: HashSet<i32> = current_umount_uids()
-            .iter().map(|uid| *uid | UID_KEY_TAG).collect();
+        let mode = parse_umount_mode(&umount_mode_text);
+        UMOUNT_MODE.store(mode as u8, Ordering::Relaxed);
+        let umount_keys: HashSet<i32> = if mode == UmountMode::Custom {
+            current_umount_uids().iter().map(|uid| *uid | UID_KEY_TAG).collect()
+        } else {
+            HashSet::new()
+        };
         // 锁内只做同步 map 操作，不跨 await
         let (added, removed, total) = {
             let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-            apply_scope_map(&mut guard, &wanted_keys, want_allow_all, &umount_keys)
+            apply_scope_map(&mut guard, &wanted_keys, want_allow_all, &umount_keys,
+                            mode == UmountMode::Global)
         };
 
         last_sig = Some(sig);
+        // 关键修复：apply_scope_map 后立刻刷新 runtime_state，概览页与卸载页
+        // 共用同一份 umount_mode/scope/checked/ok，不再等 5 秒节流而滞后。
+        publish_runtime_state();
         log(format!(
-            "applied: added={added} removed={removed} total={total} allow_all={want_allow_all} umount_scope={umount_scope} uids={} denied={} expand_external={} ({backend})",
-            wanted_keys.len(), plan.denied.len(), plan.expand_external
+            "applied: added={added} removed={removed} total={total} allow_all={want_allow_all} umount_mode={} umount_scope={umount_scope} uids={} denied={} expand_external={} ({backend})",
+            umount_mode_label(mode), wanted_keys.len(), plan.denied.len(), plan.expand_external
         ));
         for d in &plan.denied {
             log(format!("denied: {d}"));
         }
-        info!("[hotreload] applied added={added} removed={removed} total={total} allow_all={want_allow_all} denied={}", plan.denied.len());
+        info!("[hotreload] applied added={added} removed={removed} total={total} allow_all={want_allow_all} umount_mode={} denied={}", umount_mode_label(mode), plan.denied.len());
     }
 }
 
@@ -2485,12 +2743,18 @@ async fn spawn_scope_server(map: std::sync::Arc<std::sync::Mutex<ScopeMap>>) {
         );
         let plan = scope_plan(&entries.join("\n"), expand_external);
         let (wanted_keys, want_allow_all) = parse_scope_keys(&plan.merged, &packages_text);
+        refresh_umount_mode();
         refresh_umount_manifest();
-        let umount_keys: HashSet<i32> = current_umount_uids()
-            .iter().map(|uid| *uid | UID_KEY_TAG).collect();
+        let mode = current_umount_mode();
+        let umount_keys: HashSet<i32> = if mode == UmountMode::Custom {
+            current_umount_uids().iter().map(|uid| *uid | UID_KEY_TAG).collect()
+        } else {
+            HashSet::new()
+        };
         let (added, removed, total) = {
             let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-            apply_scope_map(&mut guard, &wanted_keys, want_allow_all, &umount_keys)
+            apply_scope_map(&mut guard, &wanted_keys, want_allow_all, &umount_keys,
+                            mode == UmountMode::Global)
         };
         let _ = atomic_write_allow(&allow_path, &entries);
         // scope.sock 是 Vector-ZD 推作用域的主通道，分流清单只跟原始条目走。
@@ -2498,8 +2762,8 @@ async fn spawn_scope_server(map: std::sync::Arc<std::sync::Mutex<ScopeMap>>) {
         write_scope_detail(&plan, &packages_text);
 
         log(format!(
-            "SYNC_SCOPE: added={added} removed={removed} total={total} entries={} allow_all={want_allow_all} denied={} expand_external={}",
-            entries.len(), plan.denied.len(), plan.expand_external
+            "SYNC_SCOPE: added={added} removed={removed} total={total} entries={} allow_all={want_allow_all} umount_mode={} denied={} expand_external={}",
+            entries.len(), umount_mode_label(mode), plan.denied.len(), plan.expand_external
         ));
         for d in &plan.denied {
             log(format!("denied: {d}"));
@@ -2764,6 +3028,7 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
     init_reload_count();
     // ZN 清单必须在 eBPF 前置挂载前扫描，决定是否挂 sched_process_exec。
     refresh_zn_manifest();
+    refresh_umount_mode();
     refresh_umount_manifest();
 
     // v1.0.5：Pre-flight 体检先落盘，再碰 eBPF。
@@ -3510,8 +3775,13 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                         crate::loader::tlog(format!(
                             "[{pid}] circuit open: skip RequireInject and SIGCONT"
                         ));
+                    } else if !begin_inflight(pid) {
+                        crate::loader::tlog(format!("[{pid}] duplicate inject event, skip"));
                     } else {
+                        let permits = inject_permits();
                         task::spawn(async move {
+                            let _permit = permits.acquire_owned().await;
+                            let _dedup = InFlightGuard::new(pid);
                             if let Err(err) = loader::handle_proc(pid, &config, start_ms) {
                                 error!("failed to inject {pid}: {err}");
                             }
@@ -3540,8 +3810,13 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                         crate::loader::tlog(format!(
                             "[{pid}] circuit open: skip RequireInjectTp and SIGCONT (uid={uid})"
                         ));
+                    } else if !begin_inflight(pid) {
+                        crate::loader::tlog(format!("[{pid}] duplicate tracepoint inject event, skip"));
                     } else {
+                        let permits = inject_permits();
                         task::spawn(async move {
+                            let _permit = permits.acquire_owned().await;
+                            let _dedup = InFlightGuard::new(pid);
                             if let Err(err) = loader::handle_proc_tp(pid, uid as u32, &config, start_ms) {
                                 error!("tracepoint inject {pid} failed: {err:#}");
                             }
@@ -3567,12 +3842,17 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                             "[{pid}] native exec: circuit open, skip + SIGCONT ({})",
                             entry.module_id
                         ));
+                    } else if !begin_inflight(pid) {
+                        crate::loader::tlog(format!("[{pid}] duplicate native inject event, skip"));
                     } else {
                         let entry = matched.as_ref().expect("checked");
                         let bridge = bridge.to_string();
                         let bridge32 = bridge_32.clone();
                         let mid = entry.module_id.clone();
+                        let permits = inject_permits();
                         task::spawn(async move {
+                            let _permit = permits.acquire_owned().await;
+                            let _dedup = InFlightGuard::new(pid);
                             if let Err(err) = loader::handle_native_exec(pid, &bridge, &bridge32) {
                                 error!("native inject {pid} ({mid}) failed: {err:#}");
                                 let _ = kill(Pid::from_raw(pid), Signal::SIGCONT);
@@ -3589,9 +3869,9 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                         if let Err(err) = kill(Pid::from_raw(pid), Signal::SIGCONT) {
                             warn!("[{pid}] umount circuit-open SIGCONT failed: {err}");
                         }
-                    } else if uid < 0 || !is_umount_uid(uid) {
+                    } else if !should_umount_uid(uid) {
                         crate::loader::tlog(format!(
-                            "[{pid}] umount skipped: uid not in umount.list (uid={uid}), SIGCONT"
+                            "[{pid}] umount skipped: mode/uid disallows (uid={uid}), SIGCONT"
                         ));
                         if let Err(err) = kill(Pid::from_raw(pid), Signal::SIGCONT) {
                             warn!("[{pid}] umount skip SIGCONT failed: {err}");
@@ -3600,18 +3880,29 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                         // v0.4.8：卸载可能耗时数百毫秒，绝不能在主 eBPF 事件循环里 await。
                         // 与 RequireInjectTp / NativeExec 一致，先 spawn 异步任务，任务内再
                         // spawn_blocking 执行 fork+setns+umount；结束前无条件 SIGCONT。
+                        let permits = umount_permits();
                         task::spawn(async move {
+                            let _permit = permits.acquire_owned().await;
                             let result = task::spawn_blocking(move || {
                                 crate::umount::umount_process_mounts(pid, uid as u32)
                             }).await;
                             match result {
                                 Ok(Ok(outcome)) => {
+                                    let checked = matches!(
+                                        outcome,
+                                        crate::umount::UmountOutcome::NothingToUmount
+                                            | crate::umount::UmountOutcome::Done { .. }
+                                    );
                                     let ok = outcome.succeeded();
+                                    if checked {
+                                        note_umount_checked();
+                                    }
                                     if ok > 0 {
                                         note_umount_success(ok);
-                                        // 白名单 App 数量少，成功卸载后立即刷新一次，
-                                        // 让 WebUI 的 umount_ok 无需等 5 秒节流。
-                                        publish_runtime_state();
+                                    }
+                                    if checked || ok > 0 {
+                                        // Custom 立即刷；Global 2s 合并，避免后台写风暴。
+                                        publish_runtime_state_for_umount();
                                     }
                                     crate::loader::tlog(format!(
                                         "[{pid}] umount uid={uid} outcome={outcome:?}"
@@ -3850,13 +4141,13 @@ mod runtime_state_tests {
     fn runtime_state_formats_lifecycle_and_reload_counters() {
         let body = runtime_state_body(
             "tracepoint", "elf_loader", false, 2, 7, LIFECYCLE_LATE_LOAD, 3, 4, 1, true,
-            2, 9,
+            "custom", 2, 11, 9, 1,
         );
         for line in [
-            "version=v0.5.1", "mode=tracepoint", "loader_mode=elf_loader", "btf=1",
+            "version=v0.5.2", "mode=tracepoint", "loader_mode=elf_loader", "btf=1",
             "circuit_open=0", "scope_count=7", "zn_modules=1", "crash_count=2",
             "lifecycle=late_load", "nested_zygote_skipped=3", "reload_count=4",
-            "umount_scope=2", "umount_ok=9",
+            "umount_mode=custom", "umount_scope=2", "umount_checked=11", "umount_ok=9", "quarantined_count=1",
         ] {
             assert!(body.lines().any(|l| l == line), "missing {line}: {body}");
         }
@@ -3865,23 +4156,124 @@ mod runtime_state_tests {
         for mode in ["fexit", "kretprobe"] {
             let exact = runtime_state_body(
                 mode, "default", false, 0, 0, LIFECYCLE_ACTIVE, 0, 0, 0, true,
-                0, 0,
+                "off", 0, 0, 0, 0,
             );
             assert!(exact.lines().any(|l| l == format!("mode={mode}")), "missing mode={mode}: {exact}");
         }
         let open = runtime_state_body(
             "uprobe_fallback", "default", true, 9, 0, LIFECYCLE_CIRCUIT_OPEN, 0, 1, 0, false,
-            0, 0,
+            "global", 0, 0, 0, 0,
         );
         assert!(open.contains("circuit_open=1"));
         assert!(open.contains("lifecycle=circuit_open"));
         assert!(open.contains("btf=0"));
         let uprobe = runtime_state_body(
             "uprobe", "default", false, 0, 0, LIFECYCLE_ACTIVE, 0, 0, 0, true,
-            0, 0,
+            "off", 0, 0, 0, 0,
         );
         assert!(uprobe.lines().any(|l| l == "mode=uprobe"));
         assert!(uprobe.lines().any(|l| l == "btf=1"));
+    }
+
+    #[test]
+    fn umount_mode_parsing_is_fail_closed_and_orthogonal_flags_cover_four_quadrants() {
+        assert_eq!(parse_umount_mode(""), UmountMode::Off);
+        assert_eq!(parse_umount_mode("off"), UmountMode::Off);
+        assert_eq!(parse_umount_mode("\n OFF \n"), UmountMode::Off);
+        assert_eq!(parse_umount_mode("Custom\n"), UmountMode::Custom);
+        assert_eq!(parse_umount_mode("GLOBAL"), UmountMode::Global);
+        assert_eq!(parse_umount_mode("garbage"), UmountMode::Off);
+
+        assert_eq!(allow_all_value(false, false), 0);
+        assert_eq!(allow_all_value(true, false), VAL_ALLOW_ALL);
+        assert_eq!(allow_all_value(false, true), VAL_UMOUNT_ALL);
+        assert_eq!(allow_all_value(true, true), VAL_ALLOW_ALL | VAL_UMOUNT_ALL);
+    }
+
+    #[test]
+    fn should_umount_uid_is_tri_state_and_rejects_system_or_isolated() {
+        let cache = UMOUNT_UID_CACHE.get_or_init(|| Arc::new(RwLock::new(HashSet::new())));
+        *cache.write().unwrap_or_else(|e| e.into_inner()) = [10_123, 20_456].into_iter().collect();
+        UMOUNT_MODE.store(UmountMode::Off as u8, Ordering::Relaxed);
+        assert!(!should_umount_uid(10_123));
+        UMOUNT_MODE.store(UmountMode::Custom as u8, Ordering::Relaxed);
+        assert!(should_umount_uid(10_123));
+        assert!(!should_umount_uid(30_789));
+        assert!(!should_umount_uid(1_000));
+        assert!(!should_umount_uid(99_001));
+        UMOUNT_MODE.store(UmountMode::Global as u8, Ordering::Relaxed);
+        assert!(should_umount_uid(30_789));
+        assert!(!should_umount_uid(1_000));
+        assert!(!should_umount_uid(99_001));
+        UMOUNT_MODE.store(UmountMode::Off as u8, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn inotify_filter_ignores_runtime_outputs_and_keeps_config_files() {
+        for name in [
+            b"runtime_state".as_slice(), b"runtime_state.tmp.123", b"seed.log",
+            b"hotreload.log", b"scope_detail.state", b"quarantine.state",
+            b"circuit_open.state", b"reload_count", b"lsposed_uids.list",
+            b"zn_modules.list", b"allow.list.tmp.999",
+        ] {
+            assert!(!inotify_name_relevant(name), "must ignore: {}", String::from_utf8_lossy(name));
+        }
+        for name in [
+            b"allow.list".as_slice(), b"deny.list", b"umount.list", b"umount.mode",
+            b"packages.list", b"enabled_modules.list", b"scopes", b"com.example.list",
+            b"use_uprobe.flag",
+        ] {
+            assert!(inotify_name_relevant(name), "must keep: {}", String::from_utf8_lossy(name));
+        }
+    }
+
+    #[test]
+    fn inflight_registry_dedups_same_pid_with_bounded_permits() {
+        assert_eq!(MAX_INFLIGHT_INJECT, 4);
+        let reg = Arc::new(InFlightRegistry::default());
+        assert!(reg.try_begin(4242));
+        assert!(!reg.try_begin(4242));
+        reg.end(4242);
+        assert!(reg.try_begin(4242));
+        reg.end(4242);
+
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let mut threads = Vec::new();
+        for _ in 0..16 {
+            let reg = Arc::clone(&reg);
+            let barrier = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                reg.try_begin(9001)
+            }));
+        }
+        let accepted = threads.into_iter().filter(|_| true).map(|t| t.join().unwrap()).filter(|v| *v).count();
+        assert_eq!(accepted, 1, "same PID must be accepted exactly once");
+        reg.end(9001);
+    }
+
+    #[test]
+    fn inflight_accepts_distinct_pids_and_permits_bound_distinct_work() {
+        let reg = Arc::new(InFlightRegistry::default());
+        for pid in 7001..7005 {
+            assert!(reg.try_begin(pid), "distinct PID {pid} must be accepted");
+        }
+        assert!(!reg.try_begin(7001), "already in-flight PID must be rejected");
+        for pid in 7001..7005 {
+            reg.end(pid);
+        }
+        for pid in 7001..7005 {
+            assert!(reg.try_begin(pid), "PID {pid} must be reusable after end");
+            reg.end(pid);
+        }
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_INJECT));
+        let permits: Vec<_> = (0..MAX_INFLIGHT_INJECT)
+            .map(|_| sem.clone().try_acquire_owned().expect("permit within bound"))
+            .collect();
+        assert!(sem.clone().try_acquire_owned().is_err(), "fifth work item must wait");
+        drop(permits);
+        assert!(sem.try_acquire_owned().is_ok(), "permit must return after release");
     }
 
     #[test]

@@ -34,6 +34,8 @@ pub const BIT_NATIVE_ARMED: u8 = 0x10;
 pub const BIT_NATIVE_INJECT: u8 = 0x20;
 /// v0.4.7：目标 UID 命中 umount.list，需在独立 mount namespace 中安全卸载模块挂载。
 pub const BIT_UMOUNT: u8 = 0x40;
+/// v0.5.2：全局无痕卸载开关（存放在 ALLOW_ALL_KEY 的 value 中，复用第 7 位，零新增 Map）。
+pub const VAL_UMOUNT_ALL: u8 = 0x80;
 /// 保留 key，不与任何 FNV 目标 key 重合。
 pub const NATIVE_ARMED_KEY: i32 = i32::MIN;
 /// FNV 目标 key 的起点；它到 -2 的区间与遥测槽严格隔离。
@@ -334,9 +336,9 @@ mod property_tests {
                 }
             }
 
-            // 位标志正交性：16 种组合的置位/清位/恢复都严格可逆。
-            let bits = [BIT_INJECT, BIT_UMOUNT, BIT_LOAD_PRIMARY, VAL_ALLOW_ALL];
-            for mask in 0u8..16 {
+            // 位标志正交性：32 种组合的置位/清位/恢复都严格可逆。
+            let bits = [BIT_INJECT, BIT_UMOUNT, BIT_LOAD_PRIMARY, VAL_ALLOW_ALL, VAL_UMOUNT_ALL];
+            for mask in 0u8..32 {
                 let mut value = 0u8;
                 for (i, bit) in bits.iter().enumerate() {
                     if mask & (1 << i) != 0 {
@@ -354,5 +356,22 @@ mod property_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn all_eight_flag_bits_are_disjoint_and_umount_all_is_bit7() {
+        let bits = [
+            VAL_ZYGOTE, BIT_INJECT, BIT_LOAD_PRIMARY, VAL_ALLOW_ALL,
+            BIT_NATIVE_ARMED, BIT_NATIVE_INJECT, BIT_UMOUNT, VAL_UMOUNT_ALL,
+        ];
+        assert_eq!(VAL_UMOUNT_ALL, 0x80);
+        for i in 0..bits.len() {
+            assert_eq!(bits[i].count_ones(), 1, "flag {i} must be one bit");
+            for j in (i + 1)..bits.len() {
+                assert_eq!(bits[i] & bits[j], 0, "flag {i}/{j} overlap");
+            }
+        }
+        let union = bits.iter().fold(0u8, |a, b| a | *b);
+        assert_eq!(union, 0xFF);
     }
 }

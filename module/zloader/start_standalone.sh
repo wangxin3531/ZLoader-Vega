@@ -35,16 +35,8 @@ hot_apply_sepolicy() {
     _need=0
     case "$PRIMARY_ID" in
         vector_zd|zygisk_vector) ;;
-        *) for _he_root in "$MODULES_DIR" /data/adb/modules; do
-               [ -d "$_he_root" ] || continue
-               for _he_dir in "$_he_root"/*; do
-                   [ -d "$_he_dir" ] && [ ! -e "$_he_dir/disable" ] && [ ! -e "$_he_dir/remove" ] && [ -d "$_he_dir/zygisk" ] || continue
-                   _is_hma_module "${_he_dir##*/}" "$_he_dir" || continue
-                   [ -f "$_he_dir/sepolicy.rule" ] && grep -q execmem "$_he_dir/sepolicy.rule" 2>/dev/null && continue
-                   _need=1; log "- Live sepolicy: execmem needed for ${_he_dir##*/}"; break
-               done
-               [ "$_need" = 1 ] && break
-           done ;;
+        *) _he_base=$(find_execmem_module) || _he_base=""
+           [ -n "$_he_base" ] && { _need=1; log "- Live sepolicy: execmem needed for $_he_base"; } ;;
     esac
     if [ -z "$_rules" ] && [ "$_need" = 0 ]; then log "- Live sepolicy: no non-empty rule to apply (zero-policy build)"; return 0; fi
     _static_ok=1; _done=0

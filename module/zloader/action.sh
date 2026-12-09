@@ -40,7 +40,7 @@ if [ "${1:-}" = "prep" ] || [ "${1:-}" = "reboot" ]; then
     exit 1
 fi
 
-# v0.4.5-r2：无参点击就是一键拉起。已有 root 守护时不重复拉起；
+# v0.4.5 修订版：无参点击就是一键拉起。已有 root 守护时不重复拉起；
 # 模块被 disable 时保持零副作用，只打印现有状态。
 if [ -z "${1:-}" ]; then
     if [ -e "$MODDIR/disable" ]; then

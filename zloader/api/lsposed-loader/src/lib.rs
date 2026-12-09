@@ -292,6 +292,18 @@ impl ZygiskContext {
                     .collect();
                 extras.sort_by(|a, b| a.0.cmp(&b.0)); // 字典序，保证确定性
                 paths.extend(extras);
+
+                // v0.5.2：enabled 里有、本 ABI 目录里没有的模块只记 debug 后安静跳过。
+                // 绝不能记为 dlopen FAILED —— 缺 .so 不是模块初始化失败，不能误熔断。
+                let present: std::collections::HashSet<&str> =
+                    paths.iter().map(|(id, _)| id.as_str()).collect();
+                if let Some(enabled_ids) = enabled.as_ref() {
+                    for id in enabled_ids.iter() {
+                        if !present.contains(id.as_str()) {
+                            trace_api(&format!("mod[{id}]: no ABI-compatible .so, skip (debug)"));
+                        }
+                    }
+                }
             }
         }
 
@@ -409,6 +421,7 @@ impl ApiBridge for ZygiskCompat {
         for i in 0..n {
             // 先取 id 副本，避免与闭包里的可变借用冲突
             let mid = lock.modules[i].id().to_string();
+            let entry_started = std::time::Instant::now();
             let entry_res = catch_unwind(AssertUnwindSafe(|| {
                 lock.modules[i].entry(env);
             }));
@@ -416,7 +429,14 @@ impl ApiBridge for ZygiskCompat {
                 trace_api(&format!("mod[{mid}]: entry PANIC (isolated)"));
                 continue;
             }
+            // v0.5.2：慢回调（>10s）视为初始化超时，交给 ModuleQuarantine 计数并跳过后续 pre。
+            // 永久阻塞的硬超时由宿主派发层的 watchdog 兜底，绝不在目标线程里强杀模块。
+            if entry_started.elapsed().as_millis() as u64 >= 10_000 {
+                trace_api(&format!("mod[{mid}]: entry TIMEOUT (isolated, slow callback)"));
+                continue;
+            }
             trace_api(&format!("mod[{mid}]: entry ok"));
+            let cb_started = std::time::Instant::now();
             let cb_res = catch_unwind(AssertUnwindSafe(|| {
                 if args.is_system_server() {
                     match lock.modules[i].args_server(&args) {
@@ -430,6 +450,10 @@ impl ApiBridge for ZygiskCompat {
                     }
                 }
             }));
+            if cb_started.elapsed().as_millis() as u64 >= 10_000 {
+                trace_api(&format!("mod[{mid}]: pre callback TIMEOUT (isolated, slow callback)"));
+                continue;
+            }
             match cb_res {
                 Err(_) => trace_api(&format!("mod[{mid}]: pre callback PANIC (isolated)")),
                 Ok(false) => trace_api(&format!("mod[{mid}]: 未 registerModule，跳过回调")),
@@ -793,6 +817,7 @@ mod fd_leak_tests {
 
     #[test]
     fn after_specialize_leaves_zero_leaked_fds() {
+        let _g = FD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let before = abi::open_fd_count();
         {
             let fd = open_payload("/proc/self/exe").expect("open_payload 必须成功");

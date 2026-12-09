@@ -820,7 +820,7 @@ impl Tracee {
             let trace_buf_addr = wrapper.find_symbol_addr(lib, "ZLB_TRACE_BUF").ok();
             let trace_len_addr = wrapper.find_symbol_addr(lib, "ZLB_TRACE_LEN").ok();
             if trace_buf_addr.is_some() && trace_len_addr.is_some() {
-                dump_bridge_trace(&wrapper, self, lib, trace_buf_addr, trace_len_addr);
+                dump_bridge_trace(&wrapper, self, lib, trace_buf_addr, trace_len_addr, None);
             } else {
                 tlog(format!("[{pid}] CRASH: {lib} 未加载，无 bridge trace"));
             }
@@ -2866,6 +2866,7 @@ fn dump_bridge_trace(
     library: &str,
     trace_buf_addr: Option<usize>,
     trace_len_addr: Option<usize>,
+    uid: Option<u32>,
 ) {
     let buf_addr = match trace_buf_addr {
         Some(addr) => addr,
@@ -2926,6 +2927,23 @@ fn dump_bridge_trace(
         // v0.2.6：先在 root 侧汇总 module_status.state，再决定是否把明细写进
         // inject.log。状态透明不依赖 debug.flag，默认路径也能看到 ✓/✗。
         update_module_status(text);
+        if let Some(uid) = uid {
+            for notice in crate::quarantine::note_trace(tracee.pid.as_raw(), text, uid) {
+                if notice.newly_quarantined {
+                    tlog(format!(
+                        "[quarantine] module={} uid={} reason={} failures={}/{}",
+                        notice.module, notice.uid, notice.reason,
+                        notice.failures, crate::quarantine::FAILURE_THRESHOLD
+                    ));
+                } else {
+                    tlog_debug!(
+                        "[quarantine] module={} uid={} reason={} failures={}/{} (not latched)",
+                        notice.module, notice.uid, notice.reason,
+                        notice.failures, crate::quarantine::FAILURE_THRESHOLD
+                    );
+                }
+            }
+        }
         if common::logcfg::debug_enabled() {
             for line in text.lines() {
                 tlog(format!("[{}]   | {line}", tracee.pid));
@@ -2996,7 +3014,7 @@ fn dump_trace_later(pid: i32, library: &str, trace_buf_addr: Option<usize>, trac
 
     if let Ok(wrapper) = TraceeWrapper::new(&tracee) {
         tlog(format!("[{pid}] late-trace (poss window):"));
-        dump_bridge_trace(&wrapper, &tracee, library, trace_buf_addr, trace_len_addr);
+        dump_bridge_trace(&wrapper, &tracee, library, trace_buf_addr, trace_len_addr, None);
     }
 
     // 不在这里显式 detach：交给 Tracee::drop —— 它 detach 后会读回 TracerPid
@@ -3285,8 +3303,15 @@ fn record_ss_reinject(pid: i32) -> Result<()> {
 }
 
 /// 等待 PTRACE_SYSCALL 的停点，最多 `timeout`；超时返回错误，由调用方 detach。
+const SYSCALL_STOP_BACKOFF_US: [u64; 4] = [100, 500, 1_000, 2_000];
+
+fn syscall_stop_backoff_us(step: usize) -> u64 {
+    SYSCALL_STOP_BACKOFF_US[step.min(SYSCALL_STOP_BACKOFF_US.len() - 1)]
+}
+
 fn wait_syscall_stop(pid: i32, timeout: std::time::Duration) -> Result<()> {
     let deadline = std::time::Instant::now() + timeout;
+    let mut step = 0usize;
     loop {
         match waitpid(
             Pid::from_raw(pid),
@@ -3296,7 +3321,8 @@ fn wait_syscall_stop(pid: i32, timeout: std::time::Duration) -> Result<()> {
                 if std::time::Instant::now() >= deadline {
                     bail!("[{pid}] syscall sync timeout after {:?}", timeout);
                 }
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                std::thread::sleep(std::time::Duration::from_micros(syscall_stop_backoff_us(step)));
+                step = (step + 1).min(SYSCALL_STOP_BACKOFF_US.len() - 1);
             }
             WaitStatus::Stopped(..) | WaitStatus::PtraceEvent(..) | WaitStatus::PtraceSyscall(..) => {
                 return Ok(())
@@ -3643,12 +3669,15 @@ pub(crate) fn filter_modules_for_process_cached(pkg: &str, uid: u32, is_server: 
         guard.is_valid_for_current_files()
     };
     if valid {
-        let guard = MODULE_SCOPES_CACHE
-            .get()
-            .expect("initialized above")
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        return guard.filter(pkg, uid, is_server);
+        let output = {
+            let guard = MODULE_SCOPES_CACHE
+                .get()
+                .expect("initialized above")
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.filter(pkg, uid, is_server)
+        };
+        return crate::quarantine::filter_enabled_modules(&output, uid);
     }
 
     let (enabled_text, enabled_path) = read_enabled_modules_with_path();
@@ -3659,7 +3688,7 @@ pub(crate) fn filter_modules_for_process_cached(pkg: &str, uid: u32, is_server: 
         .expect("initialized above")
         .write()
         .unwrap_or_else(|e| e.into_inner()) = built;
-    output
+    crate::quarantine::filter_enabled_modules(&output, uid)
 }
 
 fn module_id_is_safe(id: &str) -> bool {
@@ -4020,6 +4049,15 @@ fn write_boot_cfg(
     }
 }
 
+/// v0.5.2：隐身 maps 审计。只允许匿名 / 空名 memfd 承载体；任何
+/// `/dev/zloader-lsposed/` 或 `/data/adb/zloader-vector/` 都是可被扫描的路径残留。
+fn maps_path_leaks(maps: &str) -> Vec<&str> {
+    maps.lines()
+        .filter(|l| l.contains("/dev/zloader-lsposed/") || l.contains("/data/adb/zloader-vector/"))
+        .take(3)
+        .collect()
+}
+
 /// v0.1-beta10：把自卸载句柄、分流标志、已启用模块白名单与匿名 companion fd 一次写入桥接库内存。
 fn inject_bridge_runtime_config(
     wrapper: &TraceeWrapper,
@@ -4232,11 +4270,7 @@ fn load_bridge(tracee: &Tracee, config: &BridgeConfig) -> Result<()> {
     // 任何 `/dev/zloader-lsposed/` 或 `/data/adb/zloader-vector/` 的残留都是回归信号。
     let maps = std::fs::read_to_string(format!("/proc/{}/maps", tracee.pid))
         .unwrap_or_default();
-    let leaked: Vec<&str> = maps
-        .lines()
-        .filter(|l| l.contains("/dev/zloader-lsposed/") || l.contains("/data/adb/zloader-vector/"))
-        .take(3)
-        .collect();
+    let leaked = maps_path_leaks(&maps);
     // v0.2.2：不再用 memfd maps 计数判断装载结果，改看私有模块表状态与回调符号握手。
     let private_state = wrapper.dyn_private;
     let handshake = wrapper.private_syms.contains_key("ZLB_TRAMPOLINE")
@@ -4247,7 +4281,7 @@ fn load_bridge(tracee: &Tracee, config: &BridgeConfig) -> Result<()> {
     );
 
     // 读 bridge 的 trace 缓冲区（bridge 自己写不出去，由 root 侧读出来落盘）
-    dump_bridge_trace(&wrapper, tracee, library, None, None);
+    dump_bridge_trace(&wrapper, tracee, library, None, None, Some(target_uid));
 
     // skip return address (*)
     if cfg!(target_arch = "x86_64") {
@@ -4428,11 +4462,7 @@ fn load_bridge_32(tracee: &Tracee, config: &BridgeConfig) -> Result<()> {
     tracee.set_regs(&out)?;
 
     let maps = std::fs::read_to_string(format!("/proc/{}/maps", tracee.pid)).unwrap_or_default();
-    let leaked: Vec<&str> = maps
-        .lines()
-        .filter(|l| l.contains("/dev/zloader-lsposed/") || l.contains("/data/adb/zloader-vector/"))
-        .take(3)
-        .collect();
+    let leaked = maps_path_leaks(&maps);
     let private_state = wrapper.dyn_private;
     let handshake = wrapper.private_syms.contains_key("ZLB_TRAMPOLINE");
     tlog_debug!(
@@ -4512,14 +4542,25 @@ pub(crate) fn should_umount_on_skip(
 /// v0.4.8：注入成功或空派发放行前的统一 umount 收口。
 /// 失败只记日志，绝不影响已经完成的注入 / 放行。
 fn maybe_umount_for_uid(pid: i32, uid: u32, is_server: bool, tag: &str) {
-    if is_server || !crate::monitor::is_umount_uid(uid as i32) {
+    if is_server || !crate::monitor::should_umount_uid(uid as i32) {
         return;
     }
     match crate::umount::umount_process_mounts(pid, uid) {
         Ok(outcome) => {
+            let checked = matches!(
+                outcome,
+                crate::umount::UmountOutcome::NothingToUmount
+                    | crate::umount::UmountOutcome::Done { .. }
+            );
             let ok = outcome.succeeded();
+            if checked {
+                crate::monitor::note_umount_checked();
+            }
             if ok > 0 {
                 crate::monitor::note_umount_success(ok);
+            }
+            if checked || ok > 0 {
+                crate::monitor::publish_runtime_state_for_umount();
             }
             tlog(format!("[{pid}] umount ({tag}): uid={uid} outcome={outcome:?}"));
         }
@@ -4817,7 +4858,7 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
         tlog_debug!("[{pid}] tp: pre done");
 
         // v0.3.8：首次同步读。必须在 detach 之前、pre 已写完状态之后。
-        dump_bridge_trace(&wrapper, &tracee, &library, trace_buf_addr, trace_len_addr);
+        dump_bridge_trace(&wrapper, &tracee, &library, trace_buf_addr, trace_len_addr, Some(uid));
         tlog_debug!("[{pid}] tp: trace read once in first injection window");
 
         let pac = if config.pac != PacMode::None {
@@ -5896,6 +5937,21 @@ mod late_inject_safety_tests {
     }
 
     #[test]
+    fn maps_path_leak_scanner_only_flags_disk_payload_paths() {
+        let clean = "\
+7f0000000000-7f0000001000 r-xp 00000000 00:00 0 /memfd:liblsposed_loader.so (deleted)
+7f0000001000-7f0000002000 rw-p 00000000 00:00 0 [anon:zloader]
+7f0000002000-7f0000003000 rw-p 00000000 00:00 0 /memfd: (deleted)
+";
+        assert!(maps_path_leaks(clean).is_empty());
+        let leaky = "\
+7f0000000000-7f0000001000 r-xp 00000000 00:00 0 /dev/zloader-lsposed/liblsposed_loader.so
+7f0000001000-7f0000002000 rw-p 00000000 00:00 0 /data/adb/zloader-vector/payload.bin
+";
+        assert_eq!(maps_path_leaks(leaky).len(), 2);
+    }
+
+    #[test]
     fn companion_broker_prefers_vardir_and_falls_back() {
         let dir = std::env::temp_dir().join(format!(
             "zl_broker_{}_{}",
@@ -5941,6 +5997,15 @@ mod late_inject_safety_tests {
         assert!(uprobe_empty_dispatch_from(10400, false, false, ""));
         // system_server 永不空派发。
         assert!(!uprobe_empty_dispatch_from(1000, true, false, ""));
+    }
+
+    #[test]
+    fn syscall_stop_backoff_is_monotonic_and_capped() {
+        assert_eq!(syscall_stop_backoff_us(0), 100);
+        assert_eq!(syscall_stop_backoff_us(1), 500);
+        assert_eq!(syscall_stop_backoff_us(2), 1_000);
+        assert_eq!(syscall_stop_backoff_us(3), 2_000);
+        assert_eq!(syscall_stop_backoff_us(99), 2_000);
     }
 }
 

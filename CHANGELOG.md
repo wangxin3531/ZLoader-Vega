@@ -1,4 +1,23 @@
+## v0.5.2 正式版收口 (versionCode=502)
+
+- **无痕卸载**：`umount_process_mounts` 改为 `pidfd_open + setns(pidfd, CLONE_NEWNS)` 的短命辅助子进程模型；父进程不再读取目标 `/proc/{pid}/ns/mnt`、`mountinfo`、`status`，改由子进程读取自己的 `/proc/self/mountinfo`，从源头避免提前实例化目标 procfs inode。
+- **命名空间护栏**：新增 `extract_root_mount_id` / `mount_namespace_is_private` 的 mount_id 判定，对比目标与 init（及缓存的 zygote）的 `/` 与 `/data` mount_id；任一相同或无法解析即拒绝卸载。
+- **三态无痕卸载**：新增 `off / custom / global` 三态，默认 `off` 严格 fail-closed；`umount.mode` 原子写、inotify/SIGUSR1 双路径热同步；全局态由 `ALLOW_ALL_KEY` 的 `VAL_UMOUNT_ALL=0x80` 正交驱动，不新增 Map，仍为 5 张 eBPF Map。
+- **概览与卸载页统计统一**：`runtime_state` 统一输出 `umount_mode / umount_scope / umount_checked / umount_ok`；概览卡片与全屏卸载页共用同一格式化口径，四语言文案同步“检查 X 次 · 卸载挂载 Y 个”。
+- **六项功耗与延迟收口**：`pidfd_open + poll` 回收子进程、mount 基准只缓存两个整数、独立 `MAX_INFLIGHT_UMOUNT=6` 信号量、`setresgid` 停点 100/500/1000/2000µs 自适应退避、inotify 过滤自身运行态输出、SIGUSR1 热重载即时刷新运行态。
+- **升级与交付门禁**：`customize.sh` 覆盖保留 `umount.mode`；模块包保持 26 文件、22 条载荷 + 2 条 META-INF 校验（24/24），`update-binary` 0755，BTI 5/5 `MISSING=0`，版本号统一回退为 `v0.5.2` / `502`。
+
 # Changelog
+
+## v0.5.2 (versionCode=502)
+
+- **赛道 A · 精准卸载扩展**：`umount.rs` 管理器源大小写不敏感覆盖 `ksu/sukisu/kernelsu/ksud/apatch/apd/magisk/magic_mount/meta-overlayfs/hymofs/hybrid/zygisk/zygisknext`；overlay 选项补 `workdir=`，路径补 `/data/adb/modules_update`、`/data/adb/meta`、`/data/adb/zloader` 与 `/adb/modules_update`、`/adb/meta`；新增 500 组确定性属性测试，黑名单/裸分区仍 0 误杀。
+- **赛道 A · 注入痕迹审计**：`maps_path_leaks` 统一扫描 `liblsposed_loader` 与 Vector 载荷残留路径；`FdLeakProbe` 先于 `CompanionFdCloseGuard` 析构，空参数/空模块/非法 FD/panic 全路径 FD 净增为 0；`post_inject` 在 `Tracee` 释放并发 `SIGCONT` 前完成 umount。
+- **赛道 A · 动态 SELinux**：`find_execmem_module` 只在模块启用、作用域允许 `system_server` 且未自带 `execmem` 规则时命中；无必要时统一输出 `sepolicy=skipped_not_needed`，脚本回归 31 项全通过。
+- **赛道 B · ModuleQuarantine**：新增内存态 `(module_id, uid)` 隔离器，3 次连续失败熔断，核心框架严格分账；`runtime_state` 增加 `quarantined_count`，`SIGUSR1` 热重载清零；不新增线程、磁盘轮询或 BPF Map。
+- **赛道 B · 兼容与并发**：32/64 缺失 ABI 只记 debug 并安静跳过；companion `PEEK=500ms` / `REQ=1500ms` 有界超时；冷启动注入增加 `MAX_INFLIGHT_INJECT=4` 有界信号量与同一 PID 严格去重，空闲零轮询。
+- **工程收口**：`module.prop` / `update.json` / WebUI / 打包脚本 / companion / 体检文本统一 `v0.5.2`、`502`；`docs/INVARIANTS.md` 扩至 12 条，新增 `ModuleQuarantine` 不连坐与 `verify.meta.sha256` 全量覆盖约束；模块包保持 26 文件全量自校验。
+
 
 ## v0.5.1 (versionCode=501)
 
@@ -6,7 +25,7 @@
 - **应用图标三层管线**：优先 `ksu.getPackagesIcon` 批量 Base64 与 `getPackagesInfo` 自带 icon 字段，其次 `$packageManager.getApplicationIcon`，最后 1500ms 超时的 `ksu://icon/<pkg>`；彩色首字徽章默认可见，`system_server (uid:1000)` 使用专属齿轮 SVG；`IntersectionObserver` 懒加载，禁止裂图与空白。
 - **真实 UID 全链路**：优先 `ksu.getPackagesInfo` 的 `uid`；缺失时仅用一次 `pm list packages -U` 或只读 `/data/system/packages.list` 建立映射，禁止逐包循环；应用行显示 `UID 10352`，支持中文名/包名/纯数字 UID/`uid:xxxx` 搜索，`sharedUserId` 显示“同 UID”。
 - **Night Emerald 与四套预设**：深墨绿 `#0a0f0d` 底、`#161c19` 卡片、22px 圆角、深翠绿 Hero 渐变与 `#22C55E` 水印；四套 Night Emerald / MIUIX Glass / Material You / Compact Pro 均按深/浅双态补齐 17 项变量；night 浅色为 `#f3f6fa` / 纯白卡片 / `#111827` 深色文字，glass/monet/compact 使用各自浅色变体，无深底串色；动效档位（灵动弹簧/简洁过渡/减弱动效）与列表紧凑度（舒适/紧凑）持久化并尊重 `prefers-reduced-motion`。
-- **v0.5.1-R2 真机修复**：移除作用域页重复的已选芯片条；原生复选框改为自定义圆角勾选；修复深色 `compact` 黑底黑字与浅色深底串色；图标内联 `onload/onerror` 回调显式导出到 `window`，真图加载后正确隐藏首字；源码包 `update-binary` 保持 `0755`；`pack_zl_v020.py` 修正 `stderr` 变量，脚本回归 30-D 兼容无 `zip` 的最小宿主。
+- **v0.5.1 修订版 真机修复**：移除作用域页重复的已选芯片条；原生复选框改为自定义圆角勾选；修复深色 `compact` 黑底黑字与浅色深底串色；图标内联 `onload/onerror` 回调显式导出到 `window`，真图加载后正确隐藏首字；源码包 `update-binary` 保持 `0755`；`pack_zl_v020.py` 修正 `stderr` 变量，脚本回归 30-D 兼容无 `zip` 的最小宿主。
 - **`umount.list` 可视化热生效**：新增全屏白名单页，只展示 UID 10000–89999 普通 App，禁止 `*` 与系统 UID；保存后原子写 `$VARDIR/umount.list`（纯 LF、0644），触发 `on_scope_change.sh --soft` / `SIGUSR1`，Toast 显示“已即时热生效 · N 项 · xxms”，首页 `umount_scope` 即时更新；单模块作用域同样返回耗时回执。
 - **防篡改补全**：新增 `verify.meta.sha256`（2 条 `META-INF` 条目，纯 LF/0644），模块包 25 → 26；`customize.sh` 在 22 项载荷校验后流式校验 `$ZIPFILE` 内 `META-INF/*`，缺失或单字节篡改立即 abort，最终输出 `Integrity check passed (N files verified)`；脚本回归 ≥30 项。
 
@@ -52,13 +71,13 @@
 - 版本推进到 `v0.4.6` / `407`，`update.json`、`module.prop`、WebUI、Rust 状态与打包脚本同步；新增 kretprobe 目标选择与两档 runtime_state 单测。
 - 验证：Rust 单测 263 passed / 0 failed，脚本回归 25/25，打包门禁 464 OK / 0 FAILED，五份 ARM64 ELF BTI `MISSING=0`。
 
-## v0.4.5-r2 (versionCode=406)
+## v0.4.5 修订版 (versionCode=406)
 
 - `customize.sh` 刷入收尾自动识别无 root `bin/zloader` 活体：开机完成、无 `boot_stage_ok`、未设置 `ZLOADER_NO_AUTOSTART=1` 时，后台一次性协程热部署 `soft_reboot_prep.sh`（不传 `--reboot`），刷机输出明确提示可直接软重启。
 - `action.sh` 无参点击自动拉起：未运行时调用 `soft_reboot_prep.sh` 并输出中英文提示；已有 root 守护时维持原状态打印与熔断清理，不重复拉起。
 - `reload_zloader.sh` 的 `ensure_staging()` 改为幂等补齐：支持 `ZLOADER_VARDIR` / `ZLOADER_MODULES_DIR`、按脚本位置反推模块根；补第三方 Zygisk `.so`（含 32 位镜像）、`zn_modules`、`lsposed_uids.list`，并在非 Vector + HMA-OSS 时动态补 `system_server execmem`。
 - `soft_reboot_prep.sh` 读取 `ZLOADER_VARDIR`，与安装 / Action 透传链路一致。
-- 版本推进到 `v0.4.5-r2` / `406`，`update.json`、WebUI、Rust 状态与打包脚本同步；新增 3 项宿主机回归（总计 25 项）。
+- 版本推进到 `v0.4.5 修订版` / `406`，`update.json`、WebUI、Rust 状态与打包脚本同步；新增 3 项宿主机回归（总计 25 项）。
 
 ## v0.4.5 (versionCode=405)
 

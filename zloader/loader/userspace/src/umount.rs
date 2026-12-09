@@ -5,14 +5,21 @@
 //! 绝不直接切 namespace。
 
 use std::collections::HashSet;
-use std::ffi::{c_char, CString};
+use std::ffi::c_char;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use ebpf_common::is_umount_eligible_uid;
 
 const UMOUNT_TIMEOUT: Duration = Duration::from_millis(500);
 const UMOUNT_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const UMOUNT_MAX_TARGETS: usize = 254;
+const UMOUNT_MAX_COMMAND_BYTES: usize = 32 * 1024;
+const UMOUNT_MAX_MOUNTINFO_BYTES: usize = 8 * 1024 * 1024;
+const UMOUNT_READ_CHUNK: usize = 4096;
+/// Linux 5.8+ 的 pidfd_open 系统调用号在 ARM64/ARM32 上均为 434。
+const SYS_PIDFD_OPEN: libc::c_long = 434;
 
 /// 系统关键前缀：精确命中或 `<prefix>/` 开头即永久否决。
 const BLOCKED_PREFIXES: &[&str] = &[
@@ -55,7 +62,12 @@ const BARE_PARTITIONS: &[&str] = &[
     "/my_manifest",
 ];
 
-const MODULE_SOURCES: &[&str] = &["KSU", "APatch", "magisk"];
+/// v0.5.2：只对管理器“名字”和 overlay 选项键做大小写归一；真实路径仍按
+/// Android 的区分大小写语义处理，绝不把 `/DATA/ADB/...` 当成合法模块路径。
+const MODULE_SOURCES: &[&str] = &[
+    "ksu", "sukisu", "kernelsu", "ksud", "apatch", "apd", "magisk", "magic_mount",
+    "magicmount", "meta-overlayfs", "hymofs", "hybrid", "zygisk", "zygisknext",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UmountOutcome {
@@ -133,36 +145,76 @@ fn vendor_module_subpath(path: &str) -> bool {
     path.strip_prefix("/my_").is_some_and(|rest| rest.contains('/'))
 }
 
+fn source_is_module_manager(source: &str) -> bool {
+    let value = source.trim().trim_matches('"');
+    MODULE_SOURCES.iter().any(|name| value.eq_ignore_ascii_case(name))
+}
+
+/// overlay 的 `lowerdir/upperdir/workdir` 键按大小写不敏感比较；值里的路径
+/// 保持原样，只按合法前缀做匹配。`workdir` 是 v0.5.2 新增的第三种模块层。
 fn opts_contain_module_marker(opts: &str) -> bool {
-    (opts.contains("lowerdir=") || opts.contains("upperdir="))
-        && (opts.contains("/data/adb/modules")
-            || opts.contains("/data/adb/ksu")
-            || opts.contains("/data/adb/ap")
-            || opts.contains("/debug_ramdisk"))
+    for token in opts.split(',') {
+        let Some((key, value)) = token.split_once('=') else { continue };
+        let key = key.trim().to_ascii_lowercase();
+        if !matches!(key.as_str(), "lowerdir" | "upperdir" | "workdir") {
+            continue;
+        }
+        if [
+            "/data/adb/modules",
+            "/data/adb/modules_update",
+            "/data/adb/ksu",
+            "/data/adb/ap",
+            "/data/adb/meta",
+            "/data/adb/zloader",
+            "/debug_ramdisk",
+            "/adb/modules",
+            "/adb/modules_update",
+            "/adb/ksu",
+            "/adb/ap",
+            "/adb/meta",
+        ]
+        .iter()
+        .any(|marker| value.contains(marker))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_module_overlay(fstype: &str, source: &str, opts: &str) -> bool {
-    if fstype != "overlay" {
+    if !fstype.eq_ignore_ascii_case("overlay") {
         return false;
     }
-    MODULE_SOURCES.contains(&source) || opts_contain_module_marker(opts)
+    source_is_module_manager(source) || opts_contain_module_marker(opts)
 }
 
 fn is_module_tmpfs(mount_point: &str, source: &str, fstype: &str) -> bool {
-    if fstype != "tmpfs" {
+    if !fstype.eq_ignore_ascii_case("tmpfs") {
         return false;
     }
     if is_under(mount_point, "/data/adb") || is_under(mount_point, "/debug_ramdisk") {
         return true;
     }
-    MODULE_SOURCES.contains(&source) && vendor_module_subpath(mount_point)
+    source_is_module_manager(source) && vendor_module_subpath(mount_point)
 }
 
+/// bind 的 root/source 可以来自多个管理器镜像；`/data/adb/*` 与 `/adb/*`
+/// 两种历史布局都接受，路径大小写仍严格区分。
 fn is_module_bind(root: &str, source: &str) -> bool {
     [root, source].iter().any(|value| {
-        value.contains("/adb/modules/")
-            || value.contains("/adb/ksu/")
-            || value.contains("/adb/ap/")
+        value.contains("/adb/modules")
+            || value.contains("/adb/modules_update")
+            || value.contains("/adb/ksu")
+            || value.contains("/adb/ap")
+            || value.contains("/adb/meta")
+            || value.contains("/data/adb/modules")
+            || value.contains("/data/adb/modules_update")
+            || value.contains("/data/adb/ksu")
+            || value.contains("/data/adb/ap")
+            || value.contains("/data/adb/meta")
+            || value.contains("/data/adb/zloader")
+            || value.contains("/debug_ramdisk")
     })
 }
 
@@ -217,22 +269,6 @@ pub fn select_safe_umount_targets(mountinfo: &str) -> Vec<String> {
     selected
 }
 
-/// 命名空间护栏：目标必须同时满足
-/// 1. target/init ns 均可读；2. target != init；3. 父进程不是同一 namespace。
-pub fn mount_namespace_is_private(
-    target_ns: Option<&str>,
-    init_ns: Option<&str>,
-    ppid_ns: Option<&str>,
-) -> bool {
-    let (Some(target), Some(init)) = (target_ns, init_ns) else {
-        return false;
-    };
-    if target == init {
-        return false;
-    }
-    ppid_ns.is_some_and(|ppid| ppid != target)
-}
-
 /// 清洗 umount.list：去注释/空行/重复，拒绝 `*` 通配符。
 pub fn parse_umount_list(text: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -285,24 +321,312 @@ pub fn resolve_umount_uids(entries: &[String], packages_text: &str) -> Vec<i32> 
     out
 }
 
-fn read_link_string(path: &str) -> Option<String> {
-    std::fs::read_link(path)
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned())
-}
-
-fn read_ppid(pid: i32) -> Option<i32> {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("PPid:") {
-            return rest.trim().parse::<i32>().ok();
+/// 从 mountinfo 中取指定挂载点的 mount_id。用于比较目标与 init/zygote 是否
+/// 仍共享同一套根挂载；缺失即视为无法证明独立，调用方必须按共享处理。
+fn mount_id_for_path(mountinfo: &str, path: &str) -> Option<u64> {
+    for line in mountinfo.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 5 {
+            continue;
+        }
+        let mount_point = decode_mountinfo_escapes(fields[4]);
+        if mount_point == path {
+            return fields[0].parse::<u64>().ok();
         }
     }
     None
 }
 
-/// 真实执行入口：所有内存/文件句柄在 fork 前准备好，子进程只调用
-/// async-signal-safe 的 setns/umount2/_exit。
+pub fn extract_root_mount_id(mountinfo: &str) -> Option<u64> {
+    mount_id_for_path(mountinfo, "/")
+}
+
+/// 轻量基准：只保留两个整数，避免每次冷启重读/常驻整段 mountinfo 字符串。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MountBaseline {
+    root: u64,
+    data: Option<u64>,
+}
+
+pub(crate) fn extract_mount_baseline(mountinfo: &str) -> Option<MountBaseline> {
+    Some(MountBaseline {
+        root: extract_root_mount_id(mountinfo)?,
+        data: mount_id_for_path(mountinfo, "/data"),
+    })
+}
+
+/// v0.5.2 独立命名空间校验。目标 `/` 必须可解析，且不得与任一基准 `/`
+/// 相同；目标有 `/data` 时，基准也必须有且 mount_id 不同。任一条件无法满足
+/// 都返回 false（宁可放弃卸载，也不跨命名空间误卸）。
+pub(crate) fn mount_namespace_is_private(
+    target_mountinfo: &str,
+    baselines: &[MountBaseline],
+) -> bool {
+    let Some(target) = extract_mount_baseline(target_mountinfo) else {
+        return false;
+    };
+    if baselines.is_empty() {
+        return false;
+    }
+    for baseline in baselines {
+        if target.root == baseline.root {
+            return false;
+        }
+        if let Some(target_data) = target.data {
+            let Some(base_data) = baseline.data else {
+                return false;
+            };
+            if target_data == base_data {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// 把路径编码成子进程可消费的 `\0` 分隔协议。最多 254 条、最多 32 KiB；
+/// 遇到空路径、内嵌 NUL、非绝对路径或超出总预算的条目直接跳过，绝不写半个
+/// 路径。返回编码字节与真实尝试条数。
+fn encode_umount_commands(targets: &[String]) -> (Vec<u8>, usize) {
+    let mut out = Vec::with_capacity(UMOUNT_MAX_COMMAND_BYTES.min(targets.len() * 32));
+    let mut count = 0usize;
+    for target in targets.iter().take(UMOUNT_MAX_TARGETS) {
+        let bytes = target.as_bytes();
+        if bytes.is_empty() || bytes[0] != b'/' || bytes.contains(&0) {
+            continue;
+        }
+        if out.len().saturating_add(bytes.len()).saturating_add(1) > UMOUNT_MAX_COMMAND_BYTES {
+            continue;
+        }
+        out.extend_from_slice(bytes);
+        out.push(0);
+        count += 1;
+    }
+    (out, count)
+}
+
+fn close_fd(fd: i32) {
+    if fd >= 0 {
+        unsafe { libc::close(fd) };
+    }
+}
+
+fn create_pipe() -> Result<(i32, i32)> {
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        bail!("pipe2 failed: {}", std::io::Error::last_os_error());
+    }
+    Ok((fds[0], fds[1]))
+}
+
+fn write_all_fd(fd: i32, mut data: &[u8]) -> std::io::Result<()> {
+    while !data.is_empty() {
+        let n = unsafe { libc::write(fd, data.as_ptr() as *const libc::c_void, data.len()) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "pipe write zero"));
+        }
+        data = &data[n as usize..];
+    }
+    Ok(())
+}
+
+fn remaining_millis(deadline: Instant) -> i32 {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return 0;
+    }
+    let ms = left.as_millis().min(i32::MAX as u128) as i32;
+    ms.max(1)
+}
+
+/// 在总体 deadline 内读完子进程回传的 mountinfo；超时返回 `None`。
+fn read_mountinfo_pipe(fd: i32, deadline: Instant) -> Result<Option<Vec<u8>>> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; UMOUNT_READ_CHUNK];
+    loop {
+        let timeout = remaining_millis(deadline);
+        if timeout == 0 {
+            return Ok(None);
+        }
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            bail!("poll mountinfo pipe failed: {err}");
+        }
+        if rc == 0 {
+            return Ok(None);
+        }
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted
+                || err.kind() == std::io::ErrorKind::WouldBlock
+            {
+                continue;
+            }
+            bail!("read mountinfo pipe failed: {err}");
+        }
+        if n == 0 {
+            return Ok(Some(out));
+        }
+        out.extend_from_slice(&buf[..n as usize]);
+        if out.len() > UMOUNT_MAX_MOUNTINFO_BYTES {
+            bail!("mountinfo exceeds safety limit");
+        }
+    }
+}
+
+fn kill_and_reap(child: i32, status: &mut i32) -> Option<i32> {
+    unsafe {
+        libc::kill(child, libc::SIGKILL);
+        libc::waitpid(child, status, 0);
+    }
+    None
+}
+
+fn reap_child_fallback(child: i32, deadline: Instant, mut status: i32) -> Option<i32> {
+    loop {
+        let waited = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
+        if waited == child {
+            return Some(status);
+        }
+        if waited < 0 {
+            return None;
+        }
+        if remaining_millis(deadline) == 0 {
+            return kill_and_reap(child, &mut status);
+        }
+        std::thread::sleep(UMOUNT_POLL_INTERVAL);
+    }
+}
+
+/// 等待子进程；超时则 SIGKILL 并回收，返回 None。
+/// 快路径先 `waitpid(WNOHANG)`；未退时用 `pidfd_open(child)+poll` 阻塞等内核
+/// 退出事件，0 人工休眠、0 轮询唤醒。仅 pidfd_open 失败才降级到 5ms 轮询。
+fn reap_child(child: i32, deadline: Instant) -> Option<i32> {
+    let mut status = 0i32;
+    let waited = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
+    if waited == child {
+        return Some(status);
+    }
+    if waited < 0 {
+        return None;
+    }
+    let child_pidfd = unsafe {
+        libc::syscall(SYS_PIDFD_OPEN, child as libc::c_int, 0 as libc::c_uint)
+    } as i32;
+    if child_pidfd < 0 {
+        return reap_child_fallback(child, deadline, status);
+    }
+    loop {
+        let timeout = remaining_millis(deadline);
+        if timeout == 0 {
+            close_fd(child_pidfd);
+            return kill_and_reap(child, &mut status);
+        }
+        let mut pfd = libc::pollfd {
+            fd: child_pidfd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout) };
+        if rc > 0 {
+            let waited = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
+            if waited == child {
+                close_fd(child_pidfd);
+                return Some(status);
+            }
+            if waited < 0 {
+                close_fd(child_pidfd);
+                return None;
+            }
+            continue;
+        }
+        if rc == 0 {
+            close_fd(child_pidfd);
+            return kill_and_reap(child, &mut status);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        close_fd(child_pidfd);
+        return reap_child_fallback(child, deadline, status);
+    }
+}
+
+/// init 与主 zygote 的轻量基准缓存。首次初始化后只保留两个整数/项；
+/// 后续每次卸载零 `/proc/1/mountinfo` 读取、零额外堆分配，也不再常驻整段
+/// zygote mountinfo 字符串。扫描 `/proc` 时仍显式跳过当前 target_pid。
+static MOUNT_BASELINES: OnceLock<Vec<MountBaseline>> = OnceLock::new();
+
+fn cached_mount_baselines(exclude_pid: i32) -> &'static [MountBaseline] {
+    MOUNT_BASELINES.get_or_init(|| {
+        let mut out = Vec::new();
+        if let Ok(init) = std::fs::read_to_string("/proc/1/mountinfo") {
+            if let Some(b) = extract_mount_baseline(&init) {
+                out.push(b);
+            }
+        }
+        if let Some(zygote) = scan_zygote_mountinfo(exclude_pid) {
+            if let Some(b) = extract_mount_baseline(&zygote) {
+                if !out.contains(&b) {
+                    out.push(b);
+                }
+            }
+        }
+        out
+    })
+}
+
+fn scan_zygote_mountinfo(exclude_pid: i32) -> Option<String> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Ok(pid) = name.parse::<i32>() else { continue };
+        if pid <= 0 || pid == exclude_pid {
+            continue;
+        }
+        let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) else {
+            continue;
+        };
+        let comm = comm.trim();
+        if comm != "zygote" && comm != "zygote64" && comm != "main" {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            continue;
+        };
+        let argv0 = cmdline.split(|b| *b == 0).next().unwrap_or(&[]);
+        if comm == "main" && argv0 != b"zygote" && argv0 != b"zygote64" {
+            continue;
+        }
+        if let Ok(mountinfo) = std::fs::read_to_string(format!("/proc/{pid}/mountinfo")) {
+            return Some(mountinfo);
+        }
+    }
+    None
+}
+
+/// 真实执行入口：父进程只用 pidfd_open 拿目标句柄，辅助子进程用
+/// `setns(pidfd, CLONE_NEWNS)` 切 namespace 并读自己的 `/proc/self/mountinfo`。
+/// 父进程全程不打开任何 `/proc/{target_pid}/...`，避免提前实例化 procfs inode。
 pub fn umount_process_mounts(pid: i32, uid: u32) -> Result<UmountOutcome> {
     if !is_umount_eligible_uid(uid) {
         return Ok(UmountOutcome::SkippedIneligibleUid);
@@ -311,98 +635,212 @@ pub fn umount_process_mounts(pid: i32, uid: u32) -> Result<UmountOutcome> {
         bail!("invalid pid: {pid}");
     }
 
-    let target_ns = read_link_string(&format!("/proc/{pid}/ns/mnt"));
-    let init_ns = read_link_string("/proc/1/ns/mnt");
-    let ppid_ns = read_ppid(pid)
-        .and_then(|ppid| read_link_string(&format!("/proc/{ppid}/ns/mnt")));
-    if !mount_namespace_is_private(
-        target_ns.as_deref(),
-        init_ns.as_deref(),
-        ppid_ns.as_deref(),
-    ) {
+    let baselines = cached_mount_baselines(pid);
+    if baselines.is_empty() {
         return Ok(UmountOutcome::SkippedSharedNamespace);
     }
 
-    let mountinfo = std::fs::read_to_string(format!("/proc/{pid}/mountinfo"))
-        .with_context(|| format!("read /proc/{pid}/mountinfo failed"))?;
-    let targets = select_safe_umount_targets(&mountinfo);
-    if targets.is_empty() {
-        return Ok(UmountOutcome::NothingToUmount);
+    let pidfd = unsafe {
+        libc::syscall(SYS_PIDFD_OPEN, pid as libc::c_int, 0 as libc::c_uint)
+    } as i32;
+    if pidfd < 0 {
+        bail!("pidfd_open({pid}) failed: {}", std::io::Error::last_os_error());
     }
 
-    let ns_path = CString::new(format!("/proc/{pid}/ns/mnt"))
-        .context("ns path contains NUL")?;
-    let ns_fd = unsafe {
-        libc::open(
-            ns_path.as_ptr(),
-            libc::O_RDONLY | libc::O_CLOEXEC,
-        )
+    let (mi_read, mi_write) = match create_pipe() {
+        Ok(v) => v,
+        Err(err) => {
+            close_fd(pidfd);
+            return Err(err);
+        }
     };
-    if ns_fd < 0 {
-        bail!("open /proc/{pid}/ns/mnt failed: {}", std::io::Error::last_os_error());
-    }
+    let (cmd_read, cmd_write) = match create_pipe() {
+        Ok(v) => v,
+        Err(err) => {
+            close_fd(mi_read);
+            close_fd(mi_write);
+            close_fd(pidfd);
+            return Err(err);
+        }
+    };
 
-    let c_targets: Vec<CString> = targets
-        .iter()
-        .filter_map(|p| CString::new(p.as_str()).ok())
-        .collect();
-    if c_targets.is_empty() {
-        unsafe { libc::close(ns_fd) };
-        return Ok(UmountOutcome::NothingToUmount);
-    }
-    let ptrs: Vec<*const c_char> = c_targets.iter().map(|c| c.as_ptr()).collect();
-    let attempted = ptrs.len();
-
+    let deadline = Instant::now() + UMOUNT_TIMEOUT;
     let child = unsafe { libc::fork() };
     if child < 0 {
-        unsafe { libc::close(ns_fd) };
+        close_fd(mi_read);
+        close_fd(mi_write);
+        close_fd(cmd_read);
+        close_fd(cmd_write);
+        close_fd(pidfd);
         bail!("fork failed: {}", std::io::Error::last_os_error());
     }
 
     if child == 0 {
-        // 子进程：不分配、不日志、不加锁，只做 async-signal-safe 调用。
-        let setns_ok = unsafe { libc::setns(ns_fd, libc::CLONE_NEWNS) } == 0;
-        if !setns_ok {
+        // H：严格 async-signal-safe。不能分配、加锁、格式化或写日志。
+        close_fd(mi_read);
+        close_fd(cmd_write);
+        let entered = unsafe { libc::setns(pidfd, libc::CLONE_NEWNS) } == 0;
+        close_fd(pidfd);
+        if !entered {
+            close_fd(mi_write);
             unsafe { libc::_exit(0) };
         }
-        let mut succeeded = 0usize;
-        for ptr in &ptrs {
-            if unsafe { libc::umount2(*ptr, libc::MNT_DETACH) } == 0 {
-                succeeded += 1;
+
+        let mi_fd = unsafe { libc::open(c"/proc/self/mountinfo".as_ptr(), libc::O_RDONLY) };
+        if mi_fd < 0 {
+            close_fd(mi_write);
+            unsafe { libc::_exit(0) };
+        }
+        let mut mi_buf = [0u8; UMOUNT_READ_CHUNK];
+        loop {
+            let n = unsafe {
+                libc::read(mi_fd, mi_buf.as_mut_ptr() as *mut libc::c_void, mi_buf.len())
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                close_fd(mi_fd);
+                close_fd(mi_write);
+                unsafe { libc::_exit(0) };
+            }
+            if n == 0 {
+                break;
+            }
+            let mut off = 0usize;
+            while off < n as usize {
+                let w = unsafe {
+                    libc::write(
+                        mi_write,
+                        mi_buf[off..].as_ptr() as *const libc::c_void,
+                        n as usize - off,
+                    )
+                };
+                if w <= 0 {
+                    close_fd(mi_fd);
+                    close_fd(mi_write);
+                    unsafe { libc::_exit(0) };
+                }
+                off += w as usize;
             }
         }
-        // 0=setns 失败；1=setns 成功但 0 个卸载成功；2..=255=成功数+1（上限 254）。
+        close_fd(mi_fd);
+        close_fd(mi_write);
+
+        let mut cmd_buf = [0u8; UMOUNT_MAX_COMMAND_BYTES];
+        let mut total = 0usize;
+        loop {
+            if total == cmd_buf.len() {
+                // 父进程协议上限就是本缓冲；恰好填满时最后一条路径已完整，
+                // 直接进入 umount 循环，不能再读越界。
+                break;
+            }
+            let n = unsafe {
+                libc::read(
+                    cmd_read,
+                    cmd_buf[total..].as_mut_ptr() as *mut libc::c_void,
+                    cmd_buf.len() - total,
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                close_fd(cmd_read);
+                unsafe { libc::_exit(1) };
+            }
+            if n == 0 {
+                break;
+            }
+            total += n as usize;
+        }
+        close_fd(cmd_read);
+        if total == 0 {
+            unsafe { libc::_exit(1) };
+        }
+
+        let mut succeeded = 0usize;
+        let mut start = 0usize;
+        for i in 0..total {
+            if cmd_buf[i] != 0 {
+                continue;
+            }
+            if i > start && cmd_buf[start] == b'/' {
+                let ptr = unsafe { cmd_buf.as_ptr().add(start) as *const c_char };
+                if unsafe { libc::umount2(ptr, libc::MNT_DETACH) } == 0 {
+                    succeeded += 1;
+                }
+            }
+            start = i + 1;
+        }
+        // 0=setns 失败；1=0 成功或跳过；2..=255=成功数+1（上限 254）。
         let code = if succeeded == 0 { 1 } else { (succeeded.min(254) + 1) as i32 };
         unsafe { libc::_exit(code) };
     }
 
-    unsafe { libc::close(ns_fd) };
+    close_fd(mi_write);
+    close_fd(cmd_read);
+    close_fd(pidfd);
 
-    let mut status = 0i32;
-    let started = Instant::now();
-    let mut timed_out = false;
-    loop {
-        let waited = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
-        if waited == child {
-            break;
+    let mountinfo = match read_mountinfo_pipe(mi_read, deadline) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            close_fd(mi_read);
+            close_fd(cmd_write);
+            let _ = reap_child(child, deadline);
+            return Ok(UmountOutcome::Timeout { attempted: 0 });
         }
-        if waited < 0 {
-            bail!("waitpid failed: {}", std::io::Error::last_os_error());
+        Err(err) => {
+            close_fd(mi_read);
+            close_fd(cmd_write);
+            let _ = reap_child(child, deadline);
+            return Err(err);
         }
-        if started.elapsed() >= UMOUNT_TIMEOUT {
-            timed_out = true;
-            unsafe {
-                libc::kill(child, libc::SIGKILL);
-                libc::waitpid(child, &mut status, 0);
-            }
-            break;
-        }
-        std::thread::sleep(UMOUNT_POLL_INTERVAL);
+    };
+    close_fd(mi_read);
+
+    if mountinfo.is_empty() {
+        close_fd(cmd_write);
+        let _ = reap_child(child, deadline);
+        return Ok(UmountOutcome::NamespaceEnterFailed);
+    }
+    let mountinfo = String::from_utf8_lossy(&mountinfo).into_owned();
+
+    if !mount_namespace_is_private(&mountinfo, baselines) {
+        close_fd(cmd_write);
+        let _ = reap_child(child, deadline);
+        return Ok(UmountOutcome::SkippedSharedNamespace);
     }
 
-    if timed_out {
+    let targets = select_safe_umount_targets(&mountinfo);
+    if targets.is_empty() {
+        close_fd(cmd_write);
+        let _ = reap_child(child, deadline);
+        return Ok(UmountOutcome::NothingToUmount);
+    }
+
+    let (commands, attempted) = encode_umount_commands(&targets);
+    if attempted == 0 {
+        close_fd(cmd_write);
+        let _ = reap_child(child, deadline);
+        return Ok(UmountOutcome::NothingToUmount);
+    }
+
+    let write_result = write_all_fd(cmd_write, &commands);
+    close_fd(cmd_write);
+    if let Err(err) = write_result {
+        let _ = reap_child(child, deadline);
+        crate::loader::tlog(format!(
+            "[{pid}] umount child command pipe closed: {err}"
+        ));
+        return Ok(UmountOutcome::NamespaceEnterFailed);
+    }
+
+    let Some(status) = reap_child(child, deadline) else {
         return Ok(UmountOutcome::Timeout { attempted });
-    }
+    };
     if !libc::WIFEXITED(status) {
         return Ok(UmountOutcome::Done { attempted, succeeded: 0 });
     }
@@ -500,6 +938,32 @@ mod tests {
     }
 
     #[test]
+    fn multi_manager_alias_and_opt_case_are_equivalent() {
+        let sample = [
+            line("/", "/system/etc/ksu", "rw", "overlay", "KeRnElSu", "rw,lowerdir=/data/adb/modules/a"),
+            line("/", "/system/etc/apd", "rw", "overlay", "APD", "rw,WORKDIR=/data/adb/modules/b/work"),
+            line("/", "/system/etc/magisk", "rw", "OVERLAY", "MaGiSk", "rw,UPPERDIR=/data/adb/modules/c/upper"),
+            line("/", "/system/etc/plain-overlay", "rw", "overlay", "overlay", "rw,lowerdir=/system/etc"),
+        ].join("");
+        let targets = select_safe_umount_targets(&sample);
+        assert_eq!(targets, vec!["/system/etc/magisk", "/system/etc/apd", "/system/etc/ksu"],
+                   "manager aliases/workdir/uppercase keys must match, plain overlay must not");
+        assert!(!targets.iter().any(|p| p.contains("plain-overlay")));
+    }
+
+    #[test]
+    fn bind_variants_cover_adb_and_data_adb_roots() {
+        let sample = [
+            line("/adb/modules/foo/system/etc/a", "/system/etc/a", "rw", "none", "none", "rw"),
+            line("/data/adb/modules/foo/system/etc/b", "/system/etc/b", "rw", "none", "none", "rw"),
+            line("/adb/ksu/foo/system/etc/c", "/system/etc/c", "rw", "none", "none", "rw"),
+            line("/debug_ramdisk/foo/system/etc/d", "/system/etc/d", "rw", "none", "none", "rw"),
+        ].join("");
+        let targets = select_safe_umount_targets(&sample);
+        assert_eq!(targets, vec!["/system/etc/a", "/system/etc/b", "/system/etc/c", "/system/etc/d"]);
+    }
+
+    #[test]
     fn umount_list_rejects_wildcard_and_system_uids() {
         let text = "# comment\n*\nuid:0\nuid:1000\nuid:2000\nuid:99001\nuid:10234\ncom.example\nmissing.pkg\n";
         let entries = parse_umount_list(text);
@@ -557,20 +1021,84 @@ mod tests {
     }
 
     #[test]
-    fn namespace_guard_requires_private_target() {
-        assert!(mount_namespace_is_private(
-            Some("mnt:[100]"), Some("mnt:[1]"), Some("mnt:[1]")
-        ));
-        assert!(!mount_namespace_is_private(
-            Some("mnt:[1]"), Some("mnt:[1]"), Some("mnt:[1]")
-        ));
-        assert!(!mount_namespace_is_private(
-            Some("mnt:[100]"), Some("mnt:[1]"), Some("mnt:[100]")
-        ));
-        assert!(!mount_namespace_is_private(None, Some("mnt:[1]"), None));
-        assert!(!mount_namespace_is_private(
-            Some("mnt:[100]"), Some("mnt:[1]"), None
-        ), "ppid 读不到时也必须按共享处理");
+    fn namespace_guard_uses_root_and_data_mount_ids() {
+        let private = "300 1 0:44 / / rw - ext4 /dev/root rw\n301 1 0:45 / /data rw - f2fs /dev/block/data rw\n";
+        let shared = "100 1 0:44 / / rw - ext4 /dev/root rw\n101 1 0:45 / /data rw - f2fs /dev/block/data rw\n";
+        let other = "200 1 0:55 / / rw - ext4 /dev/root rw\n201 1 0:56 / /data rw - f2fs /dev/block/data rw\n";
+        let no_root = "101 1 0:45 / /data rw - f2fs /dev/block/data rw\n";
+        let root_only = "200 1 0:55 / / rw - ext4 /dev/root rw\n";
+        let private_b = extract_mount_baseline(private).unwrap();
+        let shared_b = extract_mount_baseline(shared).unwrap();
+        let other_b = extract_mount_baseline(other).unwrap();
+        assert!(extract_mount_baseline(no_root).is_none());
+        assert!(extract_mount_baseline(root_only).is_some());
+        assert!(mount_namespace_is_private(private, &[shared_b, other_b]));
+        assert!(!mount_namespace_is_private(private, &[other_b, private_b]));
+        assert!(!mount_namespace_is_private(no_root, &[other_b]));
+        assert!(!mount_namespace_is_private(root_only, &[other_b]));
+        assert!(!mount_namespace_is_private(private, &[]));
+        assert!(!mount_namespace_is_private("", &[other_b]));
+        assert!(!mount_namespace_is_private(private, &[]));
+    }
+
+    #[test]
+    fn reap_child_reaps_short_lived_child_and_enforces_timeout() {
+        let child = unsafe { libc::fork() };
+        if child < 0 {
+            eprintln!("skip: fork unavailable: {}", std::io::Error::last_os_error());
+            return;
+        }
+        if child == 0 {
+            unsafe { libc::_exit(0) };
+        }
+        let status = reap_child(child, Instant::now() + Duration::from_secs(2))
+            .expect("child must be reaped");
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 0);
+
+        let child = unsafe { libc::fork() };
+        if child < 0 {
+            eprintln!("skip: fork unavailable: {}", std::io::Error::last_os_error());
+            return;
+        }
+        if child == 0 {
+            loop { unsafe { libc::pause() }; }
+        }
+        assert!(reap_child(child, Instant::now() + Duration::from_millis(30)).is_none());
+        let mut status = 0;
+        let waited = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
+        assert!(waited == -1 || waited == 0, "timeout path must not leave a waitable child");
+    }
+
+    #[test]
+    fn extract_root_mount_id_handles_missing_and_nested_paths() {
+        let sample = "101 1 0:44 / / rw - ext4 /dev/root rw\n102 1 0:45 / /data rw - f2fs /dev/block/data rw\n";
+        assert_eq!(extract_root_mount_id(sample), Some(101));
+        assert_eq!(extract_root_mount_id("102 1 0:45 / /data rw - f2fs /dev/block/data rw\n"), None);
+        assert_eq!(extract_root_mount_id(""), None);
+    }
+
+    #[test]
+    fn command_protocol_is_nul_separated_and_bounded() {
+        let targets = vec!["/system/etc/a".to_string(), "/vendor/etc/b".to_string()];
+        let (out, n) = encode_umount_commands(&targets);
+        assert_eq!(n, 2);
+        assert_eq!(out, b"/system/etc/a\0/vendor/etc/b\0");
+        let oversized = vec![format!("/{}", "x".repeat(UMOUNT_MAX_COMMAND_BYTES))];
+        let (out, n) = encode_umount_commands(&oversized);
+        assert_eq!(n, 0);
+        assert!(out.is_empty());
+        let many: Vec<String> = (0..300).map(|i| format!("/system/etc/{i}")).collect();
+        let (out, n) = encode_umount_commands(&many);
+        assert_eq!(n, UMOUNT_MAX_TARGETS);
+        assert!(out.len() <= UMOUNT_MAX_COMMAND_BYTES);
+        assert_eq!(out.iter().filter(|b| **b == 0).count(), n);
+        let long_record = format!("/{}", "x".repeat(128));
+        let near_cap: Vec<String> = (0..300).map(|_| long_record.clone()).collect();
+        let (out, n) = encode_umount_commands(&near_cap);
+        assert!(n < UMOUNT_MAX_TARGETS, "oversized records must be dropped before count cap");
+        assert!(out.len() <= UMOUNT_MAX_COMMAND_BYTES);
+        assert_eq!(out.iter().filter(|b| **b == 0).count(), n);
     }
 }
 
@@ -592,6 +1120,54 @@ mod property_tests {
 
     fn line(root: &str, mount_point: &str, opts: &str, fstype: &str, source: &str, super_opts: &str) -> String {
         format!("101 1 0:44 {root} {mount_point} rw,relatime - {fstype} {source} {super_opts}\n")
+    }
+
+    #[test]
+    fn property_v052_manager_aliases_paths_and_bind_variants_500() {
+        let mut rng = SplitMix64(0xB10C_0008_0000_0009);
+        let markers = [
+            "/data/adb/modules",
+            "/data/adb/modules_update",
+            "/data/adb/ksu",
+            "/data/adb/ap",
+            "/data/adb/meta",
+            "/data/adb/zloader",
+            "/debug_ramdisk",
+        ];
+        let keys = ["lowerdir", "LOWERDIR", "UpperDir", "WORKDIR"];
+        // 500 组 overlay：源管理器别名、路径标记、选项键大小写全部轮转。
+        for case in 0..500usize {
+            let alias = MODULE_SOURCES[case % MODULE_SOURCES.len()];
+            let marker = markers[(case / 2) % markers.len()];
+            let key = keys[(case / 7) % keys.len()];
+            let mount = format!("/system/etc/v052_overlay_{case}");
+            let sample = line(
+                "/", &mount, "rw", "overlay", &alias.to_ascii_uppercase(),
+                &format!("rw,{key}={marker}/m{case}"),
+            );
+            assert_eq!(select_safe_umount_targets(&sample), vec![mount], "overlay miss case {case}");
+        }
+        // 500 组 bind：/adb 与 /data/adb 两种根、modules_update/meta 与 debug_ramdisk。
+        let roots = [
+            "/adb/modules_update/m/system/etc/a",
+            "/adb/modules/m/system/etc/b",
+            "/adb/ksu/m/system/etc/c",
+            "/adb/ap/m/system/etc/d",
+            "/adb/meta/m/system/etc/e",
+            "/data/adb/modules_update/m/system/etc/f",
+            "/data/adb/modules/m/system/etc/g",
+            "/data/adb/ksu/m/system/etc/h",
+            "/data/adb/ap/m/system/etc/i",
+            "/data/adb/meta/m/system/etc/j",
+            "/data/adb/zloader/m/system/etc/k",
+            "/debug_ramdisk/m/system/etc/l",
+        ];
+        for case in 0..500usize {
+            let root = roots[(case + rng.next_u64() as usize) % roots.len()];
+            let mount = format!("/system/etc/v052_bind_{case}");
+            let sample = line(root, &mount, "rw", "none", "none", "rw");
+            assert_eq!(select_safe_umount_targets(&sample), vec![mount], "bind miss case {case}");
+        }
     }
 
     #[test]

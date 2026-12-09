@@ -239,21 +239,43 @@ apply_rules_file() {
     done
     zl_log "! live sepolicy failed: $1 (no usable tool)"; return 0
 }
-apply_sepolicy_compat() {
-    case "${PRIMARY_ID:-}" in vector_zd|zygisk_vector) echo "sepolicy compat: skipped (primary=$PRIMARY_ID)"; return 0 ;; esac
-    _sp_modules=${ZLOADER_MODULES_DIR:-/data/adb/modules}; _sp_need=0
-    for _sp_dir in "$_sp_modules"/*; do
-        [ -d "$_sp_dir" ] || continue
-        [ ! -e "$_sp_dir/disable" ] && [ ! -e "$_sp_dir/remove" ] || continue
-        [ -d "$_sp_dir/zygisk" ] || continue
-        _sp_base=${_sp_dir##*/}; _sp_hma=0
-        case "$(printf '%s' "$_sp_base" | tr 'A-Z' 'a-z')" in *hma*) _sp_hma=1 ;; esac
-        if [ "$_sp_hma" = 0 ] && [ -f "$_sp_dir/module.prop" ] && grep -Eiq 'ZygoteLoader|hma_oss|hide_my_applist' "$_sp_dir/module.prop" 2>/dev/null; then _sp_hma=1; fi
-        [ "$_sp_hma" = 1 ] || continue
-        [ -f "$_sp_dir/sepolicy.rule" ] && grep -q 'execmem' "$_sp_dir/sepolicy.rule" 2>/dev/null && continue
-        _sp_need=1; echo "sepolicy compat: need execmem for $_sp_base"; break
+# v0.5.2：动态 execmem 只看“已启用 + 实际会注入 system_server”的模块。
+# 作用域文件缺失表示通配（包含 system_server）；显式 @none 不触发。
+_module_scope_allows_server() {
+    _mss_scope="${VARDIR:-/data/adb/zloader-vector}/scopes/$1.list"
+    [ -f "$_mss_scope" ] || return 0
+    tr -d ' \r' < "$_mss_scope" 2>/dev/null | grep -qxF '@none' && return 1
+    tr -d ' \r' < "$_mss_scope" 2>/dev/null | grep -qxF '*' && return 0
+    tr -d ' \r' < "$_mss_scope" 2>/dev/null | grep -Eq '^(system_server|uid:1000)$'
+}
+_module_enabled_for_injection() {
+    _mei_wl="${VARDIR:-/data/adb/zloader-vector}/enabled_modules.list"
+    [ -f "$_mei_wl" ] && grep -qxF "$1" "$_mei_wl" 2>/dev/null
+}
+find_execmem_module() {
+    _fe_wl="${VARDIR:-/data/adb/zloader-vector}/enabled_modules.list"
+    [ -f "$_fe_wl" ] || return 1
+    _fe_roots=""
+    for _fe_root in "${ZLOADER_MODULES_DIR:-/data/adb/modules}" "${MODULES_DIR:-}" /data/adb/modules; do
+        [ -n "$_fe_root" ] && [ -d "$_fe_root" ] || continue
+        case " $_fe_roots " in *" $_fe_root "*) continue ;; esac
+        _fe_roots="$_fe_roots $_fe_root"
+        for _fe_dir in "$_fe_root"/*; do
+            [ -d "$_fe_dir" ] && [ ! -e "$_fe_dir/disable" ] && [ ! -e "$_fe_dir/remove" ] && [ -d "$_fe_dir/zygisk" ] || continue
+            _fe_base=${_fe_dir##*/}
+            _module_enabled_for_injection "$_fe_base" || continue
+            _module_scope_allows_server "$_fe_base" || continue
+            [ -f "$_fe_dir/sepolicy.rule" ] && grep -q 'execmem' "$_fe_dir/sepolicy.rule" 2>/dev/null && continue
+            echo "$_fe_base"; return 0
+        done
     done
-    [ "$_sp_need" = 1 ] || { echo "sepolicy compat: no enabled HMA module needs execmem"; return 0; }
+    return 1
+}
+apply_sepolicy_compat() {
+    case "${PRIMARY_ID:-}" in vector_zd|zygisk_vector) echo "sepolicy compat: skipped (primary=$PRIMARY_ID)"; echo "sepolicy=skipped_not_needed"; return 0 ;; esac
+    _sp_base=$(find_execmem_module) || _sp_base=""
+    [ -n "$_sp_base" ] || { echo "sepolicy compat: no enabled module needs system_server execmem"; echo "sepolicy=skipped_not_needed"; return 0; }
+    echo "sepolicy compat: need execmem for $_sp_base"
     _sp_rule='allow system_server system_server process execmem'
     if [ -n "${ZLOADER_SEPOLICY_TOOL:-}" ]; then
         "$ZLOADER_SEPOLICY_TOOL" sepolicy patch "$_sp_rule" && echo "sepolicy compat: patched via ZLOADER_SEPOLICY_TOOL" || echo "! sepolicy compat: ZLOADER_SEPOLICY_TOOL failed"
@@ -359,24 +381,11 @@ ensure_thirdparty_modules() {
     chmod 0755 "$_et_dir" 2>/dev/null; [ -d "$LSPDIR/modules32" ] && chmod 0755 "$LSPDIR/modules32" 2>/dev/null
     return 0
 }
-_is_hma_module() {
-    case "$(printf '%s' "$1" | tr 'A-Z' 'a-z')" in *hma*) return 0 ;; esac
-    [ -f "$2/module.prop" ] && grep -Eqi 'ZygoteLoader|hma_oss|hide_my_applist' "$2/module.prop" 2>/dev/null
-}
 ensure_dynamic_execmem() {
     _de_primary=$(cat "$LSPDIR/primary_framework.id" 2>/dev/null)
-    case "$_de_primary" in vector_zd|zygisk_vector) return 0 ;; esac
-    _de_hma=""
-    for _de_root in "$MODULES_DIR" /data/adb/modules; do
-        [ -d "$_de_root" ] || continue
-        for _de_dir in "$_de_root"/*; do
-            [ -d "$_de_dir" ] && [ ! -e "$_de_dir/disable" ] && [ ! -e "$_de_dir/remove" ] && [ -d "$_de_dir/zygisk" ] || continue
-            _de_base=${_de_dir##*/}; _is_hma_module "$_de_base" "$_de_dir" || continue
-            [ -f "$_de_dir/sepolicy.rule" ] && grep -q execmem "$_de_dir/sepolicy.rule" 2>/dev/null && continue
-            _de_hma=$_de_dir; break 2
-        done
-    done
-    [ -n "$_de_hma" ] || return 0
+    case "$_de_primary" in vector_zd|zygisk_vector) echo "late staging: sepolicy=skipped_not_needed"; return 0 ;; esac
+    _de_base=$(find_execmem_module) || { echo "late staging: sepolicy=skipped_not_needed"; return 0; }
+    echo "late staging: execmem needed for $_de_base"
     _de_rule='allow system_server system_server process execmem'
     if [ -n "${ZLOADER_SEPOLICY_TOOL:-}" ]; then "$ZLOADER_SEPOLICY_TOOL" sepolicy patch "$_de_rule" >/dev/null 2>&1 && return 0; fi
     apply_single_rule "$_de_rule" >/dev/null 2>&1 && return 0

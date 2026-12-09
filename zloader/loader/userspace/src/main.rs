@@ -12,6 +12,7 @@ mod monitor;
 mod umount;
 mod symbols;
 mod loader;
+mod quarantine;
 
 #[derive(Parser, Debug)]
 struct Args {

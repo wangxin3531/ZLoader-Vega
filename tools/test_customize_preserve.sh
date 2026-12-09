@@ -57,7 +57,9 @@ case1="$TMP/upgrade"
 mkdir -p "$case1/var/scopes" "$case1/old/scopes"
 printf '# keep me\ncom.example.app\nuid:10086\n' > "$case1/var/allow.list"
 printf 'uid:10234\n' > "$case1/var/umount.list"
+printf 'custom\n' > "$case1/var/umount.mode"
 printf 'uid:10000\n' > "$case1/old/umount.list"
+printf 'off\n' > "$case1/old/umount.mode"
 printf 'com.example.deny\n' > "$case1/var/deny.list"
 printf 'com.example.mod\n' > "$case1/var/enabled_modules.list"
 printf 'demo.scope\n' > "$case1/var/scopes/demo.list"
@@ -78,7 +80,9 @@ printf 'com.example.deny\n' > "$TMP/expect_deny"
 printf 'com.example.mod\n' > "$TMP/expect_enabled"
 printf 'demo.scope\n' > "$TMP/expect_demo"
 printf 'uid:10234\n' > "$TMP/expect_umount"
+printf 'custom\n' > "$TMP/expect_umount_mode"
 cmp -s "$case1/var/umount.list" "$TMP/expect_umount" || fail "umount.list 被改写或未保留"
+cmp -s "$case1/var/umount.mode" "$TMP/expect_umount_mode" || fail "umount.mode 被改写或未保留"
 cmp -s "$case1/var/deny.list" "$TMP/expect_deny" || fail "deny.list 被改写"
 cmp -s "$case1/var/enabled_modules.list" "$TMP/expect_enabled" || fail "enabled_modules.list 被改写"
 cmp -s "$case1/var/scopes/demo.list" "$TMP/expect_demo" || fail "scopes/demo.list 被改写"
@@ -92,6 +96,7 @@ grep -qx 'old-only' "$case1/var/zn_modules.list" || fail "zn_modules.list 内容
 grep -Fq 'Preserved existing scope:' "$case1/out.log" || fail "缺少保留回显"
 grep -Fq 'allow.list: 3 entries' "$case1/out.log" || fail "allow.list 行数回显错误"
 grep -Fq 'umount.list: 1 entries' "$case1/out.log" || fail "umount.list 行数回显错误"
+grep -Fq 'umount.mode: 1 entries' "$case1/out.log" || fail "umount.mode 行数回显错误"
 grep -Fq 'scopes/*.list: 2 file(s)' "$case1/out.log" || fail "scopes 数量回显错误"
 ok "覆盖安装：已有配置零改写，缺失项迁移，boot_guard 清理"
 
@@ -109,6 +114,7 @@ case3="$TMP/migrate"
 mkdir -p "$case3/old/scopes"
 printf 'com.example.old\n' > "$case3/old/allow.list"
 printf 'uid:10234\n' > "$case3/old/umount.list"
+printf 'global\n' > "$case3/old/umount.mode"
 printf 'com.example.mod\n' > "$case3/old/enabled_modules.list"
 : > "$case3/old/no_self_unload.flag"
 printf 'legacy.scope\n' > "$case3/old/scopes/legacy.list"
@@ -116,10 +122,11 @@ run_case migrate "$case3/var" "$case3/old"
 [ -f "$case3/var/allow.list" ] || fail "allow.list 未迁移"
 [ -f "$case3/var/enabled_modules.list" ] || fail "enabled_modules.list 未迁移"
 [ -f "$case3/var/umount.list" ] || fail "umount.list 未迁移"
+[ -f "$case3/var/umount.mode" ] || fail "umount.mode 未迁移"
 [ -f "$case3/var/no_self_unload.flag" ] || fail "no_self_unload.flag 未迁移"
 [ -f "$case3/var/scopes/legacy.list" ] || fail "legacy scopes 未迁移"
 cmp -s "$case3/var/allow.list" "$case3/old/allow.list" || fail "迁移后 allow.list 内容不符"
-grep -Fq 'migrated 5' "$case3/out.log" || fail "迁移计数错误"
+grep -Fq 'migrated 6' "$case3/out.log" || fail "迁移计数错误"
 ok "旧目录迁移：5 个缺失文件按不覆盖原则补齐"
 
 # 场景 4：post-fs-data 的 scopes 镜像只允许 VARDIR -> tmpfs，绝不允许把
@@ -502,8 +509,10 @@ grep -A2 -B2 'apply_boot_plan_engine' "$RL" | grep -Fq 'if [ -f "$LSPDIR/liblspo
 ok "reload_zloader：boot_plan=uprobe 自动切档，手动 force 优先"
 
 # v0.4.5-R4 用例 19：Vector 系主框架跳过动态 execmem 补丁。
-sed -n '/^apply_sepolicy_compat()/,/^}/p' "$COMMON" > "$TMP/sepolicy_compat_func.sh"
-[ -s "$TMP/sepolicy_compat_func.sh" ] || fail "无法截取 apply_sepolicy_compat"
+{
+    for fn in _module_scope_allows_server _module_enabled_for_injection find_execmem_module apply_sepolicy_compat; do sed -n "/^${fn}()/,/^}/p" "$COMMON"; done
+} > "$TMP/sepolicy_compat_func.sh"
+[ -s "$TMP/sepolicy_compat_func.sh" ] || fail "无法截取 apply_sepolicy_compat 及其按需判定"
 _sp19="$TMP/sp19"
 mkdir -p "$_sp19/modules/hma_oss_zygisk/zygisk"
 : > "$_sp19/modules/hma_oss_zygisk/zygisk/arm64-v8a.so"
@@ -533,10 +542,13 @@ cp "$_sp19/stub.sh" "$_sp20/stub.sh"
 chmod +x "$_sp20/stub.sh"
 (
     PRIMARY_ID=zygisk_lsposed
+    VARDIR="$_sp20/var"
     ZLOADER_MODULES_DIR="$_sp20/modules"
     ZLOADER_SEPOLICY_TOOL="$_sp20/stub.sh"
     SP_LOG="$_sp20/calls.log"
-    export ZLOADER_MODULES_DIR ZLOADER_SEPOLICY_TOOL SP_LOG
+    mkdir -p "$VARDIR"
+    printf '%s\n' hma_oss_zygisk > "$VARDIR/enabled_modules.list"
+    export VARDIR ZLOADER_MODULES_DIR ZLOADER_SEPOLICY_TOOL SP_LOG
     . "$TMP/sepolicy_compat_func.sh"
     apply_sepolicy_compat
 ) > "$_sp20/out.log" 2>&1 || fail "lsposed 动态补丁分支执行失败"
@@ -544,6 +556,43 @@ chmod +x "$_sp20/stub.sh"
 grep -Fq 'sepolicy patch allow system_server system_server process execmem' "$_sp20/calls.log" || fail "动态补丁规则不正确"
 grep -Fq 'sepolicy compat: need execmem for hma_oss_zygisk' "$_sp20/out.log" || fail "缺少 HMA 命中日志"
 ok "zygisk_lsposed：按需补齐 system_server execmem"
+
+# v0.5.2 用例 31：仅“活跃且实际注入 system_server”的模块触发 execmem。
+_sp31="$TMP/sp31"
+mkdir -p "$_sp31/modules/hma_oss_zygisk/zygisk" "$_sp31/var/scopes"
+: > "$_sp31/modules/hma_oss_zygisk/zygisk/arm64-v8a.so"
+cp "$_sp19/stub.sh" "$_sp31/stub.sh"
+chmod +x "$_sp31/stub.sh"
+run_sp31() {
+    rm -f "$_sp31/calls.log"
+    (
+        PRIMARY_ID=zygisk_lsposed
+        VARDIR="$_sp31/var"
+        ZLOADER_MODULES_DIR="$_sp31/modules"
+        ZLOADER_SEPOLICY_TOOL="$_sp31/stub.sh"
+        SP_LOG="$_sp31/calls.log"
+        export VARDIR ZLOADER_MODULES_DIR ZLOADER_SEPOLICY_TOOL SP_LOG
+        . "$TMP/sepolicy_compat_func.sh"
+        apply_sepolicy_compat
+    ) > "$_sp31/out.log" 2>&1
+}
+# A：模块已安装但没有 enabled_modules.list → 不活跃，不补
+run_sp31 || fail "31-A 执行失败"
+[ ! -e "$_sp31/calls.log" ] || fail "31-A 未启用模块误触发 execmem"
+grep -Fq 'no enabled module needs system_server execmem' "$_sp31/out.log" || fail "31-A 缺少未启用日志"
+grep -Fq 'sepolicy=skipped_not_needed' "$_sp31/out.log" || fail "31-A 缺少 skipped_not_needed 标记"
+# B：已启用但作用域 @none → 不注入，不补
+printf '%s\n' hma_oss_zygisk > "$_sp31/var/enabled_modules.list"
+printf '%s\n' @none > "$_sp31/var/scopes/hma_oss_zygisk.list"
+run_sp31 || fail "31-B 执行失败"
+[ ! -e "$_sp31/calls.log" ] || fail "31-B @none 模块误触发 execmem"
+grep -Fq 'sepolicy=skipped_not_needed' "$_sp31/out.log" || fail "31-B 缺少 skipped_not_needed 标记"
+# C：已启用且作用域通配（缺失文件）→ 实际会进 system_server，补
+rm -f "$_sp31/var/scopes/hma_oss_zygisk.list"
+run_sp31 || fail "31-C 执行失败"
+grep -Fq 'allow system_server system_server process execmem' "$_sp31/calls.log" || fail "31-C 活跃通配模块未补 execmem"
+grep -Fq 'need execmem for hma_oss_zygisk' "$_sp31/out.log" || fail "31-C 未记录命中模块"
+ok "v0.5.2：execmem 仅对已启用且会注入 system_server 的模块生效"
 
 # v0.4.5-R6 用例 21：ksud patch 优先、live 回退，软重启标记与 standalone.active 清理。
 grep -Fq 'sepolicy patch "$_awt_line"' "$COMMON" || fail "soft_reboot_prep 未优先 ksud sepolicy patch"
@@ -614,7 +663,7 @@ printf 'stale\n' > "$_r6/mirror/primary_framework.id"
 ok "五框架探测：vector_zd 优先、LSPosed 2.2、无 XP 独立模式均正确"
 
 
-# v0.4.5-r2 用例 23：action 无参时自动拉起；已有 root 守护时不重复拉起。
+# v0.4.5 修订版 用例 23：action 无参时自动拉起；已有 root 守护时不重复拉起。
 AC="$TMP/r2_action"
 mkdir -p "$AC/bin" "$AC/var" "$AC/fake"
 cp "$ROOT/module/zloader/action.sh" "$AC/action.sh"
@@ -642,18 +691,19 @@ PATH="$AC/fake:$PATH" ZLOADER_VARDIR="$AC/var" SOFTLOG="$AC/soft.log" \
 grep -q 'ZLoader-Vega runtime state' "$AC/running.out" || fail "action 已运行未打印状态"
 ok "action：无参自动拉起，已有守护零重复"
 
-# v0.4.5-r2 用例 24：reload 补齐第三方镜像、zn_modules、uids、动态 execmem。
+# v0.4.5 修订版 用例 24：reload 补齐第三方镜像、zn_modules、uids、动态 execmem。
 RELOAD="$ROOT/module/zloader/bin/reload_zloader.sh"
 grep -Fq 'VARDIR=${ZLOADER_VARDIR:-/data/adb/zloader-vector}' "$RELOAD" || fail "reload 未支持 ZLOADER_VARDIR"
 grep -Fq 'MODULES_DIR=${ZLOADER_MODULES_DIR:-/data/adb/modules}' "$RELOAD" || fail "reload 未支持 ZLOADER_MODULES_DIR"
 grep -Fq 'MODDIR=$(cd "$_md/.." 2>/dev/null && pwd)' "$RELOAD" || fail "reload 未按脚本位置反推 MODDIR"
-grep -Fq 'ZygoteLoader|hma_oss|hide_my_applist' "$COMMON" || fail "reload 动态 execmem 未兼容 ZygoteLoader"
+grep -Fq 'find_execmem_module' "$COMMON" || fail "reload 动态 execmem 未统一走 find_execmem_module"
 sed -n '/^ensure_thirdparty_modules()/,/^ensure_dynamic_execmem()/p' "$COMMON" | sed '$d' > "$TMP/r2_reload_helpers.sh"
 sed -n '/^ensure_dynamic_execmem()/,/^}/p' "$COMMON" >> "$TMP/r2_reload_helpers.sh"
-for fn in ensure_zn_modules publish_lsposed_uids _zl_pkg_uid _zl_publish_uids find_tool_path apply_single_rule; do sed -n "/^${fn}()/,/^}/p" "$COMMON" >> "$TMP/r2_reload_helpers.sh"; done
+for fn in _module_scope_allows_server _module_enabled_for_injection find_execmem_module ensure_zn_modules publish_lsposed_uids _zl_pkg_uid _zl_publish_uids find_tool_path apply_single_rule; do sed -n "/^${fn}()/,/^}/p" "$COMMON" >> "$TMP/r2_reload_helpers.sh"; done
 [ -s "$TMP/r2_reload_helpers.sh" ] || fail "无法截取 reload 补齐函数"
 _r2="$TMP/r2_reload"
 mkdir -p "$_r2/modules/thirdparty/zygisk" "$_r2/modules/zloader_core/zygisk" "$_r2/modules/HMA-OSS/zygisk" "$_r2/var" "$_r2/lsp"
+printf '%s\n' thirdparty HMA-OSS > "$_r2/var/enabled_modules.list"
 printf 'fake64\n' > "$_r2/modules/thirdparty/zygisk/arm64-v8a.so"
 printf 'fake32\n' > "$_r2/modules/thirdparty/zygisk/armeabi-v7a.so"
 printf 'core64\n' > "$_r2/modules/zloader_core/zygisk/arm64-v8a.so"
@@ -688,20 +738,21 @@ sed -e "s#/data/system/packages.list#$_r2/packages.list#g" -e "s#/system/lib/lib
 grep -qx '1000' "$_r2/lsp/lsposed_uids.list" || fail "uids 首行不是 1000"
 grep -qx '10123' "$_r2/lsp/lsposed_uids.list" || fail "allow 包名未换算为 uid"
 grep -Fq 'allow system_server system_server process execmem' "$_r2/policy.log" || fail "动态 execmem 未调用 ksud 口径"
+grep -Fq 'HMA-OSS' "$_r2/run.log" || fail "动态 execmem 未记录命中的活跃模块"
 ok "reload：镜像/zn/uids/动态 execmem 全补齐"
 
-# v0.4.5-r2 用例 25：customize 的门控与后台热部署块，且不传 --reboot。
-sed -n '/# v0.4.5-r2：安装收尾/,$p' "$SRC" > "$TMP/r2_auto_block.sh"
-[ -s "$TMP/r2_auto_block.sh" ] || fail "customize 缺少 R2 自动热部署块"
+# v0.4.5 修订版 用例 25：customize 的门控与后台热部署块，且不传 --reboot。
+sed -n '/# v0.4.5 修订版：安装收尾/,$p' "$SRC" > "$TMP/auto_block.sh"
+[ -s "$TMP/auto_block.sh" ] || fail "customize 缺少修订版自动热部署块"
 for _tok in 'ZLOADER_NO_AUTOSTART' 'sys.boot_completed' 'boot_stage_ok' \
     'setsid sh -c' '/system/bin/sleep 2' 'ZLOADER_AUTO_VARDIR' \
     'soft_reboot_prep.sh' 'Auto-start: no active daemon detected; background hot-staging scheduled (safe to Soft Reboot)' \
     'pgrep -f "[b]in/zloader"'; do
-    grep -Fq "$_tok" "$TMP/r2_auto_block.sh" || fail "customize 自动块缺少：$_tok"
+    grep -Fq "$_tok" "$TMP/auto_block.sh" || fail "customize 自动块缺少：$_tok"
 done
-grep -Fq 'ZLOADER_VARDIR="$_av" sh "$_mod/bin/soft_reboot_prep.sh"' "$TMP/r2_auto_block.sh" \
+grep -Fq 'ZLOADER_VARDIR="$_av" sh "$_mod/bin/soft_reboot_prep.sh"' "$TMP/auto_block.sh" \
     || fail "customize 未透传 ZLOADER_VARDIR 调 soft_reboot_prep"
-! grep -Fq -- '--reboot' "$TMP/r2_auto_block.sh" || fail "customize 自动拉起误传 --reboot"
+! grep -Fq -- '--reboot' "$TMP/auto_block.sh" || fail "customize 自动拉起误传 --reboot"
 ok "customize：门控与无活体后台热部署正确"
 
 # v0.4.8 用例 26：四脚本统一 source common_lib，且公共库语法通过。
@@ -787,17 +838,17 @@ fi
 grep -Fq 'update-binary' "$v30d/bad.log" || fail "30-D 未指出被篡改的 META-INF 文件"
 ok "verify.sha256 / verify.meta.sha256 自校验：合法/篡改/缺失/META 拦截均正确"
 
-# v0.5.0 用例 29：10 条不变量文档存在且编号完整。
+# v0.5.0 用例 29：不变量文档存在且编号完整（v0.5.2 扩至 12 条）。
 DOC="$ROOT/docs/INVARIANTS.md"
 [ -f "$DOC" ] || fail "docs/INVARIANTS.md 缺失"
 _count=$(grep -c '^## INV-' "$DOC")
-[ "$_count" -eq 10 ] || fail "docs/INVARIANTS.md 不变量数量为 $_count，期望 10"
-for _inv in INV-01 INV-02 INV-03 INV-04 INV-05 INV-06 INV-07 INV-08 INV-09 INV-10; do
+[ "$_count" -eq 12 ] || fail "docs/INVARIANTS.md 不变量数量为 $_count，期望 12"
+for _inv in INV-01 INV-02 INV-03 INV-04 INV-05 INV-06 INV-07 INV-08 INV-09 INV-10 INV-11 INV-12; do
     grep -Fq "## $_inv " "$DOC" || fail "缺少不变量 $_inv"
 done
 grep -Fq 'PAYLOAD_BLOB_CACHE' "$DOC" || fail "不变量未覆盖载荷缓存"
 grep -Fq 'after_specialize' "$DOC" || fail "不变量未覆盖 after_specialize"
 grep -Fq 'companion_fd' "$DOC" || fail "不变量未覆盖 companion_fd"
-ok "docs/INVARIANTS.md 10 条不变量完整"
+ok "docs/INVARIANTS.md 12 条不变量完整"
 
 echo "ALL PASS ($pass cases)"

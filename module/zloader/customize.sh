@@ -245,7 +245,7 @@ if [ "${ROOT_TYPE:-}" = "temp_root" ] && [ "${PLAN_DIR:-/data/adb/zloader-vector
     VAR_DIR=$PLAN_DIR
 fi
 
-# v0.5.0-R3：刷入期强制校验包内载荷；纯 mksh/toybox，零 local / [[ / 数组。
+# v0.5.0 修订版：刷入期强制校验包内载荷；纯 mksh/toybox，零 local / [[ / 数组。
 # 安装器解压时会丢弃 META-INF，所以 verify.sha256 只覆盖 22 个载荷文件。
 verify_package_integrity() {
     if [ "${ZLOADER_SKIP_VERIFY:-0}" = "1" ]; then
@@ -351,7 +351,7 @@ if [ -d "$VAR_DIR" ] || [ -d "$OLD_CONFIG/scopes" ]; then
 fi
 
 # 固定配置文件：VAR_DIR 已有就原样保留；只有缺失时才从旧模块目录补。
-for _base in allow.list deny.list umount.list enabled_modules.list use_system_linker.flag no_self_unload.flag legacy_sock.flag force_uprobe.flag zn_modules.list; do
+for _base in allow.list deny.list umount.list umount.mode enabled_modules.list use_system_linker.flag no_self_unload.flag legacy_sock.flag force_uprobe.flag zn_modules.list; do
     if [ -f "$VAR_DIR/$_base" ]; then
         _zl_preserved=$((_zl_preserved + 1))
     else
@@ -389,7 +389,7 @@ done
 
 if [ "$_zl_overlay" = "1" ]; then
     ui_print "- Preserved existing scope: $_zl_preserved file(s), migrated $_zl_migrated"
-    for _base in allow.list deny.list umount.list enabled_modules.list zn_modules.list; do
+    for _base in allow.list deny.list umount.list umount.mode enabled_modules.list zn_modules.list; do
         if [ -f "$VAR_DIR/$_base" ]; then
             ui_print "  $_base: $(_zl_count_lines "$VAR_DIR/$_base") entries"
         else
@@ -417,7 +417,7 @@ if [ -f "$MODPATH/bin/export_diag.sh" ]; then
     set_perm "$MODPATH/bin/export_diag.sh" 0 0 0755
 fi
 
-# v0.4.5-r2：安装收尾即完成一次安全热部署。只在开机完成、无 boot_stage_ok、
+# v0.4.5 修订版：安装收尾即完成一次安全热部署。只在开机完成、无 boot_stage_ok、
 # 未显式禁用自动拉起且当前没有 root zloader 时，才在后台起一次性协程。
 _zl_root_zloader_running() {
     _zl_pid=$(cat "$VAR_DIR/zloader.pid" 2>/dev/null)

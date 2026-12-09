@@ -25,9 +25,9 @@ MOD = os.path.join(SRC_ROOT, "module/zloader")
 RUST = os.path.join(SRC_ROOT, "zloader")
 A64 = os.path.join(RUST, "target/aarch64-linux-android/release")
 ARM32 = os.path.join(RUST, "target/armv7-linux-androideabi/release")
-VER = "v0.5.1"
-PKG_VER = "v0.5.1"
-VCODE = "501"
+VER = "v0.5.2"
+PKG_VER = "v0.5.2"
+VCODE = "502"
 
 BINS = {
     "bin/zloader": f"{A64}/zloader",
@@ -273,11 +273,12 @@ for n, p in TEXT.items():
         data = re.sub(rb"^versionCode=.*$", f"versionCode={VCODE}".encode(), data, flags=re.M)
     new[n] = data
 
-# v0.5.0-R3：安装器会以 -x 'META-INF/*' 解压，因此内置清单只覆盖
+# v0.5.0 修订版：安装器会以 -x 'META-INF/*' 解压，因此内置清单只覆盖
 # 会实际落在 $MODPATH 的 22 个载荷文件；不得包含 verify.sha256 自身与 META-INF。
 _verify_payloads = sorted(
     n for n in new
-    if n != "verify.sha256" and not n.startswith("META-INF/")
+    if n != "verify.sha256" and n != "verify.meta.sha256"
+    and not n.startswith("META-INF/")
 )
 _verify_lines = [
     f"{hashlib.sha256(new[n]).hexdigest()}  {n}\n"
@@ -309,19 +310,19 @@ z = zipfile.ZipFile(OUT)
 names = z.namelist()
 print("[*] assertions")
 
-check("v0.5.1 成品包条目数 = 26（22 载荷 + 2 META-INF + verify.sha256 + verify.meta.sha256）",
+check("v0.5.2 成品包条目数 = 26（22 载荷 + 2 META-INF + verify.sha256 + verify.meta.sha256）",
       len(names) == 26, f"{len(names)}")
 _verify = new["verify.sha256"].decode("utf-8")
 _verify_rows = [ln for ln in z.read("verify.sha256").decode("utf-8").splitlines()
                 if ln.strip() and not ln.startswith("#")]
-check("v0.5.1 verify.sha256 纯 LF、条目数 22、逐行哈希与 zip 实际字节匹配",
+check("v0.5.2 verify.sha256 纯 LF、条目数 22、逐行哈希与 zip 实际字节匹配",
       b"\r" not in z.read("verify.sha256")
       and len(_verify_rows) == 22
       and all(ln.split("  ", 1)[0] == hashlib.sha256(z.read(ln.split("  ", 1)[1])).hexdigest()
               for ln in _verify_rows)
       and "verify.sha256" not in [ln.split("  ", 1)[1] for ln in _verify_rows]
       and not any(ln.split("  ", 1)[1].startswith("META-INF/") for ln in _verify_rows))
-check("v0.5.1 META-INF 引导文件权限与纯 LF",
+check("v0.5.2 META-INF 引导文件权限与纯 LF",
       z.getinfo("META-INF/com/google/android/update-binary").external_attr >> 16 & 0o777 == 0o755
       and z.getinfo("META-INF/com/google/android/updater-script").external_attr >> 16 & 0o777 == 0o644
       and z.getinfo("verify.sha256").external_attr >> 16 & 0o777 == 0o644
@@ -331,16 +332,16 @@ check("v0.5.1 META-INF 引导文件权限与纯 LF",
       and b"\r" not in z.read("verify.sha256"))
 _meta_rows = [ln for ln in z.read("verify.meta.sha256").decode("utf-8").splitlines()
               if ln.strip() and not ln.startswith("#")]
-check("v0.5.1 verify.meta.sha256 纯 LF、2 条 META-INF、逐行哈希与 zip 实际字节匹配",
+check("v0.5.2 verify.meta.sha256 纯 LF、2 条 META-INF、逐行哈希与 zip 实际字节匹配",
       b"\r" not in z.read("verify.meta.sha256")
       and len(_meta_rows) == 2
       and all(ln.split("  ", 1)[1].startswith("META-INF/")
               and hashlib.sha256(z.read(ln.split("  ", 1)[1])).hexdigest() == ln.split("  ", 1)[0]
               for ln in _meta_rows))
 _r = subprocess.run(["sh", "-n", os.path.join(MOD, "META-INF/com/google/android/update-binary")], capture_output=True, text=True)
-check("v0.5.1 update-binary sh -n", _r.returncode == 0, (_r.stderr or "")[:120])
+check("v0.5.2 update-binary sh -n", _r.returncode == 0, (_r.stderr or "")[:120])
 _web_r2 = new["webroot/index.html"].decode()
-check("v0.5.1-R2：四预设深/浅双态变量、彩色首字兜底与真机图标管线",
+check("v0.5.2：四预设深/浅双态变量、彩色首字兜底与真机图标管线",
       all(x in _web_r2 for x in (
           'html[data-theme="dark"][data-preset="night"]',
           'html[data-theme="light"][data-preset="night"]',
@@ -359,7 +360,7 @@ check("v0.5.1-R2：四预设深/浅双态变量、彩色首字兜底与真机图
       and "scopeSelectedChips" not in _web_r2
       and "?fallback=1" not in _web_r2
       and 'themeDark:"深色 (暗夜翡翠)"' in _web_r2)
-check("v0.5.1-R3：WebUI 外观偏好双层持久化（localStorage + webui_prefs.conf）",
+check("v0.5.2：WebUI 外观偏好双层持久化（localStorage + webui_prefs.conf）",
       all(x in _web_r2 for x in ("webui_prefs.conf", "loadDiskPrefs", "saveDiskPrefs", "_prefsDirty")))
 _sh = [new[x].decode("utf-8", "replace") for x in ("post-fs-data.sh", "start_standalone.sh", "bin/reload_zloader.sh", "bin/soft_reboot_prep.sh")]
 check("v0.5.0 五脚本 + service 统一 source common_lib、五脚本总行数 ≤1650",
@@ -1208,10 +1209,11 @@ check("v0.2.3 E：seed.log 首行 scope policy 与三类来源标注",
       and "ScopeOrigin::System" in monitor_src
       and "ScopeOrigin::External" in monitor_src
       and 'denied:' in monitor_src)
-check("v0.2.3 E：热重载签名纳入 deny.list 与两个扩白开关（v0.2.6 增加 allow_all；v0.4.7 增加 umount.list）",
+check("v0.2.3 E：热重载签名纳入 deny.list、umount.list 与 umount.mode",
       "let sig = (allow_text.clone(), packages_text.clone(), enabled_text," in monitor_src
-      and "deny_text, umount_text.clone(), expand_external, omk_expand, allow_all_flag" in monitor_src
-      and "Option<(String, String, String, String, String, bool, bool, bool)>" in monitor_src)
+      and "deny_text, umount_text.clone(), umount_mode_text.clone()," in monitor_src
+      and "expand_external, omk_expand, allow_all_flag" in monitor_src
+      and "Option<(String, String, String, String, String, String, bool, bool, bool)>" in monitor_src)
 
 # ---------------- v0.2.4：ELF 装载器健壮性修复与 dladdr 支持 ----------------
 ldr_remote = ldr_src.split("fn remote_elf_load", 1)[-1].split("/// bridge 自己的 cxa", 1)[0]
@@ -2131,9 +2133,11 @@ for _root, _dirs, _files in os.walk(RUST):
             continue
         _p = os.path.join(_root, _fn)
         _txt = open(_p, encoding="utf-8", errors="replace").read()
-        for _tok in ("waitpid(-1", "waitpid(0", "wait("):
+        for _tok in ("waitpid(-1", "waitpid(0"):
             if _tok in _txt:
                 _wait_bad.append((_p, _tok))
+        if re.search(r"(?<!\.)\bwait\s*\(", _txt):
+            _wait_bad.append((_p, "wait("))
 
 check("v0.3.2 hotfix：禁止通配 waitpid，worker 精准 PID 回收",
       "MAX_COMPANION_WORKERS: usize = 256" in zc
@@ -2410,9 +2414,9 @@ check("v0.5.0：W^X 守卫在 perms_to_prot 中剥离写权限",
 check("v0.5.0：after_specialize 早退路径统一 FD 守卫",
       "struct CompanionFdCloseGuard" in lsp_src
       and "let _companion_guard = CompanionFdCloseGuard;" in lsp_src)
-check("v0.5.0：docs/INVARIANTS.md 纳入源码树且有 10 条不变量",
+check("v0.5.2：docs/INVARIANTS.md 纳入源码树且有 12 条不变量",
       os.path.isfile(os.path.join(SRC_ROOT, "docs/INVARIANTS.md"))
-      and open(os.path.join(SRC_ROOT, "docs/INVARIANTS.md"), encoding="utf-8").read().count("## INV-") == 10)
+      and open(os.path.join(SRC_ROOT, "docs/INVARIANTS.md"), encoding="utf-8").read().count("## INV-") == 12)
 check("v0.5.0：升级保留与零静态 SELinux 门禁",
       "umount.list" in cz and "enabled_modules.list" in cz and "deny.list" in cz
       and not active_sepolicy)
@@ -2422,6 +2426,123 @@ check("v0.5.0：SIGSTOP/SIGCONT 守卫与早退分支静态门禁",
       and "Signal::SIGCONT" in ldr_src
       and "fn resume_current()" in ebpf_src
       and "resume_current();" in ebpf_src)
+
+# ---------------- v0.5.2 赛道 A/B 静态门禁 ----------------
+_um_src = open(os.path.join(RUST, "loader/userspace/src/umount.rs"), encoding="utf-8").read()
+_q_src = open(os.path.join(RUST, "loader/userspace/src/quarantine.rs"), encoding="utf-8").read()
+_api_lib_src = open(os.path.join(RUST, "api/lsposed-loader/src/lib.rs"), encoding="utf-8").read()
+_abi_src = open(os.path.join(RUST, "api/lsposed-loader/src/abi.rs"), encoding="utf-8").read()
+_comp_src = open(os.path.join(RUST, "companion/src/lib.rs"), encoding="utf-8").read()
+_common_lib = open(os.path.join(MOD, "bin/common_lib.sh"), encoding="utf-8").read()
+_inv = open(os.path.join(SRC_ROOT, "docs/INVARIANTS.md"), encoding="utf-8").read()
+_readme = open(os.path.join(SRC_ROOT, "README.md"), encoding="utf-8").read()
+
+check("v0.5.2 A1：管理器别名与路径变体全量存在",
+      all(x in _um_src for x in ["sukisu", "magic_mount", "meta-overlayfs", "hymofs", "hybrid"])
+      and all(x in _um_src for x in ["/data/adb/modules_update", "/data/adb/meta", "/data/adb/zloader", "/adb/modules_update", "/adb/meta"])
+      and "property_v052_manager_aliases_paths_and_bind_variants_500" in _um_src)
+check("v0.5.2 A1：四道护栏未被放宽",
+      "BLOCKED_PREFIXES" in _um_src and "BARE_PARTITIONS" in _um_src
+      and "mount_namespace_is_private" in _um_src and "is_umount_eligible_uid" in _um_src)
+check("v0.5.2 A2：FD 探针先声明、Companion 守卫后声明（Drop 反序关闭）",
+      "let _fd_probe = abi::FdLeakProbe::new" in _api_lib_src
+      and "let _companion_guard = CompanionFdCloseGuard" in _api_lib_src
+      and _api_lib_src.index("let _fd_probe") < _api_lib_src.index("let _companion_guard"))
+check("v0.5.2 A2：maps 泄漏扫描覆盖两处注入路径",
+      "fn maps_path_leaks" in ldr_src and ldr_src.count("maps_path_leaks(") >= 3
+      and "maps_path_leak_scanner_only_flags_disk_payload_paths" in ldr_src)
+_post_umount = ldr_src.find('maybe_umount_for_uid(pid, uid, is_server, "post_inject")')
+_set_regs = ldr_src.find("let _ = tracee.set_regs(&backup);")
+check("v0.5.2 A2：post_inject umount 在 Tracee 释放/SIGCONT 之前",
+      _post_umount >= 0 and _set_regs >= 0 and _post_umount > _set_regs
+      and "Tracee::drop 发 SIGCONT 之前" in ldr_src)
+check("v0.5.2 A3：无必要时输出精确 skipped_not_needed",
+      "sepolicy=skipped_not_needed" in _common_lib
+      and "find_execmem_module" in _common_lib
+      and "no enabled module needs system_server execmem" in _common_lib)
+check("v0.5.2 B1：ModuleQuarantine 阈值、核心分账、Native/Zygisk trace、运行时字段与 SIGUSR1 清空",
+      "FAILURE_THRESHOLD: u32 = 3" in _q_src
+      and "is_core_framework_id" in _q_src and "vector_zd" in _q_src and "zygisk_lsposed" in _q_src
+      and "zn[" in _q_src and "native_load_failed" in _q_src
+      and "quarantined_count" in mon_src and "crate::quarantine::reset()" in mon_src
+      and "filter_enabled_modules" in ldr_src)
+check("v0.5.2 B2：缺失 ABI 安静跳过、companion 有界超时、DLCLOSE 与 flags 语义",
+      "no ABI-compatible .so" in _api_lib_src
+      and "PEEK_TIMEOUT_MS: i64 = 500" in _comp_src
+      and "REQ_TIMEOUT_MS: i64 = 1500" in _comp_src
+      and "dlclose_if_requested" in _api_lib_src
+      and "PROCESS_GRANTED_ROOT" in _abi_src
+      and "process_flags_from_boot_cfg" in _abi_src)
+check("v0.5.2 B3：有界并发 4 + 同 PID 去重 + 信号量零轮询",
+      "MAX_INFLIGHT_INJECT: usize = 4" in mon_src
+      and "begin_inflight" in mon_src and "InFlightRegistry" in mon_src
+      and "Semaphore::new(MAX_INFLIGHT_INJECT)" in mon_src)
+_um_body = re.search(r"pub fn umount_process_mounts\(.*?\n}\n", _um_src, re.S)
+check("v0.5.2：umount 入口零接触 /proc/{target_pid}",
+      _um_body is not None
+      and all(x not in _um_body.group(0) for x in (
+          "/proc/{pid}/ns/mnt", "/proc/{pid}/mountinfo", "/proc/{pid}/status"
+      )))
+check("v0.5.2：pidfd_open + setns(pidfd) 无痕辅助子进程",
+      "SYS_PIDFD_OPEN" in _um_src and "libc::setns(pidfd" in _um_src
+      and "c\"/proc/self/mountinfo\"" in _um_src
+      and "fork failed" in _um_src)
+check("v0.5.2：mount_id 独立命名空间护栏与 NUL 路径协议",
+      "extract_root_mount_id" in _um_src
+      and "target_mountinfo: &str" in _um_src and "baselines: &[MountBaseline]" in _um_src
+      and "encode_umount_commands" in _um_src
+      and "UMOUNT_MAX_TARGETS: usize = 254" in _um_src
+      and "UMOUNT_MAX_COMMAND_BYTES" in _um_src)
+check("v0.5.2：umount_checked 实时计数与 WebUI 状态条",
+      "UMOUNT_CHECKED_COUNT" in mon_src and "note_umount_checked" in mon_src
+      and "umount_checked={umount_checked}" in mon_src
+      and "umount_checked=" in web and "umountStatSelected" in web
+      and "umountStatChecked" in web and "umountStatMounted" in web)
+check("v0.5.2 不变量扩至 12 条且含 ModuleQuarantine / verify.meta.sha256",
+      len(re.findall(r"^## INV-", _inv, flags=re.M)) == 12
+      and "ModuleQuarantine" in _inv and "verify.meta.sha256" in _inv)
+check("v0.5.2 README 精简为 7 条核心特性",
+      "核心特性（7 条）" in _readme and _readme.count("\n1. **") >= 1
+      and _readme.count("\n7. **") == 1)
+_prop = open(os.path.join(MOD, "module.prop"), encoding="utf-8").read()
+_upd = open(os.path.join(SRC_ROOT, "update.json"), encoding="utf-8").read()
+_legacy_ver = "v0.5.2-" + "r2"
+check("v0.5.2 正式版：版本号统一 502 / v0.5.2，旧 R2 串 0 残留",
+      "version=v0.5.2" in _prop and "versionCode=502" in _prop
+      and 'VER = "v0.5.2"' in open(os.path.join(SRC_ROOT, "tools/pack_zl_v020.py"), encoding="utf-8").read()
+      and 'PKG_VER = "v0.5.2"' in open(os.path.join(SRC_ROOT, "tools/pack_zl_v020.py"), encoding="utf-8").read()
+      and '"version": "v0.5.2"' in _upd
+      and "/v0.5.2/ZLoader-Vega-v0.5.2.zip" in _upd
+      and 'RUNTIME_VERSION: &str = "v0.5.2"' in mon_src
+      and 'version:"v0.5.2"' in web
+      and _legacy_ver not in web and _legacy_ver not in _prop)
+check("v0.5.2 正式版：三态卸载后端 / 全局位 / 独立信号量 / 运行态字段",
+      "VAL_UMOUNT_ALL: u8 = 0x80" in ebpf_common_src
+      and "VAL_UMOUNT_ALL" in ebpf_src
+      and "UmountMode" in mon_src and "parse_umount_mode" in mon_src
+      and "should_umount_uid" in mon_src
+      and "MAX_INFLIGHT_UMOUNT: usize = 6" in mon_src
+      and "publish_runtime_state_for_umount" in mon_src
+      and "umount_mode={umount_mode}" in mon_src)
+check("v0.5.2 正式版：热重载同步 umount.mode + 运行态输出 inotify 过滤",
+      "umount_mode_path()" in mon_src and "umount_all: bool" in mon_src
+      and "inotify_name_relevant" in mon_src
+      and "runtime_state" in mon_src and "*.log" in mon_src)
+check("v0.5.2 正式版：六项优化落地（自适应退避 / mount 基准缓存 / pidfd+poll）",
+      "syscall_stop_backoff_us" in ldr_src and "[100, 500, 1_000, 2_000]" in ldr_src
+      and "MountBaseline" in _um_src and "cached_mount_baselines" in _um_src
+      and "MOUNT_BASELINES" in _um_src and "SYS_PIDFD_OPEN" in _um_src
+      and "libc::poll" in _um_src and "POLLIN" in _um_src)
+check("v0.5.2 正式版：WebUI 三态按钮 / 统一统计 / 概览与卸载页同源字段",
+      "data-umount-mode" in web and "umountModeOff" in web
+      and "umountModeCustom" in web and "umountModeGlobal" in web
+      and "UMSTAT|" in web and "umount_mode=" in web
+      and "umountHomeSummary" in web and "umountPageStats" in web
+      and "setUmountMode" in web and "refreshUmountState" in web)
+check("v0.5.2 正式版：升级保留 umount.mode 且有回归断言",
+      "umount.mode" in open(os.path.join(MOD, "customize.sh"), encoding="utf-8").read()
+      and "umount.mode" in open(os.path.join(SRC_ROOT, "tools/test_customize_preserve.sh"), encoding="utf-8").read()
+      and "customize.sh" in open(os.path.join(SRC_ROOT, "tools/test_customize_preserve.sh"), encoding="utf-8").read())
 
 if fails:
     print(f"!! {len(fails)} FAILED:")

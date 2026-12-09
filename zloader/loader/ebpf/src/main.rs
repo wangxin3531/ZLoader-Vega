@@ -20,7 +20,7 @@ use ebpf_common::TELEM_EMIT_FAIL;
 use ebpf_common::{EbpfEvent, UID_KEY_TAG, ALLOW_ALL_KEY,
                   VAL_ZYGOTE, BIT_INJECT, VAL_ALLOW_ALL, is_isolated_app,
                   is_nested_zygote_comm, BIT_NATIVE_ARMED, BIT_NATIVE_INJECT,
-                  BIT_UMOUNT, is_umount_eligible_uid,
+                  BIT_UMOUNT, VAL_UMOUNT_ALL, is_umount_eligible_uid,
                   NATIVE_ARMED_KEY, fnv1a_comm, native_hash_key,
                   pack_child_state, child_state,
                   TELEM_ZYGOTE_FORK, TELEM_TP_HIT, TELEM_TP_SKIP_UID,
@@ -558,19 +558,20 @@ fn handle_setresgid_hit<C: EbpfContext>(ctx: &C) -> u32 {
         return 0;
     }
 
-    // v0.4.7：一次查表同时取 allow_all 与目标 uid 位标志，避免为 umount 再查一次。
-    let (allow_all, uid_flags) = unsafe {
-        let allow_all = ZYGOTE_PID
-            .get(&ALLOW_ALL_KEY)
-            .map_or(false, |v| v & VAL_ALLOW_ALL != 0);
+    // v0.5.2：一次查表同时取 allow_all / umount_all 与目标 uid 位标志。
+    // 全局卸载位与 VAL_ALLOW_ALL 正交地复用 ALLOW_ALL_KEY，零新增 Map。
+    let (allow_flags, uid_flags) = unsafe {
+        let allow_flags = ZYGOTE_PID.get(&ALLOW_ALL_KEY).copied().unwrap_or(0);
         let uid_flags = ZYGOTE_PID
             .get(&(gid | UID_KEY_TAG))
             .map(|v| *v)
             .unwrap_or(0);
-        (allow_all, uid_flags)
+        (allow_flags, uid_flags)
     };
+    let allow_all = allow_flags & VAL_ALLOW_ALL != 0;
+    let umount_all = allow_flags & VAL_UMOUNT_ALL != 0;
     let want_inject = allow_all || (uid_flags & BIT_INJECT != 0);
-    let want_umount = (uid_flags & BIT_UMOUNT != 0)
+    let want_umount = (umount_all || (uid_flags & BIT_UMOUNT != 0))
         && is_umount_eligible_uid(gid as u32);
 
     if want_inject {
