@@ -132,11 +132,8 @@ cd ..
 python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.6.zip
 ```
 
-The build requires the Android NDK, Rust nightly, and `bpf-linker`. SHA-256
-values for the module and source packages are recorded in the development receipt.
+The build requires the Android NDK, Rust nightly, and `bpf-linker`. SHA-256 checksums for each release package are published in `SHA256SUMS` on the GitHub Releases page.
 
 ## Acknowledgements
 
-Thanks to Mufanc for the original Zygisk injection work, to the aya project for
-the eBPF userspace framework, and to the KernelSU / SukiSU / APatch / Magisk
-communities for module loading and debugging support.
+The early prototype of this project was derived from [Mufanc/z-loader](https://github.com/Mufanc/z-loader).

@@ -112,11 +112,8 @@ cd ..
 python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.6.zip
 ```
 
-构建需要 Android NDK、Rust nightly 与 `bpf-linker`；模块包与源码包的
-SHA-256 记录在对应开发回执中。
+构建需要 Android NDK、Rust nightly 与 `bpf-linker`；各版本模块包的 SHA-256 校验值附在对应 GitHub Release 的 `SHA256SUMS` 中。
 
 ## 致谢
 
-感谢 Mufanc 在 Zygisk 注入与原项目上的工作，感谢 aya 项目提供的 eBPF
-用户态框架，以及 KernelSU / SukiSU / APatch / Magisk 社区对模块加载与
-调试能力的支持。
+本项目早期原型衍生自 [Mufanc/z-loader](https://github.com/Mufanc/z-loader)，特此致谢。
