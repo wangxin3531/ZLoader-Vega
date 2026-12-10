@@ -1,6 +1,8 @@
 #!/system/bin/sh
-# ZLoader-Vega v0.3.1 一键脱敏诊断包
+# ZLoader-Vega v0.5.6 一键脱敏诊断包（全面离线采集）
+# 守护进程未启动 / 崩溃 / 熔断时同样可导出：全部信息来自只读系统节点与状态文件。
 # 只采集排障必需的工程信息；不读取设备唯一标识、网络身份或账号凭证。
+# 不联网、不上传：结果仅落盘本机 Download 或模块状态目录，由用户手动发送。
 VARDIR=/data/adb/zloader-vector
 MODDIR=/data/adb/modules/zloader_core
 OUTDIR=/sdcard/Download
@@ -29,12 +31,37 @@ if [ -f "$POLICY" ]; then
     case "$_cb" in 1) LOG_CLEAN_ON_BOOT=1 ;; *) LOG_CLEAN_ON_BOOT=0 ;; esac
 fi
 
+# ---------- 机型识别与安全文件名 ----------
+prop_first() {
+    for _pk in "$@"; do
+        _pv=$(getprop "$_pk" 2>/dev/null | tr -d '\r\n')
+        if [ -n "$_pv" ]; then
+            printf '%s' "$_pv"
+            return 0
+        fi
+    done
+    return 1
+}
+
+get_device_label() {
+    _m=$(prop_first ro.product.marketname ro.vendor.oplus.market.name ro.product.odm.marketname ro.product.model)
+    [ -z "$_m" ] && _m=UnknownDevice
+    _clean=$(printf '%s' "$_m" | tr ' /\\:*?"<>|' '-----------' | tr -d '\t\r\n' \
+        | sed 's/--*/-/g; s/^-*//; s/-*$//' | cut -c1-48)
+    [ -z "$_clean" ] && _clean=UnknownDevice
+    printf '%s' "$_clean"
+}
+
+MARKET_NAME=$(prop_first ro.product.marketname ro.vendor.oplus.market.name ro.product.odm.marketname ro.product.model)
+[ -z "$MARKET_NAME" ] && MARKET_NAME="(unknown)"
+MODEL_LABEL=$(get_device_label)
 STAMP=$(date '+%Y%m%d-%H%M%S')
-OUT="$OUTDIR/ZLoader-Vega-diag-$STAMP.txt"
+FILENAME="${MODEL_LABEL}诊断包-${STAMP}.txt"
+OUT="$OUTDIR/$FILENAME"
 if ! : > "$OUT" 2>/dev/null; then
     OUTDIR="$VARDIR"
     mkdir -p "$OUTDIR" 2>/dev/null
-    OUT="$OUTDIR/ZLoader-Vega-diag-$STAMP.txt"
+    OUT="$OUTDIR/$FILENAME"
 fi
 if ! : > "$OUT" 2>/dev/null; then
     echo "DIAG_FAIL|cannot create output"
@@ -44,6 +71,10 @@ fi
 section() {
     echo "" >> "$OUT"
     echo "=== $1 ===" >> "$OUT"
+}
+
+w() {
+    echo "$1" >> "$OUT"
 }
 
 show_file() {
@@ -83,24 +114,154 @@ show_list() {
     fi
 }
 
-show_tail() {
-    _tf="$1"
-    echo "--- $_tf (last 120 lines) ---" >> "$OUT"
-    if [ -f "$_tf" ]; then
-        tail -n 120 "$_tf" >> "$OUT" 2>/dev/null
+show_tail_n() {
+    echo "--- $1 (last $2 lines) ---" >> "$OUT"
+    if [ -f "$1" ]; then
+        tail -n "$2" "$1" >> "$OUT" 2>/dev/null
     else
         echo "(missing)" >> "$OUT"
     fi
 }
 
+rs_get() {
+    _rk="$1"
+    _rv=""
+    if [ -f "$VARDIR/runtime_state" ]; then
+        _rv=$(grep -m1 "^$_rk=" "$VARDIR/runtime_state" 2>/dev/null | cut -d= -f2- | tr -d '\r')
+    fi
+    printf '%s' "$_rv"
+}
+
+# ---------- 基础信息 ----------
+AND_REL=$(getprop ro.build.version.release 2>/dev/null | tr -d '\r\n')
+AND_SDK=$(getprop ro.build.version.sdk 2>/dev/null | tr -d '\r\n')
+KERN_REL=$(uname -r 2>/dev/null)
+[ -z "$KERN_REL" ] && KERN_REL="(unknown)"
+PAGE_SZ=$(getconf PAGESIZE 2>/dev/null | tr -d ' \r\n')
+case "$PAGE_SZ" in ''|*[!0-9]*) PAGE_SZ="?" ;; esac
+SEL_MODE=$(getenforce 2>/dev/null | tr -d '\r\n')
+[ -z "$SEL_MODE" ] && SEL_MODE="(unknown)"
+if [ -e /sys/kernel/btf/vmlinux ]; then
+    _btf_sz=$(stat -c%s /sys/kernel/btf/vmlinux 2>/dev/null)
+    case "$_btf_sz" in ''|*[!0-9]*) BTF_STAT="yes(size?)" ;; *) BTF_STAT="yes(${_btf_sz}B)" ;; esac
+else
+    BTF_STAT="no"
+fi
+
 section "basic"
 {
     echo "date=$(date '+%Y-%m-%d %H:%M:%S %z')"
+    echo "market_name=$MARKET_NAME"
+    echo "model_label=$MODEL_LABEL"
+    echo "brand=$(getprop ro.product.brand 2>/dev/null | tr -d '\r\n')"
+    echo "manufacturer=$(getprop ro.product.manufacturer 2>/dev/null | tr -d '\r\n')"
+    echo "model=$(getprop ro.product.model 2>/dev/null | tr -d '\r\n')"
+    echo "device=$(getprop ro.product.device 2>/dev/null | tr -d '\r\n')"
+    echo "board_platform=$(getprop ro.board.platform 2>/dev/null | tr -d '\r\n')"
+    echo "android_release=$AND_REL"
+    echo "android_sdk=$AND_SDK"
+    echo "security_patch=$(getprop ro.build.version.security_patch 2>/dev/null | tr -d '\r\n')"
+    echo "build_display=$(getprop ro.build.display.id 2>/dev/null | tr -d '\r\n')"
+    echo "product_abi=$(getprop ro.product.cpu.abi 2>/dev/null | tr -d '\r\n')"
+    echo "abi_list=$(getprop ro.product.cpu.abilist 2>/dev/null | tr -d '\r\n')"
+    echo "uname_a=$(uname -a 2>/dev/null)"
     echo "kernel=$(uname -r 2>/dev/null)"
-    echo "android_release=$(getprop ro.build.version.release 2>/dev/null)"
-    echo "android_sdk=$(getprop ro.build.version.sdk 2>/dev/null)"
-    echo "product_model=$(getprop ro.product.model 2>/dev/null)"
-    echo "product_abi=$(getprop ro.product.cpu.abi 2>/dev/null)"
+    echo "page_size=$PAGE_SZ"
+    echo "selinux=$SEL_MODE"
+} >> "$OUT" 2>&1
+
+# ---------- 内核 eBPF 环境 ----------
+section "kernel_ebpf_env"
+{
+    echo "btf_vmlinux=$BTF_STAT"
+    echo "--- mount (bpf|tracefs|debugfs) ---"
+    mount 2>/dev/null | grep -E 'bpf|tracefs|debugfs'
+    echo "unprivileged_bpf_disabled=$(cat /proc/sys/kernel/unprivileged_bpf_disabled 2>/dev/null)"
+    echo "bpf_jit_enable=$(cat /proc/sys/net/core/bpf_jit_enable 2>/dev/null)"
+    echo "--- kallsyms setresgid ---"
+    if [ -r /proc/kallsyms ]; then
+        grep -m2 -F 'sys_setresgid' /proc/kallsyms 2>/dev/null
+    else
+        echo "(kallsyms unreadable)"
+    fi
+    echo "--- kernel bpf config ---"
+    if [ -r /proc/config.gz ]; then
+        zcat /proc/config.gz 2>/dev/null | grep -E '^CONFIG_(BPF|BPF_SYSCALL|BPF_JIT|BPF_EVENTS|KPROBES|KRETPROBES|DEBUG_INFO_BTF|KALLSYMS_ALL)='
+    else
+        echo "(config.gz unavailable)"
+    fi
+} >> "$OUT" 2>&1
+
+# ---------- Root 管理器 ----------
+section "root_manager"
+{
+    echo "ksud=$(command -v ksud >/dev/null 2>&1 && ksud -V 2>/dev/null | head -n1 | tr -d '\r' || echo absent)"
+    echo "apd=$(command -v apd >/dev/null 2>&1 && apd -V 2>/dev/null | head -n1 | tr -d '\r' || echo absent)"
+    echo "magisk=$(command -v magisk >/dev/null 2>&1 && magisk -v 2>/dev/null | head -n1 | tr -d '\r' || echo absent)"
+    echo "ksud_data_adb=$(/data/adb/ksu/bin/ksud -V 2>/dev/null | head -n1 | tr -d '\r')"
+    echo "dir_ksu=$([ -d /data/adb/ksu ] && echo yes || echo no)"
+    echo "dir_ap=$([ -d /data/adb/ap ] && echo yes || echo no)"
+    echo "dir_magisk=$([ -d /data/adb/magisk ] && echo yes || echo no)"
+    echo "metamodule=$(readlink -f /data/adb/metamodule 2>/dev/null)"
+    echo "env_ksu=${KSU:-none}"
+    echo "env_apatch=${APATCH:-none}"
+    echo "env_magisk_ver=${MAGISK_VER:-none}"
+} >> "$OUT" 2>&1
+
+ROOT_MGR="none"
+if command -v ksud >/dev/null 2>&1; then
+    _kv=$(ksud -V 2>/dev/null | head -n1 | tr -d '\r')
+    ROOT_MGR="KernelSU${_kv:+ ($_kv)}"
+elif [ -x /data/adb/ksu/bin/ksud ]; then
+    _kv=$(/data/adb/ksu/bin/ksud -V 2>/dev/null | head -n1 | tr -d '\r')
+    ROOT_MGR="KernelSU${_kv:+ ($_kv)}"
+elif command -v apd >/dev/null 2>&1; then
+    ROOT_MGR="APatch"
+elif command -v magisk >/dev/null 2>&1; then
+    ROOT_MGR="Magisk"
+elif [ -d /data/adb/ksu ]; then
+    ROOT_MGR="KernelSU(no-cli)"
+elif [ -d /data/adb/ap ]; then
+    ROOT_MGR="APatch(no-cli)"
+elif [ -d /data/adb/magisk ]; then
+    ROOT_MGR="Magisk(no-cli)"
+fi
+
+# ---------- 已装模块清单（仅元信息） ----------
+section "module_inventory"
+if [ -d /data/adb/modules ]; then
+    for _md in /data/adb/modules/*; do
+        [ -d "$_md" ] || continue
+        _mid=${_md##*/}
+        _mn=$(grep -m1 '^name=' "$_md/module.prop" 2>/dev/null | cut -d= -f2- | tr '|' '/' | tr -d '\r')
+        _mv=$(grep -m1 '^version=' "$_md/module.prop" 2>/dev/null | cut -d= -f2- | tr '|' '/' | tr -d '\r')
+        [ -z "$_mn" ] && _mn="(unknown)"
+        [ -z "$_mv" ] && _mv="(unknown)"
+        _mdis=0
+        [ -e "$_md/disable" ] && _mdis=1
+        _mzyg=0
+        { [ -d "$_md/zygisk" ] || [ -e "$_md/zygisk" ]; } && _mzyg=1
+        w "id=$_mid|name=$_mn|ver=$_mv|disabled=$_mdis|zygisk=$_mzyg"
+    done
+else
+    w "(missing) /data/adb/modules"
+fi
+
+# ---------- 核心文件与内置契约 ----------
+section "zloader_files"
+{
+    for _zf in "$MODDIR/bin/zloader" "$MODDIR/bin/zl_scope_sync" \
+               "$MODDIR/lib/liblsposed_loader.so" "$MODDIR/lib/liblsposed_loader32.so"; do
+        if [ -e "$_zf" ]; then
+            ls -l "$_zf" 2>/dev/null
+        else
+            echo "(missing) $_zf"
+        fi
+    done
+    echo "builtin_debug_ramdisk=$([ -d /debug_ramdisk/zloader-builtin ] && echo yes || echo no)"
+    echo "builtin_system_etc=$([ -d /system/etc/zloader-builtin ] && echo yes || echo no)"
+    echo "builtin_vendor_etc=$([ -d /vendor/etc/zloader-builtin ] && echo yes || echo no)"
+    echo "sepolicy_active_rules=$(count_entries "$MODDIR/sepolicy.rule")"
 } >> "$OUT" 2>&1
 
 section "module_prop"
@@ -123,6 +284,18 @@ if [ -f "$VARDIR/boot_guard.tripped" ]; then
 else
     echo "tripped=(missing)" >> "$OUT"
 fi
+echo "watchdog_fired=$(show_flag "$VARDIR/watchdog_fired")" >> "$OUT"
+[ -e "$VARDIR/watchdog_fired" ] && echo "watchdog_fired_body=$(cat "$VARDIR/watchdog_fired" 2>/dev/null | tr -d '\r\n')" >> "$OUT"
+
+section "quarantine"
+echo "quarantine_state=$(show_flag "$VARDIR/quarantine.state")" >> "$OUT"
+show_file "$VARDIR/quarantine.state"
+show_list "$VARDIR/ss_last_modules.list"
+
+section "umount"
+echo "umount_mode=$(cat "$VARDIR/umount.mode" 2>/dev/null | tr -d '\r\n')" >> "$OUT"
+show_list "$VARDIR/umount.list"
+show_list "$VARDIR/umount_exclude.list"
 
 section "conflict"
 if [ -f "$VARDIR/conflict.state" ]; then
@@ -133,12 +306,13 @@ fi
 
 section "flags"
 echo "use_system_linker=$(show_flag "$VARDIR/use_system_linker.flag")" >> "$OUT"
+echo "force_uprobe=$(show_flag "$VARDIR/force_uprobe.flag")" >> "$OUT"
+echo "expand_external_scope=$EXPAND_EXTERNAL" >> "$OUT"
 echo "zygiskd_compat=$(show_flag "$MODDIR/config/zygiskd.compat")" >> "$OUT"
 echo "log_max_kb=$LOG_MAX_KB" >> "$OUT"
 echo "log_keep_backup=$LOG_KEEP_BACKUP" >> "$OUT"
 echo "log_clean_on_boot=$LOG_CLEAN_ON_BOOT" >> "$OUT"
 echo "diag_keep=$DIAG_KEEP" >> "$OUT"
-echo "expand_external_scope=$EXPAND_EXTERNAL" >> "$OUT"
 
 section "scope_lists"
 show_list "$VARDIR/allow.list"
@@ -146,25 +320,64 @@ show_list "$VARDIR/deny.list"
 show_list "$VARDIR/enabled_modules.list"
 show_list "$VARDIR/scope_detail.state"
 
+# ---------- 进程快照 ----------
 section "processes"
-_pid=""
+_pid_file=""
 if [ -f "$VARDIR/zloader.pid" ]; then
-    _pid=$(cat "$VARDIR/zloader.pid" 2>/dev/null)
+    _pid_file=$(cat "$VARDIR/zloader.pid" 2>/dev/null | tr -d ' \r\n')
 fi
-case "$_pid" in
-    ''|*[!0-9]*)
-        echo "zloader_pid=(missing)" >> "$OUT"
-        echo "zloader_alive=no" >> "$OUT"
-        ;;
-    *)
-        echo "zloader_pid=$_pid" >> "$OUT"
-        if kill -0 "$_pid" 2>/dev/null; then
-            echo "zloader_alive=yes" >> "$OUT"
-        else
-            echo "zloader_alive=no" >> "$OUT"
-        fi
-        ;;
+case "$_pid_file" in
+    ''|*[!0-9]*) echo "zloader_pid_file=(missing)" >> "$OUT" ;;
+    *) echo "zloader_pid_file=$_pid_file" >> "$OUT" ;;
 esac
+
+# 进程识别：pidof 只取 1–2 个候选再逐个 readlink 校验，避免对全机进程串行 fork
+_pids=""
+for _p in $(pidof zloader 2>/dev/null); do
+    case "$_p" in
+        ''|*[!0-9]*) continue ;;
+    esac
+    _exe=$(readlink "/proc/$_p/exe" 2>/dev/null)
+    case "$_exe" in
+        */zloader) _pids="$_pids $_p" ;;
+    esac
+done
+# pidof 缺失或进程被改名时，用 ps 名称列兜底，仍逐个 readlink 校验
+if [ -z "$_pids" ] && command -v ps >/dev/null 2>&1; then
+    for _p in $(ps -A -o PID,NAME 2>/dev/null | grep -E '(^| )zloader$' | tr -s ' ' | cut -d' ' -f1); do
+        case "$_p" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        _exe=$(readlink "/proc/$_p/exe" 2>/dev/null)
+        case "$_exe" in
+            */zloader) _pids="$_pids $_p" ;;
+        esac
+    done
+fi
+_pids=${_pids# }
+echo "zloader_pids=${_pids:-none}" >> "$OUT"
+_primary=""
+if [ -n "$_pid_file" ]; then
+    case " $_pids " in
+        *" $_pid_file "*) _primary="$_pid_file" ;;
+    esac
+fi
+if [ -z "$_primary" ] && [ -n "$_pids" ]; then
+    set -- $_pids
+    _primary="$1"
+fi
+ZL_ALIVE=no
+if [ -n "$_primary" ] && kill -0 "$_primary" 2>/dev/null; then
+    ZL_ALIVE=yes
+fi
+echo "zloader_alive=$ZL_ALIVE" >> "$OUT"
+if [ "$ZL_ALIVE" = yes ]; then
+    echo "zloader_exe=$(readlink "/proc/$_primary/exe" 2>/dev/null)" >> "$OUT"
+    echo "--- /proc/$_primary/status (filtered) ---" >> "$OUT"
+    grep -E '^(State|VmRSS|Threads|voluntary_ctxt_switches|nonvoluntary_ctxt_switches):' \
+        "/proc/$_primary/status" 2>/dev/null >> "$OUT"
+    echo "FD_COUNT=$(ls "/proc/$_primary/fd" 2>/dev/null | wc -l | tr -d ' ')" >> "$OUT"
+fi
 _broker=no
 [ -S "$VARDIR/companion_broker.sock" ] && _broker=yes
 [ -S "/dev/zloader-lsposed/companion.sock" ] && _broker=yes
@@ -176,7 +389,13 @@ echo "companion_alive=single-daemon" >> "$OUT"
 section "standalone_manager"
 # v0.3.1：只读检测。独立版 org.matrix.vector.manager 已安装时，寄生入口
 # 默认让位于独立 APK；若要寄生模式，需卸载独立 APK 并强停 com.android.shell。
-if command -v pm >/dev/null 2>&1 && pm list packages org.matrix.vector.manager 2>/dev/null | grep -q '^package:org.matrix.vector.manager$'; then
+_has_vmgr=0
+if [ -r /data/system/packages.list ]; then
+    grep -q '^org\.matrix\.vector\.manager ' /data/system/packages.list 2>/dev/null && _has_vmgr=1
+elif command -v pm >/dev/null 2>&1; then
+    pm list packages org.matrix.vector.manager 2>/dev/null | grep -q '^package:org.matrix.vector.manager$' && _has_vmgr=1
+fi
+if [ "$_has_vmgr" = "1" ]; then
     echo "org.matrix.vector.manager=installed" >> "$OUT"
     echo "manager_hint=parasitic_entry_yields_to_standalone_apk" >> "$OUT"
     echo "manager_hint_action=uninstall standalone APK and force-stop com.android.shell to use parasitic mode" >> "$OUT"
@@ -185,24 +404,62 @@ else
     echo "manager_hint=no_standalone_apk_parasitic_entry_preferred" >> "$OUT"
 fi
 
+# ---------- 日志 ----------
 section "logs"
-show_tail "$VARDIR/inject.log"
-show_tail "$VARDIR/seed.log"
-show_tail "/data/adb/zloader-vector.log"
-show_tail "$VARDIR/zloader.out"
+show_tail_n "$VARDIR/inject.log" 300
+echo "--- inject.log critical hits (last 50) ---" >> "$OUT"
+if [ -f "$VARDIR/inject.log" ]; then
+    tail -n 300 "$VARDIR/inject.log" 2>/dev/null \
+        | grep -E 'ERROR|WARN|FATAL|panic|quarantine|watchdog|boot-heal|circuit|verifier|failed' \
+        | tail -n 50 >> "$OUT" 2>/dev/null
+else
+    echo "(missing)" >> "$OUT"
+fi
+show_tail_n "/data/adb/zloader-vector.log" 200
+show_tail_n "$VARDIR/zloader.out" 200
+show_tail_n "$VARDIR/seed.log" 120
+echo "--- dmesg (filtered, last 60) ---" >> "$OUT"
+dmesg 2>/dev/null | grep -iE 'zloader|ebpf|bpf|kprobe|avc:.*zloader' | tail -n 60 >> "$OUT" 2>/dev/null
 
 chmod 0644 "$OUT" 2>/dev/null
 
-# 过期诊断包裁剪：按文件名时间戳倒序，仅保留最新 diag_keep 份，更早的自动移除。
+# 过期诊断包裁剪：按修改时间倒序保留最新 diag_keep 份，兼容新旧两套命名。
 _kept=0
-ls -1 "$OUTDIR"/ZLoader-Vega-diag-*.txt 2>/dev/null | sort -r | while IFS= read -r _df; do
+ls -1t "$OUTDIR"/*诊断包-*.txt "$OUTDIR"/ZLoader-Vega-diag-*.txt 2>/dev/null | while IFS= read -r _df; do
+    [ -f "$_df" ] || continue
     _kept=$((_kept + 1))
-    [ "$_kept" -gt "$DIAG_KEEP" ] && rm -f "$_df" 2>/dev/null
+    [ "$_kept" -gt "$DIAG_KEEP" ] && unlink "$_df" 2>/dev/null
 done
 
 _size=$(wc -c < "$OUT" 2>/dev/null | tr -d ' ')
 case "$_size" in
     ''|*[!0-9]*) _size=0 ;;
 esac
-echo "DIAG_OK|$OUT|$_size"
+
+# ---------- 标准输出协议 ----------
+ZL_VER=$(rs_get version)
+[ -z "$ZL_VER" ] && ZL_VER=$(grep -m1 '^version=' "$MODDIR/module.prop" 2>/dev/null | cut -d= -f2- | tr -d '\r')
+[ -z "$ZL_VER" ] && ZL_VER="unknown"
+ZL_ORIGIN=$(rs_get origin)
+[ -z "$ZL_ORIGIN" ] && ZL_ORIGIN="module"
+ZL_LIFE=$(rs_get lifecycle)
+[ -z "$ZL_LIFE" ] && ZL_LIFE="unknown"
+ZL_MODE=$(rs_get loader_mode)
+[ -z "$ZL_MODE" ] && ZL_MODE="unknown"
+ZL_CRASH=$(rs_get crash_count)
+[ -z "$ZL_CRASH" ] && ZL_CRASH="?"
+ZL_CIRCUIT=$(rs_get circuit_open)
+[ -z "$ZL_CIRCUIT" ] && ZL_CIRCUIT="?"
+ZL_QUAR=$(rs_get quarantined_count)
+[ -z "$ZL_QUAR" ] && ZL_QUAR="?"
+ZL_NSKIP=$(rs_get native_skip)
+[ -z "$ZL_NSKIP" ] && ZL_NSKIP="0"
+
+echo "DIAG_SUM|机型: ${MODEL_LABEL} (Android ${AND_REL}/API ${AND_SDK})"
+echo "DIAG_SUM|内核: ${KERN_REL} · Page=${PAGE_SZ} · BTF=${BTF_STAT} · SELinux=${SEL_MODE}"
+echo "DIAG_SUM|Root: ${ROOT_MGR}"
+echo "DIAG_SUM|ZLoader: ${ZL_VER} · origin=${ZL_ORIGIN} · lifecycle=${ZL_LIFE} · mode=${ZL_MODE} · alive=${ZL_ALIVE}"
+echo "DIAG_SUM|状态: crash=${ZL_CRASH} · circuit=${ZL_CIRCUIT} · quarantine=${ZL_QUAR} · native_skip=${ZL_NSKIP}"
+echo "DIAG_SUM|文件: ${FILENAME}"
+echo "DIAG_OK|$OUT|$_size|$MODEL_LABEL"
 exit 0
