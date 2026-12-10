@@ -1,3 +1,21 @@
+## v0.5.6 R1 全面离线诊断包与群反馈引导 (versionCode=506)
+
+- **守护挂掉也能出包**：`export_diag.sh` 改为纯只读采集，全部信息来自系统节点与状态文件；`zloader` 未启动、崩溃或熔断时仍可一键导出，不依赖任何守护侧接口。
+- **机型自动命名**：按 `ro.product.marketname` → `ro.vendor.oplus.market.name` → `ro.product.odm.marketname` → `ro.product.model` 顺序取机型名，清洗路径非法字符与空白后截断 48 字节，落盘为 `<机型>诊断包-<时间戳>.txt`；Download 不可写时自动回落状态目录。过期清理按 `diag_keep` 保留最新 N 份，兼容新旧两套命名，统一用 `unlink`，不出现 `rm -f` / `awk` / `zip`。
+- **采集面补全**：新增 `kernel_ebpf_env`（BTF 大小、bpf/tracefs/debugfs 挂载、`unprivileged_bpf_disabled`、`bpf_jit_enable`、`setresgid` kallsyms、`/proc/config.gz` 关键 CONFIG）、`root_manager`（ksud/apd/magisk 版本、ksu/ap/magisk 目录、metamodule）、`module_inventory`（模块 id/name/ver/disabled/zygisk 元信息）、`zloader_files`（四大载荷权限与大小、三个内置目录、静态 sepolicy 有效规则数）；补齐 `watchdog_fired`、`quarantine.state`、`ss_last_modules.list`、`umount.mode`、`umount.list`、`umount_exclude.list`、`force_uprobe.flag`；进程段同时用 pid 文件与 `/proc/*/exe` 双路识别，输出 State/VmRSS/Threads/上下文切换/FD_COUNT；日志段 `inject.log` 300 行 + 关键命中 50 行、`zloader-vector.log` 200 行、`zloader.out` 200 行、`seed.log` 120 行、过滤后 dmesg 60 行。
+- **stdout 协议**：脚本尾部输出 6 行 `DIAG_SUM|` 精简摘要与 `DIAG_OK|<path>|<size>|<model>`，供 WebUI 直接渲染；脱敏红线不变，只读工程信息，不采集设备唯一标识、网络身份与账号。
+- **WebUI 反馈弹窗**：`exportDiag()` 不再依赖 `STATE.home` 与守护存活，解析 `DIAG_SUM` 后弹出状态区（完整路径、大小、脱敏声明）、高亮反馈卡（QQ 群 `1136233660` + 文件名 + 「文件 → Download」路径）、核心摘要预览与三枚按钮（复制摘要、复制群号、GitHub Issues）；剪贴板走 `navigator.clipboard` + `textarea/execCommand` 双兜底；新增体检面板 `btn-health-export-diag` 第三入口；四语言词条同步；容器 `padding-bottom:84px` 避开手势条；全程零 `fetch` / `XMLHttpRequest` 后台上传。
+- **门禁**：新增诊断包机型命名、全面采集字段、`unlink` 清理、WebUI 群反馈与零联网两条静态门禁；包内 24/24 SHA-256 重算通过。
+
+## v0.5.6 内置加载契约、Native Exec v2 与运行策略预设 (versionCode=506)
+
+- **内置加载来源识别**：新增 `detect_runtime_origin_from()`，支持 `ZLOADER_ORIGIN=builtin` 与 `/debug_ramdisk/zloader-builtin/`、`/system/etc/zloader-builtin/`、`/vendor/etc/zloader-builtin/` 三大前缀；`runtime_state` 在 `quarantined_count` 后、`updated_at` 前追加 `origin` 与 `native_skip`，原有字段名与顺序不变；WebUI 体检面板展示运行来源与跳过计数。
+- **早启动接管**：`post-fs-data.sh` 在拉起模块守护前只读检查 `runtime_state`；若已有 `origin=builtin` 的守护存活，则保留该实例、不 `kill -9`、不重复 `setsid`，仅继续作用域同步与配置镜像，随后正常写入 `boot_stage_ok`。普通模块模式路径不变。
+- **Native Exec v2**：新增 `maps_has_dynamic_libc()` / `native_proc_has_dynamic_libc()`，在 `Tracee::new` 与 attach 前只读检查目标是否映射可读的动态 `libc.so` / `libc.so.6`；静态链接或尚未映射 libc 的进程直接零 ptrace 跳过并累计 `native_skip`。`handle_native_exec` 首行挂 `ResumeGuard`，删除 attach 失败与结果失败处重复的手工 `SIGCONT`，由 Drop 统一兜底。
+- **WebUI 运行策略预设**：设置页新增独立 `policy-preset-grid` 三套策略——极简隐身（私有加载器 + global 卸载 + 关闭外部同步）、均衡日常（私有加载器 + custom 卸载 + 开启外部同步）、兼容排障（系统 Linker + off 卸载 + 开启外部同步）；单条 mksh 命令以 `unlink` 移除 flag、`printf` + `mv` 原子写 `umount.mode`，不出现 `rm -f` 与 `awk`；`renderHome` 按三项组合高亮，四语言词条与 `v0.5.6` 版本串同步。
+- **红队修正**：工单写的 `auto_expand_external.flag` 在当前代码树中不存在，真实后端开关是 `expand_external_scope.flag`（`common/scope.rs`、`monitor.rs`、`export_diag.sh`、WebUI 设置页均只读该文件）。策略预设按真实开关落盘，避免“界面显示已关闭但同步仍开启”的假生效。
+- **版本与门禁**：`module.prop` / `update.json` / `README` 双语 / `companion` 启动标头 / 打包脚本统一 `v0.5.6` / `506`；新增内置来源、Native 预检、策略预设与真实 flag 的静态门禁；保持 5 张 BPF Map、0 条静态 sepolicy、BTI 与 A64 16 KB 对齐红线。
+
 ## v0.5.5 稳定性收口与体检遥测 (versionCode=505)
 
 - **Android 16/17 Linker 适配**：`versioned_dlsym` 支持 `sym@@VER` / `sym@VER` 单双 `@` 拆分，`dlvsym` 使用基础符号名与内联版本；RELR 重定位表在应用前校验 `ent` 与 `table_sz` 对齐，异常布局直接拒绝，避免新 linker 下越界解析。

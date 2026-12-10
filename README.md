@@ -12,7 +12,7 @@ specialize 阶段完成载荷装载；本身不是 Zygisk 实现，但提供
 `vector_zd → zygisk_vector → zygisk_lsposed → lsposed → jingmatrix_lsposed`
 自动识别主框架并写入 `primary_framework.id`。
 
-## 核心特性（7 条）
+## 核心特性（8 条）
 
 1. **零内核修改的 eBPF 注入**：不使用 LKM、不常驻 Hook Zygote、不隐藏
    `/proc`；`sched_process_exec` / `task_newtask` 只负责发现与一次性
@@ -45,6 +45,7 @@ specialize 阶段完成载荷装载；本身不是 Zygisk 实现，但提供
    `BOOT_CFG_SIZE == 4168`；无后台轮询线程，静置 10 秒零额外唤醒；
    模块包 26 文件全量覆盖 `verify.sha256`（22 载荷）与
    `verify.meta.sha256`（2 个 `META-INF` 引导文件），安装期逐字节复核。
+8. **内置加载契约与运行策略预设（v0.5.6）**：`ZLOADER_ORIGIN=builtin` 或三大内置目录前缀识别为 `builtin`，`runtime_state` 透出 `origin` 与 `native_skip`；`post-fs-data.sh` 检测到内置守护存活时保留早启动实例、不重复拉起；Native Exec 在 ptrace 前只读检查动态 `libc.so`，静态链接或尚未映射 libc 的进程零触碰跳过；WebUI 提供极简隐身 / 均衡日常 / 兼容排障三套策略，一键组合私有加载器、卸载模式与外部作用域同步。
 
 ## 支持环境
 
@@ -82,6 +83,7 @@ ZLoader-Vega/
 ├── third_party/aya/           # 内联 aya eBPF 框架（含本地补丁）
 ├── tools/                     # 打包脚本、静态门禁、宿主回归
 ├── docs/INVARIANTS.md         # 12 条形式化不变量
+├── docs/BUILTIN_CONTRACT.md   # init_boot / ZALDSu 对接契约
 ├── CHANGELOG.md
 ├── LICENSE
 └── update.json
@@ -93,7 +95,7 @@ ZLoader-Vega/
 ## 安装与使用
 
 1. 在 KernelSU / SukiSU / APatch / Magisk 中刷入
-   `ZLoader-Vega-v0.5.5.zip`，重启后由 `post-fs-data.sh` 部署载荷并启动守护进程。
+   `ZLoader-Vega-v0.5.6.zip`，重启后由 `post-fs-data.sh` 部署载荷并启动守护进程。
 2. 打开模块 WebUI，在「作用域」中按包名或 UID 选择应用；未选择时保持默认
    `off`，不会改动任何进程的 mount namespace。
 3. 需要无痕卸载时，在卸载页选择「自定义」或「全局卸载」。自定义模式只处理
@@ -107,7 +109,7 @@ cd zloader
 ZL_CARGO_BIN=/path/to/cargo bash scripts/build_linux.sh all release
 ZL_CARGO_BIN=/path/to/cargo bash scripts/build_armv7_linux.sh
 cd ..
-python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.5.zip
+python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.6.zip
 ```
 
 构建需要 Android NDK、Rust nightly 与 `bpf-linker`；模块包与源码包的

@@ -559,13 +559,36 @@ rm -f "$VARDIR/companion.pid" "$VARDIR/standalone_companion.pid" 2>/dev/null
 rm -f "$VARDIR/companion.skip" "$VARDIR/companion.out" "$VARDIR/companion.log" 2>/dev/null
 rm -f "$VARDIR/companion_broker.sock" "$LSPDIR/companion.sock" 2>/dev/null
 
-for p in $(root_pids '[b]in/zloader'); do kill -9 "$p" 2>/dev/null; done
-setsid "$MODDIR/bin/zloader" "$LSPDIR/liblsposed_loader.so" </dev/null >>"$VARDIR/zloader.out" 2>&1 &
-echo "zloader started pid=$!"
-echo $! > "$VARDIR/zloader.pid"
+zloader_pids() {
+    for _zp in $(root_pids 'zloader'); do
+        _zexe=$(readlink "/proc/$_zp/exe" 2>/dev/null)
+        case "$_zexe" in
+            */zloader) echo "$_zp" ;;
+        esac
+    done
+}
+
+_builtin_alive=0
+_cur_pids=$(zloader_pids)
+if [ -n "$_cur_pids" ] && [ -f "$VARDIR/runtime_state" ]; then
+    _cur_origin=$(grep -m1 '^origin=' "$VARDIR/runtime_state" 2>/dev/null | cut -d= -f2-)
+    if [ "$_cur_origin" = "builtin" ]; then
+        _builtin_alive=1
+        echo "builtin zloader already active (pids=$_cur_pids), preserving early-boot daemon"
+    fi
+fi
+
+if [ "$_builtin_alive" = "1" ]; then
+    echo "builtin takeover: skip module daemon launch"
+else
+    for p in $(root_pids '[b]in/zloader'); do kill -9 "$p" 2>/dev/null; done
+    setsid "$MODDIR/bin/zloader" "$LSPDIR/liblsposed_loader.so" </dev/null >>"$VARDIR/zloader.out" 2>&1 &
+    echo "zloader started pid=$!"
+    echo $! > "$VARDIR/zloader.pid"
+fi
 
 /system/bin/sleep 3
-if [ -n "$(root_pids '[b]in/zloader')" ]; then
+if [ -n "$(zloader_pids)" ]; then
     echo "zloader ALIVE after 3s"
     if [ "$_bc" != "1" ]; then
         echo "trying" > "$VARDIR/trying"
