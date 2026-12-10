@@ -5035,30 +5035,6 @@ pub fn handle_proc_tp(_pid: i32, _uid: u32, _config: &BridgeConfig, _stop_ms: u3
     bail!("handle_proc_tp 仅支持 aarch64")
 }
 
-/// 检查 `/proc/<pid>/maps` 文本中是否存在可读映射的动态 `libc.so` / `libc.so.6`。
-/// 静态链接二进制或刚 exec 尚未映射 libc 的进程返回 false，避免无效 ptrace attach。
-fn maps_has_dynamic_libc(maps: &str) -> bool {
-    for line in maps.lines() {
-        let mut parts = line.split_whitespace();
-        let _range = match parts.next() { Some(v) => v, None => continue };
-        let perms = match parts.next() { Some(v) => v, None => continue };
-        if !perms.starts_with('r') {
-            continue;
-        }
-        let path = match parts.nth(3) { Some(v) => v, None => continue };
-        if path.ends_with("/libc.so") || path.ends_with("/libc.so.6") {
-            return true;
-        }
-    }
-    false
-}
-
-fn native_proc_has_dynamic_libc(pid: i32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/maps"))
-        .map(|txt| maps_has_dynamic_libc(&txt))
-        .unwrap_or(false)
-}
-
 /// v0.3.2 原生进程注入：eBPF `sched_process_exec` 已经把目标 SIGSTOP，
 /// 这里只做 attach + remote_dlopen 主 bridge。ZN 模块加载由 bridge 的
 /// `on_dlopen` 自己读 `/dev/zloader-lsposed/zn_modules.list` 完成。
@@ -5067,17 +5043,9 @@ fn native_proc_has_dynamic_libc(pid: i32) -> bool {
 /// 不触碰 CRASH_COUNT / boot_guard —— 原生目标退出不是 Zygote 崩溃。
 #[cfg(target_arch = "aarch64")]
 pub fn handle_native_exec(pid: i32, library: &str, library32: &str) -> Result<()> {
-    // 任何分支（含预检跳过、attach 失败、panic）都由 Drop 放行。
-    let _guard = ResumeGuard::new(pid);
-
-    if !native_proc_has_dynamic_libc(pid) {
-        crate::monitor::note_native_skip();
-        tlog_debug!("[{pid}] native exec skipped: no dynamic libc.so mapped");
-        return Ok(());
-    }
-
     let tracee = Tracee::new(pid);
     if let Err(err) = tracee.attach() {
+        let _ = kill(Pid::from_raw(pid), Signal::SIGCONT);
         return Err(err).with_context(|| format!("[{pid}] native attach failed"));
     }
     let result: Result<()> = (|| {
@@ -5096,6 +5064,9 @@ pub fn handle_native_exec(pid: i32, library: &str, library32: &str) -> Result<()
         Ok(())
     })();
     // Drop 负责 detach；失败时也绝不留 stopped。这里不能 mem::forget。
+    if result.is_err() {
+        let _ = kill(Pid::from_raw(pid), Signal::SIGCONT);
+    }
     result
 }
 
@@ -6314,27 +6285,6 @@ mod v049_hotpath_tests {
         assert!(!old_text.contains("after-rotate"));
         assert_eq!(old_text.lines().count(), 64);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-#[cfg(test)]
-mod v056_native_maps_tests {
-    use super::*;
-
-    #[test]
-    fn maps_has_dynamic_libc_filters_static_and_prot_none() {
-        let dynamic = "7f0000000000-7f0000100000 r--p 00000000 00:00 0 /apex/com.android.runtime/lib64/bionic/libc.so\n";
-        assert!(maps_has_dynamic_libc(dynamic));
-
-        let libc6 = "7f0000000000-7f0000100000 r-xp 00000000 00:00 0 /system/lib64/libc.so.6\n";
-        assert!(maps_has_dynamic_libc(libc6));
-
-        let prot_none = "7f0000000000-7f0000100000 ---p 00000000 00:00 0 /apex/com.android.runtime/lib64/bionic/libc.so\n";
-        assert!(!maps_has_dynamic_libc(prot_none));
-
-        let static_bin = "7f0000000000-7f0000100000 r-xp 00000000 00:00 0 /system/bin/toybox\n7ff000000000-7ff000001000 rw-p 00000000 00:00 0 [stack]\n";
-        assert!(!maps_has_dynamic_libc(static_bin));
-        assert!(!maps_has_dynamic_libc(""));
     }
 }
 

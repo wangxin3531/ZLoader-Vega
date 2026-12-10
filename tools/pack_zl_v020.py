@@ -25,9 +25,9 @@ MOD = os.path.join(SRC_ROOT, "module/zloader")
 RUST = os.path.join(SRC_ROOT, "zloader")
 A64 = os.path.join(RUST, "target/aarch64-linux-android/release")
 ARM32 = os.path.join(RUST, "target/armv7-linux-androideabi/release")
-VER = "v0.5.6"
-PKG_VER = "v0.5.6"
-VCODE = "506"
+VER = "v0.5.5"
+PKG_VER = "v0.5.5"
+VCODE = "505"
 
 BINS = {
     "bin/zloader": f"{A64}/zloader",
@@ -2555,9 +2555,9 @@ check("v0.5.2：umount_checked 实时计数与 WebUI 状态条",
 check("v0.5.2 不变量扩至 12 条且含 ModuleQuarantine / verify.meta.sha256",
       len(re.findall(r"^## INV-", _inv, flags=re.M)) == 12
       and "ModuleQuarantine" in _inv and "verify.meta.sha256" in _inv)
-check("v0.5.6 README 精简为 8 条核心特性",
-      "核心特性（8 条）" in _readme and _readme.count("\n1. **") >= 1
-      and _readme.count("\n7. **") == 1 and _readme.count("\n8. **") == 1)
+check("v0.5.2 README 精简为 7 条核心特性",
+      "核心特性（7 条）" in _readme and _readme.count("\n1. **") >= 1
+      and _readme.count("\n7. **") == 1)
 check("v0.5.3 README 三节齐全且无内部研发边界话术",
       all(x in _readme for x in ["## 安装与使用", "## 从源码构建", "## 致谢"])
       and all(x in open(os.path.join(SRC_ROOT, "README_EN.md"), encoding="utf-8").read()
@@ -2568,15 +2568,15 @@ check("v0.5.3 README 三节齐全且无内部研发边界话术",
 _prop = open(os.path.join(MOD, "module.prop"), encoding="utf-8").read()
 _upd = open(os.path.join(SRC_ROOT, "update.json"), encoding="utf-8").read()
 _legacy_ver = "v0.5.2-" + "r2"
-check("v0.5.6 正式版：版本号统一 506 / v0.5.6，旧版串 0 残留",
-      "version=v0.5.6" in _prop and "versionCode=506" in _prop
-      and 'VER = "v0.5.6"' in open(os.path.join(SRC_ROOT, "tools/pack_zl_v020.py"), encoding="utf-8").read()
-      and 'PKG_VER = "v0.5.6"' in open(os.path.join(SRC_ROOT, "tools/pack_zl_v020.py"), encoding="utf-8").read()
-      and '"version": "v0.5.6"' in _upd and '"versionCode": 506' in _upd
-      and "/v0.5.6/ZLoader-Vega-v0.5.6.zip" in _upd
-      and 'RUNTIME_VERSION: &str = "v0.5.6"' in mon_src
-      and 'version:"v0.5.6"' in web
-      and "v0.5.5" not in _prop and "v0.5.5" not in _upd)
+check("v0.5.5 正式版：版本号统一 505 / v0.5.5，旧版串 0 残留",
+      "version=v0.5.5" in _prop and "versionCode=505" in _prop
+      and 'VER = "v0.5.5"' in open(os.path.join(SRC_ROOT, "tools/pack_zl_v020.py"), encoding="utf-8").read()
+      and 'PKG_VER = "v0.5.5"' in open(os.path.join(SRC_ROOT, "tools/pack_zl_v020.py"), encoding="utf-8").read()
+      and '"version": "v0.5.5"' in _upd and '"versionCode": 505' in _upd
+      and "/v0.5.5/ZLoader-Vega-v0.5.5.zip" in _upd
+      and 'RUNTIME_VERSION: &str = "v0.5.5"' in mon_src
+      and 'version:"v0.5.5"' in web
+      and "v0.5.4" not in _prop and "v0.5.4" not in _upd)
 check("v0.5.5：ELF 版本符号拆分、RELR 预校验与 20 槽 p50/p95 遥测",
       "split_versioned_symbol" in open(os.path.join(RUST, "api/lsposed-loader/src/elf_loader.rs"), encoding="utf-8").read()
       and "validate_relr_layout" in open(os.path.join(RUST, "api/lsposed-loader/src/elf_loader.rs"), encoding="utf-8").read()
@@ -2593,44 +2593,6 @@ check("v0.5.5：API 36+ linker 兼容标识与 WebUI 环境体检字段",
       and "api36+_ready" in open(os.path.join(RUST, "loader/userspace/src/compat.rs"), encoding="utf-8").read()
       and "btn-health-check" in web and "openHealthCheck" in web
       and "zRssKb" in web and "injectP50Us" in web)
-check("v0.5.6：内置来源识别、runtime_state 扩展与早启动接管",
-      "detect_runtime_origin_from" in mon_src and "runtime_origin" in mon_src
-      and "origin={origin}" in mon_src and "native_skip={native_skip}" in mon_src
-      and "_builtin_alive" in open(os.path.join(MOD, "post-fs-data.sh"), encoding="utf-8").read()
-      and "zloader_pids" in open(os.path.join(MOD, "post-fs-data.sh"), encoding="utf-8").read()
-      and "readlink" in open(os.path.join(MOD, "post-fs-data.sh"), encoding="utf-8").read()
-      and '\"$_cur_origin\" = \"builtin\"' in open(os.path.join(MOD, "post-fs-data.sh"), encoding="utf-8").read()
-      and os.path.isfile(os.path.join(SRC_ROOT, "docs/BUILTIN_CONTRACT.md")))
-check("v0.5.6：Native Exec v2 动态 libc 预检与 ResumeGuard 统一兜底",
-      "maps_has_dynamic_libc" in ldr_src and "native_proc_has_dynamic_libc" in ldr_src
-      and "note_native_skip" in ldr_src and "NATIVE_SKIP_COUNT" in mon_src
-      and "native exec skipped: no dynamic libc.so mapped" in ldr_src
-      and "let _guard = ResumeGuard::new(pid);" in ldr_src
-      and "native_proc_has_dynamic_libc(pid)" in ldr_src)
-check("v0.5.6：WebUI 三策略预设、真实 external flag 与 OR/NS 字段",
-      "policy-preset-grid" in web and "applyPolicyPreset" in web
-      and "expand_external_scope.flag" in web
-      and 'data-policy="stealth"' in web and 'data-policy="balanced"' in web
-      and 'data-policy="compat"' in web
-      and "d.origin = f[40]" in web and "d.nativeSkip = parseInt(f[41]" in web
-      and "originLabel" in web and "nativeSkip" in web)
-check("v0.5.6 R1：诊断包机型命名、全面采集与 unlink 清理",
-      "get_device_label" in diag_sh and "诊断包-" in diag_sh
-      and "DIAG_SUM|" in diag_sh and "unlink" in diag_sh
-      and "btf_vmlinux" in diag_sh and "module_inventory" in diag_sh
-      and "sepolicy_active_rules" in diag_sh and "watchdog_fired" in diag_sh
-      and "native_skip" in diag_sh and "quarantine.state" in diag_sh
-      and "umount_exclude.list" in diag_sh and "force_uprobe.flag" in diag_sh
-      and "inject.log critical hits" in diag_sh
-      and "/proc/[0-9]*" in diag_sh
-      and "awk" not in diag_sh and "rm -f" not in diag_sh and "zip" not in diag_sh)
-check("v0.5.6 R1：WebUI 诊断反馈弹窗与群号指引（零联网）",
-      "btn-health-export-diag" in web and "DIAG_SUM|" in web
-      and "diag-copy-sum" in web and "diag-copy-qq" in web
-      and "1136233660" in web and "DIAG_ISSUES_URL" in web
-      and "function copyText" in web and "diag-wrap" in web
-      and "padding-bottom:84px" in web and "diagFeedbackQQ" in web
-      and "fetch(" not in web and "XMLHttpRequest" not in web)
 check("v0.5.3：单二进制常驻极简卸载助手入口在 Tokio/logger 之前",
       "umount::maybe_run_umount_worker()" in main_rs
       and main_rs.index("umount::maybe_run_umount_worker()") < main_rs.index("tokio::runtime::Builder")
@@ -2767,7 +2729,7 @@ for _base in ("module", "zloader", "third_party", "tools"):
             _rel = os.path.relpath(_p, SRC_ROOT).replace(os.sep, "/")
             _src_files.append((_rel, _p))
 for _rel in ("update.json", "CHANGELOG.md", "README.md", "README_EN.md", "LICENSE",
-             "docs/INVARIANTS.md", "docs/BUILTIN_CONTRACT.md"):
+             "docs/INVARIANTS.md"):
     _src_files.append((_rel, os.path.join(SRC_ROOT, _rel)))
 _src_files = sorted(dict(_src_files).items())
 _src_out = os.path.join(os.path.dirname(OUT), f"ZLoader-Vega-Source-{PKG_VER}.zip")

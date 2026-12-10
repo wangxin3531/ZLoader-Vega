@@ -1,7 +1,7 @@
 id=zloader_core
 name=ZLoader-Vega
-version=v0.5.6
-versionCode=506
+version=v0.5.5
+versionCode=505
 author=wangxin3531 / Mufanc
 description=eBPF-based Zygote process injection framework | Android 12–17 | ARM64/ARM32 | Kernel 5.10–6.x
 updateJson=https://raw.githubusercontent.com/wangxin3531/ZLoader-Vega/main/update.json

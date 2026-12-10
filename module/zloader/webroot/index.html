@@ -518,21 +518,6 @@ html[data-ui="m3"] .switch.on::after{transform:translateX(22px);width:24px;heigh
   margin:0;font-family:var(--mono);font-size:11.5px;line-height:1.5;white-space:pre-wrap;
   word-break:break-all;color:var(--text-2);
 }
-.diag-wrap{padding-bottom:84px}
-.diag-feedback{
-  margin:0 0 14px;padding:12px 14px;border-radius:14px;
-  background:var(--accent-soft);border:1px solid var(--accent-border);
-  color:var(--text);font-size:12.5px;line-height:1.6;
-}
-.diag-feedback-title{font-size:12px;font-weight:700;color:var(--accent);margin-bottom:4px}
-.diag-feedback b{color:var(--accent);font-weight:700}
-.diag-block-title{font-size:12px;font-weight:650;color:var(--text-2);margin:0 0 6px}
-.diag-sum-pre{
-  margin:0;padding:10px 12px;border-radius:12px;background:var(--chip-bg);
-  border:1px solid var(--card-border);max-height:38vh;overflow:auto;
-  font-family:var(--mono);font-size:11.5px;line-height:1.55;white-space:pre-wrap;
-  word-break:break-all;color:var(--text);
-}
 
 .picker-opt{
   width:100%;border:none;background:transparent;color:var(--text);font-family:var(--font);
@@ -870,10 +855,6 @@ html[data-motion="reduced"] *::after{animation-duration:.01ms!important;animatio
 .preset-btn[data-preset="glass"] .preset-swatch{background:linear-gradient(90deg,#6ea8ff,#8b5cf6)}
 .preset-btn[data-preset="monet"] .preset-swatch{background:linear-gradient(90deg,#a8c7fa,#c58bd7)}
 .preset-btn[data-preset="compact"] .preset-swatch{background:linear-gradient(90deg,#222,#22c55e)}
-#policy-preset-grid{grid-template-columns:1fr 1fr 1fr}
-.preset-btn[data-policy="stealth"] .preset-swatch{background:linear-gradient(90deg,#143320,#22c55e)}
-.preset-btn[data-policy="balanced"] .preset-swatch{background:linear-gradient(90deg,#2563eb,#60a5fa)}
-.preset-btn[data-policy="compat"] .preset-swatch{background:linear-gradient(90deg,#92400e,#f59e0b)}
 .umount-hero{padding:13px 14px;border-radius:16px;background:linear-gradient(135deg,var(--accent-soft),var(--card));border:1px solid var(--accent-border);margin-bottom:12px}
 .umount-hero b{font-size:13px}.umount-hero span{display:block;font-size:11.5px;color:var(--text-2);margin-top:3px;line-height:1.4}
 .umount-stat{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:9px 11px;margin:0 0 12px;border:1px solid var(--accent-border);border-radius:12px;background:var(--card);font-size:11.5px;color:var(--text-2)}
@@ -914,7 +895,7 @@ html[data-motion="reduced"] *::after{animation-duration:.01ms!important;animatio
       </div>
     </div>
     <div class="top-actions">
-      <span class="ver-pill" id="ver-pill">v0.5.6</span>
+      <span class="ver-pill" id="ver-pill">v0.5.5</span>
       <button class="icon-btn" id="btn-refresh" aria-label="Refresh" title="Refresh">
         <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
       </button>
@@ -1102,18 +1083,6 @@ html[data-motion="reduced"] *::after{animation-duration:.01ms!important;animatio
       <div class="row clickable" id="row-density">
         <div class="row-left"><div class="row-label" data-i18n="densityLevel">列表紧凑度</div><div class="row-sub" data-i18n="densityHint">舒适留白或一屏看全</div></div>
         <div class="row-chevron"><span id="val-density">舒适</span><svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg></div>
-      </div>
-    </div>
-
-    <div class="sec-head">
-      <span class="sec-title" data-i18n="policyPreset">运行策略预设</span>
-      <span class="sec-meta" data-i18n="policyPresetHint">一键组合加载器、卸载与作用域同步</span>
-    </div>
-    <div class="card">
-      <div class="preset-grid" id="policy-preset-grid">
-        <button class="preset-btn" data-policy="stealth"><span class="preset-swatch"></span><span data-i18n="policyStealth">极简隐身</span></button>
-        <button class="preset-btn" data-policy="balanced"><span class="preset-swatch"></span><span data-i18n="policyBalanced">均衡日常</span></button>
-        <button class="preset-btn" data-policy="compat"><span class="preset-swatch"></span><span data-i18n="policyCompat">兼容排障</span></button>
       </div>
     </div>
 
@@ -1315,14 +1284,9 @@ var I18N = {
     catKeymint:"密钥/系统", catApplist:"隐藏列表", catSeccomp:"Seccomp 过滤", catMedia:"存储路径 / MediaProvider", catGeneric:"通用模块",
     scopeEntriesHint:"点击只读查看当前生效作用域", umountTitle:"精准卸载", umountDefault:"精准卸载：默认关闭", umountWhitelist:"精准卸载：白名单 ", umountCount:" · 已卸载 ", umountTimes:" 次", umountHintOff:"umount.list 未生效", umountHintOn:"白名单卸载已生效", scopeActiveUnit:"条生效", noMatch:"没有匹配结果", emptyList:"列表为空",
     scopeReadonly:"只读", scopeReadonlyHint:"数据来自 root 侧 scope_detail.state，仅供查看，不支持增删改。", scopeUid:"UID", uidShort:"UID", sameUid:"同 UID", filterAll:"全部", filterSelected:"已选", filterUser:"用户应用", manualToggle:"手动输入", manualHint:"包名或 uid:xxxx", uidSearchHint:"搜索应用名、包名或 UID…", scenePreset:"场景预设", scenePresetHint:"四套一键夜景 / 通透 / 莫奈 / 极客主题", presetNight:"暗夜翡翠", presetGlass:"澎湃通透", presetMonet:"莫奈静谧", presetCompact:"极客紧凑", motionLevel:"动效档位", motionHint:"弹簧 / 简洁 / 减弱，尊重系统减少动效", motionSpring:"灵动弹簧", motionSimple:"简洁过渡", motionReduced:"减弱动效", densityLevel:"列表紧凑度", densityHint:"舒适留白或一屏看全", densityComfort:"舒适", densityCompact:"紧凑", umountPageTitle:"无痕卸载", umountPageHint:"只允许 UID 10000–89999 的普通应用；禁止 * 与系统 UID", umountStatSelected:"已选应用", umountStatChecked:"触发检查", umountStatCheckedUnit:"次", umountStatMounted:"卸载挂载", umountStatMountedUnit:"个", umountStatAvg:"平均", umountSelected:"已选", umountHotDone:"已即时热生效", umountNoApps:"没有符合安全护栏的应用", umountModeOff:"关闭", umountModeCustom:"自定义", umountModeGlobal:"全局卸载", umountOffTitle:"无痕卸载：已关闭", umountDefaultHint:"默认关闭 · 点击配置", umountCustomTitle:"自定义白名单", umountCustomUnit:"个应用", umountGlobalTitle:"全局卸载", umountGlobalScope:"全部普通应用", umountStatOff:"已关闭", umountStatCustom:"自定义", umountStatGlobal:"全局生效", umountGlobalExcept:"排除", umountGlobalExceptUnit:"个应用", umountGlobalListTitle:"勾选要排除的应用", umountStatInject:"注入平均", umountSaveExclude:"保存排除列表", umountModeHintOff:"卸载功能已关闭（默认），切换为「自定义」或「全局卸载」即可启用", umountModeHintGlobal:"默认对全部普通应用启用无痕卸载；勾选应用会写入例外清单，不再卸载。系统与孤立进程始终排除。",
-    policyPreset:"运行策略预设", policyPresetHint:"一键组合加载器、卸载与作用域同步", policyStealth:"极简隐身", policyBalanced:"均衡日常", policyCompat:"兼容排障", policyAppliedHint:"策略已应用；加载器切换需重启生效，卸载与作用域已热生效", originLabel:"运行来源", originModule:"普通模块", originBuiltin:"内置加载", nativeSkip:"Native 跳过", scopeSyncTitle:"作用域同步", expandExternal:"自动同步外部模块作用域", expandExternalHint:"开启后同步第三方模块配置的普通 App；关闭时仅同步 Vector 作用域", expandExternalSaved:"已切换并触发零中断热刷", expandExternalFail:"切换失败：",
+    scopeSyncTitle:"作用域同步", expandExternal:"自动同步外部模块作用域", expandExternalHint:"开启后同步第三方模块配置的普通 App；关闭时仅同步 Vector 作用域", expandExternalSaved:"已切换并触发零中断热刷", expandExternalFail:"切换失败：",
     syncScope:"一键同步并热刷", syncing:"正在同步作用域...", syncDone:"作用域已同步并热刷", syncFail:"同步失败：",
     diagExport:"导出诊断包", diagExporting:"正在生成脱敏诊断包...", diagExported:"已导出至", diagExportFail:"导出失败：", diagPrivacy:"不含序列号、IMEI、MAC 等个人标识",
-    diagExportedDir:"已导出至下载目录", diagSheetSuffix:"诊断包", diagSummaryTitle:"核心摘要", diagFeedbackTitle:"反馈方式",
-    diagFeedbackQQ:"请打开 QQ 群 {qq}，进入群文件或聊天窗口点击「文件 → Download」，选择 {file} 发送反馈。",
-    diagCopySummary:"复制核心摘要", diagCopyQQ:"复制 QQ 群号 (1136233660)", diagGithub:"GitHub 反馈",
-    diagCopied:"核心摘要已复制", diagQQCopied:"已复制群号 1136233660，请进群上传 Download 目录下的诊断包", diagCopyFail:"复制失败，请长按文本手动复制", diagGithubCopied:"已复制 Issues 链接",
-    diagHealthHint:"守护未运行也可导出，结果保存到 Download 目录",
     appearance:"外观与色彩引擎", uiStyle:"UI 风格", uiStyleHint:"默认 MIUIX 高通透玻璃风格，可切换 Material 3",
     themeMode:"深浅模式", themeModeHint:"跟随系统、暗夜翡翠或冰川浅色",
     themeSystem:"跟随系统", themeDark:"深色 (暗夜翡翠)", themeLight:"浅色",
@@ -1385,14 +1349,9 @@ var I18N = {
     catKeymint:"密鑰/系統", catApplist:"隱藏清單", catSeccomp:"Seccomp 過濾", catMedia:"儲存路徑 / MediaProvider", catGeneric:"通用模組",
     scopeEntriesHint:"點擊以唯讀方式查看目前生效作用域", umountTitle:"精準卸載", umountDefault:"精準卸載：預設關閉", umountWhitelist:"精準卸載：白名單 ", umountCount:" · 已卸載 ", umountTimes:" 次", umountHintOff:"umount.list 未生效", umountHintOn:"白名單卸載已生效", scopeActiveUnit:"條生效", noMatch:"沒有符合的結果", emptyList:"清單為空",
     scopeReadonly:"唯讀", scopeReadonlyHint:"資料來自 root 側 scope_detail.state，僅供檢視，不支援增刪改。", scopeUid:"UID", uidShort:"UID", sameUid:"同 UID", filterAll:"全部", filterSelected:"已選", filterUser:"使用者應用", manualToggle:"手動輸入", manualHint:"套件名或 uid:xxxx", uidSearchHint:"搜尋應用名稱、套件名或 UID…", scenePreset:"場景預設", scenePresetHint:"四套一鍵夜景 / 通透 / 莫奈 / 極客主題", presetNight:"暗夜翡翠", presetGlass:"澎湃通透", presetMonet:"莫奈靜謐", presetCompact:"極客緊湊", motionLevel:"動效檔位", motionHint:"彈簧 / 簡潔 / 減弱，尊重系統減少動效", motionSpring:"靈動彈簧", motionSimple:"簡潔過渡", motionReduced:"減弱動效", densityLevel:"清單緊湊度", densityHint:"舒適留白或一屏看全", densityComfort:"舒適", densityCompact:"緊湊", umountPageTitle:"無痕卸載", umountPageHint:"只允許 UID 10000–89999 的普通應用；禁止 * 與系統 UID", umountStatSelected:"已選應用", umountStatChecked:"觸發檢查", umountStatCheckedUnit:"次", umountStatMounted:"卸載掛載", umountStatMountedUnit:"個", umountStatAvg:"平均", umountSelected:"已選", umountHotDone:"已即時熱生效", umountNoApps:"沒有符合安全護欄的應用", umountModeOff:"關閉", umountModeCustom:"自訂", umountModeGlobal:"全域卸載", umountOffTitle:"無痕卸載：已關閉", umountDefaultHint:"預設關閉 · 點擊設定", umountCustomTitle:"自訂白名單", umountCustomUnit:"個應用", umountGlobalTitle:"全域卸載", umountGlobalScope:"全部一般應用", umountStatOff:"已關閉", umountStatCustom:"自訂", umountStatGlobal:"全域生效", umountGlobalExcept:"排除", umountGlobalExceptUnit:"個應用", umountGlobalListTitle:"勾選要排除的應用", umountStatInject:"注入平均", umountSaveExclude:"儲存排除清單", umountModeHintOff:"卸載功能已關閉（預設），切換為「自訂」或「全域卸載」即可啟用", umountModeHintGlobal:"預設對全部一般應用啟用無痕卸載；勾選應用會寫入例外清單，不再卸載。系統與孤立進程始終排除。",
-    policyPreset:"執行策略預設", policyPresetHint:"一鍵組合載入器、卸載與作用域同步", policyStealth:"極簡隱身", policyBalanced:"均衡日常", policyCompat:"相容排障", policyAppliedHint:"策略已套用；載入器切換需重新啟動，卸載與作用域已熱生效", originLabel:"執行來源", originModule:"一般模組", originBuiltin:"內建載入", nativeSkip:"Native 跳過", scopeSyncTitle:"作用域同步", expandExternal:"自動同步外部模組作用域", expandExternalHint:"開啟後同步第三方模組設定的普通 App；關閉時僅同步 Vector 作用域", expandExternalSaved:"已切換並觸發零中斷熱刷", expandExternalFail:"切換失敗：",
+    scopeSyncTitle:"作用域同步", expandExternal:"自動同步外部模組作用域", expandExternalHint:"開啟後同步第三方模組設定的普通 App；關閉時僅同步 Vector 作用域", expandExternalSaved:"已切換並觸發零中斷熱刷", expandExternalFail:"切換失敗：",
     syncScope:"一鍵同步並熱刷", syncing:"正在同步作用域...", syncDone:"作用域已同步並熱刷", syncFail:"同步失敗：",
     diagExport:"匯出診斷包", diagExporting:"正在產生脫敏診斷包...", diagExported:"已匯出至", diagExportFail:"匯出失敗：", diagPrivacy:"不含序號、IMEI、MAC 等個人識別",
-    diagExportedDir:"已匯出至下載目錄", diagSheetSuffix:"診斷包", diagSummaryTitle:"核心摘要", diagFeedbackTitle:"回報方式",
-    diagFeedbackQQ:"請開啟 QQ 群 {qq}，進入群檔案或聊天視窗點「檔案 → Download」，選擇 {file} 送出回報。",
-    diagCopySummary:"複製核心摘要", diagCopyQQ:"複製 QQ 群號 (1136233660)", diagGithub:"GitHub 回報",
-    diagCopied:"核心摘要已複製", diagQQCopied:"已複製群號 1136233660，請進群上傳 Download 目錄下的診斷包", diagCopyFail:"複製失敗，請長按文字手動複製", diagGithubCopied:"已複製 Issues 連結",
-    diagHealthHint:"守護未執行也可匯出，結果儲存到 Download 目錄",
     appearance:"外觀與色彩引擎", uiStyle:"UI 風格", uiStyleHint:"預設 MIUIX 高通透玻璃風格，可切換 Material 3",
     themeMode:"深淺模式", themeModeHint:"跟隨系統、暗夜翡翠或冰川淺色",
     themeSystem:"跟隨系統", themeDark:"深色 (暗夜翡翠)", themeLight:"淺色",
@@ -1455,14 +1414,9 @@ var I18N = {
     catKeymint:"Keymint/System", catApplist:"App list hide", catSeccomp:"Seccomp filter", catMedia:"Storage / MediaProvider", catGeneric:"Generic module",
     scopeEntriesHint:"Tap to view the active scope (read-only)", umountTitle:"Precise umount", umountDefault:"Precise umount: disabled by default", umountWhitelist:"Precise umount: whitelist ", umountCount:" · unmounted ", umountTimes:" times", umountHintOff:"umount.list is not active", umountHintOn:"Whitelist umount is active", scopeActiveUnit:"active", noMatch:"No matching entries", emptyList:"List is empty",
     scopeReadonly:"Read-only", scopeReadonlyHint:"Sourced from root-side scope_detail.state. View only; no add, edit, or delete.", scopeUid:"UID", uidShort:"UID", sameUid:"Same UID", filterAll:"All", filterSelected:"Selected", filterUser:"User apps", manualToggle:"Manual", manualHint:"package or uid:xxxx", uidSearchHint:"Search app name, package, or UID…", scenePreset:"Scene presets", scenePresetHint:"Four one-tap night, glass, Monet, and compact themes", presetNight:"Night Emerald", presetGlass:"MIUIX Glass", presetMonet:"Material You", presetCompact:"Compact Pro", motionLevel:"Motion level", motionHint:"Spring, simple, or reduced; respects system reduced motion", motionSpring:"Spring", motionSimple:"Simple", motionReduced:"Reduced", densityLevel:"List density", densityHint:"Comfortable whitespace or more on one screen", densityComfort:"Comfortable", densityCompact:"Compact", umountPageTitle:"Umount", umountPageHint:"Only ordinary apps with UID 10000–89999; * and system UIDs are forbidden", umountStatSelected:"Selected apps", umountStatChecked:"Checks", umountStatCheckedUnit:"times", umountStatMounted:"Mounts removed", umountStatMountedUnit:"items", umountStatAvg:"avg", umountSelected:"Selected", umountHotDone:"Applied instantly", umountNoApps:"No app matches the safety guard", umountModeOff:"Off", umountModeCustom:"Custom", umountModeGlobal:"Global", umountOffTitle:"Umount: off", umountDefaultHint:"Off by default · tap to configure", umountCustomTitle:"Custom whitelist", umountCustomUnit:"apps", umountGlobalTitle:"Global umount", umountGlobalScope:"All ordinary apps", umountStatOff:"Off", umountStatCustom:"Custom", umountStatGlobal:"Global active", umountGlobalExcept:"Excluded", umountGlobalExceptUnit:"apps", umountGlobalListTitle:"Tick apps to exclude", umountStatInject:"inject avg", umountSaveExclude:"Save exceptions", umountModeHintOff:"Umount is off by default. Switch to Custom or Global to enable it.", umountModeHintGlobal:"Umount applies to all ordinary apps by default. Tick an app to add it to the exception list and leave it untouched. System and isolated processes are always excluded.",
-    policyPreset:"Runtime policy", policyPresetHint:"One-tap loader, umount, and scope sync combo", policyStealth:"Stealth", policyBalanced:"Balanced", policyCompat:"Compatibility", policyAppliedHint:"Policy applied; loader changes need a reboot, umount and scope are live", originLabel:"Runtime origin", originModule:"Module", originBuiltin:"Built-in", nativeSkip:"Native skipped", scopeSyncTitle:"Scope Sync", expandExternal:"Auto-sync external module scopes", expandExternalHint:"When on, sync ordinary apps configured by third-party modules; when off, sync Vector scopes only", expandExternalSaved:"Toggled; zero-downtime reload triggered", expandExternalFail:"Toggle failed: ",
+    scopeSyncTitle:"Scope Sync", expandExternal:"Auto-sync external module scopes", expandExternalHint:"When on, sync ordinary apps configured by third-party modules; when off, sync Vector scopes only", expandExternalSaved:"Toggled; zero-downtime reload triggered", expandExternalFail:"Toggle failed: ",
     syncScope:"Sync & Hot Reload", syncing:"Synchronizing scope...", syncDone:"Scope synced and hot-reloaded", syncFail:"Sync failed: ",
     diagExport:"Export diagnostics", diagExporting:"Building sanitized diagnostics...", diagExported:"Saved to", diagExportFail:"Export failed: ", diagPrivacy:"No serial, IMEI, MAC, or other personal identifiers",
-    diagExportedDir:"Saved to Download", diagSheetSuffix:" diagnostics", diagSummaryTitle:"Summary", diagFeedbackTitle:"How to report",
-    diagFeedbackQQ:"Open QQ group {qq}, go to group files or the chat, tap “File → Download”, pick {file} and send it back.",
-    diagCopySummary:"Copy summary", diagCopyQQ:"Copy QQ group (1136233660)", diagGithub:"GitHub issues",
-    diagCopied:"Summary copied", diagQQCopied:"Group 1136233660 copied — upload the Download package in the group", diagCopyFail:"Copy failed, long-press the text to copy", diagGithubCopied:"Issues link copied",
-    diagHealthHint:"Works even if the daemon is down; saved to Download",
     appearance:"Appearance & Color Engine", uiStyle:"UI Style", uiStyleHint:"MIUIX translucent glass by default, Material 3 optional",
     themeMode:"Theme Mode", themeModeHint:"Follow system, Night Emerald, or light",
     themeSystem:"System", themeDark:"Dark (Night Emerald)", themeLight:"Light",
@@ -1525,14 +1479,9 @@ var I18N = {
     catKeymint:"鍵/システム", catApplist:"アプリ非表示", catSeccomp:"Seccomp フィルタ", catMedia:"ストレージ / MediaProvider", catGeneric:"汎用モジュール",
     scopeEntriesHint:"タップして現在の有効スコープを読み取り専用で表示", umountTitle:"精密アンマウント", umountDefault:"精密アンマウント：既定で無効", umountWhitelist:"精密アンマウント：ホワイトリスト ", umountCount:" · アンマウント ", umountTimes:" 回", umountHintOff:"umount.list は未適用", umountHintOn:"ホワイトリストアンマウント有効", scopeActiveUnit:"件有効", noMatch:"一致する項目がありません", emptyList:"リストは空です",
     scopeReadonly:"読み取り専用", scopeReadonlyHint:"root 側の scope_detail.state を参照。閲覧のみで、追加・編集・削除はできません。", scopeUid:"UID", uidShort:"UID", sameUid:"同一 UID", filterAll:"すべて", filterSelected:"選択済み", filterUser:"ユーザーアプリ", manualToggle:"手動入力", manualHint:"パッケージ名または uid:xxxx", uidSearchHint:"アプリ名・パッケージ名・UID を検索…", scenePreset:"シーンプリセット", scenePresetHint:"夜景・透過・モネ・コンパクトの4テーマ", presetNight:"ナイトエメラルド", presetGlass:"MIUIX Glass", presetMonet:"Material You", presetCompact:"Compact Pro", motionLevel:"モーション", motionHint:"スプリング / シンプル / 低減。システム設定を尊重", motionSpring:"スプリング", motionSimple:"シンプル", motionReduced:"低減", densityLevel:"リスト密度", densityHint:"ゆったり、または一画面に多く", densityComfort:"ゆったり", densityCompact:"コンパクト", umountPageTitle:"アンマウント", umountPageHint:"UID 10000–89999 の一般アプリのみ。* とシステム UID は禁止", umountStatSelected:"選択済みアプリ", umountStatChecked:"チェック", umountStatCheckedUnit:"回", umountStatMounted:"アンマウント", umountStatMountedUnit:"件", umountStatAvg:"平均", umountSelected:"選択済み", umountHotDone:"即時反映済み", umountNoApps:"安全ガードに合うアプリがありません", umountModeOff:"オフ", umountModeCustom:"カスタム", umountModeGlobal:"グローバル", umountOffTitle:"アンマウント：オフ", umountDefaultHint:"既定でオフ · タップして設定", umountCustomTitle:"カスタム許可リスト", umountCustomUnit:"個のアプリ", umountGlobalTitle:"グローバルアンマウント", umountGlobalScope:"すべての一般アプリ", umountStatOff:"オフ", umountStatCustom:"カスタム", umountStatGlobal:"グローバル有効", umountGlobalExcept:"除外", umountGlobalExceptUnit:"個のアプリ", umountGlobalListTitle:"除外するアプリを選択", umountStatInject:"注入平均", umountSaveExclude:"除外リストを保存", umountModeHintOff:"アンマウントは既定でオフです。「カスタム」または「グローバル」に切り替えると有効になります。", umountModeHintGlobal:"既定で全一般アプリをアンマウントします。アプリを選択すると例外リストに入り、アンマウントされません。システムと分離プロセスは常に除外されます。",
-    policyPreset:"実行ポリシー", policyPresetHint:"ローダー・アンマウント・スコープを一括設定", policyStealth:"極簡ステルス", policyBalanced:"バランス", policyCompat:"互換診断", policyAppliedHint:"ポリシーを適用しました。ローダー変更は再起動が必要、アンマウントとスコープは即時反映", originLabel:"実行元", originModule:"通常モジュール", originBuiltin:"組み込み", nativeSkip:"Native スキップ", scopeSyncTitle:"スコープ同期", expandExternal:"外部モジュールのスコープを自動同期", expandExternalHint:"有効時はサードパーティモジュールが設定した通常アプリも同期し、無効時は Vector スコープのみ同期します", expandExternalSaved:"切替済み。無停止リロードを実行しました", expandExternalFail:"切替失敗: ",
+    scopeSyncTitle:"スコープ同期", expandExternal:"外部モジュールのスコープを自動同期", expandExternalHint:"有効時はサードパーティモジュールが設定した通常アプリも同期し、無効時は Vector スコープのみ同期します", expandExternalSaved:"切替済み。無停止リロードを実行しました", expandExternalFail:"切替失敗: ",
     syncScope:"同期してホットリロード", syncing:"スコープを同期中...", syncDone:"スコープを同期しホットリロードしました", syncFail:"同期失敗: ",
     diagExport:"診断パッケージを出力", diagExporting:"マスク済み診断を生成中...", diagExported:"保存先", diagExportFail:"出力失敗: ", diagPrivacy:"シリアル・IMEI・MAC などの個人識別子を含みません",
-    diagExportedDir:"Download に保存しました", diagSheetSuffix:" 診断パッケージ", diagSummaryTitle:"概要", diagFeedbackTitle:"報告方法",
-    diagFeedbackQQ:"QQ グループ {qq} を開き、グループファイルまたはチャットで「ファイル → Download」から {file} を選んで送信してください。",
-    diagCopySummary:"概要をコピー", diagCopyQQ:"QQ グループ番号をコピー (1136233660)", diagGithub:"GitHub で報告",
-    diagCopied:"概要をコピーしました", diagQQCopied:"グループ番号 1136233660 をコピーしました。Download の診断パッケージをアップロードしてください", diagCopyFail:"コピーに失敗しました。長押しで手動コピーしてください", diagGithubCopied:"Issues リンクをコピーしました",
-    diagHealthHint:"デーモン停止中でも出力可能。Download に保存されます",
     appearance:"外観とカラーエンジン", uiStyle:"UI スタイル", uiStyleHint:"既定は MIUIX 透過ガラス、Material 3 へ切替可能",
     themeMode:"テーマ", themeModeHint:"システム連動・ナイトエメラルド・ライト",
     themeSystem:"システム連動", themeDark:"ダーク (ナイトエメラルド)", themeLight:"ライト",
@@ -1968,7 +1917,7 @@ function homeCmd(){
     "C=0; CM=; if [ -f $V/conflict.state ]; then CM=$(grep -m1 \"^modules=\" $V/conflict.state 2>/dev/null | cut -d= -f2-); if [ -n \"$CM\" ]; then C=1; fi; fi; " +
     "LM=0; if [ -f $V/use_system_linker.flag ]; then LM=1; fi; " +
     "TM=unknown; CS=0; SC=0; CC=0; LMD=elf_loader; LF=unknown; RC=0; NZ=0; UM=off; US=0; UO=0; UC=0; UE=0; IA=0; " +
-    "UA=0; UW=unknown; IS=0; IP50=0; IP95=0; ZRSS=0; ZTHR=0; ZFD=0; QC=0; PSZ=0; BTF=0; OR=module; NS=0; " +
+    "UA=0; UW=unknown; IS=0; IP50=0; IP95=0; ZRSS=0; ZTHR=0; ZFD=0; QC=0; PSZ=0; BTF=0; " +
     "if [ -f $V/runtime_state ]; then " +
       "TM=$(grep -m1 \"^mode=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
       "CS=$(grep -m1 \"^circuit_open=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
@@ -1993,9 +1942,6 @@ function homeCmd(){
       "QC=$(grep -m1 \"^quarantined_count=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
       "PSZ=$(grep -m1 \"^page_size=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
       "BTF=$(grep -m1 \"^btf=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
-      "OR=$(grep -m1 \"^origin=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); [ -z \"$OR\" ] && OR=module; " +
-      "NS=$(grep -m1 \"^native_skip=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); [ -z \"$NS\" ] && NS=0; " +
-      "if [ -f $V/umount.mode ]; then UM=$(head -n 1 $V/umount.mode 2>/dev/null | tr -d '\r\n' | tr 'A-Z' 'a-z'); fi; " +
       "case \"$UM\" in custom|global) ;; *) UM=off ;; esac; " +
     "fi; " +
     "ZP=; set -- $(pidof zloader 2>/dev/null); ZP=$1; " +
@@ -2009,7 +1955,7 @@ function homeCmd(){
     "FU=0; [ -f $V/force_uprobe.flag ] && FU=1; " +
     "FR=\"\"; [ -f $V/force_uprobe_fallback.reason ] && FR=$(head -n 1 $V/force_uprobe_fallback.reason 2>/dev/null | tr '|' '/'); " +
     "AR=64; [ -f /system/lib/libandroid_runtime.so ] && AR=32; " +
-    "echo \"OV|$P|$D|$W|$T|$BG|$BGT|$C|$CM|$LM|$TM|$CS|$SC|$CC|$LMD|$VE|$UP|$AR|$LF|$RC|$NZ|$TL|$US|$UO|$UC|$UM|$FU|$FR|$UE|$IA|$UA|$UW|$IS|$IP50|$IP95|$ZRSS|$ZTHR|$ZFD|$QC|$PSZ|$BTF|$OR|$NS\"";
+    "echo \"OV|$P|$D|$W|$T|$BG|$BGT|$C|$CM|$LM|$TM|$CS|$SC|$CC|$LMD|$VE|$UP|$AR|$LF|$RC|$NZ|$TL|$US|$UO|$UC|$UM|$FU|$FR|$UE|$IA|$UA|$UW|$IS|$IP50|$IP95|$ZRSS|$ZTHR|$ZFD|$QC|$PSZ|$BTF\"";
 }
 
 function parseHome(out){
@@ -2017,14 +1963,14 @@ function parseHome(out){
     running:false, disabled:false, watchdog:false, trying:false,
     bootGuard:0, bootTrip:false, conflict:false, conflictMods:"",
     useSysFlag:false, mode:"unknown", circuit:false, scopeCount:0,
-    crashCount:0, loaderMode:"elf_loader", version:"v0.5.6", uprobe:false, arch:"64",
+    crashCount:0, loaderMode:"elf_loader", version:"v0.5.5", uprobe:false, arch:"64",
     lifecycle:"unknown", reloadCount:0, nestedSkipped:0,
     telemRaw:"", telem:parseTelem(""),
     umountScope:0, umountOk:0, umountChecked:0, umountMode:"off",
     forceUprobe:false, forceUprobeReason:"", umountExcludeScope:0, injectAvgUs:0,
     umountAvgUs:0, umountWorker:"unknown", injectSamples:0, injectP50Us:0,
     injectP95Us:0, zRssKb:0, zThreads:0, zFdCount:0, quarantinedCount:0,
-    pageSize:0, btf:false, origin:"module", nativeSkip:0
+    pageSize:0, btf:false
   };
   (out || "").split("\n").forEach(function(l){
     if (l.indexOf("OV|") !== 0) return;
@@ -2043,7 +1989,7 @@ function parseHome(out){
     d.scopeCount = parseInt(f[11], 10) || 0;
     d.crashCount = parseInt(f[12], 10) || 0;
     d.loaderMode = f[13] || "elf_loader";
-    d.version = f[14] || "v0.5.6";
+    d.version = f[14] || "v0.5.5";
     d.uprobe = f[15] === "1";
     d.arch = f[16] === "32" ? "64+32-bit" : "64-bit";
     d.lifecycle = f[17] || "unknown";
@@ -2070,8 +2016,6 @@ function parseHome(out){
     d.quarantinedCount = parseInt(f[37], 10) || 0;
     d.pageSize = parseInt(f[38], 10) || 0;
     d.btf = f[39] === "1";
-    d.origin = f[40] || "module";
-    d.nativeSkip = parseInt(f[41], 10) || 0;
   });
   return d;
 }
@@ -2219,8 +2163,7 @@ function renderHealthPanel(d, out){
     healthRow("mode", d.mode || "unknown") +
     healthRow("btf", d.btf ? "True" : "False") +
     healthRow("lifecycle", d.lifecycle || "unknown") +
-    healthRow("circuit_open", d.circuit ? "1" : "0") +
-    healthRow(t("originLabel"), d.origin === "builtin" ? t("originBuiltin") : t("originModule")),
+    healthRow("circuit_open", d.circuit ? "1" : "0"),
     !!d.circuit));
   var page = d.pageSize > 0 ? (Math.round(d.pageSize / 1024) + " KB") : "--";
   cards.push(healthCard(t("healthCardPage"),
@@ -2240,8 +2183,7 @@ function renderHealthPanel(d, out){
     healthRow("p50", fmtUs(d.injectP50Us)) +
     healthRow("p95", fmtUs(d.injectP95Us)) +
     healthRow("umount_avg_us", fmtUs(d.umountAvgUs)) +
-    healthRow("umount_worker", d.umountWorker || "unknown") +
-    (d.nativeSkip > 0 ? healthRow("native_skip", String(d.nativeSkip)) : ""), false));
+    healthRow("umount_worker", d.umountWorker || "unknown"), false));
   var qRows = q.length
     ? q.map(function(x){
         return '<div class="health-row health-q"><span>' + esc(x.module) + ' · uid ' + esc(x.uid) + '</span><b>' + esc(x.reason) + ' · ' + esc(x.failures) + '</b></div>';
@@ -2251,12 +2193,7 @@ function renderHealthPanel(d, out){
     qRows += '<div class="health-actions"><button class="btn danger sm" id="btn-reset-quarantine">' + esc(t("healthResetQuarantine")) + '</button></div>';
   }
   cards.push(healthCard(t("healthCardQuarantine"), qRows, q.length > 0));
-  cards.push('<div class="card"><div class="health-title"><span class="health-dot"></span>' + esc(t("diagExport")) + '</div>' +
-    '<div class="health-row"><span>' + esc(t("diagHealthHint")) + '</span></div>' +
-    '<div class="health-actions"><button class="btn sm" id="btn-health-export-diag">' + esc(t("diagExport")) + '</button></div></div>');
   openSheet(t("healthCheckTitle"), '<div class="health-grid">' + cards.join("") + '</div>', true);
-  var hexp = document.getElementById("btn-health-export-diag");
-  if (hexp) hexp.onclick = exportDiag;
   var reset = document.getElementById("btn-reset-quarantine");
   if (reset) reset.onclick = function(){
     reset.disabled = true;
@@ -2265,24 +2202,6 @@ function renderHealthPanel(d, out){
       setTimeout(openHealthCheck, 300);
     });
   };
-}
-
-function policyPresetOf(d){
-  if (!d || !STATE.settings || typeof STATE.settings.expandExternal !== "boolean") return "";
-  var privateLoader = !d.useSysFlag;
-  var mode = d.umountMode || "off";
-  var expand = !!STATE.settings.expandExternal;
-  if (privateLoader && mode === "global" && !expand) return "stealth";
-  if (privateLoader && mode === "custom" && expand) return "balanced";
-  if (!privateLoader && mode === "off" && expand) return "compat";
-  return "";
-}
-function renderPolicyPreset(d){
-  var active = policyPresetOf(d);
-  var nodes = document.querySelectorAll("#policy-preset-grid .preset-btn");
-  for (var i = 0; i < nodes.length; i++) {
-    nodes[i].classList.toggle("active", nodes[i].getAttribute("data-policy") === active);
-  }
 }
 
 function renderHome(d){
@@ -2311,7 +2230,7 @@ function renderHome(d){
   }
   document.getElementById("hero-orb").innerHTML = orbSvg;
   document.getElementById("hero-title").textContent = title;
-  var heroMeta = (d.version || "v0.5.6") + " · " + d.arch + " · " + (d.mode || "tracepoint")
+  var heroMeta = (d.version || "v0.5.5") + " · " + d.arch + " · " + (d.mode || "tracepoint")
       + " · " + (d.lifecycle || "unknown") + " · reload=" + (d.reloadCount || 0) + " · nested=" + (d.nestedSkipped || 0);
   if (d.zRssKb > 0) heroMeta += " · " + t("memLabel") + " " + (d.zRssKb / 1024).toFixed(1) + " MB · " + d.zThreads + " " + t("threadsLabel");
   document.getElementById("hero-meta").textContent = heroMeta;
@@ -2372,7 +2291,6 @@ function renderHome(d){
   var swUp = document.getElementById("sw-uprobe");
   swUp.classList.toggle("on", !!d.forceUprobe);
   swUp.setAttribute("aria-checked", d.forceUprobe ? "true" : "false");
-  renderPolicyPreset(d);
 }
 
 function loadManagerStatus(){
@@ -2388,7 +2306,7 @@ function loadManagerStatus(){
 function loadHome(){
   return sh(homeCmd()).then(function(r){
     if (r.errno === 127) {
-      STATE.home = { running:true, disabled:false, watchdog:false, trying:false, bootGuard:0, bootTrip:false, conflict:false, conflictMods:"", useSysFlag:false, mode:"tracepoint", circuit:false, scopeCount:28, crashCount:0, loaderMode:"elf_loader", version:"v0.5.6", uprobe:false, arch:"64+32-bit",
+      STATE.home = { running:true, disabled:false, watchdog:false, trying:false, bootGuard:0, bootTrip:false, conflict:false, conflictMods:"", useSysFlag:false, mode:"tracepoint", circuit:false, scopeCount:28, crashCount:0, loaderMode:"elf_loader", version:"v0.5.5", uprobe:false, arch:"64+32-bit",
         lifecycle:"unknown", reloadCount:0, nestedSkipped:0, telemRaw:"", telem:parseTelem(""), forceUprobe:false, forceUprobeReason:"" };
       renderHome(STATE.home);
       loadManagerStatus();
@@ -3711,139 +3629,27 @@ function setExpandExternal(wantOn){
   });
 }
 
-function applyPolicyPreset(name){
-  if (typeof ksu === "undefined" || !ksu.exec) { toast(t("noBridge")); return; }
-  // 工单写 auto_expand_external.flag；当前后端真实开关是 expand_external_scope.flag。
-  var presets = {
-    stealth:  { sys:false, expand:false, umount:"global" },
-    balanced: { sys:false, expand:true,  umount:"custom" },
-    compat:   { sys:true,  expand:true,  umount:"off" }
-  };
-  var p = presets[name];
-  if (!p) return;
-  var cmd = "V=" + VARDIR + "; M=" + MODDIR + "; F=\"$V/use_system_linker.flag\"; A=\"$V/expand_external_scope.flag\"; U=\"$V/umount.mode\"; T=\"${U}.tmp.$$\"; " +
-    "mkdir -p \"$V\" || exit 5; " +
-    (p.sys ? ': > "$F"' : '[ -e "$F" ] && unlink "$F"') + "; " +
-    (p.expand ? ': > "$A"' : '[ -e "$A" ] && unlink "$A"') + "; " +
-    "printf '%s\\n' '" + p.umount + "' > \"$T\" || { echo POLICY_FAIL; exit 6; }; " +
-    "chmod 0644 \"$T\" 2>/dev/null; mv -f \"$T\" \"$U\" || { echo POLICY_FAIL; exit 6; }; " +
-    "DB=0; [ -f /data/adb/lspd/config/modules_config.db ] && DB=1; [ -f /data/adb/lspd/config/modules_config_lsposed.db ] && DB=1; " +
-    "if [ \"$DB\" = 1 ] && [ -x \"$M/bin/zl_scope_sync\" ]; then \"$M/bin/zl_scope_sync\" >/dev/null 2>&1 || true; fi; " +
-    "P=$(cat \"$V/zloader.pid\" 2>/dev/null); if [ -z \"$P\" ] || ! kill -0 \"$P\" 2>/dev/null; then set -- $(pidof zloader 2>/dev/null); P=$1; fi; [ -n \"$P\" ] && kill -USR1 \"$P\" 2>/dev/null; " +
-    "echo POLICY_OK";
-  sh(cmd).then(function(r){
-    var line = (r.stdout || "").trim().split("\n").pop();
-    if (r.errno === 127) return toast(t("noBridge"));
-    if (r.errno !== 0 || line.indexOf("POLICY_OK") !== 0) {
-      return toast(t("expandExternalFail") + (r.stderr || r.stdout || ""));
-    }
-    if (STATE.settings) STATE.settings.expandExternal = !!p.expand;
-    if (STATE.home) {
-      STATE.home.useSysFlag = !!p.sys;
-      STATE.home.umountMode = p.umount;
-      renderHome(STATE.home);
-    }
-    toast(t("policyAppliedHint"));
-    loadHome();
-  });
-}
-
-var DIAG_QQ_GROUP = "1136233660";
-var DIAG_ISSUES_URL = "https://github.com/wangxin3531/ZLoader-Vega/issues";
-
-/* 剪贴板：Clipboard API 优先，textarea + execCommand 兜底，保证 Android WebView 可用 */
-function copyText(text, done){
-  var finish = function(ok){ if (done) done(!!ok); };
-  var fallback = function(){
-    var ta = document.createElement("textarea");
-    ta.value = text;
-    ta.setAttribute("readonly", "");
-    ta.style.position = "fixed";
-    ta.style.top = "-1000px";
-    ta.style.opacity = "0";
-    document.body.appendChild(ta);
-    var ok = false;
-    try {
-      ta.select();
-      ta.setSelectionRange(0, text.length);
-      ok = document.execCommand("copy");
-    } catch(e) { ok = false; }
-    document.body.removeChild(ta);
-    finish(ok);
-  };
-  try {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(function(){ finish(true); }).catch(fallback);
-      return;
-    }
-  } catch(e) {}
-  fallback();
-}
-
 function exportDiag(){
   if (typeof ksu === "undefined" || !ksu.exec) return toast(t("noBridge"));
   toast(t("diagExporting"));
   sh("sh " + MODDIR + "/bin/export_diag.sh").then(function(r){
-    var sums = [], okLine = "";
+    var line = "";
     (r.stdout || "").split("\n").forEach(function(l){
-      l = String(l).replace(/\r$/, "");
-      if (l.indexOf("DIAG_SUM|") === 0) sums.push(l.slice(9));
-      if (l.indexOf("DIAG_OK|") === 0) okLine = l;
+      if (l.indexOf("DIAG_OK|") === 0) line = l;
     });
-    var f = okLine.split("|");
-    var code = (r && typeof r.errno === "number") ? r.errno : 0;
-    if (code !== 0 || !okLine || f.length < 3) {
+    var f = line.split("|");
+    if (r.errno !== 0 || !line || f.length < 3) {
       toast(t("diagExportFail") + (r.stderr || ""));
       return;
     }
     var path = f[1] || "";
     var size = parseInt(f[2], 10) || 0;
-    var model = f[3] || "";
-    var fileName = path.split("/").pop() || path;
-    var summary = sums.join("\n");
-    var feedback = t("diagFeedbackQQ")
-      .split("{qq}").join('<b>' + DIAG_QQ_GROUP + '</b>')
-      .split("{file}").join('<b>' + esc(fileName) + '</b>');
-    var html = '<div class="diag-wrap">' +
-      '<div style="font-size:13.5px;font-weight:650;margin-bottom:4px;color:var(--text)">' + esc(t("diagExportedDir")) + '</div>' +
-      '<div style="font-family:var(--mono);font-size:11.5px;word-break:break-all;color:var(--text-2);margin-bottom:6px">' + esc(path) + '</div>' +
-      '<div style="font-size:12.5px;color:var(--text-2);margin-bottom:14px">' + esc(fmtSize(size)) + ' · ' + esc(t("diagPrivacy")) + '</div>' +
-      '<div class="diag-feedback"><div class="diag-feedback-title">' + esc(t("diagFeedbackTitle")) + '</div>' + feedback + '</div>' +
-      '<div class="diag-block-title">' + esc(t("diagSummaryTitle")) + '</div>' +
-      '<pre class="diag-sum-pre" id="diag-sum-pre">' + esc(summary || okLine) + '</pre>' +
-      '<div class="btn-row" style="margin-top:14px">' +
-        '<button class="btn primary" id="diag-copy-sum">' + esc(t("diagCopySummary")) + '</button>' +
-        '<button class="btn soft" id="diag-copy-qq">' + esc(t("diagCopyQQ")) + '</button>' +
-        '<button class="btn" id="diag-github">' + esc(t("diagGithub")) + '</button>' +
-      '</div>' +
-    '</div>';
-    openSheet((model || t("diagExport")) + t("diagSheetSuffix"), html, true);
-    var bs = document.getElementById("diag-copy-sum");
-    if (bs) bs.onclick = function(){
-      copyText(summary || okLine, function(ok){ toast(ok ? t("diagCopied") : t("diagCopyFail")); });
-    };
-    var bq = document.getElementById("diag-copy-qq");
-    if (bq) bq.onclick = function(){
-      copyText(DIAG_QQ_GROUP, function(ok){ toast(ok ? t("diagQQCopied") : t("diagCopyFail")); });
-    };
-    var bg = document.getElementById("diag-github");
-    if (bg) bg.onclick = function(){
-      var opened = false;
-      try {
-        var a = document.createElement("a");
-        a.href = DIAG_ISSUES_URL;
-        a.target = "_blank";
-        a.rel = "noopener";
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        opened = true;
-      } catch(e) {}
-      if (!opened) copyText(DIAG_ISSUES_URL, function(ok){ if (ok) toast(t("diagGithubCopied")); });
-    };
+    var html = '<div style="font-size:13.5px;font-weight:650;margin-bottom:4px">' + esc(t("diagExported")) + '</div>' +
+      '<div style="font-family:var(--mono);font-size:11.5px;word-break:break-all;color:var(--text-2);margin-bottom:8px">' + esc(path) + '</div>' +
+      '<div style="font-size:12.5px;color:var(--text-2);margin-bottom:10px">' + esc(fmtSize(size)) + ' · ' + esc(t("diagPrivacy")) + '</div>' +
+      '<pre class="sheet-pre">' + esc(line) + '</pre>';
+    openSheet(t("diagExport"), html, true);
     toast(t("diagExported"));
-  }).catch(function(e){
-    toast(t("diagExportFail") + String(e));
   });
 }
 
@@ -3919,7 +3725,6 @@ function renderSettings(d){
     expandSw.classList.toggle("on", !!d.expandExternal);
     expandSw.setAttribute("aria-checked", d.expandExternal ? "true" : "false");
   }
-  renderPolicyPreset(STATE.home || null);
 
   var card = document.getElementById("logs-card");
   if (!d.logs.length) {
@@ -4484,10 +4289,6 @@ document.getElementById("sheet-overlay").addEventListener("click", function(ev){
 document.getElementById("preset-grid").addEventListener("click", function(ev){
   var b = ev.target.closest("[data-preset]");
   if (b) setPreset(b.getAttribute("data-preset"));
-});
-document.getElementById("policy-preset-grid").addEventListener("click", function(ev){
-  var b = ev.target.closest("[data-policy]");
-  if (b) applyPolicyPreset(b.getAttribute("data-policy"));
 });
 document.getElementById("row-motion").addEventListener("click", function(){
   openPicker(t("motionLevel"), [
