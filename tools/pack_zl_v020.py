@@ -25,9 +25,9 @@ MOD = os.path.join(SRC_ROOT, "module/zloader")
 RUST = os.path.join(SRC_ROOT, "zloader")
 A64 = os.path.join(RUST, "target/aarch64-linux-android/release")
 ARM32 = os.path.join(RUST, "target/armv7-linux-androideabi/release")
-VER = "v0.5.4"
-PKG_VER = "v0.5.4"
-VCODE = "504"
+VER = "v0.5.5"
+PKG_VER = "v0.5.5"
+VCODE = "505"
 
 BINS = {
     "bin/zloader": f"{A64}/zloader",
@@ -1405,10 +1405,10 @@ check("v0.2.7 符号版本：want_ver 贯通字节查找与磁盘库扫描",
       and "fn versioned_dlsym(" in elf_prod and "libs: &[LoadedLib]" in elf_prod
       and "dlvsym" in elf_prod and "RTLD_NOLOAD" in elf_prod
       and "version_soname_is_safe" in elf_prod)
-check("v0.2.7-R2：versioned_dlsym 复用现成 libs，版本段判断在 scan 之后",
+check("v0.2.7-R2 / v0.5.5：versioned_dlsym 复用现成 libs，单双 @ 版本拆分后扫描",
       "versioned_dlsym(soname, &name, required_ver, libs)" in elf_prod
       and "let libs = loaded_libraries();" not in versioned_block
-      and versioned_block.index("scan_library_symbol(lib, name, want_ver)")
+      and versioned_block.index("scan_library_symbol(lib, base_name, effective_ver)")
           < versioned_block.index("parsed_has_version")
       and "saw_version_section |= parsed_has_version" in versioned_block)
 check("v0.2.7 私有导出记录默认/隐藏版本",
@@ -2568,15 +2568,31 @@ check("v0.5.3 README 三节齐全且无内部研发边界话术",
 _prop = open(os.path.join(MOD, "module.prop"), encoding="utf-8").read()
 _upd = open(os.path.join(SRC_ROOT, "update.json"), encoding="utf-8").read()
 _legacy_ver = "v0.5.2-" + "r2"
-check("v0.5.4 正式版：版本号统一 504 / v0.5.4，旧版串 0 残留",
-      "version=v0.5.4" in _prop and "versionCode=504" in _prop
-      and 'VER = "v0.5.4"' in open(os.path.join(SRC_ROOT, "tools/pack_zl_v020.py"), encoding="utf-8").read()
-      and 'PKG_VER = "v0.5.4"' in open(os.path.join(SRC_ROOT, "tools/pack_zl_v020.py"), encoding="utf-8").read()
-      and '"version": "v0.5.4"' in _upd and '"versionCode": 504' in _upd
-      and "/v0.5.4/ZLoader-Vega-v0.5.4.zip" in _upd
-      and 'RUNTIME_VERSION: &str = "v0.5.4"' in mon_src
-      and 'version:"v0.5.4"' in web
-      and "v0.5.3" not in _prop and "v0.5.3" not in _upd)
+check("v0.5.5 正式版：版本号统一 505 / v0.5.5，旧版串 0 残留",
+      "version=v0.5.5" in _prop and "versionCode=505" in _prop
+      and 'VER = "v0.5.5"' in open(os.path.join(SRC_ROOT, "tools/pack_zl_v020.py"), encoding="utf-8").read()
+      and 'PKG_VER = "v0.5.5"' in open(os.path.join(SRC_ROOT, "tools/pack_zl_v020.py"), encoding="utf-8").read()
+      and '"version": "v0.5.5"' in _upd and '"versionCode": 505' in _upd
+      and "/v0.5.5/ZLoader-Vega-v0.5.5.zip" in _upd
+      and 'RUNTIME_VERSION: &str = "v0.5.5"' in mon_src
+      and 'version:"v0.5.5"' in web
+      and "v0.5.4" not in _prop and "v0.5.4" not in _upd)
+check("v0.5.5：ELF 版本符号拆分、RELR 预校验与 20 槽 p50/p95 遥测",
+      "split_versioned_symbol" in open(os.path.join(RUST, "api/lsposed-loader/src/elf_loader.rs"), encoding="utf-8").read()
+      and "validate_relr_layout" in open(os.path.join(RUST, "api/lsposed-loader/src/elf_loader.rs"), encoding="utf-8").read()
+      and "INJECT_RING_CAP" in mon_src and "inject_samples=" in mon_src
+      and "inject_p50_us=" in mon_src and "inject_p95_us=" in mon_src)
+check("v0.5.5：启动 ANR 三振隔离、boot-heal v2 与持久化 quarantine.state",
+      "note_process_start" in open(os.path.join(RUST, "loader/userspace/src/loader.rs"), encoding="utf-8").read()
+      and "quarantine_suspect_ss_modules_on_boot" in mon_src
+      and "boot_heal_v2" in open(os.path.join(RUST, "loader/userspace/src/quarantine.rs"), encoding="utf-8").read()
+      and "parse_persisted_state" in open(os.path.join(RUST, "loader/userspace/src/quarantine.rs"), encoding="utf-8").read()
+      and "quarantine.state" in mon_src)
+check("v0.5.5：API 36+ linker 兼容标识与 WebUI 环境体检字段",
+      "linker_compat" in open(os.path.join(RUST, "loader/userspace/src/compat.rs"), encoding="utf-8").read()
+      and "api36+_ready" in open(os.path.join(RUST, "loader/userspace/src/compat.rs"), encoding="utf-8").read()
+      and "btn-health-check" in web and "openHealthCheck" in web
+      and "zRssKb" in web and "injectP50Us" in web)
 check("v0.5.3：单二进制常驻极简卸载助手入口在 Tokio/logger 之前",
       "umount::maybe_run_umount_worker()" in main_rs
       and main_rs.index("umount::maybe_run_umount_worker()") < main_rs.index("tokio::runtime::Builder")

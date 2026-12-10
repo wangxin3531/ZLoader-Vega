@@ -1,3 +1,12 @@
+## v0.5.5 稳定性收口与体检遥测 (versionCode=505)
+
+- **Android 16/17 Linker 适配**：`versioned_dlsym` 支持 `sym@@VER` / `sym@VER` 单双 `@` 拆分，`dlvsym` 使用基础符号名与内联版本；RELR 重定位表在应用前校验 `ent` 与 `table_sz` 对齐，异常布局直接拒绝，避免新 linker 下越界解析。
+- **崩溃与启动超时双感知**：保留崩溃计数隔离，新增同一 UID 30 秒内重复启动且未收到 `prss ok` 的启动 ANR 计数，三振后隔离非核心模块；system_server 单独记录上一轮实际模块清单，为开机自愈提供依据。
+- **开机自愈 v2**：只认 `watchdog_fired` / `boot_guard.tripped` 作为失败证据，显式忽略每次冷启都会被 post-fs-data 写成 1 的 `boot_guard.cnt`，避免正常开机误隔离；只隔离上一轮 system_server 加载过的非核心第三方模块，核心框架与非法模块 ID 始终跳过。`quarantine.state` 原子落盘并在守护启动时恢复，SIGUSR1 软刷同时清空隔离与待确认启动。
+- **冷启注入遥测**：最近 20 次注入耗时写入无锁环形缓冲，`runtime_state` 追加 `inject_samples` / `inject_p50_us` / `inject_p95_us`，保留原 `inject_avg_us`；概览与体检面板展示 p50/p95、ZLoader 常驻内存、线程数与 FD 数。
+- **WebUI 一键环境体检**：新增六张状态卡（eBPF/BTF、16 KB 页与二进制、零规则 SELinux、常驻功耗、冷启遥测、模块隔离清单），支持一键重置隔离；版本串同步 `v0.5.5`。
+- **版本与门禁**：`module.prop` / `update.json` / `README` 双语 / 打包脚本统一 `v0.5.5` / `505`；新增 v0.5.5 静态门禁，保持 5 张 BPF Map、0 条静态 sepolicy、BTI 与 A64 16 KB 对齐红线。
+
 ## v0.5.4 深度无痕与全局卸载例外 (versionCode=504)
 
 - **全局卸载例外清单**：新增 `umount_exclude.list`，Global 模式下 `BIT_UMOUNT` 改为反义例外位；eBPF 复用 `VAL_UMOUNT_ALL` + 同一 `ZYGOTE_PID` Map，零新增 Map / 线程 / 位标志。Custom 仍为纳入语义，Global 为排除语义，热重载、播种、scope.sock、runtime_state 四处同源刷新。

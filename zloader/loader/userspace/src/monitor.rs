@@ -55,7 +55,7 @@ const BOOTLOOP_DETECT_THRESHOLD: usize = 3;
 // 非主动软重启的同批成对退出另用 3 秒防抖，避免一次重启被算成两次崩溃。
 const SOFT_REBOOT_GRACE_SECS: u64 = 20;
 const ZYGOTE_CRASH_PAIR_DEBOUNCE: Duration = Duration::from_secs(3);
-const RUNTIME_VERSION: &str = "v0.5.4";
+const RUNTIME_VERSION: &str = "v0.5.5";
 
 /// v0.5.3 R2：启动时读一次 sysconf(_SC_PAGESIZE)，之后只读缓存。
 static RUNTIME_PAGE_SIZE: OnceLock<u32> = OnceLock::new();
@@ -156,6 +156,16 @@ static UMOUNT_TIMED_COUNT: AtomicU64 = AtomicU64::new(0);
 /// v0.5.4：ptrace attach→detach 的注入窗口耗时，零锁零堆分配。
 static INJECT_TOTAL_US: AtomicU64 = AtomicU64::new(0);
 static INJECT_TIMED_COUNT: AtomicU64 = AtomicU64::new(0);
+/// v0.5.5：最近 20 次注入窗口样本；0 表示空槽，真实样本至少存 1。
+const INJECT_RING_CAP: usize = 20;
+static INJECT_RING: [AtomicU64; INJECT_RING_CAP] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+];
+static INJECT_RING_POS: AtomicUsize = AtomicUsize::new(0);
 
 /// v0.5.2：三态卸载模式。持久化在 `{state_dir}/umount.mode`，缺失/非法一律 fail-closed 到 Off。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -378,10 +388,11 @@ fn runtime_state_body(
     reload_count: usize, zn_modules: usize, btf: bool,
     umount_mode: &str, umount_scope: usize, umount_exclude_scope: usize,
     umount_checked: usize, umount_ok: usize,
-    umount_worker: &str, umount_avg_us: u64, inject_avg_us: u64, quarantined: usize,
+    umount_worker: &str, umount_avg_us: u64, inject_avg_us: u64,
+    inject_samples: usize, inject_p50_us: u64, inject_p95_us: u64, quarantined: usize,
 ) -> String {
     format!(
-        "version={RUNTIME_VERSION}\nmode={mode}\nloader_mode={loader_mode}\nbtf={}\npage_size={}\ncircuit_open={}\nscope_count={scope_count}\nzn_modules={zn_modules}\n{}crash_count={crash_count}\nlifecycle={lifecycle}\nnested_zygote_skipped={nested_zygote_skipped}\nreload_count={reload_count}\numount_mode={umount_mode}\numount_scope={umount_scope}\numount_exclude_scope={umount_exclude_scope}\numount_checked={umount_checked}\numount_ok={umount_ok}\numount_worker={umount_worker}\numount_avg_us={umount_avg_us}\ninject_avg_us={inject_avg_us}\nquarantined_count={quarantined}\nupdated_at={}\n",
+        "version={RUNTIME_VERSION}\nmode={mode}\nloader_mode={loader_mode}\nbtf={}\npage_size={}\ncircuit_open={}\nscope_count={scope_count}\nzn_modules={zn_modules}\n{}crash_count={crash_count}\nlifecycle={lifecycle}\nnested_zygote_skipped={nested_zygote_skipped}\nreload_count={reload_count}\numount_mode={umount_mode}\numount_scope={umount_scope}\numount_exclude_scope={umount_exclude_scope}\numount_checked={umount_checked}\numount_ok={umount_ok}\numount_worker={umount_worker}\numount_avg_us={umount_avg_us}\ninject_avg_us={inject_avg_us}\ninject_samples={inject_samples}\ninject_p50_us={inject_p50_us}\ninject_p95_us={inject_p95_us}\nquarantined_count={quarantined}\nupdated_at={}\n",
         if btf { 1 } else { 0 }, runtime_page_size(), if circuit { 1 } else { 0 }, telem_line(), unix_epoch()
     )
 }
@@ -392,6 +403,7 @@ pub(crate) fn publish_runtime_state() {
     let loader_mode = if loader::use_elf_loader_enabled() { "elf_loader" } else { "default" };
     let circuit = CIRCUIT_OPEN.load(Ordering::Relaxed);
     let crash_count = CRASH_COUNT.load(Ordering::Relaxed);
+    let (inject_samples, inject_p50_us, inject_p95_us) = inject_percentiles_us();
     let body = runtime_state_body(
         mode, loader_mode, circuit, crash_count, current_scope_count(),
         &lifecycle_value(), NESTED_ZYGOTE_SKIPPED.load(Ordering::Relaxed),
@@ -404,6 +416,9 @@ pub(crate) fn publish_runtime_state() {
         crate::umount::umount_worker_mode().label(),
         umount_avg_us(),
         inject_avg_us(),
+        inject_samples,
+        inject_p50_us,
+        inject_p95_us,
         crate::quarantine::count(),
     );
     write_atomic(&format!("{}/runtime_state", state_dir()), &body);
@@ -1348,6 +1363,28 @@ pub(crate) fn note_umount_success(count: usize) {
 pub(crate) fn note_inject_avg_us(elapsed_us: u64) {
     INJECT_TOTAL_US.fetch_add(elapsed_us, Ordering::Relaxed);
     INJECT_TIMED_COUNT.fetch_add(1, Ordering::Relaxed);
+    let idx = INJECT_RING_POS.fetch_add(1, Ordering::Relaxed) % INJECT_RING_CAP;
+    INJECT_RING[idx].store(elapsed_us.max(1), Ordering::Relaxed);
+}
+
+/// v0.5.5：从 20 槽环形缓冲取样本数、p50、p95；零锁读取，槽位可能被并发覆盖。
+pub(crate) fn inject_percentiles_us() -> (usize, u64, u64) {
+    let mut buf = [0u64; INJECT_RING_CAP];
+    let mut n = 0usize;
+    for slot in &INJECT_RING {
+        let v = slot.load(Ordering::Relaxed);
+        if v > 0 {
+            buf[n] = v;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return (0, 0, 0);
+    }
+    buf[..n].sort_unstable();
+    let p50 = buf[(n - 1) * 50 / 100];
+    let p95 = buf[(n - 1) * 95 / 100];
+    (n, p50, p95)
 }
 
 pub(crate) fn inject_avg_us() -> u64 {
@@ -3235,6 +3272,14 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
     refresh_umount_mode();
     refresh_umount_manifest();
 
+    // v0.5.5：开机自愈 v2。上一轮若触发 boot guard/watchdog，则只隔离
+    // system_server 上次实际加载的非核心第三方模块，不碰核心框架。
+    let healed_ss = crate::quarantine::quarantine_suspect_ss_modules_on_boot();
+    crate::loader::tlog(format!(
+        "[boot-heal-v2] quarantined ss suspects: {}",
+        if healed_ss.is_empty() { "none".to_string() } else { healed_ss.join(",") }
+    ));
+
     // v1.0.5：Pre-flight 体检先落盘，再碰 eBPF。
     // 后面任何一步失败（内核缺 CONFIG、符号对不上、SDK 不支持），
     // 用户都能在 compat_check.log 里看到完整上下文，而不是只有一句英文报错。
@@ -4433,15 +4478,16 @@ mod runtime_state_tests {
     fn runtime_state_formats_lifecycle_and_reload_counters() {
         let body = runtime_state_body(
             "tracepoint", "elf_loader", false, 2, 7, LIFECYCLE_LATE_LOAD, 3, 4, 1, true,
-            "custom", 2, 0, 11, 9, "persistent", 123, 0, 1,
+            "custom", 2, 0, 11, 9, "persistent", 123, 0, 4, 30, 50, 1,
         );
         for line in [
-            "version=v0.5.4", "mode=tracepoint", "loader_mode=elf_loader", "btf=1",
+            "version=v0.5.5", "mode=tracepoint", "loader_mode=elf_loader", "btf=1",
             "circuit_open=0", "scope_count=7", "zn_modules=1", "crash_count=2",
             "lifecycle=late_load", "nested_zygote_skipped=3", "reload_count=4",
             "umount_mode=custom", "umount_scope=2", "umount_exclude_scope=0",
             "umount_checked=11", "umount_ok=9",
             "umount_worker=persistent", "umount_avg_us=123", "inject_avg_us=0",
+            "inject_samples=4", "inject_p50_us=30", "inject_p95_us=50",
             "quarantined_count=1",
         ] {
             assert!(body.lines().any(|l| l == line), "missing {line}: {body}");
@@ -4453,13 +4499,13 @@ mod runtime_state_tests {
         for mode in ["fexit", "kretprobe"] {
             let exact = runtime_state_body(
                 mode, "default", false, 0, 0, LIFECYCLE_ACTIVE, 0, 0, 0, true,
-                "off", 0, 0, 0, 0, "idle", 0, 0, 0,
+                "off", 0, 0, 0, 0, "idle", 0, 0, 0, 0, 0, 0,
             );
             assert!(exact.lines().any(|l| l == format!("mode={mode}")), "missing mode={mode}: {exact}");
         }
         let open = runtime_state_body(
             "uprobe_fallback", "default", true, 9, 0, LIFECYCLE_CIRCUIT_OPEN, 0, 1, 0, false,
-            "global", 0, 3, 0, 0, "fork", 77, 42, 0,
+            "global", 0, 3, 0, 0, "fork", 77, 42, 3, 40, 70, 0,
         );
         assert!(open.contains("circuit_open=1"));
         assert!(open.contains("lifecycle=circuit_open"));
@@ -4468,12 +4514,30 @@ mod runtime_state_tests {
         assert!(open.lines().any(|l| l == "umount_avg_us=77"));
         assert!(open.lines().any(|l| l == "umount_exclude_scope=3"));
         assert!(open.lines().any(|l| l == "inject_avg_us=42"));
+        assert!(open.lines().any(|l| l == "inject_samples=3"));
+        assert!(open.lines().any(|l| l == "inject_p50_us=40"));
+        assert!(open.lines().any(|l| l == "inject_p95_us=70"));
         let uprobe = runtime_state_body(
             "uprobe", "default", false, 0, 0, LIFECYCLE_ACTIVE, 0, 0, 0, true,
-            "off", 0, 0, 0, 0, "idle", 0, 0, 0,
+            "off", 0, 0, 0, 0, "idle", 0, 0, 0, 0, 0, 0,
         );
         assert!(uprobe.lines().any(|l| l == "mode=uprobe"));
         assert!(uprobe.lines().any(|l| l == "btf=1"));
+    }
+
+    #[test]
+    fn inject_percentiles_computes_p50_and_p95() {
+        for slot in &INJECT_RING {
+            slot.store(0, Ordering::Relaxed);
+        }
+        INJECT_RING_POS.store(0, Ordering::Relaxed);
+        for v in 1..=20u64 {
+            note_inject_avg_us(v * 10);
+        }
+        let (n, p50, p95) = inject_percentiles_us();
+        assert_eq!(n, 20);
+        assert_eq!(p50, 100, "sorted 10..200, index 9 must be 100");
+        assert_eq!(p95, 190, "index 18 must be 190");
     }
 
     #[test]

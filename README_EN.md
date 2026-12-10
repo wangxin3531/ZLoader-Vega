@@ -39,15 +39,19 @@ and recorded in `primary_framework.id`.
    `sepolicy.rule` always has zero active static rules. Shared boot logic lives
    in `bin/common_lib.sh`, and event-driven `unmap_uprobes` avoids re-attaching
    global sys_exit.
-6. **Per-module quarantine and compatibility fallback (v0.5.2)**: the in-memory
+6. **Per-module quarantine, startup ANR, and boot heal (v0.5.5)**: the in-memory
    `ModuleQuarantine` trips after three consecutive failures per
    `(module_id, uid)`, with core frameworks accounted separately and never
-   quarantined. `runtime_state` exposes `quarantined_count`; `SIGUSR1` clears
-   it. Missing 32/64 ABI payloads are skipped quietly with a debug line;
+   quarantined. Repeated starts of the same UID within 30 seconds without
+   `prss ok` accumulate startup ANR and trip after three strikes. After
+   `watchdog_fired` / `boot_guard.tripped`, only non-core modules previously
+   loaded by system_server are quarantined; `quarantine.state` is persisted
+   atomically and `SIGUSR1` clears it. Missing 32/64 ABI payloads are skipped quietly with a debug line;
    companion I/O uses bounded 500 ms peek / 1500 ms request timeouts; cold-start
    injection uses `MAX_INFLIGHT_INJECT=4` and strict per-PID deduplication.
 7. **Low overhead and full self-verification**: always five eBPF maps (four
-   explicit + aya-log), `BOOT_CFG_SIZE == 4168`, no background polling thread,
+   explicit + aya-log); the last 20 cold-start injection latencies expose
+   p50/p95, `BOOT_CFG_SIZE == 4168`, no background polling thread,
    and zero extra wakeups during a 10-second idle window. The 26-file module
    package is fully covered by `verify.sha256` (22 payload files) and
    `verify.meta.sha256` (2 `META-INF` bootstrap files), verified byte-for-byte
@@ -100,7 +104,7 @@ Release artifacts and history:
 
 ## Installation and usage
 
-1. Flash `ZLoader-Vega-v0.5.4.zip` in KernelSU / SukiSU / APatch / Magisk.
+1. Flash `ZLoader-Vega-v0.5.5.zip` in KernelSU / SukiSU / APatch / Magisk.
    After reboot, `post-fs-data.sh` deploys the payload and starts the daemon.
 2. Open the module WebUI and select apps by package name or UID in "Scope".
    With no selection the default is `off`; no process mount namespace is touched.
@@ -117,7 +121,7 @@ cd zloader
 ZL_CARGO_BIN=/path/to/cargo bash scripts/build_linux.sh all release
 ZL_CARGO_BIN=/path/to/cargo bash scripts/build_armv7_linux.sh
 cd ..
-python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.4.zip
+python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.5.zip
 ```
 
 The build requires the Android NDK, Rust nightly, and `bpf-linker`. SHA-256

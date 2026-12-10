@@ -23,6 +23,11 @@ use common::zygote::{self, ArgCheck};
 /// ARM64 BTI 能力位：Linux `HWCAP2_BTI` 是第 17 位（`1 << 17`）。
 pub const HWCAP2_BTI: u64 = 1 << 17;
 
+/// 读取整型 Android 属性；缺失或非数字返回 None。
+fn prop_u32(key: &str) -> Option<u32> {
+    getprop(key).trim().parse::<u32>().ok()
+}
+
 /// 纯判定函数，单测可注入任意 HWCAP2 值。
 pub fn bti_from_hwcap2(hwcap2: u64) -> bool {
     hwcap2 & HWCAP2_BTI != 0
@@ -255,6 +260,8 @@ pub fn detect_pac_of(path: &str, offset: u64) -> PacMode {
 /// 返回 `PacMode` 以外的信息都只进文件；调用方不需要解析。
 pub fn begin() {
     let sdk = zygote::sdk_version();
+    let api_level = prop_u32("ro.build.version.sdk").unwrap_or(0);
+    let linker_note = if api_level >= 36 { "api36+_ready" } else { "standard" };
     let (z64, z32) = running_zygotes();
     let has32 = std::path::Path::new("/system/lib/libandroid_runtime.so").exists();
 
@@ -281,11 +288,12 @@ pub fn begin() {
     };
 
     let text = format!(
-        "=== ZLoader-Vega v0.5.4 · Pre-flight 体检 ===\n\
+        "=== ZLoader-Vega v0.5.5 · Pre-flight 体检 ===\n\
          time          : {}\n\
          device        : {} {}\n\
          soc           : {} / {} / {}\n\
          android sdk   : {}\n\
+         linker_compat : {linker_note} (sdk={api_level})\n\
          kernel        : {}\n\
          page size     : {}\n\
          arm64 bti     : {}\n\

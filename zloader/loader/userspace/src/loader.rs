@@ -2986,6 +2986,9 @@ fn dump_bridge_trace(
         // inject.log。状态透明不依赖 debug.flag，默认路径也能看到 ✓/✗。
         update_module_status(text);
         if let Some(uid) = uid {
+            if text.contains("prss ok") {
+                crate::quarantine::clear_pending_start(uid);
+            }
             for notice in crate::quarantine::note_trace(tracee.pid.as_raw(), text, uid) {
                 if notice.newly_quarantined {
                     tlog(format!(
@@ -3826,6 +3829,22 @@ fn non_comment_lines(text: &str) -> usize {
         .count()
 }
 
+/// 把作用域过滤后的清单转成去重模块 ID 列表，供隔离/启动 ANR 记录使用。
+fn module_ids_from_text(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let module = line.trim();
+        if module.is_empty() || module.starts_with('#')
+            || !module.bytes().any(|b| b.is_ascii_alphanumeric()) {
+            continue;
+        }
+        if !out.iter().any(|old| old == module) {
+            out.push(module.to_string());
+        }
+    }
+    out
+}
+
 /// 把实际下发的模块清单压成日志摘要，避免 `mods_count` 只有数字时无法定位
 /// 具体是哪个第三方模块进了目标进程。最多展示 4 个 ID，其余用 `+N` 省略。
 fn module_ids_summary(text: &str) -> String {
@@ -4662,6 +4681,14 @@ pub fn handle_proc(pid: i32, config: &BridgeConfig, stop_ms: u32) -> Result<()> 
         return Ok(());
     }
 
+    let filtered_mods = filter_modules_for_process_cached(&pkg, real_uid, is_server);
+    let mod_ids = module_ids_from_text(&filtered_mods);
+    if is_server && real_uid == 1000 {
+        crate::quarantine::record_system_server_modules(&mod_ids);
+    } else {
+        crate::quarantine::note_process_start(real_uid, &mod_ids);
+    }
+
     if is_32bit(pid) {
         if let Err(err) = load_bridge_32(&tracee, config) {
             let _ = tracee.set_regs(&backup);
@@ -4805,6 +4832,13 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
         }
         tlog(format!("[{pid}] skip empty_dispatch: uid={uid} pkg={pkg}"));
         return Ok(());
+    }
+
+    let mod_ids = module_ids_from_text(&filtered_mods);
+    if is_server && uid == 1000 {
+        crate::quarantine::record_system_server_modules(&mod_ids);
+    } else {
+        crate::quarantine::note_process_start(uid, &mod_ids);
     }
 
     let pkg_c = CString::new(pkg.as_str()).map_err(|_| anyhow!("包名含 NUL"))?;

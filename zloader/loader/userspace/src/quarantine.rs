@@ -7,11 +7,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 pub(crate) const FAILURE_THRESHOLD: u32 = 3;
 const MAX_KEYS: usize = 2048;
 const MAX_TRACE_EVENTS: usize = 4096;
+const MAX_PENDING_STARTS: usize = 128;
+const PENDING_START_WINDOW_SECS: u64 = 30;
+
+/// v0.5.5：同一 UID 的最近一次冷启疑点（epoch 秒 + 当时实际注入的模块 ID）。
+type AnrTracker = HashMap<u32, (u64, Vec<String>)>;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Key {
@@ -37,6 +43,8 @@ struct State {
     core_streak: HashMap<String, u32>,
     trace_events: HashSet<(i32, u64)>,
     process_failures: HashSet<(i32, String)>,
+    /// v0.5.5：启动 ANR 双感知；只保留最近 128 个 UID，避免无限增长。
+    pending_starts: AnrTracker,
 }
 
 #[derive(Default)]
@@ -58,6 +66,64 @@ fn now_epoch() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// v0.5.5：隔离状态持久化文件与 system_server 上次模块清单。
+fn quarantine_state_path() -> String {
+    format!("{}/quarantine.state", crate::monitor::state_dir())
+}
+
+
+/// 只做原子替换：先写同目录临时文件，再 rename；失败不 panic，下一次变更再试。
+fn write_atomic(path: &str, body: &str) {
+    if let Some(parent) = Path::new(path).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = format!("{path}.tmp");
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+fn boot_guard_triggered_at(base: &Path) -> bool {
+    // post-fs-data.sh 在每次冷启动都会把 boot_guard.cnt 写成 1，作为“本次
+    // 启动尚未完成”的临时标记；若直接按 cnt>=1 判定，正常开机也会误隔离
+    // system_server 的第三方模块。这里只认真正失败留下的 tripped/watchdog。
+    base.join("watchdog_fired").exists() || base.join("boot_guard.tripped").exists()
+}
+
+/// 仅在已持有 state 锁时更新失败计数；不做持久化，由调用方统一落盘。
+fn note_failure_locked(
+    state: &mut State, module: &str, uid: u32, reason: &str,
+) -> Option<QuarantineNotice> {
+    if uid == 0 || !module_id_is_safe(module) || is_core_framework_id(module) {
+        return None;
+    }
+    let key = Key { module: module.to_string(), uid };
+    if !state.entries.contains_key(&key) && state.entries.len() >= MAX_KEYS {
+        return None;
+    }
+    let module_streak = state.module_streak.entry(module.to_string()).or_insert(0);
+    *module_streak = module_streak.saturating_add(1);
+
+    let entry = state.entries.entry(key).or_default();
+    if entry.failures == 0 {
+        entry.first_failed_at = now_epoch();
+    }
+    entry.failures = entry.failures.saturating_add(1);
+    entry.last_failed_at = now_epoch();
+    entry.reason = reason.to_string();
+    let newly_quarantined = !entry.quarantined && entry.failures >= FAILURE_THRESHOLD;
+    if newly_quarantined {
+        entry.quarantined = true;
+    }
+    Some(QuarantineNotice {
+        module: module.to_string(),
+        uid,
+        failures: entry.failures,
+        newly_quarantined,
+        reason: reason.to_string(),
+    })
 }
 
 pub(crate) fn module_id_is_safe(id: &str) -> bool {
@@ -163,31 +229,11 @@ impl ModuleQuarantine {
             *guard.core_streak.entry(module.to_string()).or_insert(0) += 1;
             return None;
         }
-        let key = Key { module: module.to_string(), uid };
-        if !guard.entries.contains_key(&key) && guard.entries.len() >= MAX_KEYS {
-            return None;
+        let notice = note_failure_locked(&mut guard, module, uid, reason);
+        if notice.is_some() {
+            self.persist_locked(&guard);
         }
-        let module_streak = guard.module_streak.entry(module.to_string()).or_insert(0);
-        *module_streak = module_streak.saturating_add(1);
-
-        let entry = guard.entries.entry(key).or_default();
-        if entry.failures == 0 {
-            entry.first_failed_at = now_epoch();
-        }
-        entry.failures = entry.failures.saturating_add(1);
-        entry.last_failed_at = now_epoch();
-        entry.reason = reason.to_string();
-        let newly_quarantined = !entry.quarantined && entry.failures >= FAILURE_THRESHOLD;
-        if newly_quarantined {
-            entry.quarantined = true;
-        }
-        Some(QuarantineNotice {
-            module: module.to_string(),
-            uid,
-            failures: entry.failures,
-            newly_quarantined,
-            reason: reason.to_string(),
-        })
+        notice
     }
 
     /// 成功一次立即清掉该 `(module, uid)` 的连续失败计数；已熔断的锁存项
@@ -288,7 +334,107 @@ impl ModuleQuarantine {
         guard.core_streak.clear();
         guard.trace_events.clear();
         guard.process_failures.clear();
+        guard.pending_starts.clear();
+        self.persist_locked(&guard);
         count
+    }
+
+    /// v0.5.5：只落盘已隔离项；空列表写空文件，原子覆盖，绝不删文件。
+    fn persist_locked(&self, state: &State) {
+        let mut body = String::new();
+        for (key, entry) in &state.entries {
+            if !entry.quarantined {
+                continue;
+            }
+            let reason = entry.reason.replace('|', "_");
+            body.push_str(&format!(
+                "module={}|uid={}|reason={}|failures={}|ts={}\n",
+                key.module, key.uid, reason, entry.failures, entry.last_failed_at
+            ));
+        }
+        write_atomic(&quarantine_state_path(), &body);
+    }
+
+    /// v0.5.5：同一 UID 30 秒内再次冷启且上次未收到 `prss ok`，把上次注入的
+    /// 非核心第三方模块记一次 `startup_anr`。首次启动只登记疑点，不误伤。
+    fn note_process_start_at(
+        &self, uid: u32, modules: &[String], now: u64,
+    ) -> Vec<QuarantineNotice> {
+        if uid < 10_000 {
+            return Vec::new();
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        if let Some((prev_ts, prev_modules)) = guard.pending_starts.get(&uid).cloned() {
+            if now.saturating_sub(prev_ts) <= PENDING_START_WINDOW_SECS {
+                for module in prev_modules {
+                    if !module_id_is_safe(&module) || is_core_framework_id(&module) {
+                        continue;
+                    }
+                    if let Some(notice) = note_failure_locked(&mut guard, &module, uid, "startup_anr") {
+                        out.push(notice);
+                    }
+                }
+            }
+        }
+        let modules: Vec<String> = modules
+            .iter()
+            .filter(|m| module_id_is_safe(m) && !is_core_framework_id(m))
+            .cloned()
+            .collect();
+        if guard.pending_starts.len() >= MAX_PENDING_STARTS && !guard.pending_starts.contains_key(&uid) {
+            if let Some(oldest) = guard.pending_starts
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(uid, _)| *uid)
+            {
+                guard.pending_starts.remove(&oldest);
+            }
+        }
+        guard.pending_starts.insert(uid, (now, modules));
+        if !out.is_empty() {
+            self.persist_locked(&guard);
+        }
+        out
+    }
+
+    pub(crate) fn note_process_start(&self, uid: u32, modules: &[String]) -> Vec<QuarantineNotice> {
+        self.note_process_start_at(uid, modules, now_epoch())
+    }
+
+    pub(crate) fn clear_pending_start(&self, uid: u32) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending_starts.remove(&uid);
+    }
+
+    /// v0.5.5：开机自愈 v2。只隔离上次 system_server 实际加载的非核心模块。
+    fn quarantine_suspect_ss_modules_on_boot_at(
+        &self, base: &Path, boot_guard: bool,
+    ) -> Vec<String> {
+        if !boot_guard {
+            return Vec::new();
+        }
+        let text = std::fs::read_to_string(base.join("ss_last_modules.list")).unwrap_or_default();
+        let suspects: Vec<String> = text
+            .lines()
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && module_id_is_safe(m) && !is_core_framework_id(m))
+            .map(str::to_string)
+            .collect();
+        if suspects.is_empty() {
+            return Vec::new();
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for module in &suspects {
+            let entry = guard.entries.entry(Key { module: module.clone(), uid: 1000 }).or_default();
+            entry.quarantined = true;
+            entry.failures = entry.failures.max(FAILURE_THRESHOLD);
+            entry.reason = "boot_heal_v2".to_string();
+            entry.first_failed_at = if entry.first_failed_at == 0 { now_epoch() } else { entry.first_failed_at };
+            entry.last_failed_at = now_epoch();
+        }
+        self.persist_locked(&guard);
+        suspects
     }
 
     pub(crate) fn is_quarantined_in_list(&self, text: &str, uid: u32) -> String {
@@ -316,8 +462,57 @@ impl ModuleQuarantine {
 
 static GLOBAL_QUARANTINE: OnceLock<Mutex<ModuleQuarantine>> = OnceLock::new();
 
+/// 解析持久化隔离状态；只恢复 quarantined 条目，非法/核心模块一律丢弃。
+fn parse_persisted_state(text: &str) -> State {
+    let mut state = State::default();
+    for line in text.lines() {
+        let mut module = None;
+        let mut uid = None;
+        let mut reason = None;
+        let mut failures = 0u32;
+        let mut ts = 0u64;
+        for field in line.split('|') {
+            let Some((key, value)) = field.split_once('=') else { continue };
+            match key {
+                "module" => module = Some(value.to_string()),
+                "uid" => uid = value.parse::<u32>().ok(),
+                "reason" => reason = Some(value.to_string()),
+                "failures" => failures = value.parse::<u32>().unwrap_or(0),
+                "ts" => ts = value.parse::<u64>().unwrap_or(0),
+                _ => {}
+            }
+        }
+        let (Some(module), Some(uid)) = (module, uid) else { continue };
+        if !module_id_is_safe(&module) || is_core_framework_id(&module) || (uid < 10_000 && uid != 1000) {
+            continue;
+        }
+        if state.entries.len() >= MAX_KEYS {
+            break;
+        }
+        state.entries.insert(
+            Key { module, uid },
+            QuarantineEntry {
+                failures: failures.max(FAILURE_THRESHOLD),
+                quarantined: true,
+                reason: reason.unwrap_or_else(|| "persisted".to_string()),
+                first_failed_at: ts,
+                last_failed_at: ts,
+            },
+        );
+    }
+    state
+}
+
 fn global() -> &'static Mutex<ModuleQuarantine> {
-    GLOBAL_QUARANTINE.get_or_init(|| Mutex::new(ModuleQuarantine::default()))
+    GLOBAL_QUARANTINE.get_or_init(|| {
+        #[cfg(not(test))]
+        let state = std::fs::read_to_string(quarantine_state_path())
+            .map(|text| parse_persisted_state(&text))
+            .unwrap_or_default();
+        #[cfg(test)]
+        let state = State::default();
+        Mutex::new(ModuleQuarantine { state: Mutex::new(state) })
+    })
 }
 
 pub(crate) fn note_trace(pid: i32, text: &str, uid: u32) -> Vec<QuarantineNotice> {
@@ -346,6 +541,41 @@ pub(crate) fn reset() -> usize {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .reset()
+}
+
+pub(crate) fn note_process_start(uid: u32, modules: &[String]) -> Vec<QuarantineNotice> {
+    global()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .note_process_start(uid, modules)
+}
+
+pub(crate) fn clear_pending_start(uid: u32) {
+    global()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear_pending_start(uid)
+}
+
+fn record_system_server_modules_at(base: &Path, modules: &[String]) {
+    let body = modules
+        .iter()
+        .filter(|m| module_id_is_safe(m) && !is_core_framework_id(m))
+        .map(|m| format!("{m}\n"))
+        .collect::<String>();
+    write_atomic(&format!("{}/ss_last_modules.list", base.display()), &body);
+}
+
+pub(crate) fn record_system_server_modules(modules: &[String]) {
+    record_system_server_modules_at(Path::new(crate::monitor::state_dir()), modules);
+}
+
+pub(crate) fn quarantine_suspect_ss_modules_on_boot() -> Vec<String> {
+    let base = Path::new(crate::monitor::state_dir());
+    global()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .quarantine_suspect_ss_modules_on_boot_at(base, boot_guard_triggered_at(base))
 }
 
 #[cfg(test)]
@@ -489,5 +719,80 @@ mod tests {
         assert!(q.note_failure("../bad", 10123, "dlopen").is_none());
         assert!(q.note_failure("demo", 0, "dlopen").is_none());
         assert_eq!(q.count(), 0);
+    }
+
+    #[test]
+    fn startup_anr_quarantines_after_repeated_unconfirmed_starts() {
+        let q = ModuleQuarantine::default();
+        let modules = vec!["demo".to_string(), "LSPosed".to_string(), "zloader".to_string()];
+        for ts in 100..=103 {
+            let _ = q.note_process_start_at(10123, &modules, ts);
+        }
+        assert!(q.is_quarantined("demo", 10123), "third repeated startup must latch");
+        assert!(!q.is_quarantined("LSPosed", 10123), "core framework must never latch");
+        assert!(!q.is_quarantined("zloader", 10123), "loader itself must never latch");
+        assert_eq!(q.count(), 1);
+    }
+
+    #[test]
+    fn clear_pending_start_prevents_false_anr() {
+        let q = ModuleQuarantine::default();
+        let modules = vec!["demo".to_string()];
+        for ts in 100..=105 {
+            let _ = q.note_process_start_at(10123, &modules, ts);
+            q.clear_pending_start(10123);
+        }
+        assert!(!q.is_quarantined("demo", 10123), "confirmed starts must not accumulate ANR");
+        assert_eq!(q.count(), 0);
+    }
+
+    #[test]
+    fn persisted_quarantine_state_is_parsed_without_core_or_bad_entries() {
+        let state = parse_persisted_state(
+            "module=demo|uid=10123|reason=startup_anr|failures=3|ts=100\n\
+             module=LSPosed|uid=1000|reason=entry_panic|failures=9|ts=101\n\
+             module=../../bad|uid=10124|reason=x|failures=3|ts=102\n"
+        );
+        assert_eq!(state.entries.len(), 1);
+        let key = Key { module: "demo".to_string(), uid: 10123 };
+        let entry = state.entries.get(&key).expect("valid entry restored");
+        assert!(entry.quarantined);
+        assert_eq!(entry.reason, "startup_anr");
+        assert_eq!(entry.last_failed_at, 100);
+    }
+
+    #[test]
+    fn boot_heal_v2_ignores_plain_boot_counter() {
+        let base = std::env::temp_dir().join(format!(
+            "zl_v055_cntonly_{}_{}", std::process::id(), now_epoch()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("boot_guard.cnt"), "1\n").unwrap();
+        assert!(!boot_guard_triggered_at(&base), "普通冷启动计数绝不触发自愈");
+        std::fs::write(base.join("boot_guard.tripped"), "reason=boot_failed_once\n").unwrap();
+        assert!(boot_guard_triggered_at(&base), "tripped 才是失败证据");
+        std::fs::write(base.join("watchdog_fired"), "1\n").unwrap();
+        assert!(boot_guard_triggered_at(&base), "watchdog 也是失败证据");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn boot_heal_v2_quarantines_only_non_core_ss_modules() {
+        let q = ModuleQuarantine::default();
+        let dir = std::env::temp_dir().join(format!(
+            "zl_v055_boot_heal_{}_{}", std::process::id(), now_epoch()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("ss_last_modules.list"),
+            "LSPosed\nvector_zd\ndemo\nother\n",
+        ).unwrap();
+        let healed = q.quarantine_suspect_ss_modules_on_boot_at(&dir, true);
+        assert_eq!(healed, vec!["demo".to_string(), "other".to_string()]);
+        assert!(q.is_quarantined("demo", 1000));
+        assert!(q.is_quarantined("other", 1000));
+        assert!(!q.is_quarantined("LSPosed", 1000));
+        assert!(!q.is_quarantined("vector_zd", 1000));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

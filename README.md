@@ -32,13 +32,16 @@ specialize 阶段完成载荷装载；本身不是 Zygisk 实现，但提供
    补丁，否则日志记录 `sepolicy=skipped_not_needed`，静态 `sepolicy.rule`
    始终 0 条有效规则；公共启动逻辑集中在 `bin/common_lib.sh`，事件驱动
    `unmap_uprobes` 不重挂全局 sys_exit。
-6. **单模块隔离与兼容兜底（v0.5.2）**：内存态 `ModuleQuarantine` 按
+6. **单模块隔离、启动 ANR 与开机自愈（v0.5.5）**：`ModuleQuarantine` 按
    `(module_id, uid)` 连续 3 次失败熔断，核心框架严格分账、绝不连坐；
-   `runtime_state` 透出 `quarantined_count`，`SIGUSR1` 热重载清零。32/64
+   同一 UID 30 秒内重复启动且未收到 `prss ok` 累计启动 ANR，三振隔离；
+   `watchdog_fired` / `boot_guard.tripped` 后只隔离上一轮 system_server
+   的非核心模块，`quarantine.state` 原子落盘，`SIGUSR1` 热重载清零。32/64
    缺失 ABI 只记 debug 并安静跳过；companion 采用 500ms peek / 1500ms
    请求有界超时；冷启动注入使用 `MAX_INFLIGHT_INJECT=4` 有界并发与同一
    PID 严格去重。
-7. **低开销与全量自校验**：始终 5 张 eBPF Map（4 显式 + aya-log），
+7. **低开销与全量自校验**：始终 5 张 eBPF Map（4 显式 + aya-log）；
+   最近 20 次冷启注入耗时透出 p50/p95，
    `BOOT_CFG_SIZE == 4168`；无后台轮询线程，静置 10 秒零额外唤醒；
    模块包 26 文件全量覆盖 `verify.sha256`（22 载荷）与
    `verify.meta.sha256`（2 个 `META-INF` 引导文件），安装期逐字节复核。
@@ -90,7 +93,7 @@ ZLoader-Vega/
 ## 安装与使用
 
 1. 在 KernelSU / SukiSU / APatch / Magisk 中刷入
-   `ZLoader-Vega-v0.5.4.zip`，重启后由 `post-fs-data.sh` 部署载荷并启动守护进程。
+   `ZLoader-Vega-v0.5.5.zip`，重启后由 `post-fs-data.sh` 部署载荷并启动守护进程。
 2. 打开模块 WebUI，在「作用域」中按包名或 UID 选择应用；未选择时保持默认
    `off`，不会改动任何进程的 mount namespace。
 3. 需要无痕卸载时，在卸载页选择「自定义」或「全局卸载」。自定义模式只处理
@@ -104,7 +107,7 @@ cd zloader
 ZL_CARGO_BIN=/path/to/cargo bash scripts/build_linux.sh all release
 ZL_CARGO_BIN=/path/to/cargo bash scripts/build_armv7_linux.sh
 cd ..
-python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.4.zip
+python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.5.zip
 ```
 
 构建需要 Android NDK、Rust nightly 与 `bpf-linker`；模块包与源码包的

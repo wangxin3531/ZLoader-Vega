@@ -872,6 +872,15 @@ html[data-motion="reduced"] *::after{animation-duration:.01ms!important;animatio
 .hero-orb.running::after{content:"";position:absolute;width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 4px var(--ok-soft);animation:breathe 2s ease-in-out infinite}
 @keyframes breathe{50%{transform:scale(1.18);opacity:.7}}
 .hero-orb{position:relative}
+.health-grid{display:grid;gap:10px;padding:4px 0 84px}
+.health-grid .card{padding:14px}
+.health-title{display:flex;align-items:center;gap:8px;font-weight:600;margin-bottom:8px}
+.health-dot{width:8px;height:8px;border-radius:50%;background:#35c46a;box-shadow:0 0 0 3px rgba(53,196,106,.14)}
+.health-dot.warn{background:#f0a33a;box-shadow:0 0 0 3px rgba(240,163,58,.16)}
+.health-row{display:flex;justify-content:space-between;gap:12px;padding:4px 0;color:var(--muted,#8a8f98);font-size:13px}
+.health-row b{color:var(--text,#f1f5f9);font-weight:600}
+.health-q{font-family:ui-monospace,monospace;font-size:12px;word-break:break-all}
+.health-actions{margin-top:12px;display:flex;gap:10px}
 </style>
 
 </head>
@@ -886,7 +895,7 @@ html[data-motion="reduced"] *::after{animation-duration:.01ms!important;animatio
       </div>
     </div>
     <div class="top-actions">
-      <span class="ver-pill" id="ver-pill">v0.5.4</span>
+      <span class="ver-pill" id="ver-pill">v0.5.5</span>
       <button class="icon-btn" id="btn-refresh" aria-label="Refresh" title="Refresh">
         <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
       </button>
@@ -958,7 +967,7 @@ html[data-motion="reduced"] *::after{animation-duration:.01ms!important;animatio
 
     <div class="sec-head">
       <span class="sec-title" data-i18n="telemTitle">eBPF 遥测</span>
-      <span class="sec-meta" data-i18n="telemHint">内核侧聚合 · 零额外磁盘 I/O</span>
+      <button class="btn soft sm" id="btn-health-check" data-i18n="healthCheck">环境体检</button>
     </div>
     <div class="card telem-pad">
       <div class="telem-stats" id="telem-stats"></div>
@@ -1293,7 +1302,7 @@ var I18N = {
     aboutTitle:"关于作者", authorLine:"作者：wangxin3531 · 致谢 Mufanc",
     aboutDesc:"面向 Android 12–17 (ARM64/ARM32) 的轻量级 eBPF Zygote 注入与兼容框架，采用私有 ELF 加载器与单次开机熔断保护。",
     loading:"加载中...", saved:"已保存", writeFail:"写入失败：", badModuleId:"非法模块 ID",
-    loaderSwitched:"加载器档位已切换，请重启注入器生效", forceUprobeSwitched:"触发引擎档位已切换，请点击「重启注入器」生效", noBridge:"未检测到 KSU WebUI 桥接，当前为预览模式"
+    loaderSwitched:"加载器档位已切换，请重启注入器生效", forceUprobeSwitched:"触发引擎档位已切换，请点击「重启注入器」生效", healthCheck:"环境体检", healthCheckTitle:"一键环境体检", healthCheckLoading:"正在采集运行状态…", healthCheckFail:"体检失败：", healthCardEbpf:"eBPF 与 BTF", healthCardPage:"16 KB 页与二进制", healthCardSel:"SELinux 基线", healthCardPower:"常驻功耗基线", healthCardInject:"冷启遥测（最近 20 次）", healthCardQuarantine:"模块隔离清单", healthOk:"正常", healthWarn:"需关注", healthNoQuarantine:"暂无隔离模块", healthResetQuarantine:"重置隔离", healthResetDone:"已重置隔离状态", memLabel:"内存", threadsLabel:"线程", umountAvgShort:"卸载均值", injectAvgShort:"注入均值", injectP95Short:"p95", noBridge:"未检测到 KSU WebUI 桥接，当前为预览模式"
   },
   "zh-TW": {
     subtitle:"eBPF Zygote 注入框架",
@@ -1358,7 +1367,7 @@ var I18N = {
     aboutTitle:"關於作者", authorLine:"作者：wangxin3531 · 致謝 Mufanc",
     aboutDesc:"面向 Android 12–17 (ARM64/ARM32) 的輕量級 eBPF Zygote 注入與相容框架，採用私有 ELF 載入器與單次開機熔斷保護。",
     loading:"載入中...", saved:"已儲存", writeFail:"寫入失敗：", badModuleId:"無效模組 ID",
-    loaderSwitched:"載入器檔位已切換，請重啟注入器生效", forceUprobeSwitched:"觸發引擎檔位已切換，請點擊「重啟注入器」生效", noBridge:"未偵測到 KSU WebUI 橋接，目前為預覽模式"
+    loaderSwitched:"載入器檔位已切換，請重啟注入器生效", forceUprobeSwitched:"觸發引擎檔位已切換，請點擊「重啟注入器」生效", healthCheck:"環境體檢", healthCheckTitle:"一鍵環境體檢", healthCheckLoading:"正在收集執行狀態…", healthCheckFail:"體檢失敗：", healthCardEbpf:"eBPF 與 BTF", healthCardPage:"16 KB 頁與二進位", healthCardSel:"SELinux 基線", healthCardPower:"常駐功耗基準", healthCardInject:"冷啟遙測（最近 20 次）", healthCardQuarantine:"模組隔離清單", healthOk:"正常", healthWarn:"需注意", healthNoQuarantine:"暫無隔離模組", healthResetQuarantine:"重置隔離", healthResetDone:"已重置隔離狀態", memLabel:"記憶體", threadsLabel:"執行緒", umountAvgShort:"卸載均值", injectAvgShort:"注入均值", injectP95Short:"p95", noBridge:"未偵測到 KSU WebUI 橋接，目前為預覽模式"
   },
   "en": {
     subtitle:"eBPF Zygote Injection Framework",
@@ -1423,7 +1432,7 @@ var I18N = {
     aboutTitle:"About", authorLine:"Author: wangxin3531 · Credits: Mufanc",
     aboutDesc:"Lightweight eBPF Zygote injection and compatibility framework for Android 12–17 (ARM64/ARM32) with private ELF loader and single-boot guard.",
     loading:"Loading...", saved:"Saved", writeFail:"Write failed: ", badModuleId:"Invalid module ID",
-    loaderSwitched:"Loader mode updated; restart injector to apply", forceUprobeSwitched:"Trigger engine mode updated; tap Restart Injector to apply", noBridge:"KSU WebUI bridge not detected (preview mode)"
+    loaderSwitched:"Loader mode updated; restart injector to apply", forceUprobeSwitched:"Trigger engine mode updated; tap Restart Injector to apply", healthCheck:"Health Check", healthCheckTitle:"Environment Health Check", healthCheckLoading:"Collecting runtime state…", healthCheckFail:"Health check failed: ", healthCardEbpf:"eBPF & BTF", healthCardPage:"16 KB page & binary", healthCardSel:"SELinux baseline", healthCardPower:"Resident power baseline", healthCardInject:"Cold-start telemetry (last 20)", healthCardQuarantine:"Quarantined modules", healthOk:"OK", healthWarn:"Attention", healthNoQuarantine:"No quarantined modules", healthResetQuarantine:"Reset quarantine", healthResetDone:"Quarantine state reset", memLabel:"Memory", threadsLabel:"threads", umountAvgShort:"umount avg", injectAvgShort:"inject avg", injectP95Short:"p95", noBridge:"KSU WebUI bridge not detected (preview mode)"
   },
   "ja": {
     subtitle:"eBPF Zygote インジェクション基盤",
@@ -1488,7 +1497,7 @@ var I18N = {
     aboutTitle:"作者について", authorLine:"作者: wangxin3531 · 謝辞: Mufanc",
     aboutDesc:"Android 12–17 (ARM64/ARM32) 向け軽量 eBPF Zygote インジェクション基盤。プライベート ELF ローダーと起動保護を搭載。",
     loading:"読み込み中...", saved:"保存しました", writeFail:"書き込み失敗: ", badModuleId:"不正なモジュール ID",
-    loaderSwitched:"ローダー設定を変更しました。再起動で反映されます", forceUprobeSwitched:"トリガーモードを切り替えました。「インジェクター再起動」を押して適用してください", noBridge:"KSU WebUI ブリッジ未検出（プレビュー）"
+    loaderSwitched:"ローダー設定を変更しました。再起動で反映されます", forceUprobeSwitched:"トリガーモードを切り替えました。「インジェクター再起動」を押して適用してください", healthCheck:"環境診断", healthCheckTitle:"環境ヘルスチェック", healthCheckLoading:"実行状態を収集中…", healthCheckFail:"診断失敗: ", healthCardEbpf:"eBPF と BTF", healthCardPage:"16 KB ページとバイナリ", healthCardSel:"SELinux ベースライン", healthCardPower:"常駐消費電力ベースライン", healthCardInject:"コールドスタート計測（直近 20 回）", healthCardQuarantine:"隔離モジュール一覧", healthOk:"正常", healthWarn:"要注意", healthNoQuarantine:"隔離モジュールなし", healthResetQuarantine:"隔離をリセット", healthResetDone:"隔離状態をリセットしました", memLabel:"メモリ", threadsLabel:"スレッド", umountAvgShort:"アンマウント平均", injectAvgShort:"注入平均", injectP95Short:"p95", noBridge:"KSU WebUI ブリッジ未検出（プレビュー）"
   }
 };
 
@@ -1908,6 +1917,7 @@ function homeCmd(){
     "C=0; CM=; if [ -f $V/conflict.state ]; then CM=$(grep -m1 \"^modules=\" $V/conflict.state 2>/dev/null | cut -d= -f2-); if [ -n \"$CM\" ]; then C=1; fi; fi; " +
     "LM=0; if [ -f $V/use_system_linker.flag ]; then LM=1; fi; " +
     "TM=unknown; CS=0; SC=0; CC=0; LMD=elf_loader; LF=unknown; RC=0; NZ=0; UM=off; US=0; UO=0; UC=0; UE=0; IA=0; " +
+    "UA=0; UW=unknown; IS=0; IP50=0; IP95=0; ZRSS=0; ZTHR=0; ZFD=0; QC=0; PSZ=0; BTF=0; " +
     "if [ -f $V/runtime_state ]; then " +
       "TM=$(grep -m1 \"^mode=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
       "CS=$(grep -m1 \"^circuit_open=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
@@ -1924,14 +1934,28 @@ function homeCmd(){
       "UM=$(grep -m1 \"^umount_mode=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
       "UE=$(grep -m1 \"^umount_exclude_scope=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
       "IA=$(grep -m1 \"^inject_avg_us=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
+      "UA=$(grep -m1 \"^umount_avg_us=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
+      "UW=$(grep -m1 \"^umount_worker=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
+      "IS=$(grep -m1 \"^inject_samples=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
+      "IP50=$(grep -m1 \"^inject_p50_us=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
+      "IP95=$(grep -m1 \"^inject_p95_us=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
+      "QC=$(grep -m1 \"^quarantined_count=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
+      "PSZ=$(grep -m1 \"^page_size=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
+      "BTF=$(grep -m1 \"^btf=\" $V/runtime_state 2>/dev/null | cut -d= -f2-); " +
       "case \"$UM\" in custom|global) ;; *) UM=off ;; esac; " +
+    "fi; " +
+    "ZP=; set -- $(pidof zloader 2>/dev/null); ZP=$1; " +
+    "if [ -n \"$ZP\" ] && [ -r \"/proc/$ZP/status\" ]; then " +
+      "ZRSS=$(grep -m1 \"^VmRSS:\" \"/proc/$ZP/status\" 2>/dev/null | tr -dc '0-9'); " +
+      "ZTHR=$(grep -m1 \"^Threads:\" \"/proc/$ZP/status\" 2>/dev/null | tr -dc '0-9'); " +
+      "ZFD=$(ls \"/proc/$ZP/fd\" 2>/dev/null | wc -l | tr -dc '0-9'); " +
     "fi; " +
    "VE=$(grep -m1 \"^version=\" $M/module.prop 2>/dev/null | cut -d= -f2-); " +
     "UP=0; [ -f /dev/zloader-lsposed/use_uprobe.flag ] && UP=1; " +
     "FU=0; [ -f $V/force_uprobe.flag ] && FU=1; " +
     "FR=\"\"; [ -f $V/force_uprobe_fallback.reason ] && FR=$(head -n 1 $V/force_uprobe_fallback.reason 2>/dev/null | tr '|' '/'); " +
     "AR=64; [ -f /system/lib/libandroid_runtime.so ] && AR=32; " +
-    "echo \"OV|$P|$D|$W|$T|$BG|$BGT|$C|$CM|$LM|$TM|$CS|$SC|$CC|$LMD|$VE|$UP|$AR|$LF|$RC|$NZ|$TL|$US|$UO|$UC|$UM|$FU|$FR|$UE|$IA\"";
+    "echo \"OV|$P|$D|$W|$T|$BG|$BGT|$C|$CM|$LM|$TM|$CS|$SC|$CC|$LMD|$VE|$UP|$AR|$LF|$RC|$NZ|$TL|$US|$UO|$UC|$UM|$FU|$FR|$UE|$IA|$UA|$UW|$IS|$IP50|$IP95|$ZRSS|$ZTHR|$ZFD|$QC|$PSZ|$BTF\"";
 }
 
 function parseHome(out){
@@ -1939,11 +1963,14 @@ function parseHome(out){
     running:false, disabled:false, watchdog:false, trying:false,
     bootGuard:0, bootTrip:false, conflict:false, conflictMods:"",
     useSysFlag:false, mode:"unknown", circuit:false, scopeCount:0,
-    crashCount:0, loaderMode:"elf_loader", version:"v0.5.4", uprobe:false, arch:"64",
+    crashCount:0, loaderMode:"elf_loader", version:"v0.5.5", uprobe:false, arch:"64",
     lifecycle:"unknown", reloadCount:0, nestedSkipped:0,
     telemRaw:"", telem:parseTelem(""),
     umountScope:0, umountOk:0, umountChecked:0, umountMode:"off",
-    forceUprobe:false, forceUprobeReason:"", umountExcludeScope:0, injectAvgUs:0
+    forceUprobe:false, forceUprobeReason:"", umountExcludeScope:0, injectAvgUs:0,
+    umountAvgUs:0, umountWorker:"unknown", injectSamples:0, injectP50Us:0,
+    injectP95Us:0, zRssKb:0, zThreads:0, zFdCount:0, quarantinedCount:0,
+    pageSize:0, btf:false
   };
   (out || "").split("\n").forEach(function(l){
     if (l.indexOf("OV|") !== 0) return;
@@ -1962,7 +1989,7 @@ function parseHome(out){
     d.scopeCount = parseInt(f[11], 10) || 0;
     d.crashCount = parseInt(f[12], 10) || 0;
     d.loaderMode = f[13] || "elf_loader";
-    d.version = f[14] || "v0.5.4";
+    d.version = f[14] || "v0.5.5";
     d.uprobe = f[15] === "1";
     d.arch = f[16] === "32" ? "64+32-bit" : "64-bit";
     d.lifecycle = f[17] || "unknown";
@@ -1978,6 +2005,17 @@ function parseHome(out){
     d.forceUprobeReason = f[26] || "";
     d.umountExcludeScope = parseInt(f[27], 10) || 0;
     d.injectAvgUs = parseInt(f[28], 10) || 0;
+    d.umountAvgUs = parseInt(f[29], 10) || 0;
+    d.umountWorker = f[30] || "unknown";
+    d.injectSamples = parseInt(f[31], 10) || 0;
+    d.injectP50Us = parseInt(f[32], 10) || 0;
+    d.injectP95Us = parseInt(f[33], 10) || 0;
+    d.zRssKb = parseInt(f[34], 10) || 0;
+    d.zThreads = parseInt(f[35], 10) || 0;
+    d.zFdCount = parseInt(f[36], 10) || 0;
+    d.quarantinedCount = parseInt(f[37], 10) || 0;
+    d.pageSize = parseInt(f[38], 10) || 0;
+    d.btf = f[39] === "1";
   });
   return d;
 }
@@ -2075,6 +2113,97 @@ function umountPageStats(mode, selectedCount, st){
   return t("umountStatOff") + " · " + suffix;
 }
 
+function fmtUs(v){
+  v = parseInt(v, 10) || 0;
+  if (v <= 0) return "--";
+  return v >= 1000 ? (v / 1000).toFixed(2) + " ms" : v + " µs";
+}
+function healthRow(k, v){
+  return '<div class="health-row"><span>' + esc(k) + '</span><b>' + esc(v) + '</b></div>';
+}
+function healthCard(title, rows, warn){
+  return '<div class="card"><div class="health-title"><span class="health-dot' + (warn ? ' warn' : '') + '"></span>' +
+    esc(title) + '</div>' + rows + '</div>';
+}
+function openHealthCheck(){
+  openSheet(t("healthCheckTitle"), '<div class="health-grid"><div class="card">' + esc(t("healthCheckLoading")) + '</div></div>', true);
+  sh(homeCmd()).then(function(r){
+    var d = parseHome(r.stdout);
+    STATE.home = d;
+    var cmd = "V=" + VARDIR + "; M=" + MODDIR + "; " +
+      "SEP=0; [ -f $M/sepolicy.rule ] && SEP=$(grep -vE '^[[:space:]]*(#|$)' $M/sepolicy.rule 2>/dev/null | wc -l | tr -dc '0-9'); [ -z \"$SEP\" ] && SEP=0; " +
+      "LIB=0; LS=0; [ -f $M/lib/liblsposed_loader.so ] && { LIB=1; LS=$(stat -c%s $M/lib/liblsposed_loader.so 2>/dev/null); }; " +
+      "echo \"H|$SEP|$LIB|$LS\"; " +
+      "if [ -r $V/quarantine.state ]; then while IFS= read -r _l; do [ -n \"$_l\" ] && echo \"Q|$_l\"; done < $V/quarantine.state; fi";
+    return sh(cmd).then(function(h){ renderHealthPanel(d, h.stdout); });
+  }).catch(function(e){
+    openSheet(t("healthCheckTitle"), '<div class="health-grid"><div class="card">' + esc(t("healthCheckFail") + String(e)) + '</div></div>', true);
+  });
+}
+function renderHealthPanel(d, out){
+  var sep = 0, lib = 0, libSize = 0, q = [];
+  (out || "").split("\n").forEach(function(l){
+    if (l.indexOf("H|") === 0) {
+      var f = l.slice(2).split("|");
+      sep = parseInt(f[0], 10) || 0;
+      lib = f[1] === "1";
+      libSize = parseInt(f[2], 10) || 0;
+    } else if (l.indexOf("Q|") === 0) {
+      var body = l.slice(2);
+      var kv = {};
+      body.split("|").forEach(function(part){
+        var p = part.indexOf("=");
+        if (p > 0) kv[part.slice(0, p)] = part.slice(p + 1);
+      });
+      if (kv.module) q.push({ module:kv.module, uid:kv.uid || "?", reason:kv.reason || "unknown", failures:kv.failures || "0" });
+    }
+  });
+  var cards = [];
+  cards.push(healthCard(t("healthCardEbpf"),
+    healthRow("mode", d.mode || "unknown") +
+    healthRow("btf", d.btf ? "True" : "False") +
+    healthRow("lifecycle", d.lifecycle || "unknown") +
+    healthRow("circuit_open", d.circuit ? "1" : "0"),
+    !!d.circuit));
+  var page = d.pageSize > 0 ? (Math.round(d.pageSize / 1024) + " KB") : "--";
+  cards.push(healthCard(t("healthCardPage"),
+    healthRow("page_size", page) +
+    healthRow("liblsposed_loader.so", lib ? (t("healthOk") + " · " + fmtSize(libSize)) : t("healthWarn")),
+    !lib));
+  cards.push(healthCard(t("healthCardSel"),
+    healthRow("sepolicy.rule", String(sep) + " " + (sep === 0 ? t("healthOk") : t("healthWarn"))),
+    sep !== 0));
+  cards.push(healthCard(t("healthCardPower"),
+    healthRow("VmRSS", d.zRssKb > 0 ? ((d.zRssKb / 1024).toFixed(1) + " MB") : "--") +
+    healthRow("Threads", d.zThreads > 0 ? String(d.zThreads) : "--") +
+    healthRow("FD_COUNT", d.zFdCount > 0 ? String(d.zFdCount) : "--"), false));
+  cards.push(healthCard(t("healthCardInject"),
+    healthRow("inject_samples", String(d.injectSamples) + " / 20") +
+    healthRow("inject_avg_us", fmtUs(d.injectAvgUs)) +
+    healthRow("p50", fmtUs(d.injectP50Us)) +
+    healthRow("p95", fmtUs(d.injectP95Us)) +
+    healthRow("umount_avg_us", fmtUs(d.umountAvgUs)) +
+    healthRow("umount_worker", d.umountWorker || "unknown"), false));
+  var qRows = q.length
+    ? q.map(function(x){
+        return '<div class="health-row health-q"><span>' + esc(x.module) + ' · uid ' + esc(x.uid) + '</span><b>' + esc(x.reason) + ' · ' + esc(x.failures) + '</b></div>';
+      }).join("")
+    : '<div class="health-row"><span>' + esc(t("healthNoQuarantine")) + '</span><b>0</b></div>';
+  if (q.length) {
+    qRows += '<div class="health-actions"><button class="btn danger sm" id="btn-reset-quarantine">' + esc(t("healthResetQuarantine")) + '</button></div>';
+  }
+  cards.push(healthCard(t("healthCardQuarantine"), qRows, q.length > 0));
+  openSheet(t("healthCheckTitle"), '<div class="health-grid">' + cards.join("") + '</div>', true);
+  var reset = document.getElementById("btn-reset-quarantine");
+  if (reset) reset.onclick = function(){
+    reset.disabled = true;
+    sh('set -- $(pidof zloader); [ -n "$1" ] && kill -USR1 "$1"').then(function(){
+      toast(t("healthResetDone"));
+      setTimeout(openHealthCheck, 300);
+    });
+  };
+}
+
 function renderHome(d){
   if (d.version) document.getElementById("ver-pill").textContent = d.version;
   var conflict = document.getElementById("banner-conflict");
@@ -2101,8 +2230,10 @@ function renderHome(d){
   }
   document.getElementById("hero-orb").innerHTML = orbSvg;
   document.getElementById("hero-title").textContent = title;
-  document.getElementById("hero-meta").textContent = (d.version || "v0.5.4") + " · " + d.arch + " · " + (d.mode || "tracepoint")
+  var heroMeta = (d.version || "v0.5.5") + " · " + d.arch + " · " + (d.mode || "tracepoint")
       + " · " + (d.lifecycle || "unknown") + " · reload=" + (d.reloadCount || 0) + " · nested=" + (d.nestedSkipped || 0);
+  if (d.zRssKb > 0) heroMeta += " · " + t("memLabel") + " " + (d.zRssKb / 1024).toFixed(1) + " MB · " + d.zThreads + " " + t("threadsLabel");
+  document.getElementById("hero-meta").textContent = heroMeta;
 
   var modeText = d.mode || "tracepoint";
   if (d.mode === "fexit") modeText = "fexit · BTF";
@@ -2131,7 +2262,17 @@ function renderHome(d){
   var umountSub = document.getElementById("home-umount-sub");
   var umountSum = umountHomeSummary(d.umountMode, d.umountScope, d.umountChecked, d.umountOk, d.umountExcludeScope);
   if (umount) umount.textContent = umountSum.main;
-  if (umountSub) umountSub.textContent = umountSum.sub;
+  var umountSubText = umountSum.sub;
+  if (d.umountChecked > 0 || d.umountOk > 0 || d.umountAvgUs > 0 || d.injectAvgUs > 0 || d.injectP95Us > 0) {
+    var parts = [];
+    if (d.umountChecked > 0) parts.push(t("umountStatChecked") + " " + d.umountChecked + " " + t("umountStatCheckedUnit"));
+    if (d.umountOk > 0) parts.push(t("umountStatMounted") + " " + d.umountOk + " " + t("umountStatMountedUnit"));
+    if (d.umountAvgUs > 0) parts.push(t("umountAvgShort") + " " + d.umountAvgUs + " µs");
+    if (d.injectAvgUs > 0) parts.push(t("injectAvgShort") + " " + (d.injectAvgUs / 1000).toFixed(2) + " ms");
+    if (d.injectP95Us > 0) parts.push(t("injectP95Short") + " " + (d.injectP95Us / 1000).toFixed(2) + " ms");
+    umountSubText = parts.join(" · ");
+  }
+  if (umountSub) umountSub.textContent = umountSubText;
 
   document.getElementById("home-boot").textContent = d.bootTrip ? t("bootTripped") : t("bootOk");
   document.getElementById("home-circuit").textContent = d.circuit ? t("circuitOpen") : (t("circuitOk") + " · cnt=" + d.bootGuard);
@@ -2165,7 +2306,7 @@ function loadManagerStatus(){
 function loadHome(){
   return sh(homeCmd()).then(function(r){
     if (r.errno === 127) {
-      STATE.home = { running:true, disabled:false, watchdog:false, trying:false, bootGuard:0, bootTrip:false, conflict:false, conflictMods:"", useSysFlag:false, mode:"tracepoint", circuit:false, scopeCount:28, crashCount:0, loaderMode:"elf_loader", version:"v0.5.4", uprobe:false, arch:"64+32-bit",
+      STATE.home = { running:true, disabled:false, watchdog:false, trying:false, bootGuard:0, bootTrip:false, conflict:false, conflictMods:"", useSysFlag:false, mode:"tracepoint", circuit:false, scopeCount:28, crashCount:0, loaderMode:"elf_loader", version:"v0.5.5", uprobe:false, arch:"64+32-bit",
         lifecycle:"unknown", reloadCount:0, nestedSkipped:0, telemRaw:"", telem:parseTelem(""), forceUprobe:false, forceUprobeReason:"" };
       renderHome(STATE.home);
       loadManagerStatus();
@@ -4043,6 +4184,7 @@ document.getElementById("btn-sync").addEventListener("click", syncAndReload);
 
 document.getElementById("btn-export-diag").addEventListener("click", exportDiag);
 document.getElementById("btn-export-diag-home").addEventListener("click", exportDiag);
+document.getElementById("btn-health-check").addEventListener("click", openHealthCheck);
 
 document.getElementById("row-ui-style").addEventListener("click", function(){
   openPicker(t("uiStyle"), [

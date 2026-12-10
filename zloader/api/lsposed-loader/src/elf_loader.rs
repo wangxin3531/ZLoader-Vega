@@ -1950,6 +1950,17 @@ fn version_soname_is_safe(soname: &str) -> bool {
         && !soname.starts_with("liblsposed")
 }
 
+/// 拆分 `sym@@VER` 或 `sym@VER`；无 `@` 时返回 `(name, None)`。
+fn split_versioned_symbol(raw: &str) -> (&str, Option<&str>) {
+    if let Some((base, ver)) = raw.split_once("@@") {
+        (base, if ver.is_empty() { None } else { Some(ver) })
+    } else if let Some((base, ver)) = raw.split_once('@') {
+        (base, if ver.is_empty() { None } else { Some(ver) })
+    } else {
+        (raw, None)
+    }
+}
+
 /// 按 DT_VERNEED 指定的 soname/版本做精确查找。
 /// 优先动态探测宿主 `dlvsym`；没有则在已加载库的同名 ELF 上做版本精确扫描。
 /// `dlopen` 始终带 RTLD_NOLOAD，绝不为依赖创建新映射；`liblsposed*` 也绝不交给系统 linker。
@@ -1957,11 +1968,13 @@ unsafe fn versioned_dlsym(
     soname: &str, name: &str, want_ver: Option<&str>, libs: &[LoadedLib],
 ) -> Option<usize> {
     if !version_soname_is_safe(soname) { return None; }
+    let (base_name, inline_ver) = split_versioned_symbol(name);
+    let effective_ver = want_ver.or(inline_ver);
     let c_soname = CString::new(soname).ok()?;
-    let c_name = CString::new(name).ok()?;
+    let c_name = CString::new(base_name).ok()?;
     let h = libc::dlopen(c_soname.as_ptr(), RTLD_NOLOAD | libc::RTLD_LAZY);
     if !h.is_null() {
-        if let Some(ver) = want_ver {
+        if let Some(ver) = effective_ver {
             let dlvsym = libc::dlsym(libc::RTLD_DEFAULT, b"dlvsym\0".as_ptr() as *const libc::c_char);
             if !dlvsym.is_null() {
                 let f: unsafe extern "C" fn(*mut c_void, *const libc::c_char, *const libc::c_char) -> *mut c_void =
@@ -1978,13 +1991,13 @@ unsafe fn versioned_dlsym(
     }
     let mut saw_version_section = false;
     for lib in libs.iter().filter(|l| l.soname == soname) {
-        if let Some((addr, _)) = scan_library_symbol(lib, name, want_ver) {
+        if let Some((addr, _)) = scan_library_symbol(lib, base_name, effective_ver) {
             if !h.is_null() { libc::dlclose(h); }
             return Some(addr);
         }
         // scan_library_symbol 首次调用才会填充 lib.parsed；必须等它返回 None 后再读，
         // 否则首次未缓存的 LoadedLib 会被误判为“无版本段”，错误回退默认 dlsym。
-        if want_ver.is_some() {
+        if effective_ver.is_some() {
             let parsed_has_version = {
                 let borrow = lib.parsed.borrow();
                 borrow.as_ref().map(|(_, p)| {
@@ -1995,7 +2008,7 @@ unsafe fn versioned_dlsym(
         }
     }
     // 目标库明确有 VERDEF 但查不到精确版本时，不能退回无版本 dlsym 命中错误默认符号。
-    if want_ver.is_some() && saw_version_section {
+    if effective_ver.is_some() && saw_version_section {
         if !h.is_null() { libc::dlclose(h); }
         return None;
     }
@@ -2221,6 +2234,16 @@ where
     while pos < data.len() {
         if data[pos] != 0 { return Err(ElfLoadError::InvalidHeader.into()); }
         pos += 1;
+    }
+    Ok(())
+}
+
+/// v0.5.5：进入 RELR 解码前先校验元数据，避免 `sz` 非指针宽度倍数时静默截断，
+/// 也避免非标准 `ent` 被当成默认宽度解释。空表直接跳过。
+fn validate_relr_layout(table_sz: usize, ent: usize, ptr_sz: usize) -> Result<()> {
+    if table_sz == 0 { return Ok(()); }
+    if (ent != 0 && ent != ptr_sz) || table_sz % ptr_sz != 0 {
+        return Err(ElfLoadError::RelocOutOfBounds.into());
     }
     Ok(())
 }
@@ -2929,16 +2952,20 @@ pub fn load(bytes: &[u8]) -> Result<CustomLibraryHandle> {
     // 部分 LLD 产物会同时发出两组标签指向同一张表；(vaddr, sz) 相同时只执行一次，
     // 否则同一张表会被加两次 bias。不同区间才分别执行。
     if let Some(r) = parsed.relr {
-        apply_relr_table(
-            bias, r, parsed.relr_sz, parsed.relr_ent, ptr_sz,
-            |p, l| in_range(p, l),
-        )?;
+        if parsed.relr_sz != 0 {
+            validate_relr_layout(parsed.relr_sz, parsed.relr_ent, ptr_sz)?;
+            apply_relr_table(
+                bias, r, parsed.relr_sz, parsed.relr_ent, ptr_sz,
+                |p, l| in_range(p, l),
+            )?;
+        }
     }
     if let Some(r) = parsed.android_relr {
         let duplicate = parsed.relr.map_or(false, |old| {
             old == r && parsed.relr_sz == parsed.android_relr_sz
         });
-        if !duplicate {
+        if !duplicate && parsed.android_relr_sz != 0 {
+            validate_relr_layout(parsed.android_relr_sz, parsed.android_relr_ent, ptr_sz)?;
             apply_relr_table(
                 bias, r, parsed.android_relr_sz, parsed.android_relr_ent, ptr_sz,
                 |p, l| in_range(p, l),
@@ -4782,5 +4809,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn split_versioned_symbol_parses_single_and_double_at() {
+        assert_eq!(split_versioned_symbol("malloc@@LIBC"), ("malloc", Some("LIBC")));
+        assert_eq!(split_versioned_symbol("open@LIBC_N"), ("open", Some("LIBC_N")));
+        assert_eq!(split_versioned_symbol("printf"), ("printf", None));
+        assert_eq!(split_versioned_symbol("sym@@"), ("sym", None));
+        assert_eq!(split_versioned_symbol("sym@"), ("sym", None));
+    }
+
+    #[test]
+    fn relr_rejects_unaligned_size_and_bad_ent() {
+        let ptr = std::mem::size_of::<usize>();
+        let bad_ent = if ptr == 8 { 4 } else { 8 };
+        assert!(validate_relr_layout(0, 0, ptr).is_ok(), "empty table must be skipped");
+        assert!(validate_relr_layout(ptr * 2, 0, ptr).is_ok(), "zero ent means ptr size");
+        assert!(validate_relr_layout(ptr * 2, ptr, ptr).is_ok());
+        assert!(validate_relr_layout(ptr * 2 + 1, ptr, ptr).is_err());
+        assert!(validate_relr_layout(ptr * 2, bad_ent, ptr).is_err());
     }
 }
