@@ -1,3 +1,23 @@
+## v0.5.7 注入提速与统一暂存 (versionCode=507)
+
+- **R1 镜像权限显式化**：`stage.rs::mirror_walk()` 不再直接 `create_dir_all` / `fs::copy`，目录统一 `ensure_dir()`（0755）、文件统一 `copy_file(..., 0o644)`；修复 Root 管理器解包的 `0600` 被原样继承、`getModuleDir()` 侧 `openat()` 撞 DAC `EACCES` 的隐患，并补 0600→0644 / 目录→0755 单测。
+- **R1 禁用模块跳过**：`mirror_module_dirs()` 在 `is_dir()` 后增加 `module_disabled()` 判断，与旧 `post-fs-data.sh` 的 disable/remove 跳过对齐，禁用模块不再被镜像进 tmpfs。
+- **R1 作用域镜像清旧**：`sync_scopes()` 写入前先删 `scopes/*.list` 旧副本（`/debug_ramdisk/zloader-lsposed/scopes` 镜像同步清理），`--mirror-only` 刷新不会残留已删模块的 `.list`；补 stale.list 清理单测。
+- **R1 致谢段收口**：README 中英文致谢只保留 `Mufanc/z-loader` 一句，打包门禁追加致谢段截取断言（含 `Mufanc/z-loader`，不含 `aya` / `KernelSU` / `SukiSU` / `APatch` / `Magisk`）。
+- **私有装载器去掉多余 maps 重扫**：`remote_elf_load()` 末尾的 `update_maps()` 已删除。bridge 本来只在私有装载器的匿名映射里，`wrapper.maps` 的消费者只有 `unmap_uprobes()`（找 `[uprobes]` 区间）与 dead-code 调试入口，都不依赖它出现在 maps 中；一次注入少一次全量 `/proc/<pid>/maps` 文本解析与模块表重建。
+- **maps 快照改轻量解析**：新增 `FastMap` + `parse_maps_text()` + `build_modules()`，只保留区间与路径原文，不再为每条匿名映射构造 `PathBuf`；按文件名去重取首段基址的语义与原 procfs 实现逐条等价（单测覆盖含空格路径、匿名段、`[stack]` 与 `memfd:`）。
+- **导出符号表预建**：`RemoteImage` 在解析期生成 `exported_syms`（仅 `shndx != 0`、非空名、非 VERSYM_HIDDEN），每次注入只做 `bias + value`，不再遍历整张 dynsym 逐条判 hidden。
+- **静态重定位校验前移**：PT_LOAD 归属与 PF_X 文本重定位拒绝从每次注入的重定位循环移到 `RemoteImage::parse()`，只随载荷变化算一次；热路径只留本地缓冲边界检查，语义与报错文案保持不变。
+- **导入计划缓存**：新增 `IMPORT_PLAN`，键为 (桥接库路径, 位宽, 载荷缓冲首地址)，载荷文件变化导致 `Arc` 重建时自动失效；命中时按“库基址 + 记录偏移”直接解析，未命中才走符号表/dlsym，成功后回填。
+- **符号表 TTL**：`symbols::resolve()` 增加 30 秒核验窗口（仅 `/apex/`、`/system/lib*`、`/vendor/lib*` 这类不可变系统库），窗口内不再 `fs::metadata` + 比对 len/mtime；其余路径每次仍按 len+mtime 复核，替换文件照样能命中。
+- **微秒分段打点**：`private ELF load ok` 日志追加 `probe/reloc/map/init/total` 五段微秒值，便于真机定位剩余热点（不改变原有 `elapsed=` 字段）。
+- **`zloader --stage` 统一暂存**：新增 `stage.rs`，一个单线程进程完成目录骨架、主框架与 32 位载荷、第三方 Zygisk 模块、首装白名单播种、白名单同步、ZN 清单（复用 `zn_manifest::stage_entries`，布局与运行期一致）、模块目录镜像（16 MB/文件、64 MB 总量）、作用域镜像、`lsposed_uids.list` 原子发布与 `anon_thirdparty.flag`；成功只向 stdout 打一行 `STAGE_OK v1 ...`。
+- **SELinux 打标进程内完成**：`chcon -R` 改为 `lsetxattr("security.selinux", ...)`，`ENOTSUP/EOPNOTSUPP/EPERM` 静默降级，不再为每个文件 fork 一次 `/system/bin/chcon`。
+- **`post-fs-data.sh` 接入与回退**：新增 stage 调用与 `STAGE_OK` 解析，`--stage` 成功路径跳过旧的三段 `cp`/`find`/`chcon` 循环；失败或解析异常时 `STAGE_OK=0`，原 shell 路径整段照跑。首启用 `--stage` → 作用域同步 → `--stage --mirror-only` 保证 uid 表包含刚落盘的作用域。
+- **内置契约 v2**：`docs/BUILTIN_CONTRACT.md` 升 v2，新增第 5 节，写明 `--stage` 调用形式、`STAGE_OK` 输出契约、退出码、幂等与只读约束。
+- **README 门禁与清理**：打包脚本新增 README 双语违禁词门禁（开发回执/工单/返工/红队/development receipt/work order/red-team 等），并要求保留 `Mufanc/z-loader` 出处；README 删去内部研发话术，版本串同步 v0.5.7。
+- **版本与门禁**：`module.prop` / `update.json` / `RUNTIME_VERSION` / WebUI / 打包脚本统一 `v0.5.7` / `507`；新增热路径四项与 stage 两条静态门禁；保持 5 张 BPF Map、0 条静态 sepolicy、BTI 与 A64 16 KB 对齐红线。
+
 ## v0.5.6 R2 诊断导出提速与异常自动诊断 (versionCode=506)
 
 - **实机根因**：RMX5060 上诊断包本身生成正常（`67,372 B`），但整脚本耗时 `27.186s`（`user 12.531s / sys 13.612s`），超过 WebUI `sh()` 的 10 秒超时，前端误报导出失败。

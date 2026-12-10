@@ -22,7 +22,7 @@ use nix::sys::signal::{kill, Signal};
 use nix::sys::uio::{process_vm_writev, RemoteIoVec};
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
-use procfs::process::{MemoryMap, MMapPath, Process};
+use procfs::process::Process;
 use common::zygote::SpecializeArgs;
 use common::platform::PacMode;
 #[cfg(target_arch = "aarch64")]
@@ -1065,9 +1065,85 @@ impl<T : Into<Vec<u8>>> ToUnixString for T {
 }
 
 
+/// v0.5.7：轻量 maps 快照。
+///
+/// 旧实现用 `procfs::MemoryMap`，每条记录都带 `PathBuf`；Android 上 3000+ 行
+/// maps 里绝大多数是匿名段，光是给它们构造/丢弃 `PathBuf` 就是纯浪费。这里只
+/// 保留地址区间与路径原文（`Option<String>`），解析 = 一次 `read_to_string` +
+/// 单遍切分，不再走 procfs 的逐字段结构体装配。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FastMap {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    /// 路径列原文（`/data/.../libfoo.so`、`[stack]`、`memfd:xxx (deleted)` 等）；
+    /// 匿名映射为 `None`。
+    pub(crate) path: Option<String>,
+}
+
+/// 纯函数：解析 `/proc/<pid>/maps` 文本。
+///
+/// 行格式：`start-end perms offset dev inode [pathname]`，pathname 可含空格，
+/// 因此其余四列跳过后要把剩下的部分整体拼回（不能只取第 6 列）。
+pub(crate) fn parse_maps_text(text: &str) -> Vec<FastMap> {
+    let mut out = Vec::with_capacity(256);
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let Some(range) = it.next() else { continue };
+        let Some((s, e)) = range.split_once('-') else { continue };
+        let (Ok(start), Ok(end)) = (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16)) else {
+            continue;
+        };
+        if start >= end { continue; }
+        // perms / offset / dev / inode 四列固定存在，直接跳过。
+        for _ in 0..4 {
+            if it.next().is_none() { break; }
+        }
+        let rest: Vec<&str> = it.collect();
+        let path = if rest.is_empty() { None } else { Some(rest.join(" ")) };
+        out.push(FastMap { start, end, path });
+    }
+    out.sort_by_key(|m| m.start);
+    out
+}
+
+/// 纯函数：从 dynsym 里挑出可导出的条目。
+///
+/// 三个条件缺一不可：已定义（`shndx != 0`）、名字非空、未被 VERSYM_HIDDEN 标记。
+/// 预建之后，每次注入的符号装配就只剩一次 `HashSet` 插入。
+fn collect_exported_syms(
+    syms: &[RSym],
+    hidden: &[bool],
+) -> Vec<(String, usize)> {
+    syms.iter()
+        .enumerate()
+        .filter(|(i, s)| {
+            s.shndx != 0 && !s.name.is_empty() && !hidden.get(*i).copied().unwrap_or(false)
+        })
+        .map(|(_, s)| (s.name.clone(), s.value))
+        .collect()
+}
+
+/// 纯函数：与旧 procfs 行为等价地按文件名登记模块基址。
+///
+/// 只认绝对路径（`[stack]`/`memfd:` 这类特殊项天然被排除），同名多段映射
+/// 只保留地址最靠前的一段 —— 即映射首段基址。
+pub(crate) fn build_modules(maps: &[FastMap]) -> HashMap<String, (PathBuf, usize)> {
+    let mut modules = HashMap::new();
+    for map in maps {
+        let Some(raw) = map.path.as_deref() else { continue };
+        if !raw.starts_with('/') { continue; }
+        let Some(name) = raw.rsplit('/').next() else { continue };
+        if name.is_empty() { continue; }
+        modules
+            .entry(name.to_string())
+            .or_insert_with(|| (PathBuf::from(raw), map.start));
+    }
+    modules
+}
+
 struct TraceeWrapper<'a> {
     tracee: &'a Tracee,
-    maps: Vec<MemoryMap>,
+    maps: Vec<FastMap>,
     modules: HashMap<String, (PathBuf, usize)>,
     /// v0.2：memfd 加载出来的 bridge 句柄（`android_dlopen_ext` 返回值）。
     ///
@@ -1110,30 +1186,15 @@ impl<'a> TraceeWrapper<'a> {
         self.tracee.pid
     }
 
+    /// v0.5.7：只读一次 `/proc/<pid>/maps` 文本，单遍建轻量快照 + 模块表。
+    /// 旧实现走 procfs 的强类型解析，每行都要装 `PathBuf` 再排序，实测占掉
+    /// 单次注入里相当一段固定开销。
     fn update_maps(&mut self) -> Result<()> {
-        let proc = Process::new(self.pid().as_raw())?;
-        
-        self.maps = proc.maps()?.into_iter().collect();
-        self.maps.sort_by_key(|map| map.address.0);
-
-        self.modules.clear();
-        self.maps.iter().for_each(|map| {
-            if let MMapPath::Path(p) = &map.pathname {
-                if let Some(filename) = p.file_name() {
-                    let filename = filename.to_string_lossy().into();
-
-                    if self.modules.contains_key(&filename) {
-                        return
-                    }
-
-                    self.modules.insert(
-                        filename,
-                        (p.clone(), map.address.0 as usize)
-                    );
-                }
-            }
-        });
-
+        let path = format!("/proc/{}/maps", self.pid().as_raw());
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("read {path}"))?;
+        self.maps = parse_maps_text(&text);
+        self.modules = build_modules(&self.maps);
         Ok(())
     }
     
@@ -1602,6 +1663,16 @@ struct CachedBridge {
 
 static BRIDGE_CACHE: OnceLock<Mutex<HashMap<String, CachedBridge>>> = OnceLock::new();
 
+/// v0.5.7：导入符号解析计划缓存。
+///
+/// 键 = (桥接库路径, 位宽, 载荷缓冲首地址)。载荷文件变化会让
+/// `load_payload_bytes_cached` 重建 `Arc<Vec<u8>>`，首地址随之改变，
+/// 旧计划自然失效 —— 与 `BRIDGE_CACHE` 的 `Arc::ptr_eq` 同源，不需要额外版本号。
+/// 值 = 符号名 → (解析它的库名, 该库内偏移)，下次注入直接 `基址 + 偏移`。
+type ImportPlanKey = (String, bool, usize);
+static IMPORT_PLAN: OnceLock<Mutex<HashMap<ImportPlanKey, HashMap<String, (String, usize)>>>> =
+    OnceLock::new();
+
 fn cached_bridge(path: &str) -> Result<(Arc<Vec<u8>>, Arc<RemoteImage>)> {
     let data = load_payload_bytes_cached(path)?;
     if data.len() < 64 || &data[0..4] != b"\x7fELF" {
@@ -1633,6 +1704,8 @@ fn remote_elf_load(wrapper: &mut TraceeWrapper, bridge: &str) -> Result<()> {
     let started = std::time::Instant::now();
     let (data, img) = cached_bridge(bridge)?;
     let data = data.as_slice();
+    let data_addr = data.as_ptr() as usize;
+    let resolve_started = std::time::Instant::now();
 
     let libc_base = wrapper.find_module("libc.so")?.1;
     let mmap_addr = wrapper.find_symbol_addr("libc.so", "mmap")?;
@@ -1653,6 +1726,19 @@ fn remote_elf_load(wrapper: &mut TraceeWrapper, bridge: &str) -> Result<()> {
     let close_addr = wrapper.find_symbol_addr("libc.so", "close")?;
     let fcntl_addr = wrapper.find_symbol_addr("libc.so", "fcntl")
         .or_else(|_| wrapper.find_symbol_addr("libc.so", "fcntl64")).ok();
+    let import_us = resolve_started.elapsed().as_micros();
+
+    // 计划缓存只在本进程内复用；首次注入时为空，解析成功后回填。
+    let plan_key: ImportPlanKey = (bridge.to_string(), img.is64, data_addr);
+    let mut import_plan: HashMap<String, (String, usize)> = {
+        let cache = IMPORT_PLAN.get_or_init(|| Mutex::new(HashMap::new()));
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(&plan_key).cloned().unwrap_or_default()
+    };
+    let mut plan_dirty = false;
+    let mut reloc_us: u128 = 0;
+    let mut map_us: u128 = 0;
+    let mut init_us: u128 = 0;
 
     let ps = common::conceal::page_size();
     let min_v = img.segments.iter().map(|s| page_down(s.vaddr, ps)).min().unwrap();
@@ -1720,9 +1806,23 @@ fn remote_elf_load(wrapper: &mut TraceeWrapper, bridge: &str) -> Result<()> {
         let mut resolved: HashMap<String, usize> = HashMap::new();
         let mut resolve = |name: &str| -> Result<usize> {
             if let Some(v) = resolved.get(name) { return Ok(*v); }
+            // 计划命中：库基址仍在 maps 里就直接加偏移，完全跳过符号表解析。
+            if let Some((lib, off)) = import_plan.get(name) {
+                if let Ok((_, base)) = wrapper.find_module(lib) {
+                    let a = base + off;
+                    resolved.insert(name.to_string(), a);
+                    return Ok(a);
+                }
+            }
             for lib in &probe_libs {
                 if let Ok(a) = wrapper.find_symbol_addr(lib, name) {
                     resolved.insert(name.to_string(), a);
+                    if let Ok((_, base)) = wrapper.find_module(lib) {
+                        if a >= *base {
+                            import_plan.insert(name.to_string(), (lib.clone(), a - *base));
+                            plan_dirty = true;
+                        }
+                    }
                     return Ok(a);
                 }
             }
@@ -1733,27 +1833,15 @@ fn remote_elf_load(wrapper: &mut TraceeWrapper, bridge: &str) -> Result<()> {
             resolved.insert(name.to_string(), addr);
             Ok(addr)
         };
+        let reloc_started = std::time::Instant::now();
         for r in &img.relocs {
             let local_off = r.offset.checked_sub(min_v)
                 .ok_or_else(|| anyhow!("remote-elf: 重定位地址低于映射基址"))?;
             if local_off.checked_add(if img.is64 { 8 } else { 4 }).map_or(true, |e| e > total) {
                 bail!("remote-elf: 重定位地址越界 {:#x}", r.offset);
             }
-            // 重定位目标必须落在某个 PT_LOAD 的 [vaddr, vaddr+memsz) 内，
-            // 否则批量写段时不会覆盖该地址，目标侧会留下未初始化/越界值。
-            let in_load = img.segments.iter().any(|s| {
-                let end = s.vaddr.saturating_add(s.memsz.max(s.filesz));
-                r.offset >= s.vaddr && r.offset < end
-            });
-            if !in_load { bail!("remote-elf: 重定位地址不在 PT_LOAD 内 {:#x}", r.offset); }
-            // 独立 PF_X 页由文件背书后是 RX，不能承载文本重定位；提前拒绝并回退。
-            if img.segments.iter().any(|s| {
-                s.flags & PF_X != 0
-                    && r.offset >= s.vaddr
-                    && r.offset < s.vaddr.saturating_add(s.memsz.max(s.filesz))
-            }) {
-                bail!("remote-elf: 文本段重定位不受支持 {:#x}", r.offset);
-            }
+            // v0.5.7：PT_LOAD 归属与 PF_X 文本重定位已在解析期一次性校验，
+            // 热路径这里只保留本地缓冲边界检查。
             let sym = img.syms.get(r.sym)
                 .ok_or_else(|| anyhow!("remote-elf: 重定位符号索引越界 sym={}", r.sym))?;
             let value: usize = if img.is64 {
@@ -1805,7 +1893,9 @@ fn remote_elf_load(wrapper: &mut TraceeWrapper, bridge: &str) -> Result<()> {
                 local[local_off..local_off + 4].copy_from_slice(&(value as u32).to_le_bytes());
             }
         }
+        reloc_us = reloc_started.elapsed().as_micros();
 
+        let map_started = std::time::Instant::now();
         // 独立 PF_X 段：目标侧空名 memfd + 只读密封 + MAP_FIXED RX，映射后立即关闭 fd。
         let mut file_backed_pages: Vec<usize> = Vec::new();
         for s in &img.segments {
@@ -1898,6 +1988,8 @@ fn remote_elf_load(wrapper: &mut TraceeWrapper, bridge: &str) -> Result<()> {
             }
         }
 
+        map_us = map_started.elapsed().as_micros();
+        let init_started = std::time::Instant::now();
         // 先登记 bridge 自己（带 size 的 v2 入口），再跑构造；init 里的 dl_iterate_phdr 才能看到自己。
         if let Some(sym) = img.syms.iter().find(|s| s.name == "zlb_register_bootstrap_module_v2" && s.shndx != 0) {
             let _ = wrapper.call(
@@ -1929,6 +2021,7 @@ fn remote_elf_load(wrapper: &mut TraceeWrapper, bridge: &str) -> Result<()> {
                 let _ = wrapper.call(f, &[], Some(libc_base));
             }
         }
+        init_us = init_started.elapsed().as_micros();
         Ok(())
     })();
 
@@ -1937,11 +2030,10 @@ fn remote_elf_load(wrapper: &mut TraceeWrapper, bridge: &str) -> Result<()> {
         return Err(err);
     }
 
-    let mut syms = HashMap::new();
-    for (i, sym) in img.syms.iter().enumerate() {
-        if sym.shndx != 0 && !sym.name.is_empty() && !img.hidden.get(i).copied().unwrap_or(false) {
-            syms.insert(sym.name.clone(), bias + sym.value);
-        }
+    // v0.5.7：导出表在解析期已预建，这里只做一次基址加法。
+    let mut syms = HashMap::with_capacity(img.exported_syms.len());
+    for (name, value) in &img.exported_syms {
+        syms.insert(name.clone(), bias + value);
     }
     wrapper.dyn_handle = 0;
     wrapper.dyn_private = true;
@@ -1949,11 +2041,22 @@ fn remote_elf_load(wrapper: &mut TraceeWrapper, bridge: &str) -> Result<()> {
     wrapper.dyn_private_len = total as u64;
     wrapper.private_syms = syms;
     wrapper.dyn_name = PathBuf::from(bridge).file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
-    wrapper.update_maps()?;
+
+    // v0.5.7：**不再** `update_maps()`。
+    // bridge 走私有装载器映射，本来就不在 solist/maps 的路径解析视野里；
+    // `wrapper.maps` 的消费者只有 `unmap_uprobes()`（只找 `[uprobes]` 区间）
+    // 与 `#[allow(dead_code)]` 的调试入口，都不需要这份快照包含刚映射的 bridge。
+    // 少这一次全量 maps 重扫 = 少一次 procfs 文本解析 + 一次模块表重建。
+    if plan_dirty {
+        let cache = IMPORT_PLAN.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(plan_key, import_plan);
+    }
+    let total_us = started.elapsed().as_micros();
     tlog(format!(
-        "[{}] private ELF load ok: {bridge} base={base:#x} size={total:#x} elapsed={}ms private_bridge=true (dyn_handle=0, munmap self-unload armed)",
+        "[{}] private ELF load ok: {bridge} base={base:#x} size={total:#x} elapsed={}ms private_bridge=true (dyn_handle=0, munmap self-unload armed) maps={import_us}us reloc={reloc_us}us map={map_us}us init={init_us}us total={total_us}us",
         wrapper.pid(),
-        started.elapsed().as_millis()
+        total_us / 1000
     ));
     Ok(())
 }
@@ -1996,14 +2099,15 @@ struct RemoteImage {
     phnum: usize,
     segments: Vec<RSeg>,
     syms: Vec<RSym>,
-    /// 每个 dynsym 是否为 VERSYM_HIDDEN；导出表收集时必须跳过。
-    hidden: Vec<bool>,
     relocs: Vec<RRel>,
     init: Option<usize>,
     init_array: Vec<usize>,
     relro: Option<(usize, usize)>,
     /// DT_NEEDED 的库名列表，保持动态表顺序；用于优先走本地符号解析。
     needed: Vec<String>,
+    /// v0.5.7：预建的导出符号表（仅 `shndx != 0`、非空名、非 VERSYM_HIDDEN）。
+    /// 每次注入只需 `bias + value`，不再遍历整张 dynsym 逐条判 `hidden`。
+    exported_syms: Vec<(String, usize)>,
 }
 
 #[inline]
@@ -2326,17 +2430,41 @@ impl RemoteImage {
         parse_rela(jmprel, pltrelsz, plt_is_rela)?;
         parse_relr_entries(b, relr, relrsz, is64, &segments, &mut relocs)?;
 
+        // v0.5.7：重定位目标合法性前移到解析期 —— 只随载荷变化算一次，
+        // 而不是每次注入都对着整张重定位表重扫所有 PT_LOAD。
+        for r in &relocs {
+            let in_load = segments.iter().any(|s| {
+                let end = s.vaddr.saturating_add(s.memsz.max(s.filesz));
+                r.offset >= s.vaddr && r.offset < end
+            });
+            if !in_load {
+                bail!("remote-elf: 重定位地址不在 PT_LOAD 内 {:#x}", r.offset);
+            }
+            // 独立 PF_X 页由文件背书后是 RX，不能承载文本重定位；解析期直接拒绝。
+            if segments.iter().any(|s| {
+                s.flags & PF_X != 0
+                    && r.offset >= s.vaddr
+                    && r.offset < s.vaddr.saturating_add(s.memsz.max(s.filesz))
+            }) {
+                bail!("remote-elf: 文本段重定位不受支持 {:#x}", r.offset);
+            }
+        }
+
+        // v0.5.7：导出表只在这里建一次，注入热路径直接用。
+        let exported_syms = collect_exported_syms(&syms, &hidden);
+
         let init_array_offsets: Vec<usize> = if init_array != 0 && init_arraysz >= if is64 { 8 } else { 4 } {
             if v2o(init_array).is_none() { bail!("remote-elf: init_array 越界"); }
             let esz = if is64 { 8 } else { 4 };
             (0..init_arraysz / esz).map(|i| init_array + i * esz).collect()
         } else { Vec::new() };
         Ok(RemoteImage {
-            is64, phoff, phnum, segments, syms, hidden, relocs,
+            is64, phoff, phnum, segments, syms, relocs,
             init: if init != 0 { Some(init) } else { None },
             init_array: init_array_offsets,
             relro,
             needed,
+            exported_syms,
         })
     }
 }
@@ -2648,12 +2776,11 @@ fn ext_info_bytes(arch: Arch, fd: i32) -> Vec<u8> {
 }
 
 fn unmap_uprobes(wrapper: &TraceeWrapper) -> Result<()> {
+    // v0.5.7：maps 已改为轻量快照，`[uprobes]` 以路径原文形式存在。
     let uprobes_range = wrapper.maps.iter().find_map(|map| {
-        if map.pathname == MMapPath::Other("uprobes".into()) {
-            Some(map.address)
-        } else {
-            None
-        }
+        let raw = map.path.as_deref()?;
+        let name = raw.trim_start_matches('[').trim_end_matches(']');
+        if name == "uprobes" { Some((map.start, map.end)) } else { None }
     });
 
     if let Some((begin, end)) = uprobes_range {
@@ -6352,5 +6479,41 @@ mod v054_r1_guard_tests {
             .expect_err("stop signal must be rejected")
             .to_string();
         assert!(err.contains("SIGCONT race"), "unexpected error: {err}");
+    }
+}
+
+#[cfg(test)]
+mod v057_export_tests {
+    use super::*;
+
+    fn sym(name: &str, value: usize, shndx: u16) -> RSym {
+        RSym { name: name.to_string(), value, shndx }
+    }
+
+    /// v0.5.7：导出表预建必须与旧内联过滤完全等价 —— 未定义、空名、VERSYM_HIDDEN
+    /// 三条都得剔除，否则 `private_syms` 会多出指向 0 偏移的假符号。
+    #[test]
+    fn export_table_filters_undefined_empty_and_hidden() {
+        let syms = vec![
+            sym("real", 0x100, 1),
+            sym("", 0x200, 1),
+            sym("undef", 0, 0),
+            sym("hidden", 0x300, 1),
+            sym("also_real", 0x400, 2),
+        ];
+        let hidden = vec![false, false, false, true, false];
+        let out = collect_exported_syms(&syms, &hidden);
+        assert_eq!(
+            out,
+            vec![("real".to_string(), 0x100), ("also_real".to_string(), 0x400)]
+        );
+    }
+
+    /// hidden 向量比符号表短时按"未隐藏"处理，不能 panic。
+    #[test]
+    fn export_table_tolerates_short_hidden_vector() {
+        let syms = vec![sym("a", 1, 1), sym("b", 2, 1)];
+        let out = collect_exported_syms(&syms, &[true]);
+        assert_eq!(out, vec![("b".to_string(), 2)]);
     }
 }

@@ -25,9 +25,9 @@ MOD = os.path.join(SRC_ROOT, "module/zloader")
 RUST = os.path.join(SRC_ROOT, "zloader")
 A64 = os.path.join(RUST, "target/aarch64-linux-android/release")
 ARM32 = os.path.join(RUST, "target/armv7-linux-androideabi/release")
-VER = "v0.5.6"
-PKG_VER = "v0.5.6"
-VCODE = "506"
+VER = "v0.5.7"
+PKG_VER = "v0.5.7"
+VCODE = "507"
 
 BINS = {
     "bin/zloader": f"{A64}/zloader",
@@ -2555,9 +2555,42 @@ check("v0.5.2：umount_checked 实时计数与 WebUI 状态条",
 check("v0.5.2 不变量扩至 12 条且含 ModuleQuarantine / verify.meta.sha256",
       len(re.findall(r"^## INV-", _inv, flags=re.M)) == 12
       and "ModuleQuarantine" in _inv and "verify.meta.sha256" in _inv)
-check("v0.5.6 README 精简为 8 条核心特性",
+check("v0.5.7 README 精简为 8 条核心特性",
       "核心特性（8 条）" in _readme and _readme.count("\n1. **") >= 1
       and _readme.count("\n7. **") == 1 and _readme.count("\n8. **") == 1)
+_readme_en = open(os.path.join(SRC_ROOT, "README_EN.md"), encoding="utf-8").read()
+_readme_banned = ["开发回执", "工单", "返工", "红队", "鲸鲸", "阿鲸",
+                  "development receipt", "work order", "red-team",
+                  "DaDiovo", "XtrLumen", "ZLoader-Next", "无 Zygisk", "无Zygisk"]
+check("v0.5.7 README 双语无内部研发词，且保留上游出处",
+      all(w not in _readme for w in _readme_banned)
+      and all(w not in _readme_en for w in _readme_banned)
+      and "Mufanc/z-loader" in _readme and "Mufanc/z-loader" in _readme_en)
+# v0.5.7-R1：致谢段只允许保留上游项目一句，其他框架/社区名一律拦截。
+_thx_banned = ["aya", "KernelSU", "SukiSU", "APatch", "Magisk"]
+_thx = _readme.split("## 致谢", 1)[1] if "## 致谢" in _readme else ""
+_thx_en = _readme_en.split("## Acknowledgements", 1)[1] if "## Acknowledgements" in _readme_en else ""
+check("v0.5.7-R1 双语致谢段仅保留 Mufanc/z-loader，不含 aya/KernelSU/SukiSU/APatch/Magisk",
+      bool(_thx.strip()) and bool(_thx_en.strip())
+      and "Mufanc/z-loader" in _thx and "Mufanc/z-loader" in _thx_en
+      and all(w not in _thx for w in _thx_banned)
+      and all(w not in _thx_en for w in _thx_banned))
+check("v0.5.7：注入热路径四项提速（去 maps 重扫 / 预建导出 / 导入计划缓存 / 微秒打点）",
+      "fn parse_maps_text" in ldr_src and "fn build_modules" in ldr_src
+      and "collect_exported_syms" in ldr_src and "exported_syms" in ldr_src
+      and "IMPORT_PLAN" in ldr_src and "ImportPlanKey" in ldr_src
+      and "maps={import_us}us reloc={reloc_us}us" in ldr_src
+      and "init={init_us}us total={total_us}us" in ldr_src
+      and "map={map_us}us" in ldr_src and "init={init_us}us" in ldr_src
+      and "SYMBOL_TTL" in open(os.path.join(RUST, "loader/userspace/src/symbols.rs"), encoding="utf-8").read())
+check("v0.5.7：zloader --stage 统一暂存与 post-fs-data 接入",
+      os.path.isfile(os.path.join(RUST, "loader/userspace/src/stage.rs"))
+      and "STAGE_OK|primary=" in open(os.path.join(RUST, "loader/userspace/src/stage.rs"), encoding="utf-8").read()
+      and "--mirror-only" in open(os.path.join(RUST, "loader/userspace/src/stage.rs"), encoding="utf-8").read()
+      and "--stage --vardir" in open(os.path.join(MOD, "post-fs-data.sh"), encoding="utf-8").read()
+      and "--stage --mirror-only" in open(os.path.join(MOD, "post-fs-data.sh"), encoding="utf-8").read()
+      and "STAGE_OK|" in open(os.path.join(MOD, "post-fs-data.sh"), encoding="utf-8").read()
+      and "统一暂存" in open(os.path.join(SRC_ROOT, "docs/BUILTIN_CONTRACT.md"), encoding="utf-8").read())
 check("v0.5.3 README 三节齐全且无内部研发边界话术",
       all(x in _readme for x in ["## 安装与使用", "## 从源码构建", "## 致谢"])
       and all(x in open(os.path.join(SRC_ROOT, "README_EN.md"), encoding="utf-8").read()
@@ -2568,15 +2601,17 @@ check("v0.5.3 README 三节齐全且无内部研发边界话术",
 _prop = open(os.path.join(MOD, "module.prop"), encoding="utf-8").read()
 _upd = open(os.path.join(SRC_ROOT, "update.json"), encoding="utf-8").read()
 _legacy_ver = "v0.5.2-" + "r2"
-check("v0.5.6 正式版：版本号统一 506 / v0.5.6，旧版串 0 残留",
-      "version=v0.5.6" in _prop and "versionCode=506" in _prop
-      and 'VER = "v0.5.6"' in open(os.path.join(SRC_ROOT, "tools/pack_zl_v020.py"), encoding="utf-8").read()
-      and 'PKG_VER = "v0.5.6"' in open(os.path.join(SRC_ROOT, "tools/pack_zl_v020.py"), encoding="utf-8").read()
-      and '"version": "v0.5.6"' in _upd and '"versionCode": 506' in _upd
-      and "/v0.5.6/ZLoader-Vega-v0.5.6.zip" in _upd
-      and 'RUNTIME_VERSION: &str = "v0.5.6"' in mon_src
-      and 'version:"v0.5.6"' in web
-      and "v0.5.5" not in _prop and "v0.5.5" not in _upd)
+_pack_src = open(os.path.join(SRC_ROOT, "tools/pack_zl_v020.py"), encoding="utf-8").read()
+check("v0.5.7 正式版：版本号统一 507 / v0.5.7，旧版串 0 残留",
+      "version=v0.5.7" in _prop and "versionCode=507" in _prop
+      and 'VER = "v0.5.7"' in _pack_src
+      and 'PKG_VER = "v0.5.7"' in _pack_src
+      and '"version": "v0.5.7"' in _upd and '"versionCode": 507' in _upd
+      and "/v0.5.7/ZLoader-Vega-v0.5.7.zip" in _upd
+      and 'RUNTIME_VERSION: &str = "v0.5.7"' in mon_src
+      and 'version:"v0.5.7"' in web
+      and "v0.5.6" not in _prop and "v0.5.6" not in _upd
+      and 'RUNTIME_VERSION: &str = "v0.5.6"' not in mon_src)
 check("v0.5.5：ELF 版本符号拆分、RELR 预校验与 20 槽 p50/p95 遥测",
       "split_versioned_symbol" in open(os.path.join(RUST, "api/lsposed-loader/src/elf_loader.rs"), encoding="utf-8").read()
       and "validate_relr_layout" in open(os.path.join(RUST, "api/lsposed-loader/src/elf_loader.rs"), encoding="utf-8").read()

@@ -921,7 +921,7 @@ html[data-motion="reduced"] *::after{animation-duration:.01ms!important;animatio
       </div>
     </div>
     <div class="top-actions">
-      <span class="ver-pill" id="ver-pill">v0.5.6</span>
+      <span class="ver-pill" id="ver-pill">v0.5.7</span>
       <button class="icon-btn" id="btn-refresh" aria-label="Refresh" title="Refresh">
         <svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
       </button>
@@ -2034,7 +2034,7 @@ function parseHome(out){
     running:false, disabled:false, watchdog:false, trying:false,
     bootGuard:0, bootTrip:false, conflict:false, conflictMods:"",
     useSysFlag:false, mode:"unknown", circuit:false, scopeCount:0,
-    crashCount:0, loaderMode:"elf_loader", version:"v0.5.6", uprobe:false, arch:"64",
+    crashCount:0, loaderMode:"elf_loader", version:"v0.5.7", uprobe:false, arch:"64",
     lifecycle:"unknown", reloadCount:0, nestedSkipped:0,
     telemRaw:"", telem:parseTelem(""),
     umountScope:0, umountOk:0, umountChecked:0, umountMode:"off",
@@ -2060,7 +2060,7 @@ function parseHome(out){
     d.scopeCount = parseInt(f[11], 10) || 0;
     d.crashCount = parseInt(f[12], 10) || 0;
     d.loaderMode = f[13] || "elf_loader";
-    d.version = f[14] || "v0.5.6";
+    d.version = f[14] || "v0.5.7";
     d.uprobe = f[15] === "1";
     d.arch = f[16] === "32" ? "64+32-bit" : "64-bit";
     d.lifecycle = f[17] || "unknown";
@@ -2328,7 +2328,7 @@ function renderHome(d){
   }
   document.getElementById("hero-orb").innerHTML = orbSvg;
   document.getElementById("hero-title").textContent = title;
-  var heroMeta = (d.version || "v0.5.6") + " · " + d.arch + " · " + (d.mode || "tracepoint")
+  var heroMeta = (d.version || "v0.5.7") + " · " + d.arch + " · " + (d.mode || "tracepoint")
       + " · " + (d.lifecycle || "unknown") + " · reload=" + (d.reloadCount || 0) + " · nested=" + (d.nestedSkipped || 0);
   if (d.zRssKb > 0) heroMeta += " · " + t("memLabel") + " " + (d.zRssKb / 1024).toFixed(1) + " MB · " + d.zThreads + " " + t("threadsLabel");
   document.getElementById("hero-meta").textContent = heroMeta;
@@ -2412,7 +2412,7 @@ function loadManagerStatus(){
 function loadHome(){
   return sh(homeCmd()).then(function(r){
     if (r.errno === 127) {
-      STATE.home = { running:true, disabled:false, watchdog:false, trying:false, bootGuard:0, bootTrip:false, conflict:false, conflictMods:"", useSysFlag:false, mode:"tracepoint", circuit:false, scopeCount:28, crashCount:0, loaderMode:"elf_loader", version:"v0.5.6", uprobe:false, arch:"64+32-bit",
+      STATE.home = { running:true, disabled:false, watchdog:false, trying:false, bootGuard:0, bootTrip:false, conflict:false, conflictMods:"", useSysFlag:false, mode:"tracepoint", circuit:false, scopeCount:28, crashCount:0, loaderMode:"elf_loader", version:"v0.5.7", uprobe:false, arch:"64+32-bit",
         lifecycle:"unknown", reloadCount:0, nestedSkipped:0, telemRaw:"", telem:parseTelem(""), forceUprobe:false, forceUprobeReason:"" };
       renderHome(STATE.home);
       loadManagerStatus();

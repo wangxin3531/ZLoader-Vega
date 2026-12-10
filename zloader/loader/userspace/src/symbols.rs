@@ -2,6 +2,7 @@ use std::{fmt, fs};
 use std::path::{Path, PathBuf};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use cpp_demangle::{DemangleOptions, DemangleWrite, Symbol};
 use object::{File, Object, ObjectKind, ObjectSection, ObjectSymbol, SymbolFlags};
@@ -41,6 +42,40 @@ struct CachedSymbols {
     len: u64,
     modified: Option<std::time::SystemTime>,
     symbols: Arc<HashMap<String, (usize, u8)>>,
+    /// v0.5.7：上次核验时间。TTL 内直接命中，连 `fs::metadata` 都不做。
+    validated: Instant,
+}
+
+/// v0.5.7：符号表缓存核验间隔。
+///
+/// 旧实现每次 `resolve` 都要 `fs::metadata` + 比对 len/mtime —— 一次注入里
+/// libc/libdl 会被查十几次，全是重复的 stat。只对**不可变系统路径**启用 TTL：
+/// `/apex`、`/system/lib`、`/vendor/lib` 在开机后不会被原地改写。其余路径
+/// （模块自带 .so、临时目录）仍每次按 len+mtime 复核，避免缓存住被替换的库。
+const SYMBOL_TTL: Duration = Duration::from_secs(30);
+
+/// 注意用**字符串前缀**而不是 `Path::starts_with`：后者按路径分量比较，
+/// `/vendor/lib64/...` 不会被 `/vendor/lib` 命中，而 64 位系统库恰好都在 lib64。
+fn immutable_system_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    ["/apex/", "/system/lib", "/vendor/lib"]
+        .iter()
+        .any(|p| s.starts_with(p))
+}
+
+/// TTL 是否仍然新鲜：只有不可变系统路径 + 未过期才允许跳过 stat。
+fn cache_fresh(path: &Path, validated: Instant, now: Instant) -> bool {
+    immutable_system_path(path) && now.saturating_duration_since(validated) < SYMBOL_TTL
+}
+
+fn lookup_cached(entry: &CachedSymbols, name: &str) -> Result<usize> {
+    match entry.symbols.get(name) {
+        Some((_, 10)) => bail!("symbol `{name}` is STT_GNU_IFUNC, requires remote dlsym"),
+        Some((addr, _)) => Ok(*addr),
+        None => Err(anyhow::anyhow!(
+            "failed to resolve symbol {name} (or IFUNC requires dlsym)"
+        )),
+    }
 }
 
 static SYMBOL_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSymbols>>> = OnceLock::new();
@@ -49,22 +84,29 @@ static SYMBOL_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSymbols>>> = OnceLock
 /// 同一库会被查询几十次；不能每次都重新读 1MB+ 的 ELF 再扫一遍符号。
 pub fn resolve<P : AsRef<Path>>(library: P, name: &str) -> Result<usize> {
     let path = library.as_ref().to_path_buf();
-    let meta = fs::metadata(&path).ok();
-    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-    let modified = meta.and_then(|m| m.modified().ok());
     let cache = SYMBOL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
 
+    // 快路径：TTL 内不 stat，直接查表。
     {
         let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.get(&path) {
+            if cache_fresh(&path, entry.validated, Instant::now()) {
+                return lookup_cached(entry, name);
+            }
+        }
+    }
+
+    // 慢路径：TTL 过期，才做 len + mtime 复核。
+    let meta = fs::metadata(&path).ok();
+    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let modified = meta.and_then(|m| m.modified().ok());
+
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(&path) {
             if entry.len == len && entry.modified == modified {
-                return match entry.symbols.get(name) {
-                    Some((_, 10)) => bail!("symbol `{name}` is STT_GNU_IFUNC, requires remote dlsym"),
-                    Some((addr, _)) => Ok(*addr),
-                    None => Err(anyhow::anyhow!(
-                        "failed to resolve symbol {name} (or IFUNC requires dlsym)"
-                    )),
-                };
+                entry.validated = Instant::now();
+                return lookup_cached(entry, name);
             }
         }
     }
@@ -94,6 +136,7 @@ pub fn resolve<P : AsRef<Path>>(library: P, name: &str) -> Result<usize> {
         len: data.len() as u64,
         modified,
         symbols: symbols.clone(),
+        validated: Instant::now(),
     });
     match symbols.get(name) {
         Some((_, 10)) => bail!("symbol `{name}` is STT_GNU_IFUNC, requires remote dlsym"),
@@ -306,5 +349,30 @@ mod symbols_tests {
         // 对照：已定义且非零地址的符号仍应正常解析，避免合法符号被一并跳过。
         let addr = resolve(&path, "defined_sym").expect("已定义非零符号应解析成功");
         assert_eq!(addr, 0x1234);
+    }
+}
+
+#[cfg(test)]
+mod v057_ttl_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// v0.5.7：只有不可变系统路径允许 TTL 跳过 stat；普通路径（模块自带 .so、
+    /// 临时目录）必须每次复核，否则会把被替换的库缓存住。
+    #[test]
+    fn ttl_only_applies_to_immutable_system_paths() {
+        let now = Instant::now();
+        let fresh = now - Duration::from_secs(5);
+        let stale = now - Duration::from_secs(31);
+
+        assert!(cache_fresh(Path::new("/apex/com.android.runtime/lib64/bionic/libc.so"), fresh, now));
+        assert!(cache_fresh(Path::new("/system/lib64/libc.so"), fresh, now));
+        assert!(cache_fresh(Path::new("/vendor/lib64/libutils.so"), fresh, now));
+
+        // 过期必须回落到 stat 复核。
+        assert!(!cache_fresh(Path::new("/system/lib64/libc.so"), stale, now));
+        // 非系统路径永不享受 TTL。
+        assert!(!cache_fresh(Path::new("/data/adb/modules/demo/libdemo.so"), fresh, now));
+        assert!(!cache_fresh(Path::new("/tmp/libtmp.so"), fresh, now));
     }
 }

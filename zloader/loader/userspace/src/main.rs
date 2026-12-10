@@ -13,6 +13,7 @@ mod umount;
 mod symbols;
 mod loader;
 mod quarantine;
+mod stage;
 
 #[derive(Parser, Debug)]
 struct Args {
@@ -92,6 +93,12 @@ core::arch::global_asm!(
 );
 
 fn main() -> Result<()> {
+    // v0.5.7：`zloader --stage` 是 post-fs-data 的同步暂存入口，必须排在
+    // umount / companion / Tokio / logger 之前 —— 它跑完就退出，不需要常驻。
+    if let Some(code) = stage::maybe_run_stage() {
+        std::process::exit(code);
+    }
+
     // v0.5.3：常驻极简卸载助手入口必须排在最前，早于 companion / Tokio /
     // logger。助手是纯单线程同步循环，不初始化任何运行时。
     if let Some(code) = umount::maybe_run_umount_worker() {

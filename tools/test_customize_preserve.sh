@@ -363,13 +363,19 @@ ok "start_standalone：persistent/temp_root/显式 VARDIR 正确"
 
 # v0.4.5 用例 1：无 XP 载荷时 post-fs-data 不中止，reload staging 只依赖 loader。
 RL="$ROOT/module/zloader/bin/reload_zloader.sh"
-sed -n '/^PAYLOAD_SRC=""/,/^echo "payload ready:/p' "$PFD" > "$TMP/standalone_postfs.sh"
+# v0.5.7：旧暂存段现在整段包在 `if [ "$STAGE_OK" != 1 ]` 里，截取范围延伸到
+# `# 5.9 旧暂存路径结束` 标记，保证脚本片段自身语法完整（STAGE_OK 未设=走旧路径）。
+sed -n '/^PAYLOAD_SRC=""/,/^# 5.9 旧暂存路径结束/p' "$PFD" | sed '$d' > "$TMP/standalone_postfs.sh"
 [ -s "$TMP/standalone_postfs.sh" ] || fail "无法截取 post-fs-data 独立模式段"
 mkdir -p "$TMP/standalone/mod/lib"
 : > "$TMP/standalone/mod/lib/liblsposed_loader.so"
 sed -e "s#for base in /dev /debug_ramdisk; do#for base in $TMP/standalone/lsp1 $TMP/standalone/lsp2; do#"     "$TMP/standalone_postfs.sh" > "$TMP/standalone_postfs_run.sh"
 (
     MODDIR="$TMP/standalone/mod"
+    # 旧暂存段现在包含 5.3b–5.6（VARDIR/LOG 依赖），补上测试替身。
+    VARDIR="$TMP/standalone/var"
+    LOG="$TMP/standalone/postfs.log"
+    mkdir -p "$VARDIR"
     chcon() { :; }
     set_desc() { :; }
     . "$TMP/standalone_postfs_run.sh"
@@ -449,12 +455,15 @@ printf 'lsposed-payload\n' > "$_pd/modules/zygisk_lsposed/zygisk/arm64-v8a.so"
 printf 'lsposed-payload\n' > "$_pd/modules/lsposed/zygisk/arm64-v8a.so"
 printf 'jingmatrix-payload\n' > "$_pd/modules/jingmatrix_lsposed/zygisk/arm64-v8a.so"
 printf 'third-party\n' > "$_pd/modules/demo/zygisk/arm64-v8a.so"
-sed -n '/^PAYLOAD_SRC=""/,/^echo "payload ready:/p' "$PFD" \
+sed -n '/^PAYLOAD_SRC=""/,/^# 5.9 旧暂存路径结束/p' "$PFD" | sed '$d' \
     | sed -e "s#/data/adb/modules#$_pd/modules#g" \
           -e "s#for base in /dev /debug_ramdisk; do#for base in $_pd/lsp1 $_pd/lsp2; do#" \
     > "$TMP/pf_lsposed_run.sh"
 (
     MODDIR="$_pd/mod"
+    VARDIR="$_pd/var"
+    LOG="$_pd/postfs.log"
+    mkdir -p "$VARDIR"
     chcon() { :; }
     set_desc() { :; }
     . "$TMP/pf_lsposed_run.sh"

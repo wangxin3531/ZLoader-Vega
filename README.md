@@ -45,7 +45,7 @@ specialize 阶段完成载荷装载；本身不是 Zygisk 实现，但提供
    `BOOT_CFG_SIZE == 4168`；无后台轮询线程，静置 10 秒零额外唤醒；
    模块包 26 文件全量覆盖 `verify.sha256`（22 载荷）与
    `verify.meta.sha256`（2 个 `META-INF` 引导文件），安装期逐字节复核。
-8. **内置加载契约与运行策略预设（v0.5.6）**：`ZLOADER_ORIGIN=builtin` 或三大内置目录前缀识别为 `builtin`，`runtime_state` 透出 `origin` 与 `native_skip`；`post-fs-data.sh` 检测到内置守护存活时保留早启动实例、不重复拉起；Native Exec 在 ptrace 前只读检查动态 `libc.so`，静态链接或尚未映射 libc 的进程零触碰跳过；WebUI 提供极简隐身 / 均衡日常 / 兼容排障三套策略，一键组合私有加载器、卸载模式与外部作用域同步。
+8. **内置加载契约 v2 与统一暂存（v0.5.7）**：`ZLOADER_ORIGIN=builtin` 或内置目录前缀识别为 `builtin`，`runtime_state` 透出 `origin` / `native_skip`；`zloader --stage` 用一个进程完成开机暂存（载荷、32 位、第三方模块、白名单、ZN 清单、目录与作用域镜像、uid 列表），shell 只解析一行 `STAGE_OK` 并可回退旧路径；私有装载器热路径去掉多余 maps 重扫、预建导出表并缓存导入计划，WebUI 保留三套运行策略预设。
 
 ## 支持环境
 
@@ -95,7 +95,7 @@ ZLoader-Vega/
 ## 安装与使用
 
 1. 在 KernelSU / SukiSU / APatch / Magisk 中刷入
-   `ZLoader-Vega-v0.5.6.zip`，重启后由 `post-fs-data.sh` 部署载荷并启动守护进程。
+   `ZLoader-Vega-v0.5.7.zip`，重启后由 `post-fs-data.sh` 部署载荷并启动守护进程。
 2. 打开模块 WebUI，在「作用域」中按包名或 UID 选择应用；未选择时保持默认
    `off`，不会改动任何进程的 mount namespace。
 3. 需要无痕卸载时，在卸载页选择「自定义」或「全局卸载」。自定义模式只处理
@@ -109,11 +109,12 @@ cd zloader
 ZL_CARGO_BIN=/path/to/cargo bash scripts/build_linux.sh all release
 ZL_CARGO_BIN=/path/to/cargo bash scripts/build_armv7_linux.sh
 cd ..
-python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.6.zip
+python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.7.zip
 ```
 
-构建需要 Android NDK、Rust nightly 与 `bpf-linker`；各版本模块包的 SHA-256 校验值附在对应 GitHub Release 的 `SHA256SUMS` 中。
+构建需要 Android NDK、Rust nightly 与 `bpf-linker`；模块包与源码包的
+SHA-256 随 Release 说明一并提供。
 
 ## 致谢
 
-本项目早期原型衍生自 [Mufanc/z-loader](https://github.com/Mufanc/z-loader)，特此致谢。
+感谢 [Mufanc/z-loader](https://github.com/Mufanc/z-loader) 提供的原始项目与基础思路。

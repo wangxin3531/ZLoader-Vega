@@ -56,13 +56,12 @@ and recorded in `primary_framework.id`.
    package is fully covered by `verify.sha256` (22 payload files) and
    `verify.meta.sha256` (2 `META-INF` bootstrap files), verified byte-for-byte
    at install time.
-8. **Built-in load contract and runtime policy presets (v0.5.6)**: `ZLOADER_ORIGIN=builtin`
-   or the three built-in directory prefixes identify a `builtin` runtime; `runtime_state`
-   exposes `origin` and `native_skip`; `post-fs-data.sh` preserves a live early-boot
-   daemon and skips a second launch; Native Exec checks for a mapped dynamic `libc.so`
-   before ptrace and skips static or unmapped processes without touching them; WebUI
-   offers Stealth, Balanced, and Compatibility presets that combine loader, umount,
-   and external scope sync in one tap.
+8. **Built-in load contract v2 and unified staging (v0.5.7)**: `ZLOADER_ORIGIN=builtin` or a built-in
+   directory prefix marks the instance as `builtin`, with `origin` / `native_skip` exposed in
+   `runtime_state`; `zloader --stage` performs the whole boot staging pass in one process (payloads,
+   32-bit set, third-party modules, whitelist, ZN manifest, directory and scope mirrors, uid list), while
+   the shell only parses a single `STAGE_OK` line and can fall back to the legacy path. The private loader
+   hot path drops the redundant maps rescan, prebuilds the export table and caches the import plan.
 
 ## Supported environment
 
@@ -112,7 +111,7 @@ Release artifacts and history:
 
 ## Installation and usage
 
-1. Flash `ZLoader-Vega-v0.5.6.zip` in KernelSU / SukiSU / APatch / Magisk.
+1. Flash `ZLoader-Vega-v0.5.7.zip` in KernelSU / SukiSU / APatch / Magisk.
    After reboot, `post-fs-data.sh` deploys the payload and starts the daemon.
 2. Open the module WebUI and select apps by package name or UID in "Scope".
    With no selection the default is `off`; no process mount namespace is touched.
@@ -129,11 +128,12 @@ cd zloader
 ZL_CARGO_BIN=/path/to/cargo bash scripts/build_linux.sh all release
 ZL_CARGO_BIN=/path/to/cargo bash scripts/build_armv7_linux.sh
 cd ..
-python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.6.zip
+python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.7.zip
 ```
 
-The build requires the Android NDK, Rust nightly, and `bpf-linker`. SHA-256 checksums for each release package are published in `SHA256SUMS` on the GitHub Releases page.
+The build requires the Android NDK, Rust nightly, and `bpf-linker`. SHA-256
+values for the module and source packages are listed in the Release notes.
 
 ## Acknowledgements
 
-The early prototype of this project was derived from [Mufanc/z-loader](https://github.com/Mufanc/z-loader).
+Thanks to [Mufanc/z-loader](https://github.com/Mufanc/z-loader) for the original project and foundational design.

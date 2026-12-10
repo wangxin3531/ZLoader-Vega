@@ -201,6 +201,31 @@ fi
 # 仅按当前主框架与已启用模块按需热补丁，sepolicy.rule 保持 0 静态规则。
 apply_sepolicy_compat || true
 
+# 5. v0.5.7：统一暂存入口。
+#     目录骨架、载荷部署、32 位、第三方模块、白名单播种、ZN 清单、模块目录镜像、
+#     作用域镜像、uid 列表，全部由 `zloader --stage` 一个进程做完；shell 只解析
+#     一行 STAGE_OK|，并保留下面的旧路径做回退。
+#     stage 失败（二进制缺失 / 被裁剪 / tmpfs 不可写）时 STAGE_OK=0，旧逻辑照跑。
+export ZLB_NOLOAD=1
+STAGE_OK=0
+LSPDIR=""
+# tmpfs 基址仍由 shell 先选：stage 只写被显式指定的目录，避免二进制自己猜路径。
+for _base in /dev /debug_ramdisk; do
+    _d="$_base/zloader-lsposed"
+    mkdir -p "$_d" 2>/dev/null || continue
+    LSPDIR="$_d"
+    break
+done
+if [ -n "$LSPDIR" ] && [ -x "$MODDIR/bin/zloader" ]; then
+    _stage_out=$("$MODDIR/bin/zloader" --stage --vardir "$VARDIR" --lspdir "$LSPDIR" --modroot /data/adb/modules 2>>"$LOG")
+    case "$_stage_out" in
+        'STAGE_OK|'*) STAGE_OK=1 ;;
+    esac
+    echo "stage: ${_stage_out:-<no output>}"
+    [ "$STAGE_OK" = "1" ] || echo "! --stage 未成功，回退 shell 暂存路径"
+fi
+
+if [ "$STAGE_OK" != "1" ]; then
 # 5. 部署载荷到 App 可读 tmpfs
 export ZLB_NOLOAD=1
 LSPDIR=""
@@ -353,6 +378,9 @@ else
     echo "enabled list absent: 第三方模块保持关闭"
 fi
 
+fi
+
+# 5.9 旧暂存路径结束：上面整段只在 stage 未成功时执行，5.6a 起两路共用。
 # 5.6a v0.3.0：开机零窗口期自动分类。
 #     在镜像 VARDIR/scopes 之前先跑一次自动分类/桥接，把密钥/HMA 与第三方
 #     Seccomp 的独立作用域从第 0 秒起落盘；失败或脚本缺失都不阻断开机。
@@ -362,6 +390,13 @@ if [ -x "$MODDIR/bin/zl_scope_sync" ]; then
 else
     echo "scope sync at post-fs-data: bin/zl_scope_sync missing"
 fi
+
+if [ "$STAGE_OK" = "1" ]; then
+    # 5.6b / 5.7 / 6 / 6.5 由 stage 重做：作用域镜像、白名单补齐、uid 列表、匿名标记。
+    # 作用域是 5.6a 刚落盘的，所以 uid 必须在它之后再刷一遍。
+    _mirror_out=$("$MODDIR/bin/zloader" --stage --mirror-only --vardir "$VARDIR" --lspdir "$LSPDIR" --modroot /data/adb/modules 2>>"$LOG")
+    echo "stage-mirror: ${_mirror_out:-<no output>}"
+else
 
 # 5.6b v0.3.5：独立作用域目录单向镜像。
 #     v0.3.5 起**持久化真源是 $VARDIR/scopes/<module_id>.list**；注入器、
@@ -532,6 +567,8 @@ if [ -d "$LSPDIR" ]; then
         rm -f "$LSPDIR/anon_thirdparty.flag" 2>/dev/null
         echo "anon_thirdparty: off"
     fi
+fi
+
 fi
 
 # 7. 180 秒开机看门狗（软重启准备脚本调用本脚本时不重复挂看门狗）
