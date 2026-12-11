@@ -45,7 +45,7 @@ specialize 阶段完成载荷装载；本身不是 Zygisk 实现，但提供
    `BOOT_CFG_SIZE == 4168`；无后台轮询线程，静置 10 秒零额外唤醒；
    模块包 26 文件全量覆盖 `verify.sha256`（22 载荷）与
    `verify.meta.sha256`（2 个 `META-INF` 引导文件），安装期逐字节复核。
-8. **内置加载契约 v2 与统一暂存（v0.5.7）**：`ZLOADER_ORIGIN=builtin` 或内置目录前缀识别为 `builtin`，`runtime_state` 透出 `origin` / `native_skip`；`zloader --stage` 用一个进程完成开机暂存（载荷、32 位、第三方模块、白名单、ZN 清单、目录与作用域镜像、uid 列表），shell 只解析一行 `STAGE_OK` 并可回退旧路径；私有装载器热路径去掉多余 maps 重扫、预建导出表并缓存导入计划，WebUI 保留三套运行策略预设。
+8. **原生诊断与毫秒热重载（v0.5.8）**：`zloader --diag` 用单进程、零 `getprop`/`grep` fork 采集 18 个 section 并输出原有 `DIAG_SUM|`/`DIAG_OK|` 协议；`zloader --reload --soft` 直接定位守护 PID 发 `SIGUSR1`，WebUI 热重载不再起 shell；两者在二进制缺失或异常时由 `export_diag.sh` / `reload_zloader.sh` 无缝回退旧路径。Root 识别升级为 ZALDSu / FinaSU / SukiSU / KernelSU Next / KernelSU / APatch / Magisk 精准变体，`stage.rs` 增加 32/64 混装、幂等与符号链接逃逸防护。
 
 ## 支持环境
 
@@ -95,7 +95,7 @@ ZLoader-Vega/
 ## 安装与使用
 
 1. 在 KernelSU / SukiSU / APatch / Magisk 中刷入
-   `ZLoader-Vega-v0.5.7.zip`，重启后由 `post-fs-data.sh` 部署载荷并启动守护进程。
+   `ZLoader-Vega-v0.5.8.zip`，重启后由 `post-fs-data.sh` 部署载荷并启动守护进程。
 2. 打开模块 WebUI，在「作用域」中按包名或 UID 选择应用；未选择时保持默认
    `off`，不会改动任何进程的 mount namespace。
 3. 需要无痕卸载时，在卸载页选择「自定义」或「全局卸载」。自定义模式只处理
@@ -109,7 +109,7 @@ cd zloader
 ZL_CARGO_BIN=/path/to/cargo bash scripts/build_linux.sh all release
 ZL_CARGO_BIN=/path/to/cargo bash scripts/build_armv7_linux.sh
 cd ..
-python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.7.zip
+python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.8.zip
 ```
 
 构建需要 Android NDK、Rust nightly 与 `bpf-linker`；模块包与源码包的

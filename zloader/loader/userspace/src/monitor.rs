@@ -55,7 +55,7 @@ const BOOTLOOP_DETECT_THRESHOLD: usize = 3;
 // 非主动软重启的同批成对退出另用 3 秒防抖，避免一次重启被算成两次崩溃。
 const SOFT_REBOOT_GRACE_SECS: u64 = 20;
 const ZYGOTE_CRASH_PAIR_DEBOUNCE: Duration = Duration::from_secs(3);
-const RUNTIME_VERSION: &str = "v0.5.7";
+const RUNTIME_VERSION: &str = "v0.5.8";
 
 /// v0.5.3 R2：启动时读一次 sysconf(_SC_PAGESIZE)，之后只读缓存。
 static RUNTIME_PAGE_SIZE: OnceLock<u32> = OnceLock::new();
@@ -4524,7 +4524,7 @@ mod runtime_state_tests {
             "custom", 2, 0, 11, 9, "persistent", 123, 0, 4, 30, 50, 1, "builtin", 6,
         );
         for line in [
-            "version=v0.5.7", "mode=tracepoint", "loader_mode=elf_loader", "btf=1",
+            "version=v0.5.8", "mode=tracepoint", "loader_mode=elf_loader", "btf=1",
             "circuit_open=0", "scope_count=7", "zn_modules=1", "crash_count=2",
             "lifecycle=late_load", "nested_zygote_skipped=3", "reload_count=4",
             "umount_mode=custom", "umount_scope=2", "umount_exclude_scope=0",

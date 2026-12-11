@@ -10,11 +10,31 @@ LSPDIR=/dev/zloader-lsposed
 SOFT=0; [ "$1" = --soft ] && SOFT=1
 LATE_MODE=0; [ "${ZLB_LATE_LOAD:-0}" = 1 ] && LATE_MODE=1
 [ -e "$MODDIR/disable" ] && { echo DISABLED; exit 0; }
+# v0.5.8：soft 分支优先走原生 --reload（零 shell / 零锁，毫秒级）。
+# 只有明确 NOT_RUNNING 才继续走下面的冷启动；其余异常原样回退旧逻辑。
+_NATIVE_SOFT=0
+if [ "$SOFT" = 1 ] && [ -x "$MODDIR/bin/zloader" ]; then
+    _nr_out=$("$MODDIR/bin/zloader" --reload --soft --vardir "$VARDIR" --moddir "$MODDIR" 2>/dev/null)
+    _nr_rc=$?
+    case "$_nr_out" in
+        DISABLED) printf '%s\n' "$_nr_out"; exit 0 ;;
+        "SOFT_RELOAD "*)
+            if [ "$_nr_rc" = 0 ]; then printf '%s\n' "$_nr_out"; exit 0; fi ;;
+        "SOFT_RELOAD_FAILED "*)
+            printf '%s\n' "$_nr_out"; exit 1 ;;
+        NOT_RUNNING) _NATIVE_SOFT=1 ;;
+    esac
+fi
 migrate_root_cgroup
 staging_ready() { [ -f "$LSPDIR/liblsposed_loader.so" ]; }
 ensure_staging() {
     [ "$(getprop sys.boot_completed)" = 1 ] || return 1
     late_conflict_check || return 1
+    # v0.5.8：原生 --stage 一次完成 loader/框架/第三方/ZN/作用域/uid，失败再逐条回退。
+    if [ -x "$MODDIR/bin/zloader" ] && "$MODDIR/bin/zloader" --stage --vardir "$VARDIR" --lspdir "$LSPDIR" --modroot "$MODULES_DIR" >/dev/null 2>&1; then
+        ensure_dynamic_execmem || return 1
+        echo "late staging rebuilt: $LSPDIR"; return 0
+    fi
     if [ ! -f "$LSPDIR/liblsposed_loader.so" ]; then
         for _base in /dev /debug_ramdisk; do
             _d="$_base/zloader-lsposed"; mkdir -p "$_d" 2>/dev/null || continue
@@ -50,6 +70,9 @@ if ! mkdir "$RLOCK" 2>/dev/null; then
     rm -rf "$RLOCK" 2>/dev/null; mkdir "$RLOCK" 2>/dev/null || exit 0
 fi
 echo $$ > "$RLOCK/pid"; trap 'rm -rf "$RLOCK"' EXIT INT TERM
+if [ "$SOFT" = 1 ] && [ "$_NATIVE_SOFT" = 1 ]; then
+    echo "NOT_RUNNING (soft fallback to cold start)"; SOFT=0
+fi
 if [ "$SOFT" = 1 ]; then
     _zp=$(zloader_pid)
     if [ -z "$_zp" ]; then for _sp in $(root_pids '[b]in/zloader'); do _zp=$_sp; break; done; fi

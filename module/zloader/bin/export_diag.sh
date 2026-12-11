@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# ZLoader-Vega v0.5.7 一键脱敏诊断包（全面离线采集）
+# ZLoader-Vega v0.5.8 一键脱敏诊断包（全面离线采集）
 # 守护进程未启动 / 崩溃 / 熔断时同样可导出：全部信息来自只读系统节点与状态文件。
 # 只采集排障必需的工程信息；不读取设备唯一标识、网络身份或账号凭证。
 # 不联网、不上传：结果仅落盘本机 Download 或模块状态目录，由用户手动发送。
@@ -8,6 +8,21 @@ MODDIR=/data/adb/modules/zloader_core
 OUTDIR=/sdcard/Download
 [ -d "$OUTDIR" ] || OUTDIR="$VARDIR"
 mkdir -p "$OUTDIR" 2>/dev/null
+
+# ---- v0.5.8：原生 --diag 优先，失败/二进制缺失时无缝回退下面的 shell 全量采集 ----
+_zl_bin=""
+for _zc in "$MODDIR/bin/zloader" /debug_ramdisk/zloader-builtin/zloader /dev/zloader-builtin/zloader; do
+    [ -x "$_zc" ] && { _zl_bin="$_zc"; break; }
+done
+if [ -n "$_zl_bin" ]; then
+    _zl_out=$("$_zl_bin" --diag --vardir "$VARDIR" --moddir "$MODDIR" --modroot /data/adb/modules 2>/dev/null)
+    _zl_rc=$?
+    if [ "$_zl_rc" = 0 ]; then
+        case "$_zl_out" in
+            *"DIAG_OK|"*) printf '%s\n' "$_zl_out"; exit 0 ;;
+        esac
+    fi
+fi
 
 # 读取日志策略（缺失/非法安全回落默认）：diag_keep 控制诊断包保留份数，
 # 其余三项随 flags 区块透出，便于排障时核对当前轮转口径。
@@ -208,24 +223,67 @@ section "root_manager"
     echo "env_magisk_ver=${MAGISK_VER:-none}"
 } >> "$OUT" 2>&1
 
-ROOT_MGR="none"
-if command -v ksud >/dev/null 2>&1; then
-    _kv=$(ksud -V 2>/dev/null | head -n1 | tr -d '\r')
-    ROOT_MGR="KernelSU${_kv:+ ($_kv)}"
-elif [ -x /data/adb/ksu/bin/ksud ]; then
-    _kv=$(/data/adb/ksu/bin/ksud -V 2>/dev/null | head -n1 | tr -d '\r')
-    ROOT_MGR="KernelSU${_kv:+ ($_kv)}"
-elif command -v apd >/dev/null 2>&1; then
-    ROOT_MGR="APatch"
-elif command -v magisk >/dev/null 2>&1; then
-    ROOT_MGR="Magisk"
-elif [ -d /data/adb/ksu ]; then
-    ROOT_MGR="KernelSU(no-cli)"
-elif [ -d /data/adb/ap ]; then
-    ROOT_MGR="APatch(no-cli)"
-elif [ -d /data/adb/magisk ]; then
-    ROOT_MGR="Magisk(no-cli)"
-fi
+# v0.5.8：与 diag.rs 同一套优先级（ZALDSu / FinaSU / SukiSU / KernelSU Next /
+# KernelSU / APatch / Magisk），先看 CLI 版本串与变体标记，再看目录与包名。
+_root_cli() {
+    _rc=$(command -v "$1" 2>/dev/null)
+    [ -n "$_rc" ] && [ -x "$_rc" ] && { printf '%s' "$_rc"; return 0; }
+    case "$1" in
+        ksud) for _rc in /data/adb/ksu/bin/ksud /data/adb/ksud; do [ -x "$_rc" ] && { printf '%s' "$_rc"; return 0; }; done ;;
+        apd) for _rc in /data/adb/ap/bin/apd /data/adb/apd; do [ -x "$_rc" ] && { printf '%s' "$_rc"; return 0; }; done ;;
+        magisk) for _rc in /sbin/magisk /debug_ramdisk/magisk; do [ -x "$_rc" ] && { printf '%s' "$_rc"; return 0; }; done ;;
+    esac
+    return 1
+}
+_cli_ver() {
+    _cp=$(_root_cli "$1") || return 1
+    "$_cp" "$2" 2>/dev/null | head -n1 | tr -d '\r'
+}
+_root_ver() {
+    _rv=$1
+    case "$_rv" in KernelSU*) _rv=${_rv#KernelSU} ;; SukiSU*) _rv=${_rv#SukiSU} ;; ZALDSu*) _rv=${_rv#ZALDSu} ;; FinaSU*) _rv=${_rv#FinaSU} ;; APatch*) _rv=${_rv#APatch} ;; Magisk*) _rv=${_rv#Magisk} ;; esac
+    _rv=${_rv# }
+    _rv=${_rv#v}
+    _rv=${_rv#-}
+    printf '%s' "$_rv" | cut -c1-32
+}
+_root_fmt() {
+    if [ -n "$2" ]; then echo "$1 ($2)"; else echo "$1"; fi
+}
+detect_root_manager() {
+    _kv=$(_cli_ver ksud -V)
+    _av=$(_cli_ver apd -V)
+    _mv=$(_cli_ver magisk -v)
+    _pkgs=$(cat /data/system/packages.list 2>/dev/null | tr 'A-Z' 'a-z')
+    _lkv=$(printf '%s' "$_kv" | tr 'A-Z' 'a-z')
+    _marker=0
+    { [ -e /debug_ramdisk/zloader_builtin ] || [ -e /data/adb/ksu/.zloader_builtin ]; } && _marker=1
+    _ver=""
+    [ -n "$_kv" ] && _ver=$(_root_ver "$_kv")
+    case "$_lkv" in *zaldsu*) _marker=1 ;; esac
+    case "$_pkgs" in *zaldsu*) _marker=1 ;; esac
+    if [ "$_marker" = 1 ]; then _root_fmt ZALDSu "$_ver"; return 0; fi
+    case "$_lkv$_pkgs" in *finasu*) _root_fmt FinaSU "$_ver"; return 0 ;; esac
+    case "$_lkv" in *sukisu*|*nova*) _root_fmt SukiSU "$_ver"; return 0 ;; esac
+    case "$_pkgs" in *sukisu*) _root_fmt SukiSU "$_ver"; return 0 ;; esac
+    case "$_lkv" in *next*|*ksun*) _root_fmt "KernelSU Next" "$_ver"; return 0 ;; esac
+    case "$_pkgs" in *ksunext*) _root_fmt "KernelSU Next" "$_ver"; return 0 ;; esac
+    if [ -n "$_kv" ] || [ -d /data/adb/ksu ]; then
+        if [ -n "$_ver" ]; then _root_fmt KernelSU "$_ver"; else echo "KernelSU(no-cli)"; fi
+        return 0
+    fi
+    case "$_pkgs" in *me.weishu.kernelsu*) if [ -n "$_ver" ]; then _root_fmt KernelSU "$_ver"; else echo "KernelSU(no-cli)"; fi; return 0 ;; esac
+    if [ -n "$_kv" ] || [ -n "$_av" ] || [ -d /data/adb/ap ]; then
+        if [ -n "$_av" ]; then _root_fmt APatch "$(_root_ver "$_av")"; else echo "APatch(no-cli)"; fi
+        return 0
+    fi
+    if [ -n "$_mv" ] || [ -d /data/adb/magisk ]; then
+        if [ -n "$_mv" ]; then _root_fmt Magisk "$(_root_ver "$_mv")"; else echo "Magisk(no-cli)"; fi
+        return 0
+    fi
+    echo none
+}
+ROOT_MGR=$(detect_root_manager)
 
 # ---------- 已装模块清单（仅元信息） ----------
 section "module_inventory"

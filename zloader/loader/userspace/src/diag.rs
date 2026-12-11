@@ -1,0 +1,1263 @@
+//! v0.5.8：`zloader --diag` —— 原生极速脱敏诊断包。
+//!
+//! 旧 `export_diag.sh` 已经避开了全 `/proc` 扫和 `pm`，但仍有 80+ 次
+//! `getprop` / `grep` / `cut` / `tr` / `ls` / `tail` fork。开机后第一次
+//! 排障往往就是设备最卡的时候，这些 fork 是纯浪费。
+//!
+//! 这里用单进程重写全部 17 个旧 section，并新增 `perf_telemetry`：
+//! - 属性走 bionic `__system_property_get`，零 fork；
+//! - `/proc/config.gz` 用 flate2 进程内流式解压；
+//! - 大日志从文件尾部按块 seek，只保留最后 N 行，不整文件读入；
+//! - stdout 协议（`DIAG_SUM|` ×6 + `DIAG_OK|`）与旧脚本逐字一致；
+//! - 任何异常由 shell 薄壳自动回退旧路径，诊断能力不退化。
+
+use std::ffi::CStr;
+#[cfg(target_os = "android")]
+use std::ffi::CString;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, bail, Context, Result};
+use flate2::read::GzDecoder;
+
+const DIAG_FLAG: &str = "--diag";
+#[cfg(test)]
+const SECTIONS: &[&str] = &[
+    "basic", "kernel_ebpf_env", "root_manager", "module_inventory", "zloader_files",
+    "module_prop", "runtime_state", "module_status", "boot_guard", "quarantine",
+    "umount", "conflict", "flags", "scope_lists", "processes", "standalone_manager",
+    "perf_telemetry", "logs",
+];
+
+#[derive(Debug)]
+pub struct DiagOptions {
+    pub vardir: PathBuf,
+    pub moddir: PathBuf,
+    pub modroot: PathBuf,
+    pub outdir: PathBuf,
+    pub packages: PathBuf,
+    pub proc_root: PathBuf,
+    /// `none` 时完全不调用 dmesg（宿主单测/无 dmesg 环境）。
+    pub dmesg_cmd: String,
+}
+
+impl Default for DiagOptions {
+    fn default() -> Self {
+        Self {
+            vardir: PathBuf::from("/data/adb/zloader-vector"),
+            moddir: PathBuf::from("/data/adb/modules/zloader_core"),
+            modroot: PathBuf::from("/data/adb/modules"),
+            outdir: PathBuf::from("/sdcard/Download"),
+            packages: PathBuf::from("/data/system/packages.list"),
+            proc_root: PathBuf::from("/proc"),
+            dmesg_cmd: "dmesg".to_string(),
+        }
+    }
+}
+
+/// 给 shell 与单测看的最终结果。
+#[allow(dead_code)] // out/size/model/root_mgr 由单测断言，运行时只消费 summary/ok_line。
+pub struct DiagOutcome {
+    pub out: PathBuf,
+    pub size: u64,
+    pub model: String,
+    pub root_mgr: String,
+    pub summary: Vec<String>,
+    pub ok_line: String,
+}
+
+pub fn maybe_run_diag() -> Option<i32> {
+    if std::env::args().nth(1).as_deref() != Some(DIAG_FLAG) {
+        return None;
+    }
+    let opts = match parse_args(std::env::args().skip(2)) {
+        Ok(o) => o,
+        Err(e) => {
+            println!("DIAG_FAIL|{e}");
+            return Some(2);
+        }
+    };
+    match run_diag(&opts) {
+        Ok(out) => {
+            for line in &out.summary {
+                println!("{line}");
+            }
+            println!("{}", out.ok_line);
+            Some(0)
+        }
+        Err(e) => {
+            println!("DIAG_FAIL|{e:#}");
+            Some(1)
+        }
+    }
+}
+
+fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<DiagOptions> {
+    let mut o = DiagOptions::default();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--vardir" => o.vardir = PathBuf::from(it.next().ok_or_else(|| anyhow!("--vardir 缺值"))?),
+            "--moddir" => o.moddir = PathBuf::from(it.next().ok_or_else(|| anyhow!("--moddir 缺值"))?),
+            "--modroot" => o.modroot = PathBuf::from(it.next().ok_or_else(|| anyhow!("--modroot 缺值"))?),
+            "--outdir" => o.outdir = PathBuf::from(it.next().ok_or_else(|| anyhow!("--outdir 缺值"))?),
+            "--packages" => o.packages = PathBuf::from(it.next().ok_or_else(|| anyhow!("--packages 缺值"))?),
+            "--proc-root" => o.proc_root = PathBuf::from(it.next().ok_or_else(|| anyhow!("--proc-root 缺值"))?),
+            "--dmesg-cmd" => o.dmesg_cmd = it.next().ok_or_else(|| anyhow!("--dmesg-cmd 缺值"))?,
+            other => bail!("未知参数 {other}"),
+        }
+    }
+    Ok(o)
+}
+
+pub fn run_diag(o: &DiagOptions) -> Result<DiagOutcome> {
+    let started = Instant::now();
+    let policy = Policy::load(&o.vardir);
+    let market = prop_first(&[
+        "ro.product.marketname",
+        "ro.vendor.oplus.market.name",
+        "ro.product.odm.marketname",
+        "ro.product.model",
+    ]);
+    let model = sanitize_model_label(if market.is_empty() { "UnknownDevice" } else { &market });
+    let market = if market.is_empty() { "(unknown)".to_string() } else { market };
+    let stamp = stamp_filename();
+    let filename = format!("{model}诊断包-{stamp}.txt");
+
+    // 输出目录：先试默认目录，真实写一次探测；失败回落 vardir。
+    let outdir = pick_outdir(o)?;
+    let out = outdir.join(&filename);
+    let mut file = fs::File::create(&out).with_context(|| format!("创建诊断包 {}", out.display()))?;
+
+    let mut doc = String::with_capacity(64 * 1024);
+    let env = Env::collect(o, &market, &model)?;
+
+    section(&mut doc, "basic");
+    env.write_basic(&mut doc);
+    section(&mut doc, "kernel_ebpf_env");
+    env.write_kernel_ebpf(&mut doc);
+    section(&mut doc, "root_manager");
+    env.write_root_manager(&mut doc);
+    section(&mut doc, "module_inventory");
+    write_module_inventory(&mut doc, &o.modroot);
+    section(&mut doc, "zloader_files");
+    write_zloader_files(&mut doc, o);
+    section(&mut doc, "module_prop");
+    show_file(&mut doc, &o.moddir.join("module.prop"));
+    section(&mut doc, "runtime_state");
+    show_file(&mut doc, &o.vardir.join("runtime_state"));
+    section(&mut doc, "module_status");
+    show_file(&mut doc, &o.vardir.join("module_status.state"));
+    section(&mut doc, "boot_guard");
+    write_boot_guard(&mut doc, o);
+    section(&mut doc, "quarantine");
+    write_quarantine(&mut doc, o);
+    section(&mut doc, "umount");
+    write_umount(&mut doc, o);
+    section(&mut doc, "conflict");
+    write_conflict(&mut doc, o);
+    section(&mut doc, "flags");
+    policy.write_flags(&mut doc, o);
+    section(&mut doc, "scope_lists");
+    write_scope_lists(&mut doc, o);
+    section(&mut doc, "processes");
+    let procs = write_processes(&mut doc, o);
+    section(&mut doc, "standalone_manager");
+    write_standalone_manager(&mut doc, o);
+    section(&mut doc, "perf_telemetry");
+    write_perf_telemetry(&mut doc, o, started);
+    section(&mut doc, "logs");
+    write_logs(&mut doc, o);
+
+    file.write_all(doc.as_bytes())?;
+    file.flush()?;
+    let _ = fs::set_permissions(&out, fs::Permissions::from_mode(0o644));
+
+    prune_diag(&outdir, policy.diag_keep);
+    let size = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+
+    let rs = |k: &str| read_state(&o.vardir, k);
+    let zl_ver = rs("version").filter(|v| !v.is_empty()).unwrap_or_else(|| {
+        parse_prop(&o.moddir.join("module.prop"), "version").unwrap_or_else(|| "unknown".into())
+    });
+    let origin = rs("origin").filter(|v| !v.is_empty()).unwrap_or_else(|| "module".into());
+    let life = rs("lifecycle").filter(|v| !v.is_empty()).unwrap_or_else(|| "unknown".into());
+    let mode = rs("loader_mode").filter(|v| !v.is_empty()).unwrap_or_else(|| "unknown".into());
+    let crash = rs("crash_count").filter(|v| !v.is_empty()).unwrap_or_else(|| "?".into());
+    let circuit = rs("circuit_open").filter(|v| !v.is_empty()).unwrap_or_else(|| "?".into());
+    let quar = rs("quarantined_count").filter(|v| !v.is_empty()).unwrap_or_else(|| "?".into());
+    let nskip = rs("native_skip").filter(|v| !v.is_empty()).unwrap_or_else(|| "0".into());
+    let alive = if procs.alive { "yes" } else { "no" };
+
+    let summary = vec![
+        format!("DIAG_SUM|机型: {model} (Android {}/API {})", env.and_rel, env.and_sdk),
+        format!("DIAG_SUM|内核: {} · Page={} · BTF={} · SELinux={}", env.kern_rel, env.page_sz, env.btf, env.sel),
+        format!("DIAG_SUM|Root: {}", env.root_mgr),
+        format!("DIAG_SUM|ZLoader: {zl_ver} · origin={origin} · lifecycle={life} · mode={mode} · alive={alive}"),
+        format!("DIAG_SUM|状态: crash={crash} · circuit={circuit} · quarantine={quar} · native_skip={nskip}"),
+        format!("DIAG_SUM|文件: {filename}"),
+    ];
+    let ok_line = format!("DIAG_OK|{}|{}|{}", out.display(), size, model);
+
+    Ok(DiagOutcome { out, size, model, root_mgr: env.root_mgr, summary, ok_line })
+}
+
+fn pick_outdir(o: &DiagOptions) -> Result<PathBuf> {
+    for dir in [o.outdir.clone(), o.vardir.clone()] {
+        if fs::create_dir_all(&dir).is_err() {
+            continue;
+        }
+        let probe = dir.join(format!(".zl-diag-probe-{}", std::process::id()));
+        if fs::File::create(&probe).is_ok() {
+            let _ = fs::remove_file(&probe);
+            return Ok(dir);
+        }
+    }
+    bail!("cannot create output")
+}
+
+/// 一次采集到的系统级只读信息，避免重复读文件。
+struct Env {
+    market: String,
+    model: String,
+    and_rel: String,
+    and_sdk: String,
+    kern_rel: String,
+    uname_a: String,
+    page_sz: String,
+    sel: String,
+    btf: String,
+    root_mgr: String,
+    root: RootProbe,
+    proc_root: PathBuf,
+}
+
+impl Env {
+    fn collect(o: &DiagOptions, market: &str, model: &str) -> Result<Self> {
+        let uts = uname();
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page_sz = if page > 0 { page.to_string() } else { "?".to_string() };
+        let sel = selinux_mode();
+        let btf = match fs::metadata("/sys/kernel/btf/vmlinux") {
+            Ok(m) => format!("yes({}B)", m.len()),
+            Err(_) => "no".to_string(),
+        };
+        let root = RootProbe::collect(&o.packages);
+        let root_mgr = detect_root_manager(&root);
+        Ok(Self {
+            market: market.to_string(),
+            model: model.to_string(),
+            and_rel: prop("ro.build.version.release"),
+            and_sdk: prop("ro.build.version.sdk"),
+            kern_rel: uts.2.clone(),
+            uname_a: uts.3,
+            page_sz,
+            sel,
+            btf,
+            root_mgr,
+            root,
+            proc_root: o.proc_root.clone(),
+        })
+    }
+
+    fn write_basic(&self, d: &mut String) {
+        let mut b = String::new();
+        b.push_str(&format!("date={}\n", stamp_human()));
+        b.push_str(&format!("market_name={}\n", self.market));
+        b.push_str(&format!("model_label={}\n", self.model));
+        b.push_str(&format!("brand={}\n", prop("ro.product.brand")));
+        b.push_str(&format!("manufacturer={}\n", prop("ro.product.manufacturer")));
+        b.push_str(&format!("model={}\n", prop("ro.product.model")));
+        b.push_str(&format!("device={}\n", prop("ro.product.device")));
+        b.push_str(&format!("board_platform={}\n", prop("ro.board.platform")));
+        b.push_str(&format!("android_release={}\n", self.and_rel));
+        b.push_str(&format!("android_sdk={}\n", self.and_sdk));
+        b.push_str(&format!("security_patch={}\n", prop("ro.build.version.security_patch")));
+        b.push_str(&format!("build_display={}\n", prop("ro.build.display.id")));
+        b.push_str(&format!("product_abi={}\n", prop("ro.product.cpu.abi")));
+        b.push_str(&format!("abi_list={}\n", prop("ro.product.cpu.abilist")));
+        b.push_str(&format!("uname_a={}\n", self.uname_a));
+        b.push_str(&format!("kernel={}\n", self.kern_rel));
+        b.push_str(&format!("page_size={}\n", self.page_sz));
+        b.push_str(&format!("selinux={}\n", self.sel));
+        d.push_str(&b);
+    }
+
+    fn write_kernel_ebpf(&self, d: &mut String) {
+        d.push_str(&format!("btf_vmlinux={}\n", self.btf));
+        d.push_str("--- mount (bpf|tracefs|debugfs) ---\n");
+        if let Ok(text) = fs::read_to_string(self.proc_mounts()) {
+            for line in text.lines().filter(|l| {
+                l.contains("bpf") || l.contains("tracefs") || l.contains("debugfs")
+            }) {
+                d.push_str(line);
+                d.push('\n');
+            }
+        }
+        d.push_str(&format!("unprivileged_bpf_disabled={}\n", read_trim(&self.proc_sys("kernel/unprivileged_bpf_disabled"))));
+        d.push_str(&format!("bpf_jit_enable={}\n", read_trim(&self.proc_sys("net/core/bpf_jit_enable"))));
+        d.push_str("--- kallsyms setresgid ---\n");
+        let mut hits = 0;
+        let mut any = false;
+        if let Ok(f) = fs::File::open(self.proc_root_path("kallsyms")) {
+            any = true;
+            for line in BufReader::new(f).lines().map_while(|l| l.ok()) {
+                if line.contains("sys_setresgid") {
+                    d.push_str(&line);
+                    d.push('\n');
+                    hits += 1;
+                    if hits >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        if !any {
+            d.push_str("(kallsyms unreadable)\n");
+        }
+        d.push_str("--- kernel bpf config ---\n");
+        match fs::File::open(self.proc_root_path("config.gz")) {
+            Ok(f) => {
+                let mut reader = BufReader::new(GzDecoder::new(f));
+                let mut line = String::new();
+                let mut got = 0usize;
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let l = line.trim_end();
+                    if ["BPF", "BPF_SYSCALL", "BPF_JIT", "BPF_EVENTS", "KPROBES", "KRETPROBES", "DEBUG_INFO_BTF", "KALLSYMS_ALL"]
+                        .iter()
+                        .any(|k| l.starts_with(&format!("CONFIG_{k}=")))
+                    {
+                        d.push_str(l);
+                        d.push('\n');
+                        got += 1;
+                    }
+                    line.clear();
+                }
+                if got == 0 {
+                    d.push_str("(no matching CONFIG)\n");
+                }
+            }
+            Err(_) => d.push_str("(config.gz unavailable)\n"),
+        }
+    }
+
+    fn write_root_manager(&self, d: &mut String) {
+        let p = &self.root;
+        d.push_str(&format!("ksud={}\n", p.ksud.as_deref().unwrap_or("absent")));
+        d.push_str(&format!("apd={}\n", p.apd.as_deref().unwrap_or("absent")));
+        d.push_str(&format!("magisk={}\n", p.magisk.as_deref().unwrap_or("absent")));
+        d.push_str(&format!("ksud_data_adb={}\n", p.ksud_data_adb.as_deref().unwrap_or("")));
+        d.push_str(&format!("dir_ksu={}\n", yesno(p.has_ksu_dir)));
+        d.push_str(&format!("dir_ap={}\n", yesno(p.has_ap_dir)));
+        d.push_str(&format!("dir_magisk={}\n", yesno(p.has_magisk_dir)));
+        d.push_str(&format!("metamodule={}\n", fs::canonicalize("/data/adb/metamodule").map(|p| p.display().to_string()).unwrap_or_default()));
+        d.push_str(&format!("env_ksu={}\n", env_or("KSU", "none")));
+        d.push_str(&format!("env_apatch={}\n", env_or("APATCH", "none")));
+        d.push_str(&format!("env_magisk_ver={}\n", env_or("MAGISK_VER", "none")));
+        d.push_str(&format!("detected_variant={}\n", self.root_mgr));
+        d.push_str(&format!("zaldsu_builtin_marker={}\n", yesno(p.zaldsu_marker)));
+    }
+
+    fn proc_root_path(&self, rel: &str) -> PathBuf { self.proc_root.join(rel) }
+    fn proc_mounts(&self) -> PathBuf { self.proc_root_path("mounts") }
+    fn proc_sys(&self, rel: &str) -> PathBuf { self.proc_root.join("sys").join(rel) }
+}
+
+fn section(d: &mut String, name: &str) {
+    d.push('\n');
+    d.push_str(&format!("=== {name} ===\n"));
+}
+
+fn yesno(v: bool) -> &'static str { if v { "yes" } else { "no" } }
+
+fn env_or(key: &str, default: &str) -> String {
+    std::env::var(key).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_string())
+}
+
+fn show_file(d: &mut String, path: &Path) {
+    match fs::read(path) {
+        Ok(bytes) if bytes.len() <= 256 * 1024 => {
+            d.push_str(&String::from_utf8_lossy(&bytes));
+            if !d.ends_with('\n') {
+                d.push('\n');
+            }
+        }
+        _ => d.push_str(&format!("(missing) {}\n", path.display())),
+    }
+}
+
+fn count_entries(path: &Path) -> usize {
+    let Ok(text) = fs::read_to_string(path) else { return 0 };
+    text.lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')).count()
+}
+
+fn show_list(d: &mut String, path: &Path) {
+    match fs::read(path) {
+        Ok(bytes) if bytes.len() <= 1024 * 1024 => {
+            d.push_str(&format!("entries={}\n", count_entries(path)));
+            d.push_str(&String::from_utf8_lossy(&bytes));
+            if !d.ends_with('\n') {
+                d.push('\n');
+            }
+        }
+        _ => d.push_str(&format!("(missing) {}\n", path.display())),
+    }
+}
+
+fn write_module_inventory(d: &mut String, modroot: &Path) {
+    let Ok(rd) = fs::read_dir(modroot) else {
+        d.push_str(&format!("(missing) {}\n", modroot.display()));
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    dirs.sort();
+    for dir in dirs {
+        let Some(id) = dir.file_name().and_then(|s| s.to_str()) else { continue };
+        let name = parse_prop(&dir.join("module.prop"), "name").unwrap_or_else(|| "(unknown)".into());
+        let ver = parse_prop(&dir.join("module.prop"), "version").unwrap_or_else(|| "(unknown)".into());
+        let dis = if dir.join("disable").exists() { 1 } else { 0 };
+        let zyg = if dir.join("zygisk").exists() { 1 } else { 0 };
+        d.push_str(&format!("id={id}|name={name}|ver={ver}|disabled={dis}|zygisk={zyg}\n"));
+    }
+}
+
+fn parse_prop(path: &Path, key: &str) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let prefix = format!("{key}=");
+    text.lines()
+        .find(|l| l.starts_with(&prefix))
+        .map(|l| l[prefix.len()..].replace('|', "/").trim_end_matches('\r').to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn write_zloader_files(d: &mut String, o: &DiagOptions) {
+    for p in [
+        o.moddir.join("bin/zloader"),
+        o.moddir.join("bin/zl_scope_sync"),
+        o.moddir.join("lib/liblsposed_loader.so"),
+        o.moddir.join("lib/liblsposed_loader32.so"),
+    ] {
+        match fs::metadata(&p) {
+            Ok(m) => d.push_str(&format!(
+                "mode={:04o} size={} path={}\n",
+                m.permissions().mode() & 0o777,
+                m.len(),
+                p.display()
+            )),
+            Err(_) => d.push_str(&format!("(missing) {}\n", p.display())),
+        }
+    }
+    for (label, p) in [
+        ("builtin_debug_ramdisk", PathBuf::from("/debug_ramdisk/zloader-builtin")),
+        ("builtin_system_etc", PathBuf::from("/system/etc/zloader-builtin")),
+        ("builtin_vendor_etc", PathBuf::from("/vendor/etc/zloader-builtin")),
+    ] {
+        d.push_str(&format!("{label}={}\n", yesno(p.is_dir())));
+    }
+    d.push_str(&format!("sepolicy_active_rules={}\n", count_entries(&o.moddir.join("sepolicy.rule"))));
+}
+
+fn write_boot_guard(d: &mut String, o: &DiagOptions) {
+    for (key, file) in [("cnt", "boot_guard.cnt"), ("tripped", "boot_guard.tripped")] {
+        match fs::read_to_string(o.vardir.join(file)) {
+            Ok(v) => d.push_str(&format!("{key}={}\n", v.trim())),
+            Err(_) => d.push_str(&format!("{key}=(missing)\n")),
+        }
+    }
+    let wd = o.vardir.join("watchdog_fired");
+    d.push_str(&format!("watchdog_fired={}\n", if wd.exists() { "exists" } else { "absent" }));
+    if wd.exists() {
+        let body = fs::read_to_string(&wd).unwrap_or_default().replace(['\r', '\n'], "");
+        d.push_str(&format!("watchdog_fired_body={body}\n"));
+    }
+}
+
+fn write_quarantine(d: &mut String, o: &DiagOptions) {
+    let q = o.vardir.join("quarantine.state");
+    d.push_str(&format!("quarantine_state={}\n", if q.exists() { "exists" } else { "absent" }));
+    show_file(d, &q);
+    show_list(d, &o.vardir.join("ss_last_modules.list"));
+}
+
+fn write_umount(d: &mut String, o: &DiagOptions) {
+    d.push_str(&format!("umount_mode={}\n", read_trim(&o.vardir.join("umount.mode"))));
+    show_list(d, &o.vardir.join("umount.list"));
+    show_list(d, &o.vardir.join("umount_exclude.list"));
+}
+
+fn write_conflict(d: &mut String, o: &DiagOptions) {
+    let p = o.vardir.join("conflict.state");
+    match fs::read_to_string(&p) {
+        Ok(text) => d.push_str(&text),
+        Err(_) => d.push_str("none\n"),
+    }
+}
+
+fn write_scope_lists(d: &mut String, o: &DiagOptions) {
+    for f in ["allow.list", "deny.list", "enabled_modules.list", "scope_detail.state"] {
+        show_list(d, &o.vardir.join(f));
+    }
+}
+
+struct ProcSnapshot { alive: bool }
+
+fn write_processes(d: &mut String, o: &DiagOptions) -> ProcSnapshot {
+    let pid_file = fs::read_to_string(o.vardir.join("zloader.pid"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()));
+    match &pid_file {
+        Some(p) => d.push_str(&format!("zloader_pid_file={p}\n")),
+        None => d.push_str("zloader_pid_file=(missing)\n"),
+    }
+
+    let me = std::process::id();
+    let mut pids: Vec<u32> = Vec::new();
+    if let Ok(rd) = fs::read_dir(&o.proc_root) {
+        for ent in rd.filter_map(|e| e.ok()) {
+            let Some(name) = ent.file_name().to_str().map(|s| s.to_string()) else { continue };
+            let Ok(pid) = name.parse::<u32>() else { continue };
+            if pid == me {
+                continue;
+            }
+            match fs::read_link(ent.path().join("exe")) {
+                Ok(exe) if exe.to_string_lossy().ends_with("/zloader") => pids.push(pid),
+                _ => {}
+            }
+        }
+    }
+    pids.sort_unstable();
+    let pids_text = if pids.is_empty() { "none".to_string() } else { pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" ") };
+    d.push_str(&format!("zloader_pids={pids_text}\n"));
+
+    let primary = pid_file
+        .as_ref()
+        .and_then(|p| p.parse::<u32>().ok())
+        .filter(|p| pids.contains(p))
+        .or_else(|| pids.first().copied());
+    let alive = primary.map(|p| unsafe { libc::kill(p as i32, 0) } == 0).unwrap_or(false);
+    d.push_str(&format!("zloader_alive={}\n", yesno(alive)));
+    if let Some(pid) = primary.filter(|_| alive) {
+        let dir = o.proc_root.join(pid.to_string());
+        d.push_str(&format!("zloader_exe={}\n", fs::read_link(dir.join("exe")).map(|p| p.display().to_string()).unwrap_or_default()));
+        d.push_str(&format!("--- /proc/{pid}/status (filtered) ---\n"));
+        if let Ok(text) = fs::read_to_string(dir.join("status")) {
+            for line in text.lines().filter(|l| {
+                ["State:", "VmRSS:", "Threads:", "voluntary_ctxt_switches:", "nonvoluntary_ctxt_switches:"]
+                    .iter()
+                    .any(|k| l.starts_with(k))
+            }) {
+                d.push_str(line);
+                d.push('\n');
+            }
+        }
+        let fd_count = fs::read_dir(dir.join("fd")).map(|rd| rd.count()).unwrap_or(0);
+        d.push_str(&format!("FD_COUNT={fd_count}\n"));
+    }
+    let sock = |p: &str| fs::metadata(p).map(|m| m.file_type().is_socket()).unwrap_or(false);
+    let broker = sock(&o.vardir.join("companion_broker.sock").display().to_string())
+        || sock("/dev/zloader-lsposed/companion.sock")
+        || sock("/debug_ramdisk/zloader-lsposed/companion.sock");
+    d.push_str(&format!("companion_broker={}\n", yesno(broker)));
+    d.push_str("companion_pid=merged-into-zloader\n");
+    d.push_str("companion_alive=single-daemon\n");
+    ProcSnapshot { alive }
+}
+
+fn write_standalone_manager(d: &mut String, o: &DiagOptions) {
+    let state = match fs::read_to_string(&o.packages) {
+        Ok(text) => {
+            if text.lines().any(|l| l.starts_with("org.matrix.vector.manager ")) {
+                "installed"
+            } else {
+                "absent"
+            }
+        }
+        Err(_) => "unknown",
+    };
+    d.push_str(&format!("org.matrix.vector.manager={state}\n"));
+    if state == "installed" {
+        d.push_str("manager_hint=parasitic_entry_yields_to_standalone_apk\n");
+        d.push_str("manager_hint_action=uninstall standalone APK and force-stop com.android.shell to use parasitic mode\n");
+    } else {
+        d.push_str("manager_hint=no_standalone_apk_parasitic_entry_preferred\n");
+    }
+}
+
+fn write_perf_telemetry(d: &mut String, o: &DiagOptions, started: Instant) {
+    let p50 = read_state(&o.vardir, "inject_p50_us").unwrap_or_default();
+    let p95 = read_state(&o.vardir, "inject_p95_us").unwrap_or_default();
+    d.push_str(&format!("inject_p50_us={}\n", if p50.is_empty() { "n/a" } else { &p50 }));
+    d.push_str(&format!("inject_p95_us={}\n", if p95.is_empty() { "n/a" } else { &p95 }));
+    d.push_str("--- recent inject perf (last 20) ---\n");
+    let inject = o.vardir.join("inject.log");
+    let lines = tail_lines(&inject, 300).unwrap_or_default();
+    let hits: Vec<&String> = lines.iter().filter(|l| l.contains("private ELF load ok:")).collect();
+    for line in &hits[hits.len().saturating_sub(20)..] {
+        d.push_str(line);
+        d.push('\n');
+    }
+    d.push_str("--- recent stage perf (last 5) ---\n");
+    let vlog = Path::new("/data/adb/zloader-vector.log");
+    let lines = tail_lines(vlog, 400).unwrap_or_default();
+    let hits: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.contains("stage:") || l.contains("stage-mirror:") || l.contains("STAGE_OK|"))
+        .collect();
+    for line in &hits[hits.len().saturating_sub(5)..] {
+        d.push_str(line);
+        d.push('\n');
+    }
+    d.push_str(&format!("diag_elapsed_ms={}\n", started.elapsed().as_millis()));
+}
+
+fn write_logs(d: &mut String, o: &DiagOptions) {
+    let inject = o.vardir.join("inject.log");
+    tail_section(d, &inject, 300);
+    d.push_str("--- inject.log critical hits (last 50) ---\n");
+    let lines = tail_lines(&inject, 300).unwrap_or_default();
+    let mut hits: Vec<&String> = lines.iter().filter(|l| is_critical(l)).collect();
+    let start = hits.len().saturating_sub(50);
+    for line in hits.drain(start..) {
+        d.push_str(line);
+        d.push('\n');
+    }
+    if !inject.exists() {
+        d.push_str("(missing)\n");
+    }
+    tail_section(d, Path::new("/data/adb/zloader-vector.log"), 200);
+    tail_section(d, &o.vardir.join("zloader.out"), 200);
+    tail_section(d, &o.vardir.join("seed.log"), 120);
+
+    d.push_str("--- dmesg (filtered, last 60) ---\n");
+    if o.dmesg_cmd != "none" {
+        match run_capture(&o.dmesg_cmd, &[], Duration::from_millis(1000)) {
+            Some(text) => {
+                let mut hits: Vec<&str> = text.lines().filter(|l| is_dmesg_hit(l)).collect();
+                let start = hits.len().saturating_sub(60);
+                for line in hits.drain(start..) {
+                    d.push_str(line);
+                    d.push('\n');
+                }
+            }
+            None => d.push_str("(dmesg unavailable)\n"),
+        }
+    }
+}
+
+fn tail_section(d: &mut String, path: &Path, n: usize) {
+    d.push_str(&format!("--- {} (last {n} lines) ---\n", path.display()));
+    match tail_lines(path, n) {
+        Some(lines) => {
+            for l in lines {
+                d.push_str(&l);
+                d.push('\n');
+            }
+        }
+        None => d.push_str("(missing)\n"),
+    }
+}
+
+fn is_critical(line: &str) -> bool {
+    ["ERROR", "WARN", "FATAL", "panic", "quarantine", "watchdog", "boot-heal", "circuit", "verifier", "failed"]
+        .iter()
+        .any(|k| line.contains(k))
+}
+
+fn is_dmesg_hit(line: &str) -> bool {
+    let l = line.to_ascii_lowercase();
+    l.contains("zloader") || l.contains("ebpf") || l.contains("bpf") || l.contains("kprobe")
+        || (l.contains("avc:") && l.contains("zloader"))
+}
+
+/// 从文件尾按块反向读取，最多保留最后 `n` 行；单文件上限 8 MB 的尾部窗口。
+pub fn tail_lines(path: &Path, n: usize) -> Option<Vec<String>> {
+    let mut f = fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let window = 8 * 1024 * 1024u64;
+    let start = len.saturating_sub(window);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = String::new();
+    // 非 UTF-8 日志用 lossy 读，避免整段丢弃。
+    let mut raw = Vec::new();
+    f.read_to_end(&mut raw).ok()?;
+    buf.push_str(&String::from_utf8_lossy(&raw));
+    let mut lines: Vec<&str> = buf.lines().collect();
+    if start > 0 && !lines.is_empty() {
+        // 首行可能被截断，丢掉。
+        lines.remove(0);
+    }
+    let take = lines.len().saturating_sub(n);
+    Some(lines[take..].iter().map(|s| s.to_string()).collect())
+}
+
+/// 带超时的单次命令捕获；超时 kill 后仍读已产出的 stdout。
+fn run_capture(cmd: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    let mut child = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let start = Instant::now();
+    let mut exited = false;
+    while start.elapsed() < timeout {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                exited = true;
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => break,
+        }
+    }
+    if !exited {
+        let _ = child.kill();
+    }
+    let mut out = String::new();
+    if let Some(so) = child.stdout.take() {
+        let _ = so.take(2 * 1024 * 1024).read_to_string(&mut out);
+    }
+    let _ = child.wait();
+    Some(out)
+}
+
+// ---------------- Root 管理器识别 ----------------
+
+#[derive(Debug, Default, Clone)]
+pub struct RootProbe {
+    pub ksud: Option<String>,
+    pub apd: Option<String>,
+    pub magisk: Option<String>,
+    pub ksud_data_adb: Option<String>,
+    pub has_ksu_dir: bool,
+    pub has_ap_dir: bool,
+    pub has_magisk_dir: bool,
+    pub packages: String,
+    pub zaldsu_marker: bool,
+}
+
+impl RootProbe {
+    pub fn collect(packages: &Path) -> Self {
+        let ksud = find_cli(&["ksud", "/data/adb/ksu/bin/ksud", "/data/adb/ksud"]).and_then(|p| run_cli_first_line(&p, "-V"));
+        let ksud_data_adb = {
+            let p = Path::new("/data/adb/ksu/bin/ksud");
+            if p.is_file() { run_cli_first_line(p, "-V") } else { None }
+        };
+        let apd = find_cli(&["apd", "/data/adb/ap/bin/apd", "/data/adb/apd"]).and_then(|p| run_cli_first_line(&p, "-V"));
+        let magisk = find_cli(&["magisk", "/sbin/magisk", "/debug_ramdisk/magisk"]).and_then(|p| run_cli_first_line(&p, "-v"));
+        Self {
+            ksud,
+            apd,
+            magisk,
+            ksud_data_adb,
+            has_ksu_dir: Path::new("/data/adb/ksu").is_dir(),
+            has_ap_dir: Path::new("/data/adb/ap").is_dir(),
+            has_magisk_dir: Path::new("/data/adb/magisk").is_dir(),
+            packages: fs::read_to_string(packages).unwrap_or_default(),
+            zaldsu_marker: Path::new("/debug_ramdisk/zloader_builtin").exists()
+                || Path::new("/data/adb/ksu/.zloader_builtin").exists(),
+        }
+    }
+}
+
+fn find_cli(cands: &[&str]) -> Option<PathBuf> {
+    for c in cands {
+        let p = PathBuf::from(c);
+        if p.components().count() == 1 {
+            if let Ok(path) = std::env::var("PATH") {
+                for dir in path.split(':') {
+                    let full = Path::new(dir).join(c);
+                    if is_exec(&full) {
+                        return Some(full);
+                    }
+                }
+            }
+        } else if is_exec(&p) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn is_exec(p: &Path) -> bool {
+    fs::metadata(p).map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+}
+
+fn run_cli_first_line(path: &Path, arg: &str) -> Option<String> {
+    let out = run_capture(&path.display().to_string(), &[arg], Duration::from_millis(300))?;
+    let line = out.lines().next().unwrap_or("").trim().to_string();
+    if line.is_empty() { None } else { Some(line) }
+}
+
+fn short_version(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    for p in ["KernelSU", "SukiSU", "ZALDSu", "FinaSU", "APatch", "Magisk"] {
+        if let Some(rest) = s.strip_prefix(p) {
+            s = rest.trim_start_matches([' ', 'v', '-']).to_string();
+            break;
+        }
+    }
+    s.chars().take(32).collect()
+}
+
+/// 纯函数：给定探测结果，输出固定的展示串。单测直接喂矩阵。
+pub fn detect_root_manager(p: &RootProbe) -> String {
+    let pkgs = p.packages.to_ascii_lowercase();
+    let kv = p.ksud.as_deref().unwrap_or("").to_ascii_lowercase();
+    let ver = p.ksud.as_deref().map(short_version).filter(|v| !v.is_empty());
+    let name_ver = |name: &str, v: &Option<String>| match v {
+        Some(v) => format!("{name} ({v})"),
+        None => name.to_string(),
+    };
+
+    if p.zaldsu_marker || kv.contains("zaldsu") || pkgs.contains("zaldsu") {
+        return name_ver("ZALDSu", &ver);
+    }
+    if kv.contains("finasu") || pkgs.contains("finasu") {
+        return name_ver("FinaSU", &ver);
+    }
+    if kv.contains("sukisu") || kv.contains("nova") || pkgs.contains("sukisu") || pkgs.contains("me.sukisu") {
+        return name_ver("SukiSU", &ver);
+    }
+    if kv.contains("next") || kv.contains("ksun") || pkgs.contains("ksunext") || pkgs.contains("rifsxd.ksunext") {
+        return name_ver("KernelSU Next", &ver);
+    }
+    if p.ksud.is_some() || p.has_ksu_dir || pkgs.contains("me.weishu.kernelsu") {
+        return match ver {
+            Some(v) => format!("KernelSU ({v})"),
+            None => "KernelSU(no-cli)".to_string(),
+        };
+    }
+    if p.apd.is_some() || p.has_ap_dir {
+        return match p.apd.as_deref().map(short_version) {
+            Some(v) if !v.is_empty() => format!("APatch ({v})"),
+            _ => "APatch(no-cli)".to_string(),
+        };
+    }
+    if p.magisk.is_some() || p.has_magisk_dir {
+        return match p.magisk.as_deref().map(short_version) {
+            Some(v) if !v.is_empty() => format!("Magisk ({v})"),
+            _ => "Magisk(no-cli)".to_string(),
+        };
+    }
+    "none".to_string()
+}
+
+// ---------------- 日志策略 / 裁剪 ----------------
+
+struct Policy {
+    diag_keep: usize,
+    max_kb: String,
+    keep_backup: String,
+    clean_on_boot: String,
+    expand: bool,
+}
+
+impl Policy {
+    fn load(vardir: &Path) -> Self {
+        let mut p = Self {
+            diag_keep: 5,
+            max_kb: "256".into(),
+            keep_backup: "0".into(),
+            clean_on_boot: "0".into(),
+            expand: vardir.join("expand_external_scope.flag").exists(),
+        };
+        let Ok(text) = fs::read_to_string(vardir.join("log_policy.conf")) else { return p };
+        let get = |key: &str| -> Option<String> {
+            text.lines()
+                .find_map(|l| l.strip_prefix(&format!("{key}=")).map(|v| v.trim().trim_end_matches('\r').to_string()))
+        };
+        if let Some(v) = get("diag_keep") {
+            if ["3", "5", "10"].contains(&v.as_str()) {
+                p.diag_keep = v.parse().unwrap_or(5);
+            }
+        }
+        if let Some(v) = get("max_kb") {
+            if ["0", "128", "256", "512"].contains(&v.as_str()) {
+                p.max_kb = v;
+            }
+        }
+        if let Some(v) = get("keep_backup") {
+            if ["0", "1"].contains(&v.as_str()) {
+                p.keep_backup = v;
+            }
+        }
+        if let Some(v) = get("clean_on_boot") {
+            p.clean_on_boot = if v == "1" { "1".into() } else { "0".into() };
+        }
+        p
+    }
+
+    fn write_flags(&self, d: &mut String, o: &DiagOptions) {
+        let flag = |p: PathBuf| if p.exists() { "exists" } else { "absent" };
+        d.push_str(&format!("use_system_linker={}\n", flag(o.vardir.join("use_system_linker.flag"))));
+        d.push_str(&format!("force_uprobe={}\n", flag(o.vardir.join("force_uprobe.flag"))));
+        d.push_str(&format!("expand_external_scope={}\n", if self.expand { 1 } else { 0 }));
+        d.push_str(&format!("zygiskd_compat={}\n", flag(o.moddir.join("config/zygiskd.compat"))));
+        d.push_str(&format!("log_max_kb={}\n", self.max_kb));
+        d.push_str(&format!("log_keep_backup={}\n", self.keep_backup));
+        d.push_str(&format!("log_clean_on_boot={}\n", self.clean_on_boot));
+        d.push_str(&format!("diag_keep={}\n", self.diag_keep));
+    }
+}
+
+/// 兼容新旧两套命名，按 mtime 倒序保留最新 `keep` 份。
+pub fn prune_diag(outdir: &Path, keep: usize) {
+    let Ok(rd) = fs::read_dir(outdir) else { return };
+    let mut files: Vec<(SystemTime, PathBuf)> = rd
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let hit = name.ends_with(".txt")
+                && (name.contains("诊断包-") || name.starts_with("ZLoader-Vega-diag-"));
+            if !hit {
+                return None;
+            }
+            let mtime = e.metadata().ok()?.modified().ok()?;
+            Some((mtime, e.path()))
+        })
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in files.into_iter().skip(keep) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+// ---------------- 小工具 ----------------
+
+fn read_trim(path: &Path) -> String {
+    fs::read_to_string(path).map(|s| s.trim().to_string()).unwrap_or_default()
+}
+
+fn read_state(vardir: &Path, key: &str) -> Option<String> {
+    let text = fs::read_to_string(vardir.join("runtime_state")).ok()?;
+    let prefix = format!("{key}=");
+    text.lines()
+        .find(|l| l.starts_with(&prefix))
+        .map(|l| l[prefix.len()..].trim_end_matches('\r').to_string())
+}
+
+fn selinux_mode() -> String {
+    match fs::read_to_string("/sys/fs/selinux/enforce") {
+        Ok(v) => match v.trim() {
+            "1" => "Enforcing".into(),
+            "0" => "Permissive".into(),
+            _ => "(unknown)".into(),
+        },
+        Err(_) => {
+            if Path::new("/sys/fs/selinux").exists() {
+                "(unknown)".into()
+            } else {
+                "Disabled".into()
+            }
+        }
+    }
+}
+
+/// 返回 (sysname, nodename, release, "uname -a" 风格串)。
+fn uname() -> (String, String, String, String) {
+    unsafe {
+        let mut u: libc::utsname = std::mem::zeroed();
+        if libc::uname(&mut u) != 0 {
+            return (String::new(), String::new(), "(unknown)".into(), String::new());
+        }
+        let s = |p: *const libc::c_char| CStr::from_ptr(p).to_string_lossy().to_string();
+        let sys = s(u.sysname.as_ptr());
+        let node = s(u.nodename.as_ptr());
+        let rel = s(u.release.as_ptr());
+        let ver = s(u.version.as_ptr());
+        let mach = s(u.machine.as_ptr());
+        let all = format!("{sys} {node} {rel} {ver} {mach}");
+        (sys, node, rel, all)
+    }
+}
+
+#[cfg(target_os = "android")]
+fn prop(name: &str) -> String {
+    extern "C" {
+        fn __system_property_get(name: *const libc::c_char, value: *mut libc::c_char) -> libc::c_int;
+    }
+    let Ok(cname) = CString::new(name) else { return String::new() };
+    let mut buf = [0 as libc::c_char; 256];
+    let n = unsafe { __system_property_get(cname.as_ptr(), buf.as_mut_ptr()) };
+    if n <= 0 {
+        return String::new();
+    }
+    unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().trim().to_string()
+}
+
+#[cfg(not(target_os = "android"))]
+fn prop(_name: &str) -> String { String::new() }
+
+fn prop_first(keys: &[&str]) -> String {
+    for k in keys {
+        let v = prop(k);
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    String::new()
+}
+
+/// 与旧 shell 的 `tr ' /\\:*?"<>|' '-----------'` + 折叠 + 截断 48 一致。
+pub fn sanitize_model_label(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        match ch {
+            '\t' | '\r' | '\n' => {}
+            ' ' | '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => {
+                if !out.ends_with('-') {
+                    out.push('-');
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    let cut: String = trimmed.chars().take(48).collect();
+    if cut.is_empty() { "UnknownDevice".to_string() } else { cut }
+}
+
+fn now_epoch() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+fn local_tm(epoch: i64) -> libc::tm {
+    unsafe {
+        let t = epoch as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        tm
+    }
+}
+
+/// `%Y%m%d-%H%M%S`，本地时区，与旧 `date` 一致。
+pub fn stamp_filename() -> String {
+    let tm = local_tm(now_epoch());
+    format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
+}
+
+fn stamp_human() -> String {
+    let tm = local_tm(now_epoch());
+    let off = tm.tm_gmtoff;
+    let sign = if off < 0 { '-' } else { '+' };
+    let abs = off.abs();
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {}{:02}{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+        sign,
+        abs / 3600,
+        (abs % 3600) / 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    struct TempRoot(PathBuf);
+    impl TempRoot {
+        fn new(tag: &str) -> Self {
+            let mut p = std::env::temp_dir();
+            p.push(format!(
+                "zl-diag-{tag}-{}-{}",
+                std::process::id(),
+                SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+            ));
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &Path { &self.0 }
+    }
+    impl Drop for TempRoot {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    fn touch(path: &Path, bytes: &[u8]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn opts(root: &TempRoot) -> DiagOptions {
+        DiagOptions {
+            vardir: root.path().join("var"),
+            moddir: root.path().join("mod"),
+            modroot: root.path().join("modules"),
+            outdir: root.path().join("out"),
+            packages: root.path().join("packages.list"),
+            proc_root: root.path().join("proc"),
+            dmesg_cmd: "none".into(),
+        }
+    }
+
+    fn seed(o: &DiagOptions) {
+        fs::create_dir_all(&o.vardir).unwrap();
+        fs::create_dir_all(&o.modroot).unwrap();
+        fs::create_dir_all(&o.proc_root).unwrap();
+        touch(&o.moddir.join("module.prop"), b"name=ZLoader-Vega\nversion=v0.5.8\n");
+        touch(&o.moddir.join("bin/zloader"), b"x");
+        touch(&o.moddir.join("sepolicy.rule"), b"# empty\n");
+        touch(&o.vardir.join("runtime_state"), b"version=v0.5.8\ninject_p50_us=8123\ninject_p95_us=20111\ncrash_count=0\n");
+        touch(&o.vardir.join("allow.list"), b"uid:1000\n# c\n*mark\n");
+        touch(&o.vardir.join("enabled_modules.list"), b"alpha\n");
+        touch(&o.modroot.join("alpha/module.prop"), b"name=Alpha|Mod\nversion=1.2\n");
+        touch(&o.modroot.join("alpha/zygisk/arm64-v8a.so"), b"x");
+        touch(&o.modroot.join("alpha/disable"), b"");
+        touch(&o.modroot.join("beta/module.prop"), b"name=Beta\nversion=2.0\n");
+        touch(&o.packages, b"org.matrix.vector.manager 10123 0 /data/user/0/x default:targetSdkVersion=34 none 0 1\n");
+        touch(&o.proc_root.join("mounts"), b"/dev/block/x /sys/fs/bpf bpf rw 0 0\n/dev/block/y /sys/kernel/debug debugfs rw 0 0\n");
+        touch(&o.vardir.join("inject.log"), b"boot ok\nprivate ELF load ok: a maps=10 reloc=2 map=3 init=4 total=19\nERROR boom zloader\n");
+        touch(&Path::new("/tmp").join("zl-diag-vector.log"), b"");
+    }
+
+    #[test]
+    fn diag_full_package_has_all_sections_and_protocol() {
+        let root = TempRoot::new("full");
+        let o = opts(&root);
+        seed(&o);
+        let out = run_diag(&o).unwrap();
+        let text = fs::read_to_string(&out.out).unwrap();
+        for s in SECTIONS {
+            assert!(text.contains(&format!("=== {s} ===")), "缺少 section {s}");
+        }
+        assert!(text.contains("id=alpha|name=Alpha/Mod|ver=1.2|disabled=1|zygisk=1"), "module_inventory 行不符");
+        assert!(text.contains("id=beta|name=Beta|ver=2.0|disabled=0|zygisk=0"));
+        assert_eq!(out.summary.len(), 6);
+        assert!(out.summary.iter().all(|l| l.starts_with("DIAG_SUM|")));
+        assert!(out.ok_line.starts_with("DIAG_OK|"));
+        assert!(out.ok_line.ends_with(&out.model));
+        assert_eq!(out.size, fs::metadata(&out.out).unwrap().len());
+        let mode = fs::metadata(&out.out).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+        let name = out.out.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.ends_with(".txt") && name.contains("诊断包-"));
+    }
+
+    #[test]
+    fn diag_model_label_sanitizes_and_truncates() {
+        assert_eq!(sanitize_model_label("RMX5060"), "RMX5060");
+        assert_eq!(sanitize_model_label("My / Phone:*?\"<>|\\\t\n"), "My-Phone");
+        assert_eq!(sanitize_model_label("---"), "UnknownDevice");
+        let long = "A".repeat(80);
+        assert_eq!(sanitize_model_label(&long).chars().count(), 48);
+    }
+
+    #[test]
+    fn diag_prunes_to_keep_and_matches_both_names() {
+        let root = TempRoot::new("prune");
+        let dir = root.path().join("out");
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..7 {
+            let p = dir.join(format!("RMX5060诊断包-2026010{i}-000000.txt"));
+            fs::write(&p, b"x").unwrap();
+            let t = SystemTime::now() - Duration::from_secs((7 - i) as u64 * 60);
+            let _ = filetime_set(&p, t);
+        }
+        fs::write(dir.join("ZLoader-Vega-diag-old.txt"), b"x").unwrap();
+        fs::write(dir.join("unrelated.txt"), b"x").unwrap();
+        prune_diag(&dir, 3);
+        let left: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        let diag = left.iter().filter(|n| n.contains("诊断包-") || n.starts_with("ZLoader-Vega-diag-")).count();
+        assert_eq!(diag, 3, "应保留 3 份，实际 {left:?}");
+        assert!(left.contains(&"unrelated.txt".to_string()));
+    }
+
+    fn filetime_set(path: &Path, t: SystemTime) -> std::io::Result<()> {
+        let d = t.duration_since(UNIX_EPOCH).unwrap();
+        let times = [
+            libc::timespec { tv_sec: d.as_secs() as libc::time_t, tv_nsec: d.subsec_nanos() as i64 },
+            libc::timespec { tv_sec: d.as_secs() as libc::time_t, tv_nsec: d.subsec_nanos() as i64 },
+        ];
+        let c = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), times.as_ptr(), 0) };
+        if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    }
+
+    #[test]
+    fn diag_root_manager_variant_matrix() {
+        let base = RootProbe { ksud: Some("KernelSU 11575".into()), ..Default::default() };
+        assert_eq!(detect_root_manager(&base), "KernelSU (11575)");
+        assert_eq!(detect_root_manager(&RootProbe { has_ksu_dir: true, ..Default::default() }), "KernelSU(no-cli)");
+        assert_eq!(
+            detect_root_manager(&RootProbe { ksud: Some("KernelSU 11575".into()), zaldsu_marker: true, ..Default::default() }),
+            "ZALDSu (11575)"
+        );
+        assert_eq!(
+            detect_root_manager(&RootProbe { ksud: Some("FinaSU 12".into()), ..Default::default() }),
+            "FinaSU (12)"
+        );
+        assert_eq!(
+            detect_root_manager(&RootProbe { ksud: Some("SukiSU-Ultra 3.1".into()), ..Default::default() }),
+            "SukiSU (Ultra 3.1)"
+        );
+        assert_eq!(
+            detect_root_manager(&RootProbe { packages: "rifsxd.ksunext 1 0\n".into(), ..Default::default() }),
+            "KernelSU Next"
+        );
+        assert_eq!(
+            detect_root_manager(&RootProbe { apd: Some("APatch 0.10".into()), ..Default::default() }),
+            "APatch (0.10)"
+        );
+        assert_eq!(
+            detect_root_manager(&RootProbe { magisk: Some("27.0:MAGISK".into()), ..Default::default() }),
+            "Magisk (27.0:MAGISK)"
+        );
+        assert_eq!(detect_root_manager(&RootProbe::default()), "none");
+    }
+
+    #[test]
+    fn diag_tail_reads_last_lines_and_critical_hits() {
+        let root = TempRoot::new("tail");
+        let p = root.path().join("big.log");
+        let mut text = String::new();
+        for i in 0..500 {
+            text.push_str(&format!("line-{i}\n"));
+        }
+        text.push_str("ERROR tail-hit\n");
+        fs::write(&p, text).unwrap();
+        let lines = tail_lines(&p, 3).unwrap();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "line-498");
+        assert_eq!(lines[1], "line-499");
+        assert_eq!(lines[2], "ERROR tail-hit");
+    }
+
+    #[test]
+    fn diag_perf_telemetry_extracts_fields() {
+        let root = TempRoot::new("perf");
+        let o = opts(&root);
+        seed(&o);
+        let out = run_diag(&o).unwrap();
+        let text = fs::read_to_string(&out.out).unwrap();
+        assert!(text.contains("inject_p50_us=8123"));
+        assert!(text.contains("inject_p95_us=20111"));
+        assert!(text.contains("private ELF load ok: a maps=10"));
+        assert!(text.contains("diag_elapsed_ms="));
+    }
+}

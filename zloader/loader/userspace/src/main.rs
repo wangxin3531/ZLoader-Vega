@@ -14,6 +14,8 @@ mod symbols;
 mod loader;
 mod quarantine;
 mod stage;
+mod diag;
+mod reload;
 
 #[derive(Parser, Debug)]
 struct Args {
@@ -96,6 +98,14 @@ fn main() -> Result<()> {
     // v0.5.7：`zloader --stage` 是 post-fs-data 的同步暂存入口，必须排在
     // umount / companion / Tokio / logger 之前 —— 它跑完就退出，不需要常驻。
     if let Some(code) = stage::maybe_run_stage() {
+        std::process::exit(code);
+    }
+
+    // v0.5.8：诊断包 / 软热重载同样是同步子命令，必须早于 Tokio / logger。
+    if let Some(code) = diag::maybe_run_diag() {
+        std::process::exit(code);
+    }
+    if let Some(code) = reload::maybe_run_reload() {
         std::process::exit(code);
     }
 

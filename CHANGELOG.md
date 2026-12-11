@@ -1,3 +1,13 @@
+## v0.5.8 原生诊断 / 热重载与多 Root 兼容 (versionCode=508)
+
+- **`zloader --diag` 原生诊断包**：新增 `diag.rs`，单进程完成旧 `export_diag.sh` 全部 17 个 section 并新增 `perf_telemetry`；属性走 bionic `__system_property_get`，`/proc/config.gz` 进程内 `flate2` 解压，`kallsyms` 流式命中即止，大日志从文件尾按块 seek 只取末 N 行；stdout 协议 `DIAG_SUM|`×6 + `DIAG_OK|` 与旧脚本逐字一致，失败输出 `DIAG_FAIL|` 并非 0 退出；诊断包 `0644` 落盘并按 `diag_keep`（3/5/10）裁剪新旧两套命名。
+- **多 Root 精准识别**：`diag.rs` 与 shell 回退共用一套优先级（ZALDSu / FinaSU / SukiSU / KernelSU Next / KernelSU / APatch / Magisk），结合 CLI 首行、`/data/adb/ksu/.zloader_builtin` 标记与 `packages.list` 变体包名；无 CLI 的 KernelSU / APatch / Magisk 分别落 `(no-cli)`，`root_manager` 段新增 `detected_variant=` 与 `zaldsu_builtin_marker=`。
+- **`zloader --reload --soft` 原生热重载**：新增 `reload.rs`，先校验 `zloader.pid`（存活 + exe 以 `/zloader` 结尾 + 非自身），再扫 `/proc` 兜底，排除 `--stage` / `--diag` / `--reload` / `--umount-worker` 短命进程，只对 `uid==0` 守护发 `SIGUSR1`；输出 `DISABLED` / `SOFT_RELOAD <pid>` / `SOFT_RELOAD_FAILED <pid>` / `NOT_RUNNING`，零 shell、零锁。
+- **shell 薄壳与自动回退**：`export_diag.sh` 优先 `--diag`，仅退出码 0 且含 `DIAG_OK|` 才透传，否则整段旧采集照跑；`reload_zloader.sh` 优先 `--reload --soft`，`NOT_RUNNING` 按原语义转冷启动；`ensure_staging()` 优先 `--stage --lspdir`，失败再逐条 `cp`/`chcon`。
+- **`stage.rs` 边界加固**：`.so` 候选统一走 `safe_source()`，canonicalize 后必须仍在模块目录内，模块外符号链接不会被暂存；`mirror_walk()` 继续拒绝全部符号链接。新增符号链接逃逸、32/64 混装与纯 32 位、连续两次 `run_stage` 幂等三组单测。
+- **内置契约 v3**：`docs/BUILTIN_CONTRACT.md` 新增第 6 节，列全 `--diag` / `--reload --soft` 参数表、stdout 协议、退出码与只读保证，明确 ZALDSu 内置版直接调用同一二进制即可与模块版 100% 一致。
+- **版本与门禁**：`module.prop` / `update.json` / `RUNTIME_VERSION` / WebUI / 打包脚本统一 `v0.5.8` / `508`；新增 diag/reload 分发、shell 接入、多 Root 变体、契约 v3 五条静态门禁，保留 v0.5.7-R1 的 README 违禁词与致谢段严格门禁。
+
 ## v0.5.7 注入提速与统一暂存 (versionCode=507)
 
 - **R1 镜像权限显式化**：`stage.rs::mirror_walk()` 不再直接 `create_dir_all` / `fs::copy`，目录统一 `ensure_dir()`（0755）、文件统一 `copy_file(..., 0o644)`；修复 Root 管理器解包的 `0600` 被原样继承、`getModuleDir()` 侧 `openat()` 撞 DAC `EACCES` 的隐患，并补 0600→0644 / 目录→0755 单测。

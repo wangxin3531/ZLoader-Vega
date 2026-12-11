@@ -25,9 +25,9 @@ MOD = os.path.join(SRC_ROOT, "module/zloader")
 RUST = os.path.join(SRC_ROOT, "zloader")
 A64 = os.path.join(RUST, "target/aarch64-linux-android/release")
 ARM32 = os.path.join(RUST, "target/armv7-linux-androideabi/release")
-VER = "v0.5.7"
-PKG_VER = "v0.5.7"
-VCODE = "507"
+VER = "v0.5.8"
+PKG_VER = "v0.5.8"
+VCODE = "508"
 
 BINS = {
     "bin/zloader": f"{A64}/zloader",
@@ -2602,16 +2602,41 @@ _prop = open(os.path.join(MOD, "module.prop"), encoding="utf-8").read()
 _upd = open(os.path.join(SRC_ROOT, "update.json"), encoding="utf-8").read()
 _legacy_ver = "v0.5.2-" + "r2"
 _pack_src = open(os.path.join(SRC_ROOT, "tools/pack_zl_v020.py"), encoding="utf-8").read()
-check("v0.5.7 正式版：版本号统一 507 / v0.5.7，旧版串 0 残留",
-      "version=v0.5.7" in _prop and "versionCode=507" in _prop
-      and 'VER = "v0.5.7"' in _pack_src
-      and 'PKG_VER = "v0.5.7"' in _pack_src
-      and '"version": "v0.5.7"' in _upd and '"versionCode": 507' in _upd
-      and "/v0.5.7/ZLoader-Vega-v0.5.7.zip" in _upd
-      and 'RUNTIME_VERSION: &str = "v0.5.7"' in mon_src
-      and 'version:"v0.5.7"' in web
+check("v0.5.8 正式版：版本号统一 508 / v0.5.8，旧版串 0 残留",
+      "version=v0.5.8" in _prop and "versionCode=508" in _prop
+      and 'VER = "v0.5.8"' in _pack_src
+      and 'PKG_VER = "v0.5.8"' in _pack_src
+      and '"version": "v0.5.8"' in _upd and '"versionCode": 508' in _upd
+      and "/v0.5.8/ZLoader-Vega-v0.5.8.zip" in _upd
+      and 'RUNTIME_VERSION: &str = "v0.5.8"' in mon_src
+      and 'version:"v0.5.8"' in web
+      and "v0.5.7" not in _prop and "v0.5.7" not in _upd
       and "v0.5.6" not in _prop and "v0.5.6" not in _upd
       and 'RUNTIME_VERSION: &str = "v0.5.6"' not in mon_src)
+
+# ---------------- v0.5.8：原生诊断 / 热重载 / 多 Root ----------------
+_diag_src = open(os.path.join(RUST, "loader/userspace/src/diag.rs"), encoding="utf-8").read()
+_reload_src = open(os.path.join(RUST, "loader/userspace/src/reload.rs"), encoding="utf-8").read()
+_main_src = open(os.path.join(RUST, "loader/userspace/src/main.rs"), encoding="utf-8").read()
+_exp = open(os.path.join(MOD, "bin/export_diag.sh"), encoding="utf-8").read()
+_rld = open(os.path.join(MOD, "bin/reload_zloader.sh"), encoding="utf-8").read()
+_contract = open(os.path.join(SRC_ROOT, "docs/BUILTIN_CONTRACT.md"), encoding="utf-8").read()
+check("v0.5.8：diag.rs / reload.rs 存在并在 main.rs 最前端分发",
+      "mod diag;" in _main_src and "mod reload;" in _main_src
+      and _main_src.index("diag::maybe_run_diag()") < _main_src.index("new_multi_thread")
+      and _main_src.index("reload::maybe_run_reload()") < _main_src.index("new_multi_thread")
+      and "fn maybe_run_diag" in _diag_src and "fn maybe_run_reload" in _reload_src)
+check("v0.5.8：export_diag.sh 接入 --diag 且保留 shell 回退",
+      "--diag --vardir" in _exp and "DIAG_OK|" in _exp
+      and "section \"basic\"" in _exp and "DIAG_SUM|机型:" in _exp)
+check("v0.5.8：reload_zloader.sh 接入 --reload --soft 与 --stage 回退",
+      "--reload --soft" in _rld and "--stage --vardir" in _rld
+      and "NOT_RUNNING (soft fallback to cold start)" in _rld)
+check("v0.5.8：diag.rs 含多 Root 变体识别与 perf_telemetry",
+      all(x in _diag_src for x in ["ZALDSu", "FinaSU", "SukiSU", "KernelSU Next", "perf_telemetry", "detect_root_manager"]))
+check("v0.5.8：内置契约 v3 含 --diag / --reload--soft 接口",
+      "契约 v3" in _contract and "--diag" in _contract and "--reload --soft" in _contract
+      and "ZALDSu" in _contract)
 check("v0.5.5：ELF 版本符号拆分、RELR 预校验与 20 槽 p50/p95 遥测",
       "split_versioned_symbol" in open(os.path.join(RUST, "api/lsposed-loader/src/elf_loader.rs"), encoding="utf-8").read()
       and "validate_relr_layout" in open(os.path.join(RUST, "api/lsposed-loader/src/elf_loader.rs"), encoding="utf-8").read()
@@ -2663,7 +2688,7 @@ check("v0.5.6 R2：诊断脚本三处热点改常量读取",
       "pidof zloader" in diag_sh and "readlink \"/proc/$_p/exe\"" in diag_sh
       and "grep -m2 -F 'sys_setresgid'" in diag_sh
       and "/data/system/packages.list" in diag_sh
-      and "-x /data/adb/ksu/bin/ksud" in diag_sh
+      and "/data/adb/ksu/bin/ksud" in diag_sh and "/data/adb/ksud" in diag_sh
       and "/proc/[0-9]*" not in diag_sh
       and "grep -m4 -E" not in diag_sh)
 check("v0.5.6 R2：WebUI 超时加宽、关于作者群入口与故障自动诊断",

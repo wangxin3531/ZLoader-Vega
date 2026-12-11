@@ -56,7 +56,7 @@ and recorded in `primary_framework.id`.
    package is fully covered by `verify.sha256` (22 payload files) and
    `verify.meta.sha256` (2 `META-INF` bootstrap files), verified byte-for-byte
    at install time.
-8. **Built-in load contract v2 and unified staging (v0.5.7)**: `ZLOADER_ORIGIN=builtin` or a built-in
+8. **Native diagnostics and millisecond soft reload (v0.5.8)**: `zloader --diag` collects all 18 sections in one process with zero `getprop`/`grep` forks and keeps the original `DIAG_SUM|`/`DIAG_OK|` protocol; `zloader --reload --soft` locates the daemon PID and sends `SIGUSR1` without spawning a shell; both fall back to the legacy shell paths when the binary is missing or fails. Root detection now distinguishes ZALDSu / FinaSU / SukiSU / KernelSU Next / KernelSU / APatch / Magisk, and `stage.rs` adds 32/64 mixed, idempotency, and symlink-escape guards.
    directory prefix marks the instance as `builtin`, with `origin` / `native_skip` exposed in
    `runtime_state`; `zloader --stage` performs the whole boot staging pass in one process (payloads,
    32-bit set, third-party modules, whitelist, ZN manifest, directory and scope mirrors, uid list), while
@@ -111,7 +111,7 @@ Release artifacts and history:
 
 ## Installation and usage
 
-1. Flash `ZLoader-Vega-v0.5.7.zip` in KernelSU / SukiSU / APatch / Magisk.
+1. Flash `ZLoader-Vega-v0.5.8.zip` in KernelSU / SukiSU / APatch / Magisk.
    After reboot, `post-fs-data.sh` deploys the payload and starts the daemon.
 2. Open the module WebUI and select apps by package name or UID in "Scope".
    With no selection the default is `off`; no process mount namespace is touched.
@@ -128,7 +128,7 @@ cd zloader
 ZL_CARGO_BIN=/path/to/cargo bash scripts/build_linux.sh all release
 ZL_CARGO_BIN=/path/to/cargo bash scripts/build_armv7_linux.sh
 cd ..
-python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.7.zip
+python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.8.zip
 ```
 
 The build requires the Android NDK, Rust nightly, and `bpf-linker`. SHA-256

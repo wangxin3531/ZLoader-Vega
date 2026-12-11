@@ -1,4 +1,4 @@
-# ZLoader-Vega 内置加载契约 v2（ZALDSu / init_boot）
+# ZLoader-Vega 内置加载契约 v3（ZALDSu / init_boot）
 
 本契约面向将 ZLoader-Vega 以只读方式内置到 `init_boot` 的集成方。普通 Magisk / KernelSU 模块模式不受影响。
 
@@ -137,3 +137,85 @@ SELinux 打标改为进程内 `lsetxattr("security.selinux", "u:object_r:system_
 - 独立配置文件（均在状态目录下）：`umount.mode`、`expand_external_scope.flag`、`umount.list`、`umount_exclude.list`、`enabled_modules.list`。
 - `allow.list` 的 UID 行必须写成 `uid:<n>`（例如 `uid:1001`）；裸包名会按 `packages.list` 换 UID，`*` 表示全放行。
 - 真实日志路径：`inject.log`、`seed.log`、`compat_check.log`、`companion.log`，均在状态目录下。
+
+## 6. `zloader --diag` 与 `zloader --reload` 统一运维接口
+
+模块版与 ZALDSu 内置版共用同一份 `zloader` 二进制，因此两个运维子命令在
+两种形态下行为完全一致：内置管理器不需要自写诊断采集脚本，也不需要自己
+查找 PID 再 `kill -USR1`。
+
+### 6.1 `zloader --diag`（脱敏诊断包）
+
+```text
+<builtin_dir>/zloader --diag [--vardir <状态目录>] [--moddir <模块目录>]
+    [--modroot <模块根>] [--outdir <输出目录>] [--packages <packages.list>]
+    [--proc-root <测试用 /proc 替身>] [--dmesg-cmd <none|dmesg>]
+```
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--vardir` | `/data/adb/zloader-vector` | 状态目录（白名单、作用域、日志） |
+| `--moddir` | `/data/adb/modules/zloader_core` | 模块自身目录（module.prop / 载荷） |
+| `--modroot` | `/data/adb/modules` | 已装模块根，用于清单采集 |
+| `--outdir` | `/sdcard/Download` | 不可写时自动回落 `--vardir` |
+| `--packages` | `/data/system/packages.list` | 独立管理器检测，零 `pm` |
+| `--proc-root` | `/proc` | 仅测试/容器场景替换 |
+| `--dmesg-cmd` | `dmesg` | `none` 表示完全跳过 dmesg |
+
+stdout 协议（与 v0.5.7 的 shell 版本逐字一致）：
+
+```text
+DIAG_SUM|机型: <MODEL_LABEL> (Android <REL>/API <SDK>)
+DIAG_SUM|内核: <KERNEL> · Page=<n> · BTF=<yes(nB)|no> · SELinux=<mode>
+DIAG_SUM|Root: <ROOT_MGR>
+DIAG_SUM|ZLoader: <ver> · origin=<...> · lifecycle=<...> · mode=<...> · alive=<yes|no>
+DIAG_SUM|状态: crash=<n> · circuit=<n> · quarantine=<n> · native_skip=<n>
+DIAG_SUM|文件: <文件名>
+DIAG_OK|<绝对路径>|<字节数>|<MODEL_LABEL>
+```
+
+失败时输出 `DIAG_FAIL|<原因>` 并以非 0 退出，不产生半截协议行。
+
+采集面：`basic`、`kernel_ebpf_env`、`root_manager`、`module_inventory`、
+`zloader_files`、`module_prop`、`runtime_state`、`module_status`、`boot_guard`、
+`quarantine`、`umount`、`conflict`、`flags`、`scope_lists`、`processes`、
+`standalone_manager`、`perf_telemetry`、`logs`，共 18 个 section（旧 17 个
+1:1 对齐，新增 `perf_telemetry`）。
+
+只读与零网络：只读 `/proc`、`/sys`、状态文件与模块目录；不读 IMEI /
+序列号 / MAC / IP / 账号凭证；不发起任何网络请求。唯一写入是诊断包本身
+与按 `diag_keep` 裁剪旧包。
+
+### 6.2 `zloader --reload --soft`（软热重载）
+
+```text
+<builtin_dir>/zloader --reload --soft [--vardir <状态目录>] [--moddir <模块目录>]
+    [--proc-root <测试用 /proc 替身>]
+```
+
+| stdout | 退出码 | 含义 |
+| --- | --- | --- |
+| `DISABLED` | 0 | `<moddir>/disable` 存在，未做任何信号操作 |
+| `SOFT_RELOAD <pid>` | 0 | 已向守护进程发送 `SIGUSR1` |
+| `SOFT_RELOAD_FAILED <pid>` | 1 | 找到 PID 但信号发送失败 |
+| `NOT_RUNNING` | 1 | 无存活守护进程，调用方应回落冷启动 |
+
+PID 定位：先读 `<vardir>/zloader.pid` 并校验 `kill(pid,0)`、`/proc/<pid>/exe`
+以 `/zloader` 结尾、非自身 PID；失败再扫 `/proc`，只接受 `uid==0`、exe 以
+`/zloader` 结尾、且 cmdline 不含 `--stage` / `--diag` / `--reload` /
+`--umount-worker` 的进程。全程零 shell、零锁文件。
+
+### 6.3 shell 入口的自动回退
+
+模块版 `bin/export_diag.sh` 与 `bin/reload_zloader.sh` 只是薄壳：
+
+- 诊断：优先调用 `--diag`，仅当退出码 0 且输出含 `DIAG_OK|` 时透传；否则
+  原样执行旧 shell 全量采集（Root 识别已同步为同一套优先级）。
+- 软重载：优先调用 `--reload --soft`；`NOT_RUNNING` 时按原语义打印
+  `NOT_RUNNING (soft fallback to cold start)` 并转冷启动；二进制缺失或异常
+  直接走旧 shell 分支。
+- 冷启动的 `ensure_staging()`：`zloader` 存在时优先 `--stage`，失败再逐条
+  `cp` / `chcon`。
+
+因此内置宿主可以只依赖 `<builtin_dir>/zloader` 两个子命令，模块版则保留
+shell 兜底，两条路径的输出协议一致。

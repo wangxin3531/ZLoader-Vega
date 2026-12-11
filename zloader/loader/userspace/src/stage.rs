@@ -262,6 +262,19 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
 }
 
+/// v0.5.8：`.so` 候选只接受「真实路径仍在本模块目录内」的文件。
+/// `is_file()` 会跟随符号链接，模块里一条指向 `/data/local/tmp/evil.so`
+/// 的链接就能把模块外的内容带进 tmpfs；这里用 canonicalize 兜住。
+fn safe_source(src: &Path, module_dir: &Path) -> bool {
+    if !src.is_file() {
+        return false;
+    }
+    let (Ok(root), Ok(real)) = (fs::canonicalize(module_dir), fs::canonicalize(src)) else {
+        return false;
+    };
+    real.starts_with(&root)
+}
+
 fn module_disabled(dir: &Path) -> bool {
     dir.join("disable").exists() || dir.join("remove").exists()
 }
@@ -290,7 +303,7 @@ fn stage_framework(o: &StageOptions, lspdir: &Path) -> Result<String> {
             continue;
         }
         let src = dir.join(tail);
-        if !src.is_file() {
+        if !safe_source(&src, &dir) {
             continue;
         }
         copy_file(&src, &lspdir.join("liblsposed.so"), 0o644)
@@ -354,7 +367,7 @@ fn stage_framework32(o: &StageOptions, lspdir: &Path) -> Result<()> {
             continue;
         }
         let src = dir.join(tail);
-        if src.is_file() {
+        if safe_source(&src, &dir) {
             copy_file(&src, &lspdir.join("liblsposed32.so"), 0o644)?;
             return Ok(());
         }
@@ -373,13 +386,13 @@ fn stage_third_party(o: &StageOptions, lspdir: &Path) -> Result<()> {
             continue;
         }
         let so64 = dir.join("zygisk/arm64-v8a.so");
-        if so64.is_file() {
+        if safe_source(&so64, &dir) {
             copy_file(&so64, &lspdir.join("modules").join(format!("{id}.so")), 0o644)
                 .with_context(|| format!("暂存 64 位 Zygisk 模块 {id}"))?;
         }
         if with32 {
             let so32 = dir.join("zygisk/armeabi-v7a.so");
-            if so32.is_file() {
+            if safe_source(&so32, &dir) {
                 copy_file(&so32, &lspdir.join("modules32").join(format!("{id}.so")), 0o644)
                     .with_context(|| format!("暂存 32 位 Zygisk 模块 {id}"))?;
             }
@@ -919,6 +932,79 @@ mod tests {
             let dmeta = fs::metadata(&dir).unwrap();
             assert_eq!(dmeta.permissions().mode() & 0o777, 0o755, "镜像目录必须 0755: {}", dir.display());
         }
+    }
+
+    #[test]
+    fn stage_rejects_symlink_escape() {
+        use std::os::unix::fs::symlink;
+        let root = TempRoot::new("symlink");
+        let mut o = base_opts(&root);
+        let dir = o.modroot.join("evil_mod");
+        touch(&dir.join("zygisk/legit.so"), b"L");
+        fs::create_dir_all(dir.join("zygisk")).unwrap();
+        symlink("/etc/passwd", dir.join("zygisk/arm64-v8a.so")).unwrap();
+        touch(&o.vardir.join("enabled_modules.list"), b"evil_mod\n");
+        touch(&dir.join("res/ok.bin"), b"OK");
+        fs::create_dir_all(dir.join("res")).unwrap();
+        symlink("/etc/passwd", dir.join("res/leak.bin")).unwrap();
+        fs::create_dir_all(&o.vardir).unwrap();
+        fs::write(o.vardir.join("enabled_modules.list"), b"evil_mod\n").unwrap();
+
+        run_stage(&o).unwrap();
+        assert!(!o.lspdir.join("modules/evil_mod.so").exists(), "模块外链接不得被暂存");
+        assert!(!o.lspdir.join("modules/evil_mod/res/leak.bin").exists(), "镜像必须拒绝符号链接");
+        assert!(o.lspdir.join("modules/evil_mod/res/ok.bin").exists(), "常规文件仍要镜像");
+    }
+
+    #[test]
+    fn stage_handles_mixed_and_pure32_payloads() {
+        let root = TempRoot::new("bits");
+        let mut o = base_opts(&root);
+        o.force_32bit = true;
+        touch(&o.modroot.join("both/zygisk/arm64-v8a.so"), b"B64");
+        touch(&o.modroot.join("both/zygisk/armeabi-v7a.so"), b"B32");
+        touch(&o.modroot.join("only32/zygisk/armeabi-v7a.so"), b"O32");
+        run_stage(&o).unwrap();
+        assert_eq!(fs::read(o.lspdir.join("modules/both.so")).unwrap(), b"B64");
+        assert_eq!(fs::read(o.lspdir.join("modules32/both.so")).unwrap(), b"B32");
+        assert!(!o.lspdir.join("modules/only32.so").exists());
+        assert_eq!(fs::read(o.lspdir.join("modules32/only32.so")).unwrap(), b"O32");
+    }
+
+    #[test]
+    fn stage_is_idempotent_across_two_runs() {
+        let root = TempRoot::new("idem");
+        let o = base_opts(&root);
+        touch(&o.modroot.join("zygisk_vector/zygisk/arm64-v8a.so"), b"FW");
+        touch(&o.modroot.join("zloader_core/lib/liblsposed_loader.so"), b"LD");
+        touch(&o.modroot.join("mod_a/zygisk/arm64-v8a.so"), b"A");
+        touch(&o.modroot.join("mod_a/res/data.bin"), b"DATA");
+        // 首跑建立白名单，第二次走同一条路径复算。
+        let r1 = run_stage(&o).unwrap();
+        let snap1 = snapshot(&o.lspdir);
+        let r2 = run_stage(&o).unwrap();
+        let snap2 = snapshot(&o.lspdir);
+        assert_eq!(snap1, snap2, "第二次暂存结果必须与第一次逐字节一致");
+        assert_eq!(r1.primary, r2.primary);
+        assert!(snap1.iter().all(|(p, _)| !p.contains(".tmp.")), "不得残留临时文件");
+    }
+
+    fn snapshot(root: &Path) -> Vec<(String, Vec<u8>)> {
+        fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+            let Ok(rd) = fs::read_dir(dir) else { return };
+            for ent in rd.filter_map(|e| e.ok()) {
+                let p = ent.path();
+                if p.is_dir() {
+                    walk(&p, base, out);
+                } else if let Ok(bytes) = fs::read(&p) {
+                    out.push((p.strip_prefix(base).unwrap().display().to_string(), bytes));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out.sort();
+        out
     }
 
     #[test]
