@@ -1332,8 +1332,10 @@ dependencies = [
  "log",
  "lzma-rs",
  "nix",
+ "notify",
  "object 0.34.0",
  "procfs",
+ "rusqlite",
  "rustix",
  "tokio",
 ]
@@ -1368,8 +1370,6 @@ dependencies = [
  "libc",
  "log",
  "memfd",
- "notify",
- "rusqlite",
 ]
 
 [[package]]

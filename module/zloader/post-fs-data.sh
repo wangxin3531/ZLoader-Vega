@@ -1,4 +1,5 @@
 #!/system/bin/sh
+umask 022
 MODDIR=${0%/*}
 cd "$MODDIR" || exit 0
 . "$MODDIR/bin/common_lib.sh"
@@ -213,6 +214,7 @@ LSPDIR=""
 for _base in /dev /debug_ramdisk; do
     _d="$_base/zloader-lsposed"
     mkdir -p "$_d" 2>/dev/null || continue
+    chmod 0755 "$_d" 2>/dev/null
     LSPDIR="$_d"
     break
 done
@@ -232,7 +234,7 @@ LSPDIR=""
 for base in /dev /debug_ramdisk; do
     d="$base/zloader-lsposed"
     rm -rf "$d" 2>/dev/null
-    if mkdir -p "$d" 2>/dev/null && cp -f "$MODDIR/lib/liblsposed_loader.so" "$d/" 2>/dev/null; then
+    if mkdir -p "$d" 2>/dev/null && chmod 0755 "$d" 2>/dev/null && cp -f "$MODDIR/lib/liblsposed_loader.so" "$d/" 2>/dev/null; then
         LSPDIR="$d"
         break
     fi
@@ -309,6 +311,7 @@ if [ -f /system/lib/libandroid_runtime.so ]; then
     MOD32="$LSPDIR/modules32"
     rm -rf "$MOD32" 2>/dev/null
     mkdir -p "$MOD32" 2>/dev/null
+    chmod 0755 "$MOD32" 2>/dev/null
     N32=0
     for mod in /data/adb/modules/*; do
         [ -d "$mod" ] || continue
@@ -333,6 +336,7 @@ fi
 MODDIRS="$LSPDIR/modules"
 rm -rf "$MODDIRS" 2>/dev/null
 mkdir -p "$MODDIRS" 2>/dev/null
+chmod 0755 "$MODDIRS" 2>/dev/null
 EXTRA_COUNT=0
 for mod in /data/adb/modules/*; do
     [ -d "$mod" ] || continue
@@ -429,6 +433,7 @@ if [ -d "$SCOPE_SRC" ]; then
     if [ -d "/debug_ramdisk/zloader-lsposed" ] && [ "/debug_ramdisk/zloader-lsposed" != "$LSPDIR" ]; then
         rm -rf "/debug_ramdisk/zloader-lsposed/scopes"
         mkdir -p "/debug_ramdisk/zloader-lsposed/scopes" 2>/dev/null
+        chmod 0755 "/debug_ramdisk/zloader-lsposed/scopes" 2>/dev/null
         cp -f "$SCOPE_DST"/*.list "/debug_ramdisk/zloader-lsposed/scopes/" 2>/dev/null
         chmod 0644 "/debug_ramdisk/zloader-lsposed/scopes/"*.list 2>/dev/null
         chcon -R u:object_r:system_file:s0 "/debug_ramdisk/zloader-lsposed/scopes" 2>/dev/null
@@ -578,7 +583,7 @@ if [ "${ZLB_SOFT_PREP:-0}" != "1" ]; then
     /system/bin/sleep 180
     if [ "$(getprop sys.boot_completed)" != "1" ]; then
         echo "===== $(date '+%m-%d %H:%M:%S') WATCHDOG: 180s 未完成开机，自动熔断 =====" >> "$LOG"
-        for p in $(root_pids '[b]in/zloader'); do kill -9 "$p" 2>/dev/null; done
+        for p in $(zloader_all_pids); do kill -9 "$p" 2>/dev/null; done
         set_desc "[❌ Disabled] Boot-loop protection triggered; eBPF-based Zygote process injection framework bypassed. Supports Android 12–17 (ARM64/ARM32, Kernel 5.10–6.x)."
     touch "$MODDIR/disable"
         touch "$VARDIR/watchdog_fired"
@@ -596,17 +601,8 @@ rm -f "$VARDIR/companion.pid" "$VARDIR/standalone_companion.pid" 2>/dev/null
 rm -f "$VARDIR/companion.skip" "$VARDIR/companion.out" "$VARDIR/companion.log" 2>/dev/null
 rm -f "$VARDIR/companion_broker.sock" "$LSPDIR/companion.sock" 2>/dev/null
 
-zloader_pids() {
-    for _zp in $(root_pids 'zloader'); do
-        _zexe=$(readlink "/proc/$_zp/exe" 2>/dev/null)
-        case "$_zexe" in
-            */zloader) echo "$_zp" ;;
-        esac
-    done
-}
-
 _builtin_alive=0
-_cur_pids=$(zloader_pids)
+_cur_pids=$(zloader_all_pids)
 if [ -n "$_cur_pids" ] && [ -f "$VARDIR/runtime_state" ]; then
     _cur_origin=$(grep -m1 '^origin=' "$VARDIR/runtime_state" 2>/dev/null | cut -d= -f2-)
     if [ "$_cur_origin" = "builtin" ]; then
@@ -618,14 +614,14 @@ fi
 if [ "$_builtin_alive" = "1" ]; then
     echo "builtin takeover: skip module daemon launch"
 else
-    for p in $(root_pids '[b]in/zloader'); do kill -9 "$p" 2>/dev/null; done
+    for p in $(zloader_all_pids); do kill -9 "$p" 2>/dev/null; done
     setsid "$MODDIR/bin/zloader" "$LSPDIR/liblsposed_loader.so" </dev/null >>"$VARDIR/zloader.out" 2>&1 &
     echo "zloader started pid=$!"
     echo $! > "$VARDIR/zloader.pid"
 fi
 
 /system/bin/sleep 3
-if [ -n "$(zloader_pids)" ]; then
+if [ -n "$(zloader_all_pids)" ]; then
     echo "zloader ALIVE after 3s"
     if [ "$_bc" != "1" ]; then
         echo "trying" > "$VARDIR/trying"

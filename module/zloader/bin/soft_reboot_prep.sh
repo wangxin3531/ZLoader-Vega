@@ -57,7 +57,7 @@ else log "- no XP framework; standalone mode, framework daemon check skipped"; f
 _ok=1
 if alive_pid "$VARDIR/zloader.pid" "bin/zloader"; then log "- zloader alive pid=$(cat "$VARDIR/zloader.pid" 2>/dev/null)"
 else
-    _z=$(root_pids '[b]in/zloader' | head -n 1)
+    _z=$(zloader_all_pids | head -n 1)
     if [ -n "$_z" ]; then echo "$_z" > "$VARDIR/zloader.pid"; log "- zloader alive pid=$_z (pidfile repaired)"; else log "! zloader NOT alive"; _ok=0; fi
 fi
 if [ -n "$PRIMARY_DIR" ]; then

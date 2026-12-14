@@ -28,5 +28,7 @@ lzma-rs = "0.3"
 nix = { version = "0.28", features = ["fs", "resource", "process", "signal", "uio", "ptrace"] }
 object = "0.34"
 procfs = "0.16"
+rusqlite = { version = "0.31", features = ["bundled"] }
+notify = "6.1"
 rustix = { version = "0.38", features = ["thread"] }
 tokio = { version = "1.36", features = ["full"] }

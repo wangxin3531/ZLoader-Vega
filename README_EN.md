@@ -111,7 +111,7 @@ Release artifacts and history:
 
 ## Installation and usage
 
-1. Flash `ZLoader-Vega-v0.5.8.zip` in KernelSU / SukiSU / APatch / Magisk.
+1. Flash `ZLoader-Vega-v0.5.9.zip` in KernelSU / SukiSU / APatch / Magisk.
    After reboot, `post-fs-data.sh` deploys the payload and starts the daemon.
 2. Open the module WebUI and select apps by package name or UID in "Scope".
    With no selection the default is `off`; no process mount namespace is touched.
@@ -128,7 +128,7 @@ cd zloader
 ZL_CARGO_BIN=/path/to/cargo bash scripts/build_linux.sh all release
 ZL_CARGO_BIN=/path/to/cargo bash scripts/build_armv7_linux.sh
 cd ..
-python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.8.zip
+python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.9.zip
 ```
 
 The build requires the Android NDK, Rust nightly, and `bpf-linker`. SHA-256

@@ -1113,7 +1113,7 @@ pub fn maybe_run_umount_worker() -> Option<i32> {
     };
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-        libc::prctl(PR_SET_NAME, b"zl-umount\0".as_ptr() as *const c_char, 0, 0, 0);
+        libc::prctl(PR_SET_NAME, b"io-helper\0".as_ptr() as *const c_char, 0, 0, 0);
     }
     let orig_mnt_ns = open_orig_mount_namespace();
     if orig_mnt_ns < 0 {

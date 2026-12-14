@@ -1,0 +1,269 @@
+
+// ============================================================================
+// v0.1-beta10：root-only 匿名 socketpair broker（零自定义 SELinux 策略）
+// ============================================================================
+
+/// 从 socket 接收消息体与最多一个伴随 SCM_RIGHTS fd。
+fn recv_msg_with_fd(sock: c_int, buf: &mut [u8]) -> (isize, Option<c_int>) {
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr() as *mut c_void,
+        iov_len: buf.len(),
+    };
+    let mut cmsg_buf = [0u8; 64];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr() as *mut c_void;
+    msg.msg_controllen = cmsg_buf.len() as _;
+
+    let n = loop {
+        let r = unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break r;
+    };
+    if n <= 0 {
+        return (n, None);
+    }
+
+    let mut got_fd: Option<c_int> = None;
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let v = *(libc::CMSG_DATA(cmsg) as *const c_int);
+                if v >= 0 {
+                    got_fd = Some(v);
+                }
+                break;
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+    (n, got_fd)
+}
+
+/// 服务一个由 zloader 经 pidfd_getfd 转交的持久化多路复用匿名控制通道。
+/// 目标进程退出或桥接库自卸载关闭对端时立即 EOF 退出，零线程/fd 泄漏。
+fn serve_brokered_client(ctrl_fd: c_int, cred: libc::ucred, payload_entry: Option<usize>) {
+    set_recv_timeout_ms(ctrl_fd, 0);
+    // v0.2.0：broker 路径改用专用准入，不再查不含扩白条目的 allow.list。
+    // R4：会话准入与命令准入分离，寄生管理器可建立会话后再走主框架命令闸门。
+    if !broker_can_open_session(cred.uid) {
+        log_err(&format!(
+            "[broker] 拒绝连接: uid={} pid={} 系统公共身份拒绝",
+            cred.uid, cred.pid
+        ));
+        unsafe { libc::close(ctrl_fd) };
+        return;
+    }
+
+    let mut buf = [0u8; 256];
+    loop {
+        let (n, pass_fd) = recv_msg_with_fd(ctrl_fd, &mut buf);
+        if n <= 0 {
+            if let Some(fd) = pass_fd {
+                unsafe { libc::close(fd) };
+            }
+            break;
+        }
+        let n = n as usize;
+        let cmd = buf[0];
+        if n < 3 {
+            if let Some(fd) = pass_fd {
+                unsafe { libc::close(fd) };
+            }
+            let _ = write_all(ctrl_fd, &[REPL_FAIL]);
+            continue;
+        }
+        let id_len = u16::from_le_bytes([buf[1], buf[2]]) as usize;
+        if 3 + id_len > n || id_len > 63 {
+            if let Some(fd) = pass_fd {
+                unsafe { libc::close(fd) };
+            }
+            let _ = write_all(ctrl_fd, &[REPL_FAIL]);
+            continue;
+        }
+        let id = match std::str::from_utf8(&buf[3..3 + id_len]) {
+            Ok(s) => s.to_string(),
+            Err(_) => {
+                if let Some(fd) = pass_fd {
+                    unsafe { libc::close(fd) };
+                }
+                let _ = write_all(ctrl_fd, &[REPL_FAIL]);
+                continue;
+            }
+        };
+
+        if !broker_cmd_allowed(cred.uid, cmd) {
+            if let Some(fd) = pass_fd {
+                unsafe { libc::close(fd) };
+            }
+            log_err(&format!(
+                "[broker] 命令拒绝: uid={} cmd={cmd:#04x} pid={}",
+                cred.uid, cred.pid
+            ));
+            let _ = write_all(ctrl_fd, &[REPL_FAIL]);
+            continue;
+        }
+
+        match cmd {
+            REQ_MODULE_DIR => {
+                if let Some(fd) = pass_fd {
+                    unsafe { libc::close(fd) };
+                }
+                if !valid_module_id(&id) || !module_allowed(&id, cred.uid) {
+                    log_err(&format!(
+                        "[broker] REQ_MODULE_DIR 拒绝: uid={} id={id}",
+                        cred.uid
+                    ));
+                    let _ = write_all(ctrl_fd, &[REPL_FAIL]);
+                    continue;
+                }
+                let Some(dir) = module_dir(&id) else {
+                    log_err(&format!("[broker] REQ_MODULE_DIR 不存在: id={id}"));
+                    let _ = write_all(ctrl_fd, &[REPL_FAIL]);
+                    continue;
+                };
+                log(&format!("[broker] REQ_MODULE_DIR id={id} uid={}", cred.uid));
+                send_dir_fd(ctrl_fd, &dir);
+            }
+            REQ_COMPANION => {
+                let Some(pair_fd) = pass_fd else {
+                    let _ = write_all(ctrl_fd, &[REPL_FAIL]);
+                    continue;
+                };
+                if !valid_module_id(&id) || !module_allowed(&id, cred.uid) {
+                    log_err(&format!(
+                        "[broker] REQ_COMPANION 拒绝: uid={} id={id}",
+                        cred.uid
+                    ));
+                    unsafe { libc::close(pair_fd) };
+                    let _ = write_all(ctrl_fd, &[REPL_FAIL]);
+                    continue;
+                }
+                log(&format!("[broker] REQ_COMPANION id={id} uid={}", cred.uid));
+                if deliver_companion(pair_fd, &id) {
+                    let _ = write_all(ctrl_fd, &[REPL_OK]);
+                } else {
+                    let _ = write_all(ctrl_fd, &[REPL_FAIL]);
+                }
+            }
+            REQ_PRIMARY_COMPANION => {
+                let Some(pair_fd) = pass_fd else {
+                    let _ = write_all(ctrl_fd, &[REPL_FAIL]);
+                    continue;
+                };
+                match payload_entry {
+                    Some(addr) => {
+                        let inode = fd_socket_inode(pair_fd);
+                        set_recv_timeout_ms(pair_fd, 0);
+                        let _ = write_all(ctrl_fd, &[REPL_OK]);
+                        let spawned = std::thread::Builder::new()
+                            .name("io-fd".into())
+                            .spawn(move || {
+                                let entry: unsafe extern "C" fn(c_int) =
+                                    unsafe { std::mem::transmute(addr) };
+                                unsafe { entry(pair_fd) };
+                                close_client(pair_fd, inode);
+                            });
+                        if let Err(e) = spawned {
+                            log_err(&format!("[broker] spawn primary thread failed: {e}"));
+                            close_client(pair_fd, inode);
+                        }
+                    }
+                    None => {
+                        unsafe { libc::close(pair_fd) };
+                        let _ = write_all(ctrl_fd, &[REPL_FAIL]);
+                    }
+                }
+            }
+            _ => {
+                if let Some(fd) = pass_fd {
+                    unsafe { libc::close(fd) };
+                }
+                let _ = write_all(ctrl_fd, &[REPL_FAIL]);
+            }
+        }
+    }
+    unsafe { libc::close(ctrl_fd) };
+}
+
+fn run_broker_loop(payload_entry: Option<usize>) {
+    let broker_path = broker_sock_path();
+    if let Some(dir) = std::path::Path::new(&broker_path).parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let _ = fs::remove_file(&broker_path);
+    let Ok(c_sock) = CString::new(broker_path.as_str()) else { return };
+    let Some((addr, len)) = (unsafe { sockaddr_un(&c_sock) }) else { return };
+
+    // 不设置自定义 sockcreate：su <-> su 通信天然合法，零 SELinux 策略
+    let listen_fd = unsafe {
+        libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+    };
+    if listen_fd < 0 {
+        log_err(&format!("[broker] socket() failed: {}", std::io::Error::last_os_error()));
+        return;
+    }
+    if unsafe { libc::bind(listen_fd, &addr as *const _ as *const libc::sockaddr, len) } != 0 {
+        log_err(&format!("[broker] bind {broker_path} failed: {}", std::io::Error::last_os_error()));
+        unsafe { libc::close(listen_fd) };
+        return;
+    }
+    unsafe {
+        libc::chmod(c_sock.as_ptr(), 0o600);
+        libc::chown(c_sock.as_ptr(), 0, 0);
+    }
+    if unsafe { libc::listen(listen_fd, 32) } != 0 {
+        log_err(&format!("[broker] listen failed: {}", std::io::Error::last_os_error()));
+        unsafe { libc::close(listen_fd) };
+        return;
+    }
+    log(&format!("[broker] listening on {broker_path} (0600 root:root, zero-sepolicy)"));
+
+    loop {
+        let cfd = unsafe {
+            libc::accept4(listen_fd, std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC)
+        };
+        if cfd < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            continue;
+        }
+        set_recv_timeout_ms(cfd, REQ_TIMEOUT_MS);
+        // 严格只放行 root (uid == 0) 的 zloader 进程
+        match peer_cred(cfd) {
+            Some(c) if c.uid == 0 => {}
+            other => {
+                log_err(&format!("[broker] 拒绝非 root 连接: {:?}", other.map(|c| (c.pid, c.uid, c.gid))));
+                unsafe { libc::close(cfd) };
+                continue;
+            }
+        }
+        let mut hdr = [0u8; 12];
+        let (n, ctrl_fd) = recv_msg_with_fd(cfd, &mut hdr);
+        unsafe { libc::close(cfd) };
+        if n == 12 {
+            if let Some(fd) = ctrl_fd {
+                let cred = libc::ucred {
+                    pid: i32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]),
+                    uid: u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]),
+                    gid: u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]),
+                };
+                let spawned = std::thread::Builder::new()
+                    .name("io-client".into())
+                    .spawn(move || serve_brokered_client(fd, cred, payload_entry));
+                if let Err(e) = spawned {
+                    log_err(&format!("[broker] spawn client thread failed: {e}"));
+                    unsafe { libc::close(fd) };
+                }
+            }
+        } else if let Some(fd) = ctrl_fd {
+            unsafe { libc::close(fd) };
+        }
+    }
+}

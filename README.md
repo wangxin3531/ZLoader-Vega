@@ -95,7 +95,7 @@ ZLoader-Vega/
 ## 安装与使用
 
 1. 在 KernelSU / SukiSU / APatch / Magisk 中刷入
-   `ZLoader-Vega-v0.5.8.zip`，重启后由 `post-fs-data.sh` 部署载荷并启动守护进程。
+   `ZLoader-Vega-v0.5.9.zip`，重启后由 `post-fs-data.sh` 部署载荷并启动守护进程。
 2. 打开模块 WebUI，在「作用域」中按包名或 UID 选择应用；未选择时保持默认
    `off`，不会改动任何进程的 mount namespace。
 3. 需要无痕卸载时，在卸载页选择「自定义」或「全局卸载」。自定义模式只处理
@@ -109,7 +109,7 @@ cd zloader
 ZL_CARGO_BIN=/path/to/cargo bash scripts/build_linux.sh all release
 ZL_CARGO_BIN=/path/to/cargo bash scripts/build_armv7_linux.sh
 cd ..
-python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.8.zip
+python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.9.zip
 ```
 
 构建需要 Android NDK、Rust nightly 与 `bpf-linker`；模块包与源码包的

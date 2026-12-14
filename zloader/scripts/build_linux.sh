@@ -77,7 +77,7 @@ build_userspace() {
     ( cd "$SRC" && cargo build $EXTRA -Z build-std=std,panic_abort --target aarch64-linux-android $PKGS ) || { echo "!! userspace compile failed"; return 1; }
     echo "[*] === artifacts ==="
     OUT="$SRC/target/aarch64-linux-android/$PROFILE_ARG"
-    for f in zloader liblsposed_loader.so zl_scope_sync libzygisk_compat.so zygiskd; do
+    for f in zloader liblsposed_loader.so libzygisk_compat.so zygiskd; do
         if [ -f "$OUT/$f" ]; then
             printf '    %-26s %10d B  %s\n' "$f" "$(stat -c %s "$OUT/$f")" "$(sha256sum "$OUT/$f" | cut -c1-16)"
         else

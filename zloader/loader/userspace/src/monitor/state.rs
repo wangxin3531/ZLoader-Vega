@@ -1,0 +1,456 @@
+const BOOTLOOP_DETECT_DURATION: Duration = Duration::from_mins(5);
+const BOOTLOOP_DETECT_THRESHOLD: usize = 3;
+// R6：主动软重启后 zygote 会成对退出（旧 zygote + zygote64），20 秒内不累计熔断；
+// 非主动软重启的同批成对退出另用 3 秒防抖，避免一次重启被算成两次崩溃。
+const SOFT_REBOOT_GRACE_SECS: u64 = 20;
+const ZYGOTE_CRASH_PAIR_DEBOUNCE: Duration = Duration::from_secs(3);
+const RUNTIME_VERSION: &str = "v0.5.9";
+
+/// v0.5.3 R2：启动时读一次 sysconf(_SC_PAGESIZE)，之后只读缓存。
+static RUNTIME_PAGE_SIZE: OnceLock<u32> = OnceLock::new();
+
+fn runtime_page_size() -> u32 {
+    *RUNTIME_PAGE_SIZE.get_or_init(|| {
+        let v = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if v == 16384 { 16384 } else { 4096 }
+    })
+}
+
+/// 识别当前守护进程来自普通模块目录还是 init_boot 只读内置目录。
+pub(crate) fn detect_runtime_origin_from(env_val: Option<&str>, exe_path: Option<&str>) -> &'static str {
+    if let Some(v) = env_val {
+        if v.eq_ignore_ascii_case("builtin") {
+            return "builtin";
+        }
+    }
+    if let Some(p) = exe_path {
+        if p.starts_with("/debug_ramdisk/zloader-builtin/")
+            || p.starts_with("/system/etc/zloader-builtin/")
+            || p.starts_with("/vendor/etc/zloader-builtin/")
+        {
+            return "builtin";
+        }
+    }
+    "module"
+}
+
+/// 只在首次发布状态时解析一次来源，之后保持只读缓存。
+pub(crate) fn runtime_origin() -> &'static str {
+    static ORIGIN: OnceLock<&'static str> = OnceLock::new();
+    ORIGIN.get_or_init(|| {
+        let env_val = std::env::var("ZLOADER_ORIGIN").ok();
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_string));
+        detect_runtime_origin_from(env_val.as_deref(), exe.as_deref())
+    })
+}
+
+/// v0.5.2：冷启动注入的有界并发上限。tokio 任务不是常驻线程；信号量只在
+/// 有事件时占用，空闲时没有任何轮询或额外唤醒。
+const MAX_INFLIGHT_INJECT: usize = 4;
+/// v0.5.2：卸载与 ptrace 注入彻底解耦，全局卸载高峰不挤占注入配额。
+const MAX_INFLIGHT_UMOUNT: usize = 6;
+
+#[derive(Default)]
+struct InFlightRegistry {
+    pids: std::sync::Mutex<HashSet<i32>>,
+}
+
+impl InFlightRegistry {
+    fn try_begin(&self, pid: i32) -> bool {
+        self.pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pid)
+    }
+
+    fn end(&self, pid: i32) {
+        self.pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pid);
+    }
+}
+
+struct InFlightGuard {
+    pid: i32,
+}
+
+impl InFlightGuard {
+    fn new(pid: i32) -> Self {
+        Self { pid }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        inflight_registry().end(self.pid);
+    }
+}
+
+static INFLIGHT_INJECT: OnceLock<InFlightRegistry> = OnceLock::new();
+static INJECT_PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+static UMOUNT_PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+
+fn inflight_registry() -> &'static InFlightRegistry {
+    INFLIGHT_INJECT.get_or_init(InFlightRegistry::default)
+}
+
+fn begin_inflight(pid: i32) -> bool {
+    inflight_registry().try_begin(pid)
+}
+
+fn inject_permits() -> Arc<tokio::sync::Semaphore> {
+    INJECT_PERMITS
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_INJECT)))
+        .clone()
+}
+
+fn umount_permits() -> Arc<tokio::sync::Semaphore> {
+    UMOUNT_PERMITS
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_UMOUNT)))
+        .clone()
+}
+
+// v0.2.2 三端统一状态源（runtime_state，key=value）。
+static RUNTIME_MODE: OnceLock<String> = OnceLock::new();
+/// v0.3.5：本次启动探测到的内核 BTF 状态（1=ready，0=无 BTF/空文件/不可读）。
+static BTF_READY: AtomicBool = AtomicBool::new(false);
+static CIRCUIT_OPEN: AtomicBool = AtomicBool::new(false);
+static CRASH_COUNT: AtomicUsize = AtomicUsize::new(0);
+static SCOPE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static SCOPE_COUNT_READY: AtomicBool = AtomicBool::new(false);
+/// v0.4.7：umount.list 生效 UID 集合；默认空集，行为与 v0.4.6 完全一致。
+static UMOUNT_UID_CACHE: OnceLock<Arc<RwLock<HashSet<i32>>>> = OnceLock::new();
+static UMOUNT_EXCLUDE_UID_CACHE: OnceLock<Arc<RwLock<HashSet<i32>>>> = OnceLock::new();
+static UMOUNT_SCOPE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static UMOUNT_EXCLUDE_SCOPE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static UMOUNT_OK_COUNT: AtomicUsize = AtomicUsize::new(0);
+static UMOUNT_CHECKED_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// v0.5.3：零锁零堆分配的卸载耗时累计。平均值由 total/count 现算，
+/// 不新增独立浮点/格式化缓冲区，也不新增任何磁盘统计文件。
+static UMOUNT_TOTAL_US: AtomicU64 = AtomicU64::new(0);
+static UMOUNT_TIMED_COUNT: AtomicU64 = AtomicU64::new(0);
+/// v0.5.4：ptrace attach→detach 的注入窗口耗时，零锁零堆分配。
+static INJECT_TOTAL_US: AtomicU64 = AtomicU64::new(0);
+static INJECT_TIMED_COUNT: AtomicU64 = AtomicU64::new(0);
+/// v0.5.5：最近 20 次注入窗口样本；0 表示空槽，真实样本至少存 1。
+const INJECT_RING_CAP: usize = 20;
+static INJECT_RING: [AtomicU64; INJECT_RING_CAP] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+];
+static INJECT_RING_POS: AtomicUsize = AtomicUsize::new(0);
+/// v0.5.6：零 ptrace 预检跳过的 Native Exec 进程数。
+static NATIVE_SKIP_COUNT: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_native_skip() {
+    NATIVE_SKIP_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn native_skip_count() -> u64 {
+    NATIVE_SKIP_COUNT.load(Ordering::Relaxed)
+}
+
+/// v0.5.2：三态卸载模式。持久化在 `{state_dir}/umount.mode`，缺失/非法一律 fail-closed 到 Off。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UmountMode {
+    Off = 0,
+    Custom = 1,
+    Global = 2,
+}
+
+static UMOUNT_MODE: AtomicU8 = AtomicU8::new(UmountMode::Off as u8);
+static UMOUNT_STATE_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static MONO_START: OnceLock<Instant> = OnceLock::new();
+
+fn monotonic_millis() -> u64 {
+    MONO_START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn parse_umount_mode(text: &str) -> UmountMode {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "custom" => UmountMode::Custom,
+        "global" => UmountMode::Global,
+        _ => UmountMode::Off,
+    }
+}
+
+fn umount_mode_path() -> String {
+    format!("{}/umount.mode", state_dir())
+}
+
+pub(crate) fn current_umount_mode() -> UmountMode {
+    match UMOUNT_MODE.load(Ordering::Relaxed) {
+        1 => UmountMode::Custom,
+        2 => UmountMode::Global,
+        _ => UmountMode::Off,
+    }
+}
+
+fn umount_mode_label(mode: UmountMode) -> &'static str {
+    match mode {
+        UmountMode::Off => "off",
+        UmountMode::Custom => "custom",
+        UmountMode::Global => "global",
+    }
+}
+
+/// 每次热重载/启动读取一次；只做 trim + lowercase，非法值绝不猜。
+fn refresh_umount_mode() -> UmountMode {
+    let text = std::fs::read_to_string(umount_mode_path()).unwrap_or_default();
+    let mode = parse_umount_mode(&text);
+    UMOUNT_MODE.store(mode as u8, Ordering::Relaxed);
+    // v0.5.3：切回 Off 立即关父端 socket，助手 EOF 退出，零残留进程。
+    if mode == UmountMode::Off {
+        crate::umount::shutdown_worker();
+    }
+    mode
+}
+
+/// 双路径统一判定：eBPF RequireUmount 与注入后卸载都必须走这里，
+/// 避免「全局卸载 + 已注入 App」在 loader 侧漏执行或漏计数。
+pub(crate) fn should_umount_uid(uid: i32) -> bool {
+    if uid < 0 || !is_umount_eligible_uid(uid as u32) {
+        return false;
+    }
+    match current_umount_mode() {
+        UmountMode::Off => false,
+        UmountMode::Custom => is_umount_uid(uid),
+        UmountMode::Global => !is_umount_excluded_uid(uid),
+    }
+}
+/// v0.2.8：lifecycle 状态机。只允许任务书定义的 6 个取值。
+static LIFECYCLE: OnceLock<std::sync::Mutex<String>> = OnceLock::new();
+static RELOAD_COUNT: AtomicUsize = AtomicUsize::new(0);
+static NESTED_ZYGOTE_SKIPPED: AtomicUsize = AtomicUsize::new(0);
+/// 当前生效的 ZN 原生目标条目数（条目级，不是模块目录数）。
+static ZN_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ZN_STAGED: OnceLock<std::sync::Mutex<Vec<RuntimeZnEntry>>> = OnceLock::new();
+
+/// 用户态 tracepoint 兜底路径命中的嵌套 Zygote 也计入 runtime_state，
+/// 与 seed 阶段共用同一计数器，便于真机验收观察跳过是否发生。
+pub(crate) fn note_nested_zygote_skip() {
+    NESTED_ZYGOTE_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    // v0.3.0：计数器变化必须立即反映到 runtime_state；否则 WebUI 只能等下一次
+    // 周期性发布，真机验收看不到「刚刚跳过了哪个嵌套 Zygote」。
+    publish_runtime_state();
+}
+
+const LIFECYCLE_POST_FS: &str = "post_fs_data";
+const LIFECYCLE_BOOT_WAIT: &str = "boot_wait";
+const LIFECYCLE_ACTIVE: &str = "active";
+const LIFECYCLE_LATE_LOAD: &str = "late_load";
+const LIFECYCLE_RELOADING: &str = "reloading";
+const LIFECYCLE_CIRCUIT_OPEN: &str = "circuit_open";
+
+fn lifecycle_slot() -> &'static std::sync::Mutex<String> {
+    LIFECYCLE.get_or_init(|| std::sync::Mutex::new(LIFECYCLE_BOOT_WAIT.to_string()))
+}
+
+fn lifecycle_value() -> String {
+    lifecycle_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// 设置 lifecycle；非法值不落盘，保持上一状态，避免 WebUI 出现未定义字段。
+fn set_lifecycle(value: &str) {
+    if !matches!(value,
+        LIFECYCLE_POST_FS | LIFECYCLE_BOOT_WAIT | LIFECYCLE_ACTIVE
+        | LIFECYCLE_LATE_LOAD | LIFECYCLE_RELOADING | LIFECYCLE_CIRCUIT_OPEN) {
+        return;
+    }
+    *lifecycle_slot().lock().unwrap_or_else(|e| e.into_inner()) = value.to_string();
+}
+
+/// 启动时按脚本传入的阶段选择 lifecycle；late-load 必须显式标记，
+/// 普通开机默认 boot_wait，seed 完成后切 active。
+fn init_lifecycle() {
+    let explicit = std::env::var("ZLB_LIFECYCLE").unwrap_or_default();
+    let value = if matches!(explicit.as_str(),
+        LIFECYCLE_POST_FS | LIFECYCLE_BOOT_WAIT | LIFECYCLE_ACTIVE
+        | LIFECYCLE_LATE_LOAD | LIFECYCLE_RELOADING | LIFECYCLE_CIRCUIT_OPEN) {
+        explicit
+    } else if std::env::var("ZLB_LATE_LOAD").ok().as_deref() == Some("1")
+        || std::path::Path::new("/dev/zloader-lsposed/late_load.flag").exists()
+        || std::path::Path::new("/debug_ramdisk/zloader-lsposed/late_load.flag").exists() {
+        LIFECYCLE_LATE_LOAD.to_string()
+    } else if std::path::Path::new("/dev/zloader-lsposed/boot_stage_ok").exists()
+        || std::path::Path::new("/debug_ramdisk/zloader-lsposed/boot_stage_ok").exists() {
+        LIFECYCLE_BOOT_WAIT.to_string()
+    } else {
+        LIFECYCLE_POST_FS.to_string()
+    };
+    set_lifecycle(&value);
+}
+
+fn unix_epoch() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn write_atomic(path: &str, body: &str) {
+    if let Some(dir) = std::path::Path::new(path).parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = format!("{path}.tmp");
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+fn current_scope_count() -> usize {
+    if SCOPE_COUNT_READY.load(Ordering::Relaxed) {
+        return SCOPE_COUNT.load(Ordering::Relaxed);
+    }
+    if let Some(lock) = LSPOSED_UID_CACHE.get() {
+        if let Ok(guard) = lock.read() {
+            return guard.len();
+        }
+    }
+    std::fs::read_to_string(format!("{}/allow.list", state_dir()))
+        .map(|text| text.lines().filter(|l| {
+            let s = l.split('#').next().unwrap_or("").trim();
+            !s.is_empty()
+        }).count())
+        .unwrap_or(0)
+}
+
+fn telem_u64(key: i32) -> u64 {
+    TELEM_MAP
+        .get()
+        .and_then(|m| {
+            let g = m.lock().unwrap_or_else(|e| e.into_inner());
+            g.get(&key, 0).ok()
+        })
+        .unwrap_or(0)
+}
+
+fn telem_line() -> String {
+    let counters = [
+        TELEM_ZYGOTE_FORK, TELEM_TP_HIT, TELEM_TP_SKIP_UID,
+        TELEM_TP_SKIP_NESTED, TELEM_UPROBE_HIT, TELEM_NATIVE_EXEC_HIT,
+        TELEM_EMIT_FAIL,
+    ];
+    let c: Vec<u64> = counters.iter().map(|k| telem_u64(*k)).collect();
+    let kb: Vec<u64> = (0..4).map(|i| telem_u64(TELEM_KERNEL_BUCKET_BASE + i)).collect();
+    let eb: Vec<u64> = (0..5)
+        .map(|i| E2E_BUCKETS[i].load(Ordering::Relaxed))
+        .collect();
+    let hit = c[1].saturating_add(c[4]).saturating_add(c[5]);
+    let skip = c[2].saturating_add(c[3]);
+    format!(
+        "telem=fork={},tp={},skip_uid={},skip_nested={},uprobe={},native={},emit_fail={},hit={hit},skip={skip},kb={},{},{},{},eb={},{},{},{},{}\n",
+        c[0], c[1], c[2], c[3], c[4], c[5], c[6],
+        kb[0], kb[1], kb[2], kb[3],
+        eb[0], eb[1], eb[2], eb[3], eb[4],
+    )
+}
+
+/// 用户态从 ZYGOTE_CHILDREN 正 pid 条目读取内核 SIGSTOP 时刻（毫秒）。
+pub(crate) fn injection_start_ms(pid: i32) -> u32 {
+    TELEM_MAP
+        .get()
+        .and_then(|m| {
+            let g = m.lock().unwrap_or_else(|e| e.into_inner());
+            g.get(&pid, 0).ok()
+        })
+        .map(child_stop_ms)
+        .unwrap_or(0)
+}
+
+/// 在 Tracee::drop（detach 恢复）时汇总真实端到端耗时。
+pub(crate) fn note_inject_latency(delta_ms: u64) {
+    let idx = e2e_latency_bucket(delta_ms);
+    E2E_BUCKETS[idx].fetch_add(1, Ordering::Relaxed);
+}
+
+/// 原子更新 runtime_state：临时文件写入 + rename，不做破坏性清理。
+fn runtime_state_body(
+    mode: &str, loader_mode: &str, circuit: bool, crash_count: usize,
+    scope_count: usize, lifecycle: &str, nested_zygote_skipped: usize,
+    reload_count: usize, zn_modules: usize, btf: bool,
+    umount_mode: &str, umount_scope: usize, umount_exclude_scope: usize,
+    umount_checked: usize, umount_ok: usize,
+    umount_worker: &str, umount_avg_us: u64, inject_avg_us: u64,
+    inject_samples: usize, inject_p50_us: u64, inject_p95_us: u64, quarantined: usize,
+    origin: &str, native_skip: u64,
+) -> String {
+    format!(
+        "version={RUNTIME_VERSION}\nmode={mode}\nloader_mode={loader_mode}\nbtf={}\npage_size={}\ncircuit_open={}\nscope_count={scope_count}\nzn_modules={zn_modules}\n{}crash_count={crash_count}\nlifecycle={lifecycle}\nnested_zygote_skipped={nested_zygote_skipped}\nreload_count={reload_count}\numount_mode={umount_mode}\numount_scope={umount_scope}\numount_exclude_scope={umount_exclude_scope}\numount_checked={umount_checked}\numount_ok={umount_ok}\numount_worker={umount_worker}\numount_avg_us={umount_avg_us}\ninject_avg_us={inject_avg_us}\ninject_samples={inject_samples}\ninject_p50_us={inject_p50_us}\ninject_p95_us={inject_p95_us}\nquarantined_count={quarantined}\norigin={origin}\nnative_skip={native_skip}\ndaemon_pid={}\npid_hide={}\nupdated_at={}\n",
+        if btf { 1 } else { 0 }, runtime_page_size(), if circuit { 1 } else { 0 }, telem_line(),
+        std::process::id(), crate::pid_hide::status_label(), unix_epoch()
+    )
+}
+
+/// 原子更新 runtime_state：临时文件写入 + rename，不做破坏性清理。
+pub(crate) fn publish_runtime_state() {
+    let mode = RUNTIME_MODE.get().map(String::as_str).unwrap_or("unknown");
+    let loader_mode = if loader::use_elf_loader_enabled() { "elf_loader" } else { "default" };
+    let circuit = CIRCUIT_OPEN.load(Ordering::Relaxed);
+    let crash_count = CRASH_COUNT.load(Ordering::Relaxed);
+    let (inject_samples, inject_p50_us, inject_p95_us) = inject_percentiles_us();
+    let body = runtime_state_body(
+        mode, loader_mode, circuit, crash_count, current_scope_count(),
+        &lifecycle_value(), NESTED_ZYGOTE_SKIPPED.load(Ordering::Relaxed),
+        RELOAD_COUNT.load(Ordering::Relaxed), ZN_COUNT.load(Ordering::Relaxed),
+        BTF_READY.load(Ordering::Relaxed),
+        umount_mode_label(current_umount_mode()), umount_scope_count(),
+        umount_exclude_scope_count(),
+        UMOUNT_CHECKED_COUNT.load(Ordering::Relaxed),
+        UMOUNT_OK_COUNT.load(Ordering::Relaxed),
+        crate::umount::umount_worker_mode().label(),
+        umount_avg_us(),
+        inject_avg_us(),
+        inject_samples,
+        inject_p50_us,
+        inject_p95_us,
+        crate::quarantine::count(),
+        runtime_origin(),
+        native_skip_count(),
+    );
+    write_atomic(&format!("{}/runtime_state", state_dir()), &body);
+}
+
+/// v0.5.2：卸载检查/成功的状态发布。Custom 立即刷新；Global 用单调时钟
+/// 2 秒节流合并落盘，避免后台多 App 拉起时写临时文件 + rename 的风暴。
+pub(crate) fn publish_runtime_state_for_umount() {
+    if current_umount_mode() == UmountMode::Custom {
+        publish_runtime_state();
+        return;
+    }
+    let now = monotonic_millis();
+    let last = UMOUNT_STATE_LAST_MS.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < 2_000 {
+        return;
+    }
+    if UMOUNT_STATE_LAST_MS
+        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        publish_runtime_state();
+    }
+}
+
+fn write_circuit_state(crash_count: usize) {
+    let body = format!(
+        "timestamp={}\ncrash_count={crash_count}\nwindow_secs={}\n",
+        unix_epoch(),
+        BOOTLOOP_DETECT_DURATION.as_secs()
+    );
+    write_atomic(&format!("{}/circuit_open.state", state_dir()), &body);
+    CIRCUIT_OPEN.store(true, Ordering::Relaxed);
+    CRASH_COUNT.store(crash_count, Ordering::Relaxed);
+    publish_runtime_state();
+}
+
+fn bump_rlimit() {
+    if let Err(err) = setrlimit(Resource::RLIMIT_MEMLOCK, RLIM_INFINITY, RLIM_INFINITY) {
+        error!("failed to remove limit on locked memory: {}", err);
+    }
+}

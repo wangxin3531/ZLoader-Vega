@@ -36,6 +36,21 @@ root_pid_from() {
     done
     return 1
 }
+# v0.5.9-R2：统一 zloader 进程识别，覆盖模块 bin/zloader 与内置
+# /dev/zloader-builtin/zloader。仅认 uid=0 且 exe 以 */zloader 结尾的进程。
+zloader_pid_ok() {
+    [ "${1:-}" = 0 ] || return 1
+    case "${2:-}" in */zloader) return 0 ;; esac
+    return 1
+}
+zloader_all_pids() {
+    for _zap in $(root_pids 'zloader'); do
+        if zloader_pid_ok "$(stat -c %u "/proc/$_zap" 2>/dev/null)" "$(readlink "/proc/$_zap/exe" 2>/dev/null)"; then
+            echo "$_zap"
+        fi
+    done
+    return 0
+}
 alive_pid() {
     [ -f "$1" ] || return 1
     _ap=""; read -r _ap < "$1" 2>/dev/null

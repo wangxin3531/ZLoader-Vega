@@ -18,7 +18,6 @@ mod dlfcn;
 mod logs;
 mod abi;
 mod plthook;
-mod filter;
 mod anon;
 mod elf_loader;
 mod zn_api;

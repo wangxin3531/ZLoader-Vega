@@ -1,4 +1,5 @@
 #!/system/bin/sh
+umask 022
 # v0.5.0 WebUI/开机热重载（互斥锁 + 根 cgroup）
 VARDIR=${ZLOADER_VARDIR:-/data/adb/zloader-vector}
 MODULES_DIR=${ZLOADER_MODULES_DIR:-/data/adb/modules}
@@ -38,6 +39,7 @@ ensure_staging() {
     if [ ! -f "$LSPDIR/liblsposed_loader.so" ]; then
         for _base in /dev /debug_ramdisk; do
             _d="$_base/zloader-lsposed"; mkdir -p "$_d" 2>/dev/null || continue
+            chmod 0755 "$_d" 2>/dev/null
             cp -f "$MODDIR/lib/liblsposed_loader.so" "$_d/" 2>/dev/null && { LSPDIR="$_d"; break; }
         done
     fi
@@ -75,7 +77,7 @@ if [ "$SOFT" = 1 ] && [ "$_NATIVE_SOFT" = 1 ]; then
 fi
 if [ "$SOFT" = 1 ]; then
     _zp=$(zloader_pid)
-    if [ -z "$_zp" ]; then for _sp in $(root_pids '[b]in/zloader'); do _zp=$_sp; break; done; fi
+    if [ -z "$_zp" ]; then for _sp in $(zloader_all_pids); do _zp=$_sp; break; done; fi
     if [ -z "$_zp" ]; then echo "NOT_RUNNING (soft fallback to cold start)"; SOFT=0
     else kill -USR1 "$_zp" 2>/dev/null && echo "SOFT_RELOAD $_zp" || echo "SOFT_RELOAD_FAILED $_zp"; exit 0; fi
 fi
@@ -89,9 +91,9 @@ if [ -n "$_zp" ]; then
     while [ "$_wait" -lt 10 ] && kill -0 "$_zp" 2>/dev/null; do /system/bin/sleep 0.2; _wait=$((_wait+1)); done
     kill -9 "$_zp" 2>/dev/null; rm -f "$VARDIR/zloader.pid"
 fi
-for zp in $(root_pids '[b]in/zloader'); do kill -TERM "$zp" 2>/dev/null; done
-_wait=0; while [ "$_wait" -lt 10 ]; do _alive=0; for zp in $(root_pids '[b]in/zloader'); do _alive=1; break; done; [ "$_alive" = 0 ] && break; /system/bin/sleep 0.2; _wait=$((_wait+1)); done
-for zp in $(root_pids '[b]in/zloader'); do kill -9 "$zp" 2>/dev/null; done
+for zp in $(zloader_all_pids); do kill -TERM "$zp" 2>/dev/null; done
+_wait=0; while [ "$_wait" -lt 10 ]; do _alive=0; for zp in $(zloader_all_pids); do _alive=1; break; done; [ "$_alive" = 0 ] && break; /system/bin/sleep 0.2; _wait=$((_wait+1)); done
+for zp in $(zloader_all_pids); do kill -9 "$zp" 2>/dev/null; done
 /system/bin/sleep 1
 if [ "$LATE_MODE" = 1 ] || ! staging_ready; then
     if [ "$(getprop sys.boot_completed)" = 1 ]; then LATE_MODE=1; ensure_staging || { echo STAGING_REBUILD_FAILED; exit 0; }
@@ -108,7 +110,7 @@ if [ -f "$LSPDIR/liblsposed_loader.so" ] && ! zloader_pid; then
     ZPID=$!; echo "$ZPID" > "$VARDIR/zloader.pid"
     [ -f /sys/fs/cgroup/cgroup.procs ] && echo "$ZPID" > /sys/fs/cgroup/cgroup.procs 2>/dev/null
     date +%s > "$VARDIR/zloader_last"; /system/bin/sleep 1
-    if [ ! -d "/proc/$ZPID" ] || [ "$(stat -c %u "/proc/$ZPID" 2>/dev/null)" != 0 ]; then for _zp in $(root_pids '[b]in/zloader'); do echo "$_zp" > "$VARDIR/zloader.pid"; [ -f /sys/fs/cgroup/cgroup.procs ] && echo "$_zp" > /sys/fs/cgroup/cgroup.procs 2>/dev/null; break; done; fi
+    if [ ! -d "/proc/$ZPID" ] || [ "$(stat -c %u "/proc/$ZPID" 2>/dev/null)" != 0 ]; then for _zp in $(zloader_all_pids); do echo "$_zp" > "$VARDIR/zloader.pid"; [ -f /sys/fs/cgroup/cgroup.procs ] && echo "$_zp" > /sys/fs/cgroup/cgroup.procs 2>/dev/null; break; done; fi
     _hwait=0; while [ "$_hwait" -lt 20 ]; do _final=$(zloader_pid); [ -n "$_final" ] && break; /system/bin/sleep 0.4; _hwait=$((_hwait+1)); done
 fi
 _final=$(zloader_pid)

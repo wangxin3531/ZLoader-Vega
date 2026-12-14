@@ -1,4 +1,5 @@
 #!/system/bin/sh
+umask 022
 # v0.5.0 start | stop | restart | status | doctor (single daemon)
 MODDIR=${0%/*}
 [ "$MODDIR" = "$0" ] && MODDIR=.
@@ -60,6 +61,7 @@ hot_apply_sepolicy() {
 prepare_standalone_mirror() {
     MIRROR_DIR=/dev/zloader-lsposed
     mkdir -p "$MIRROR_DIR/modules" "$MIRROR_DIR/modules32" 2>/dev/null || MIRROR_DIR=/debug_ramdisk/zloader-lsposed
+    chmod 0755 "$MIRROR_DIR" 2>/dev/null
     mkdir -p "$MIRROR_DIR/modules" "$MIRROR_DIR/modules32" 2>/dev/null || { MIRROR_DIR="$VARDIR/mirror"; mkdir -p "$MIRROR_DIR/modules" "$MIRROR_DIR/modules32" || return 0; log "WARN: tmpfs mirror unavailable, fallback $MIRROR_DIR"; }
     LSPDIR=$MIRROR_DIR
     for _ld in liblsposed_loader.so liblsposed_loader32.so; do
@@ -147,7 +149,7 @@ cmd_start() {
         export ZLOADER_VARDIR="$VARDIR" ZLOADER_MODULES_DIR="$MODULES_DIR" ZLB_NOLOAD=1
         setsid "$MODDIR/bin/zloader" "$@" </dev/null >>"$VARDIR/zloader.out" 2>&1 &
         _zp=$!; echo "$_zp" > "$VARDIR/standalone_zloader.pid"; log "- zloader started pid=$_zp (mode=$RUNTIME_MODE)"
-        if ! alive_pid "$VARDIR/standalone_zloader.pid" "bin/zloader"; then _zp2=$(root_pid_from '[b]in/zloader'); [ -n "$_zp2" ] && echo "$_zp2" > "$VARDIR/standalone_zloader.pid"; fi
+        if ! alive_pid "$VARDIR/standalone_zloader.pid" "bin/zloader"; then _zp2=""; for _zp2 in $(zloader_all_pids); do break; done; [ -n "$_zp2" ] && echo "$_zp2" > "$VARDIR/standalone_zloader.pid"; fi
     else log "! zloader binary missing: $MODDIR/bin/zloader"; fi
     log "- standalone start done (mode=$RUNTIME_MODE, trigger=$ZLOADER_MODE_TRIGGER)"
 }
@@ -203,7 +205,7 @@ cmd_doctor() {
     _mc=0; for _m in "$MODULES_DIR"/*; do [ -d "$_m" ] && _mc=$((_mc+1)); done
     echo "MODULES_DIR: $MODULES_DIR (modules=$_mc)"
     [ -f "$VARDIR/boot_plan.conf" ] && echo "BOOT_PLAN: present (recommended=$(boot_plan_engine))" || echo "BOOT_PLAN: absent (default tracepoint)"
-    _zp=$(root_pid_from '[b]in/zloader'); [ -n "$_zp" ] && echo "ZLOADER: ALIVE pid=$_zp" || echo "ZLOADER: DEAD"
+    _zp=""; for _zp in $(zloader_all_pids); do break; done; [ -n "$_zp" ] && echo "ZLOADER: ALIVE pid=$_zp" || echo "ZLOADER: DEAD"
     echo "PERSISTENT_WORKERS: $(persistent_worker_count)"
     [ -S "$VARDIR/companion_broker.sock" ] && echo "BROKER_SOCKET: present" || echo "BROKER_SOCKET: absent"
     if [ -f "$VARDIR/runtime_state" ]; then echo "RUNTIME_STATE:"; grep -E '^(version|mode|loader_mode|btf|scope_count|crash_count|batch_map_update)=' "$VARDIR/runtime_state" 2>/dev/null; else echo "RUNTIME_STATE: absent"; fi

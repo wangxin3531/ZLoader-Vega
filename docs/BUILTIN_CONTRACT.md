@@ -1,4 +1,4 @@
-# ZLoader-Vega 内置加载契约 v3（ZALDSu / init_boot）
+# ZLoader-Vega 内置加载契约 v3.1（ZALDSu / init_boot）
 
 本契约面向将 ZLoader-Vega 以只读方式内置到 `init_boot` 的集成方。普通 Magisk / KernelSU 模块模式不受影响。
 
@@ -209,8 +209,8 @@ PID 定位：先读 `<vardir>/zloader.pid` 并校验 `kill(pid,0)`、`/proc/<pid
 
 模块版 `bin/export_diag.sh` 与 `bin/reload_zloader.sh` 只是薄壳：
 
-- 诊断：优先调用 `--diag`，仅当退出码 0 且输出含 `DIAG_OK|` 时透传；否则
-  原样执行旧 shell 全量采集（Root 识别已同步为同一套优先级）。
+- 诊断：v0.5.9 起只保留薄入口，调用 `--diag`，仅当退出码 0 且输出含
+  `DIAG_OK|` 时透传；否则输出 `DIAG_FAIL|` 与 `uname -a` 最小应急信息。
 - 软重载：优先调用 `--reload --soft`；`NOT_RUNNING` 时按原语义打印
   `NOT_RUNNING (soft fallback to cold start)` 并转冷启动；二进制缺失或异常
   直接走旧 shell 分支。
@@ -219,3 +219,85 @@ PID 定位：先读 `<vardir>/zloader.pid` 并校验 `kill(pid,0)`、`/proc/<pid
 
 因此内置宿主可以只依赖 `<builtin_dir>/zloader` 两个子命令，模块版则保留
 shell 兜底，两条路径的输出协议一致。
+
+
+### 6.4 `zloader --sync-scope`（原 `zl_scope_sync`）
+
+```text
+<builtin_dir>/zloader --sync-scope [--dry-run|-n]
+    [--auto-classify|--no-auto-classify]
+```
+
+行为、stdout 末行 `ZL_SYNC added=… removed=… blocked=… total=… db=…
+auto_classified=… bridged=…` 与退出码和 v0.5.8 的独立 `zl_scope_sync`
+完全一致。模块版 `bin/zl_scope_sync` 是 4 行 mksh 转发壳：
+
+```sh
+exec "$MODDIR/bin/zloader" --sync-scope "$@"
+```
+
+失败时转发壳透传非 0，并额外在 stderr 打 `SYNC_FAIL|<原因>`。
+
+### 6.5 `zloader --rotate-logs`
+
+```text
+<builtin_dir>/zloader --rotate-logs [--vardir <状态目录>]
+```
+
+读取 `<vardir>/log_policy.conf`：`max_kb=0|128|256|512`（0=关闭自动截断，
+缺失/非法回落 256）、`keep_backup=0|1`。仅当文件大于阈值才轮转：
+
+- `keep_backup=1`：复制 `.1` 后原地清空；
+- `keep_backup=0`：原地保留最新 120 行尾部，并清理 `.1` / `.trim`。
+
+目标为主日志 `../zloader-vector.log` 与 `<vardir>/{zloader.out,inject.log,seed.log}`。
+成功输出 `ROTATE_OK|files=N|vardir=…`。
+
+## 7. PID 隐藏双通道接入契约（ZALDSu 内置 & 外部 Root 管理器）
+
+ZLoader-Vega 本体不内置任何 `.ko` / KPM，不修改 `/proc/<pid>/exe`，也不写入
+静态 `sepolicy.rule`。PID 隐藏由内核侧实现，ZLoader 只提供零依赖、fail-safe
+的注册适配层与可观测字段。
+
+### 7.1 ZLoader-Vega 侧提供的稳定能力
+
+1. 守护进程启动时原子写入 `<vardir>/zloader.pid`，权限固定 `0600`，内容为
+   当前守护进程的真实 `tgid`。该动作发生在 `companion::start()` 之前，因此
+   `setsid` 二次 fork 或 ZALDSu 原生直启（`ZLOADER_ORIGIN=builtin`）都不会
+   留下短暂的 PID 文件失配。
+2. 在 `<vardir>/runtime_state` 中发布：
+   ```text
+   daemon_pid=<pid>
+   pid_hide=<node|hook|disabled|hook_err|none>
+   ```
+   `zloader --diag` 会自动采集该文件，无需另加诊断段。
+3. **通道一（内核节点直写）**：宿主或伴生驱动在启动 `zloader` 时传入
+   `ZLOADER_HIDE_PID_NODE=/proc/...`（也允许 `/sys/...`、`/dev/...`），由
+   `zloader` 校验节点后写入 `<pid>\n`，成功后状态为 `node`。
+4. **通道二（通用外部钩子）**：ZALDSu 内置方案、独立通用 KPM、独立通用
+   LKM/KO 或其他带 PID 隐藏能力的第三方工具，统一在 `<vardir>/hide_pid.sh`
+   放置可执行脚本（`0700 root:root`），脚本接收 `<pid> <origin>`（`origin`
+   为 `builtin` 或 `module`），成功后状态为 `hook`。ZLoader 本体不硬编码探测
+   任何特定第三方 CLI。
+5. 熔断：存在 `<vardir>/disable_pid_hide.flag` 时直接跳过全部通道，状态为
+   `disabled`。节点或钩子显式配置但校验/执行失败时为 `hook_err`；未检测到
+   可用通道时为 `none`。所有失败只告警，不阻断 `zloader` 启动。
+
+### 7.2 内核侧必须遵守的三条契约红线
+
+1. **单目标精准过滤**：仅对已注册的单个 `zloader` `tgid` 返回 `-ESRCH` /
+   跳过 `/proc` dentry，其他所有 PID 必须 100% 原样放行。严禁大范围屏蔽
+   `/proc`，否则会触发检测器的 `PID 观测不可用`。
+2. **仅对非特权调用方生效**：仅过滤 `uid >= 10000` 的普通应用；`uid == 0`
+   的 root 调用方必须保持可见，确保 `service.sh`、`zloader --reload --soft`、
+   `zloader --diag` 的正常判活与运维不被误伤。
+3. **退出自动解绑**：内核必须在进程退出路径（`release_task`）自动清除已注册
+   `tgid`，防止重启、崩溃或 PID 回绕后误伤后续无关进程。
+
+### 7.3 安全校验与超时
+
+- 节点路径只允许 `/proc/`、`/sys/`、`/dev/` 前缀，拒绝 `..`；`symlink_metadata`
+  必须存在且非 symlink，属主 `uid == 0`，且 `mode & 0o002 == 0`。
+- `hide_pid.sh` 必须是普通文件（非 symlink），`uid == 0`，
+  `mode & 0o022 == 0`，且属主可执行；执行超时 2 秒，超时立即 `kill()` 并
+  `wait()` 回收，避免僵尸进程。

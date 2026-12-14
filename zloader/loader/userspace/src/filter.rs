@@ -1,17 +1,17 @@
 use std::collections::HashSet;
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::Path;
+#[cfg(test)]
 use std::path::PathBuf;
-use std::sync::{mpsc, Mutex};
-use std::thread;
-use std::thread::{Builder};
+use std::sync::Mutex;
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use libc::c_char;
-use log::{debug, error, info, warn};
-use notify::{Config, Event, EventKind, INotifyWatcher, RecursiveMode, Watcher};
-use notify::event::ModifyKind;
+use log::{debug, warn};
 use rusqlite::{Connection, OpenFlags};
+use tokio::io::unix::AsyncFd;
 
 use common::logcfg::log_level;
 use common::lazy::Lazy;
@@ -74,54 +74,6 @@ impl ScopeMonitor {
         }
     }
 
-    fn setup(&mut self, callback: impl Fn(Vec<ScopeInfo>)) -> Result<()> {
-        if let Ok(scope) = self.read_scope() {
-            callback(scope)
-        }
-
-        let (tx, rx) = mpsc::channel();
-
-        let database = PathBuf::from(&self.database);
-        let database_wal = PathBuf::from(format!("{}-wal", &self.database));
-        let dir: PathBuf = database.parent().unwrap().into();
-
-        let tx_clone = tx.clone();
-        let mut watcher =  INotifyWatcher::new(
-            move |ev: notify::Result<Event>| {
-                debug!("inotify event: {ev:?}");
-                
-                match ev {
-                    Ok(Event { kind: EventKind::Modify(ModifyKind::Data(_)), paths, .. }) => {
-                        if paths.contains(&database) || paths.contains(&database_wal) {
-                            tx_clone.send(false).unwrap()
-                        }
-                    }
-                    Err(err) => warn!("inotify error: {err}"),
-                    _ => ()
-                }
-            },
-            Config::default()
-        )?;
-
-        watcher.watch(dir.as_ref(), RecursiveMode::NonRecursive)?;
-
-        let mut debounce = false;
-        while let Ok(delayed) = rx.recv() {
-            if delayed {
-                debounce = false;
-                if let Ok(scope) = self.read_scope() {
-                    callback(scope)
-                }
-            } else if !debounce {
-                thread::sleep(Duration::from_secs(1));
-                debounce = true;
-                tx.send(true).unwrap();
-            }
-        }
-
-        bail!("closed channel");
-    }
-
     fn read_scope(&mut self) -> Result<Vec<ScopeInfo>> {
         let res = try {
             if self.conn.is_none() {
@@ -166,25 +118,79 @@ static INIT_LOGGER: Lazy<()> = Lazy::new(|| {
 }) ;
 
 static G_SCOPE: Lazy<Mutex<HashSet<ScopeInfo>>> = Lazy::new(|| {
-    let _ = Builder::new()
-        .name("scope monitor".into())
-        .spawn(|| {
-            info!("scope monitor thread spawned: {}", unsafe { libc::gettid() });
-
-            let mut monitor = ScopeMonitor::new(DATABASE);
-            let res = monitor.setup(|scope| {
-                info!("scope updated: {scope:?}");
-                let mut lock = G_SCOPE.lock().unwrap_or_else(|e| e.into_inner());
-                scope.into_iter().for_each(|info| { lock.insert(info); });
-            });
-
-            if let Err(err) = res {
-                error!("database monitor exited unexpectedly: {err}");
-            }
-        });
-
-    Mutex::new(HashSet::new())
+    let mut set = HashSet::new();
+    if let Ok(scope) = ScopeMonitor::new(DATABASE).read_scope() {
+        set.extend(scope);
+    }
+    Mutex::new(set)
 });
+
+/// 在首次 check_process 之前同步装载一次作用域，避免首批 fork 看不到 DB 里的包。
+pub fn init_scope() {
+    let _ = &*G_SCOPE;
+}
+
+fn refresh_scope() {
+    match ScopeMonitor::new(DATABASE).read_scope() {
+        Ok(scope) => {
+            let mut lock = G_SCOPE.lock().unwrap_or_else(|e| e.into_inner());
+            lock.clear();
+            lock.extend(scope);
+            debug!("scope refreshed: {} entries", lock.len());
+        }
+        Err(err) => debug!("scope refresh skipped: {err}"),
+    }
+}
+
+/// v0.5.9-R2：把 LSPosed DB 监听从独立线程搬到 current_thread 运行时。
+/// 主线程用 AsyncFd 等 inotify fd，事件到达后防抖 800ms 再同步读一次 SQLite；
+/// 不再常驻 `io-scope`，也不再让 zloader 稳态多一条线程。
+pub async fn scope_monitor_loop() -> Result<()> {
+    let dir = Path::new(DATABASE)
+        .parent()
+        .context("DATABASE has no parent")?;
+    let cdir = CString::new(dir.to_string_lossy().as_bytes())?;
+    let raw_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if raw_fd < 0 {
+        bail!("inotify_init1: {}", std::io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let wd = unsafe {
+        libc::inotify_add_watch(
+            fd.as_raw_fd(),
+            cdir.as_ptr(),
+            libc::IN_MODIFY | libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_DELETE,
+        )
+    };
+    if wd < 0 {
+        bail!("inotify_add_watch {}: {}", dir.display(), std::io::Error::last_os_error());
+    }
+    let async_fd = AsyncFd::new(fd)?;
+    let mut buf = [0u8; 4096];
+    loop {
+        let mut guard = async_fd.readable().await?;
+        let n = unsafe {
+            libc::read(
+                guard.get_ref().as_raw_fd(),
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+            )
+        };
+        guard.clear_ready();
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                continue;
+            }
+            bail!("inotify read: {err}");
+        }
+        if n == 0 {
+            continue;
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        refresh_scope();
+    }
+}
 
 #[no_mangle]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]

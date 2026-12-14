@@ -866,4 +866,34 @@ grep -Fq 'after_specialize' "$DOC" || fail "不变量未覆盖 after_specialize"
 grep -Fq 'companion_fd' "$DOC" || fail "不变量未覆盖 companion_fd"
 ok "docs/INVARIANTS.md 12 条不变量完整"
 
+# v0.5.9-R1 用例 32：zl_scope_sync 仅按自身目录定位 zloader，不依赖外部 MODDIR。
+v32="$TMP/v32"
+mkdir -p "$v32/fake_mod/bin"
+cp "$SRC_DIR/bin/zl_scope_sync" "$v32/fake_mod/bin/zl_scope_sync"
+cat > "$v32/fake_mod/bin/zloader" <<'FAKE_ZL'
+#!/bin/sh
+printf 'ARGS:%s\n' "$*"
+FAKE_ZL
+chmod 0755 "$v32/fake_mod/bin/zl_scope_sync" "$v32/fake_mod/bin/zloader"
+_out32=$(env -u MODDIR sh "$v32/fake_mod/bin/zl_scope_sync" --dry-run 2>&1)
+_rc32=$?
+[ "$_rc32" -eq 0 ] || fail "zl_scope_sync 无 MODDIR 转发退出码 $_rc32"
+[ "$_out32" = "ARGS:--sync-scope --dry-run" ] || fail "zl_scope_sync 转发参数错误：$_out32"
+! printf '%s' "$_out32" | grep -Fq '/bin/bin/' || fail "zl_scope_sync 拼出 bin/bin/"
+ok "zl_scope_sync：无 MODDIR 时按同目录转发且不拼 bin/bin"
+
+# v0.5.9-R2 用例 33：统一 zloader 进程识别覆盖模块路径与内置路径。
+if ! (
+    . "$COMMON"
+    zloader_pid_ok 0 /data/adb/modules/zloader_core/bin/zloader || exit 1
+    zloader_pid_ok 0 /dev/zloader-builtin/zloader || exit 1
+    zloader_pid_ok 2000 /dev/zloader-builtin/zloader && exit 1
+    zloader_pid_ok 0 /dev/zloader-builtin/zloader32 && exit 1
+    zloader_all_pids >/dev/null || exit 1
+    exit 0
+); then
+    fail "zloader_all_pids 路径/uid 识别不符合预期"
+fi
+ok "zloader 进程识别：模块路径与 /dev/zloader-builtin/zloader 均命中，非 root/非 zloader 拒绝且成功返回"
+
 echo "ALL PASS ($pass cases)"

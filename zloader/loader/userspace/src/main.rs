@@ -16,6 +16,10 @@ mod quarantine;
 mod stage;
 mod diag;
 mod reload;
+mod filter;
+mod sync_scope;
+mod log_rotate;
+mod pid_hide;
 
 #[derive(Parser, Debug)]
 struct Args {
@@ -108,6 +112,12 @@ fn main() -> Result<()> {
     if let Some(code) = reload::maybe_run_reload() {
         std::process::exit(code);
     }
+    if let Some(code) = sync_scope::maybe_run_sync_scope() {
+        std::process::exit(code);
+    }
+    if let Some(code) = log_rotate::maybe_run_rotate_logs() {
+        std::process::exit(code);
+    }
 
     // v0.5.3：常驻极简卸载助手入口必须排在最前，早于 companion / Tokio /
     // logger。助手是纯单线程同步循环，不初始化任何运行时。
@@ -121,12 +131,12 @@ fn main() -> Result<()> {
         std::process::exit(code);
     }
 
-    // v0.5.3：8 核设备不再默认起 8 条 Tokio worker；2 条足够覆盖
-    // MAX_INFLIGHT_INJECT=4 / MAX_INFLIGHT_UMOUNT=6 的既有并发预算。
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(8)
-        .thread_keep_alive(std::time::Duration::from_secs(15))
+    // v0.5.9-R2：常驻只保留一条 Tokio current_thread 运行时。主线程本身承担
+    // RingBuf / scope.sock / 信号循环；并发注入与 umount 仅在瞬间借用 blocking
+    // 线程，空闲 5 秒回收，稳态不再挂 tokio-runtime-w。
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(4)
+        .thread_keep_alive(std::time::Duration::from_secs(5))
         .thread_stack_size(512 * 1024)
         .enable_all()
         .build()?;
@@ -152,9 +162,22 @@ async fn async_main() -> Result<()> {
         }
     };
 
+    // v0.5.9-R4：先自写权威 zloader.pid（消除 setsid 二次 fork 的短暂失配），
+    // 再做一次有界 PID 隐藏登记；失败只告警，绝不阻断守护启动。
+    pid_hide::on_daemon_start();
+
     // v0.3.1：原 zl_companion 的 broker / module dir / fork worker 已并入本进程。
     // 必须在 monitor 之前起，确保脚本等待的 $VARDIR/companion_broker.sock 尽快出现。
     companion::start();
+
+    // v0.5.9-R2：作用域 DB 监听不再占用独立 io-scope 线程；同步装载一次后，
+    // 由 current_thread 上的 inotify fd 任务负责后续刷新。
+    filter::init_scope();
+    tokio::spawn(async move {
+        if let Err(e) = filter::scope_monitor_loop().await {
+            log::warn!("scope monitor stopped: {e}");
+        }
+    });
 
     let result = monitor::main(&args.bridge, args.filter.as_deref(), args.late_inject_ss).await;
 

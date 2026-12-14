@@ -20,7 +20,7 @@
 
 - `zloader/loader/common/src/lib.rs::telem_key_space_disjoint_from_pids_and_bucket_mapping`
 - `zloader/loader/common/src/lib.rs::property_six_key_spaces_are_disjoint_and_bits_are_orthogonal`
-- `zloader/loader/userspace/src/monitor.rs::merge_scope_bits_is_orthogonal_and_reversible`
+- `zloader/loader/userspace/src/monitor/tests.rs::merge_scope_bits_is_orthogonal_and_reversible`
 
 ## INV-02 BPF Map 数量硬上限 = 5
 
@@ -54,8 +54,8 @@
 
 **1-to-1 自动化映射**：
 
-- `zloader/loader/userspace/src/loader.rs::late_trace_is_server_only`（覆盖早退判定）
-- `zloader/loader/userspace/src/loader.rs::uprobe_real_uid_from_x1_is_not_empty_dispatch`
+- `zloader/loader/userspace/src/loader/tests.rs::late_trace_is_server_only`（覆盖早退判定）
+- `zloader/loader/userspace/src/loader/tests.rs::uprobe_real_uid_from_x1_is_not_empty_dispatch`
 - `tools/pack_zl_v020.py::v0.5.0：SIGSTOP/SIGCONT 守卫与早退分支静态门禁`
 
 ## INV-04 内存隐匿严格 W^X + 原子替换
@@ -90,7 +90,7 @@
 
 **1-to-1 自动化映射**：
 
-- `zloader/api/lsposed-loader/src/elf_loader.rs::property_exec_cache_ranges_are_aligned_monotonic_and_cover_only_x_pages`
+- `zloader/api/lsposed-loader/src/elf_loader/tests/::property_exec_cache_ranges_are_aligned_monotonic_and_cover_only_x_pages`
 
 ## INV-06 安全版精准 Umount 四护栏零系统误杀
 
@@ -131,8 +131,8 @@
 - `zloader/common/src/circuit.rs::circuit_breaker_trips_on_third_crash_in_window`
 - `zloader/common/src/circuit.rs::circuit_breaker_window_expires_and_resets_count`
 - `zloader/common/src/circuit.rs::property_skip_windows_never_open_and_cooldown_resets`
-- `zloader/loader/userspace/src/monitor.rs::soft_reboot_marker_window_20s_and_invalid_file`
-- `zloader/loader/userspace/src/monitor.rs::zygote_crash_pair_debounce_still_trips_on_third_counted_batch`
+- `zloader/loader/userspace/src/monitor/tests.rs::soft_reboot_marker_window_20s_and_invalid_file`
+- `zloader/loader/userspace/src/monitor/tests.rs::zygote_crash_pair_debounce_still_trips_on_third_counted_batch`
 
 ## INV-08 作用域双轨隔离与 `deny.list` 绝对优先
 
@@ -149,9 +149,9 @@
 
 **1-to-1 自动化映射**：
 
-- `zloader/loader/userspace/src/monitor.rs::module_scope_never_enters_base_entries_or_lsposed_uids`
-- `zloader/loader/userspace/src/monitor.rs::module_scope_extras_only_accept_valid_entries`
-- `zloader/loader/userspace/src/monitor.rs::property_scope_plan_flat_deny_and_extra_removal`
+- `zloader/loader/userspace/src/monitor/tests.rs::module_scope_never_enters_base_entries_or_lsposed_uids`
+- `zloader/loader/userspace/src/monitor/tests.rs::module_scope_extras_only_accept_valid_entries`
+- `zloader/loader/userspace/src/monitor/tests.rs::property_scope_plan_flat_deny_and_extra_removal`
 - `zloader/api/lsposed-loader/src/bin/zl_scope_sync.rs::property_block_android_package_never_leaks_android_or_system_server`
 - `zloader/api/lsposed-loader/src/bin/zl_scope_sync.rs::keymint_injector_empty_contexts_does_not_fallback_to_system_server`
 
@@ -171,14 +171,14 @@
 
 **1-to-1 自动化映射**：
 
-- `zloader/loader/userspace/src/loader.rs::packages_cache_hits_and_multi_user_fallback_use_app_id_datadir`
-- `zloader/loader/userspace/src/loader.rs::packages_cache_stamp_changes_when_file_mtime_or_len_changes`
-- `zloader/loader/userspace/src/loader.rs::module_scopes_cache_matches_legacy_for_256_random_inputs`
-- `zloader/loader/userspace/src/loader.rs::module_scopes_cache_invalidates_after_scope_file_change`
-- `zloader/loader/userspace/src/loader.rs::load_payload_cache_hit_returns_same_arc`
-- `zloader/loader/userspace/src/loader.rs::load_payload_cache_invalidates_on_length_or_mtime_change`
-- `zloader/loader/userspace/src/loader.rs::load_payload_cache_clears_on_delete_then_recovers`
-- `zloader/loader/userspace/src/loader.rs::tlog_writer_reuses_fd_and_reopens_after_rename_rotation`
+- `zloader/loader/userspace/src/loader/tests.rs::packages_cache_hits_and_multi_user_fallback_use_app_id_datadir`
+- `zloader/loader/userspace/src/loader/tests.rs::packages_cache_stamp_changes_when_file_mtime_or_len_changes`
+- `zloader/loader/userspace/src/loader/tests.rs::module_scopes_cache_matches_legacy_for_256_random_inputs`
+- `zloader/loader/userspace/src/loader/tests.rs::module_scopes_cache_invalidates_after_scope_file_change`
+- `zloader/loader/userspace/src/loader/tests.rs::load_payload_cache_hit_returns_same_arc`
+- `zloader/loader/userspace/src/loader/tests.rs::load_payload_cache_invalidates_on_length_or_mtime_change`
+- `zloader/loader/userspace/src/loader/tests.rs::load_payload_cache_clears_on_delete_then_recovers`
+- `zloader/loader/userspace/src/loader/tests.rs::tlog_writer_reuses_fd_and_reopens_after_rename_rotation`
 
 ## INV-10 升级零破坏与零静态 SELinux 污染
 

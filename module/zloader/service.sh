@@ -1,4 +1,5 @@
 #!/system/bin/sh
+umask 022
 MODDIR=${0%/*}
 cd "$MODDIR" || exit 0
 
@@ -19,81 +20,18 @@ RUNTIME_MODE=${RUNTIME_MODE:-persistent}
 # 重复的 set_desc / alive_pid / root_pid_from 已删除，减少维护面。
 . "$MODDIR/bin/common_lib.sh"
 
-# v0.3.5：持久化真源是 VARDIR/scopes，service 只向 App 可读 tmpfs 单向镜像。
-# v0.3.4 及更早从模块目录 config/scopes 反向重建 VARDIR 的逻辑已删除。
-sync_scope_mirror() {
-    _src="$VARDIR/scopes"
-    _lsp=/dev/zloader-lsposed
-    [ -d "$_lsp" ] || _lsp=/debug_ramdisk/zloader-lsposed
-    [ -d "$_lsp" ] || return 0
-    _dst="$_lsp/scopes"
-    [ -d "$_src" ] || return 0
-    rm -rf "$_dst"
-    mkdir -p "$_dst"
-    chmod 0755 "$_dst" 2>/dev/null
-    for _sf in "$_src"/*.list; do
-        [ -f "$_sf" ] || continue
-        _base=${_sf##*/}
-        case "$_base" in
-            */*|*..*) continue ;;
-        esac
-        cp -f "$_sf" "$_dst/$_base" 2>/dev/null || continue
-        chmod 0644 "$_dst/$_base" 2>/dev/null
-    done
-    chcon -R u:object_r:system_file:s0 "$_dst" 2>/dev/null
-    echo "scope mirror synced: $_dst (source=$_src)"
+# v0.5.9：作用域镜像收口到 `zloader --stage --mirror-only`（v0.5.7 实机 1.76 ms）。
+# 二进制不可用时直接跳过：持久化真源仍是 VARDIR/scopes，不再保留 Shell 复制实现。
+if [ -x "$MODDIR/bin/zloader" ]; then
+    "$MODDIR/bin/zloader" --stage --mirror-only --vardir "$VARDIR" --moddir "$MODDIR" >>"$LOG" 2>&1
+fi
+
+# v0.5.9：日志策略解析与轮转收口到 `zloader --rotate-logs`，语义不变：
+# max_kb=0|128|256|512（0=关闭），keep_backup=0|1（0=原地保 120 行尾部并清 .1）。
+rotate_all_logs() {
+    [ -x "$MODDIR/bin/zloader" ] || return 0
+    "$MODDIR/bin/zloader" --rotate-logs --vardir "$VARDIR" >/dev/null 2>&1
 }
-sync_scope_mirror
-
-# ---- 日志策略（log_policy.conf，文件缺失回落默认） ---------------------------
-# max_kb=256（允许 0/128/256/512；0=关闭自动截断，仅手工清理）；
-# keep_backup=0（0=原地保最新 120 行尾部并清 .1 残留；1=留一份 .1 备份后原地清空）。
-POLICY="$VARDIR/log_policy.conf"
-LOG_MAX_KB=256
-KEEP_BACKUP=0
-LOG_MAX=$((256 * 1024))
-
-load_log_policy() {
-    LOG_MAX_KB=256
-    KEEP_BACKUP=0
-    LOG_MAX=$((256 * 1024))
-    [ -f "$POLICY" ] || return 0
-    _mk=$(grep -m1 '^max_kb=' "$POLICY" 2>/dev/null | cut -d= -f2- | tr -d ' \r')
-    case "$_mk" in
-        0|128|256|512) LOG_MAX_KB=$_mk ;;
-        *) LOG_MAX_KB=256 ;;
-    esac
-    LOG_MAX=$((LOG_MAX_KB * 1024))
-    _kb=$(grep -m1 '^keep_backup=' "$POLICY" 2>/dev/null | cut -d= -f2- | tr -d ' \r')
-    case "$_kb" in
-        0|1) KEEP_BACKUP=$_kb ;;
-        *) KEEP_BACKUP=0 ;;
-    esac
-}
-
-rotate_log() {
-    [ -f "$1" ] || return 0
-    [ "$LOG_MAX_KB" = "0" ] && return 0
-    _sz=$(stat -c %s "$1" 2>/dev/null)
-    case "$_sz" in
-        ''|*[!0-9]*) _sz=$(wc -c < "$1" | tr -d ' ') ;;
-    esac
-    case "$_sz" in
-        ''|*[!0-9]*) _sz=0 ;;
-    esac
-    [ "$_sz" -gt "$LOG_MAX" ] || return 0
-    if [ "$KEEP_BACKUP" = "1" ]; then
-        cp -f "$1" "$1.1" 2>/dev/null
-        : > "$1" 2>/dev/null
-    else
-        # 原地保留最新 120 行尾部：先落 .trim 再覆写回原文件保 inode，最后清临时件与残留 .1
-        tail -n 120 "$1" > "$1.trim" 2>/dev/null
-        cat "$1.trim" > "$1" 2>/dev/null
-        rm -f "$1.trim" "$1.1" 2>/dev/null
-    fi
-}
-
-
 
 # pgrep 兜底捞 PID 时同样只认 root（P2-D）。pgrep 自己只看命令行，一条
 # `exec -a zl_companion sleep 9999` 就能骗到它；这里逐 pid 复核属主。
@@ -178,7 +116,7 @@ update_desc() {
     [ -S "$_lsp_d/companion.sock" ] && _broker=1
     if [ "$_circuit" = "1" ]; then
         set_desc "[⛔ Circuit Open | $_mode/$_loader] paused after $_crash zygote crashes; scope=$_scope, modules=$_mc"
-    elif alive_pid "$VARDIR/zloader.pid" "bin/zloader" && [ "$_broker" = "1" ]; then
+    elif alive_pid "$VARDIR/zloader.pid" "zloader" && [ "$_broker" = "1" ]; then
         set_desc "[✅ Active | $_mode/$_loader] single-daemon eBPF injection · broker=ok · modules=$_mc · scope=$_scope · crash=$_crash"
     else
         set_desc "[❌ Stopped | $_mode/$_loader] zloader or broker down (retrying) · modules=$_mc · scope=$_scope"
@@ -203,12 +141,8 @@ if [ "$1" = "--supervise" ]; then
     while true; do
         [ -e "$MODDIR/disable" ] && exit 0
 
-        # 每轮先重读日志策略（非法/缺失安全回落默认），再按策略轮转
-        load_log_policy
-        rotate_log "$LOG"
-        rotate_log "$VARDIR/zloader.out"
-        rotate_log "$VARDIR/inject.log"
-        rotate_log "$VARDIR/seed.log"
+        # 每轮重读日志策略并按策略轮转（原生单进程，零 stat/tail/cut fork）
+        rotate_all_logs
 
         # 开机未完成：5s 一探，只做这一件事，不碰任何守护
         if [ "$(getprop sys.boot_completed)" != "1" ]; then
@@ -255,9 +189,9 @@ if [ "$1" = "--supervise" ]; then
 
         # 3) zloader：先让路给 WebUI 的显式热重载，避免双实例
         # beta9: 临时档位若 standalone 已持有 zloader，则本循环不再拉起第二实例。
-        if [ "$RUNTIME_MODE" = persistent ] || ! alive_pid "$VARDIR/standalone_zloader.pid" "bin/zloader"; then
+        if [ "$RUNTIME_MODE" = persistent ] || ! alive_pid "$VARDIR/standalone_zloader.pid" "zloader"; then
         if [ ! -d "$VARDIR/reload.lock" ]; then
-            if alive_pid "$VARDIR/zloader.pid" "bin/zloader"; then
+            if alive_pid "$VARDIR/zloader.pid" "zloader"; then
                 # 顺手把跑在 App cgroup 里的实例迁回根组，防被 freezer 整组冻住。
                 # 只处理 pidfile 里那个已核过身份的 pid —— 旧实现每轮 pgrep 全表扫描，
                 # 30 秒一次纯属白烧 CPU（红队 P1：常规路径必须零 pgrep）。
@@ -265,9 +199,9 @@ if [ "$1" = "--supervise" ]; then
                 if [ -n "$_zp" ] && grep -q '/uid_' "/proc/$_zp/cgroup" 2>/dev/null; then
                     [ -f /sys/fs/cgroup/cgroup.procs ] && echo "$_zp" > /sys/fs/cgroup/cgroup.procs 2>/dev/null
                 fi
-            elif [ -n "$(root_pid_from '[b]in/zloader')" ]; then
+            elif [ -n "$(zloader_all_pids)" ]; then
                 # 老实例（pidfile 缺失或身份对不上）：补写一次，下一轮起走快路径
-                _zp=$(root_pid_from '[b]in/zloader')
+                _zp=""; for _zp in $(zloader_all_pids); do break; done
                 [ -n "$_zp" ] && echo "$_zp" > "$VARDIR/zloader.pid"
             else
                 _now=$(date +%s)
@@ -284,8 +218,8 @@ if [ "$1" = "--supervise" ]; then
                         echo "===== $(date '+%m-%d %H:%M:%S') zloader supervised start pid=$_new =====" >> "$LOG"
                         "$SLEEP" 1
                         # 同 companion：setsid 可能二次 fork，核身份后兜底捞一次
-                        if ! alive_pid "$VARDIR/zloader.pid" "bin/zloader"; then
-                            _zp=$(root_pid_from '[b]in/zloader')
+                        if ! alive_pid "$VARDIR/zloader.pid" "zloader"; then
+                            _zp=""; for _zp in $(zloader_all_pids); do break; done
                             [ -n "$_zp" ] && echo "$_zp" > "$VARDIR/zloader.pid"
                         fi
                         "$SLEEP" 4
