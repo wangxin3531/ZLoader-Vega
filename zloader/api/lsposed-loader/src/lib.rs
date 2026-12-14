@@ -14,6 +14,8 @@ use crate::api::ZygiskModule;
 use crate::abi::trace_api;
 
 mod api;
+#[cfg(all(test, not(target_os = "android")))]
+mod host_shims;
 mod dlfcn;
 mod logs;
 mod abi;

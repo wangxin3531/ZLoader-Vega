@@ -20,13 +20,56 @@ if [ "$_API" -lt 31 ]; then
 fi
 ui_print "- Device SDK: $_API"
 
+# v0.6.0：x86_64（含 Android 13+ 的 x64 AVD）开始受支持。
+# 包内只携带构建时选定的架构载荷，装机端按 $ARCH 复核，避免把 arm64 载荷
+# 装到 x86_64 设备上后 exec 失败却报"已运行"。
 case "${ARCH:-}" in
-    arm64|aarch64) ui_print "- Device platform: arm64" ;;
+    arm64|aarch64)
+        ZL_ARCH=arm64
+        ui_print "- Device platform: arm64"
+        ;;
+    x64|x86_64)
+        ZL_ARCH=x86_64
+        ui_print "- Device platform: x86_64"
+        ;;
     *)
         ui_print "! Unsupported platform: ${ARCH:-unknown}"
-        abort "! This module requires an arm64 device"
+        abort "! This module requires an arm64 or x86_64 device"
         ;;
 esac
+
+# 载荷架构自检：读不到 ELF 头就按"未知"放行（部分 root 实现会把文件重定向），
+# 但 ELF 明确是别的架构时必须中止，否则后面全是误导性 PASS。
+_zl_elf_arch() {
+    [ -f "$1" ] || return 1
+    # 红线：只用 dd + printf，不碰 od / xxd / hexdump / awk。
+    _magic=$(dd if="$1" bs=1 count=4 2>/dev/null)
+    [ "$_magic" = "$(printf '\177ELF')" ] || return 1
+    # e_machine 在 ELF 头第 19-20 字节（小端）：aarch64=0xb7，x86_64=0x3e。
+    _m=$(dd if="$1" bs=1 skip=18 count=1 2>/dev/null)
+    # 返回值必须与上面 ZL_ARCH 的词表完全一致（arm64 / x86_64）。
+    # v0.6.0 P0：这里曾经返回 aarch64，与 ZL_ARCH=arm64 永不相等，
+    # 导致所有真实 arm64 设备在装机第一步就 abort。
+    if [ "$_m" = "$(printf '\267')" ]; then
+        echo arm64
+    elif [ "$_m" = ">" ]; then
+        echo x86_64
+    else
+        echo unknown
+    fi
+}
+
+# 抽成纯判定函数，便于宿主回归直接调用真实逻辑而不是复刻一份。
+_zl_arch_mismatch() {
+    # $1 = 载荷架构（可能为空/unknown），$2 = 设备架构
+    [ -n "$1" ] && [ "$1" != "unknown" ] && [ "$1" != "$2" ]
+}
+
+_zl_payload_arch=$(_zl_elf_arch "$MODPATH/bin/zloader")
+if _zl_arch_mismatch "$_zl_payload_arch" "$ZL_ARCH"; then
+    abort "! Payload arch mismatch: package=$_zl_payload_arch device=$ZL_ARCH"
+fi
+ui_print "- Payload arch: ${_zl_payload_arch:-unknown}"
 
 KVER=$(uname -r 2>/dev/null)
 KVER=${KVER%%-*}
@@ -230,7 +273,7 @@ if printf 'ROOT_TYPE=%s\nKERNEL_VER=%s\nHAS_BPF=%s\nHAS_BTF=%s\nHAS_TRACEPOINT=%
     mv -f "$_PLAN_TMP" "$PLAN_DIR/boot_plan.conf" 2>/dev/null
     ui_print "- boot_plan.conf: $PLAN_DIR/boot_plan.conf"
 else
-    rm -f "$_PLAN_TMP" 2>/dev/null
+    rm "$_PLAN_TMP" 2>/dev/null
     ui_print "! boot_plan.conf write failed"
 fi
 
@@ -305,10 +348,10 @@ verify_package_integrity
 # v0.3.1：只有 tripped 存在（上次确实触发了熔断）才联动移除自动写入的 disable；
 # 用户手动关闭模块留下的 disable 不在此列，绝不能被一次刷机顺手打开。
 if [ -f "$VAR_DIR/boot_guard.tripped" ]; then
-    rm -f /data/adb/modules/zloader_core/disable 2>/dev/null
+    rm /data/adb/modules/zloader_core/disable 2>/dev/null
     ui_print "- boot guard tripped marker found; auto-disable removed"
 fi
-rm -f "$VAR_DIR/boot_guard.cnt" "$VAR_DIR/boot_guard.tripped" "$VAR_DIR/watchdog_fired" "$VAR_DIR/trying" 2>/dev/null
+rm "$VAR_DIR/boot_guard.cnt" "$VAR_DIR/boot_guard.tripped" "$VAR_DIR/watchdog_fired" "$VAR_DIR/trying" 2>/dev/null
 ui_print "- boot guard state reset"
 
 # v0.3.5 任务 A：覆盖安装保留用户已有作用域与开关。

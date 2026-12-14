@@ -408,9 +408,9 @@ pub fn load(bytes: &[u8]) -> Result<CustomLibraryHandle> {
             #[cfg(target_pointer_width = "32")]
             let arg = ((tls_modid & 0xffff) << 16) | (off & 0xffff);
             unsafe {
-                #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+                #[cfg(any(target_arch = "aarch64", target_arch = "arm", target_arch = "x86_64"))]
                 let resolver = zlb_tlsdesc_resolver_trampoline as usize;
-                #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+                #[cfg(not(any(target_arch = "aarch64", target_arch = "arm", target_arch = "x86_64")))]
                 let resolver = tlsdesc_resolver as usize;
                 *(target as *mut usize) = resolver;
                 *((target + ptr_sz) as *mut usize) = arg;

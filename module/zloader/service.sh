@@ -20,13 +20,13 @@ RUNTIME_MODE=${RUNTIME_MODE:-persistent}
 # 重复的 set_desc / alive_pid / root_pid_from 已删除，减少维护面。
 . "$MODDIR/bin/common_lib.sh"
 
-# v0.5.9：作用域镜像收口到 `zloader --stage --mirror-only`（v0.5.7 实机 1.76 ms）。
+# v0.6.0：作用域镜像收口到 `zloader --stage --mirror-only`（v0.5.7 实机 1.76 ms）。
 # 二进制不可用时直接跳过：持久化真源仍是 VARDIR/scopes，不再保留 Shell 复制实现。
 if [ -x "$MODDIR/bin/zloader" ]; then
-    "$MODDIR/bin/zloader" --stage --mirror-only --vardir "$VARDIR" --moddir "$MODDIR" >>"$LOG" 2>&1
+    "$MODDIR/bin/zloader" --stage --mirror-only --vardir "$VARDIR" >>"$LOG" 2>&1
 fi
 
-# v0.5.9：日志策略解析与轮转收口到 `zloader --rotate-logs`，语义不变：
+# v0.6.0：日志策略解析与轮转收口到 `zloader --rotate-logs`，语义不变：
 # max_kb=0|128|256|512（0=关闭），keep_backup=0|1（0=原地保 120 行尾部并清 .1）。
 rotate_all_logs() {
     [ -x "$MODDIR/bin/zloader" ] || return 0
@@ -272,6 +272,12 @@ if [ -d "$LOCK" ]; then
         exit 0
     fi
     rm -rf "$LOCK" 2>/dev/null
+fi
+
+# v0.6.0：早启动漏注自检 —— 只跑一次，跑完退出，不留任何轮询线程。
+# 30 秒是等 media.module 真正起来的下限；提前跑会把"还没起"误判成"漏注"。
+if [ -x "$MODDIR/bin/early_boot_check.sh" ]; then
+    ( "$SLEEP" 30; ZLOADER_VARDIR="$VARDIR" sh "$MODDIR/bin/early_boot_check.sh" ) </dev/null >>"$LOG" 2>&1 &
 fi
 
 setsid sh "$MODDIR/service.sh" --supervise </dev/null >>"$LOG" 2>&1 &

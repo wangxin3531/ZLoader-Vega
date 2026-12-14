@@ -1,3 +1,41 @@
+/// v0.6.0-R2：属性测试专用确定性 PRNG（SplitMix64，固定种子，离线零依赖）。
+#[cfg(test)]
+pub(crate) mod prop_support {
+    pub(crate) struct Rng(u64);
+
+    impl Rng {
+        pub(crate) fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        pub(crate) fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        pub(crate) fn below(&mut self, n: usize) -> usize {
+            if n == 0 { 0 } else { (self.next_u64() % n as u64) as usize }
+        }
+
+        pub(crate) fn bool(&mut self) -> bool {
+            self.next_u64() & 1 == 1
+        }
+
+        /// 从给定字符集随机拼一个字符串（长度 0..=max）。
+        pub(crate) fn string(&mut self, alphabet: &[u8], max: usize) -> String {
+            let len = self.below(max + 1);
+            let mut out = Vec::with_capacity(len);
+            for _ in 0..len {
+                out.push(alphabet[self.below(alphabet.len())]);
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        }
+    }
+}
+
 
 #[cfg(test)]
 mod child_zygote_status_tests {
@@ -946,5 +984,157 @@ mod v057_export_tests {
         let syms = vec![sym("a", 1, 1), sym("b", 2, 1)];
         let out = collect_exported_syms(&syms, &[true]);
         assert_eq!(out, vec![("b".to_string(), 2)]);
+    }
+}
+
+/// v0.6.0-R2 属性测试 3/5：共享 UID 分流（Bug 2 回归）。
+#[cfg(test)]
+mod uid_dispatch_prop_tests {
+    use super::{non_comment_lines, wants_payload};
+    use crate::loader::prop_support::Rng;
+
+    /// 复刻 handlers 里的空派发判定，只为在宿主侧验证"绝不空注"。
+    fn injects(uid: u32, is_server: bool, lsposed: bool, scoped: bool, filtered: &str) -> bool {
+        let want = wants_payload(uid, is_server, lsposed, scoped);
+        want || non_comment_lines(filtered) > 0
+    }
+
+    #[test]
+    fn oplus_healthservice_never_enters_ptrace_path() {
+        // RMX5060 实测：uid=1000、非 server、包名不在任何包名作用域、模块过滤为空。
+        assert!(!injects(1000, false, true, false, ""));
+        assert!(!injects(1000, false, true, false, "# module_a\n"));
+    }
+
+    #[test]
+    fn prop_uid_1000_requires_explicit_package_scope() {
+        let mut rng = Rng::new(0x5EED_0A60_0003);
+        for case in 0..1000usize {
+            let uid = [0u32, 1000, 1001, 10123, 10_000, 20_000][rng.below(6)];
+            let is_server = rng.bool();
+            let lsposed = rng.bool();
+            let scoped = rng.bool();
+            let filtered = match rng.below(3) {
+                0 => "",
+                1 => "# only comment\n\n",
+                _ => "module_a\n",
+            };
+            let empty_mods = non_comment_lines(filtered) == 0;
+            let got = injects(uid, is_server, lsposed, scoped, filtered);
+
+            if is_server {
+                assert!(got, "case {case}: system_server must always inject");
+            }
+            if uid == 1000 && !is_server && !scoped && empty_mods {
+                assert!(!got, "case {case}: shared uid=1000 funneled into empty injection");
+            }
+            if uid != 1000 && !is_server && !lsposed && empty_mods {
+                assert!(!got, "case {case}: non-lsposed uid={uid} must skip");
+            }
+        }
+    }
+}
+
+/// v0.6.0-R2 属性测试 4/5：`/proc/pid/maps` 与 ELF 畸形输入抗性。
+#[cfg(test)]
+mod malformed_input_prop_tests {
+    use super::{build_modules, parse_maps_text};
+    use crate::loader::prop_support::Rng;
+
+    const CHARSET: &[u8] = b"0123456789abcdefABCDEF-/[]:()_. \t\r";
+
+    fn hex(rng: &mut Rng, max_len: usize) -> String {
+        let len = 1 + rng.below(max_len);
+        let mut s = String::new();
+        for _ in 0..len {
+            s.push(b"0123456789abcdef"[rng.below(16)] as char);
+        }
+        s
+    }
+
+    fn random_line(rng: &mut Rng) -> String {
+        match rng.below(6) {
+            0 => format!(
+                "{}-{} r-xp {} 00:00 {} {}",
+                hex(rng, 12),
+                hex(rng, 12),
+                hex(rng, 8),
+                rng.below(9999),
+                rng.string(CHARSET, 24)
+            ),
+            1 => format!(
+                "{}-{} rw-p 00000000 00:00 0 /data/app/{} (deleted)",
+                hex(rng, 12),
+                hex(rng, 12),
+                rng.string(CHARSET, 12)
+            ),
+            2 => format!("{}-{}", hex(rng, 16), hex(rng, 16)),
+            3 => rng.string(CHARSET, 40),
+            4 => format!(
+                "{}-{} rw-s 00000000 00:00 0 memfd:{}",
+                hex(rng, 10),
+                hex(rng, 10),
+                rng.string(CHARSET, 8)
+            ),
+            _ => format!(
+                "{}-{} r--p {} 00:00 0 /a b/c d/{}.so",
+                hex(rng, 10),
+                hex(rng, 10),
+                hex(rng, 8),
+                rng.string(CHARSET, 6)
+            ),
+        }
+    }
+
+    #[test]
+    fn prop_parse_maps_text_never_panics_and_stays_sorted() {
+        let mut rng = Rng::new(0x5EED_0A60_0004);
+        for case in 0..800usize {
+            let mut text = String::new();
+            for _ in 0..rng.below(12) {
+                text.push_str(&random_line(&mut rng));
+                text.push('\n');
+            }
+            let maps = parse_maps_text(&text);
+            let mut prev = 0usize;
+            for m in &maps {
+                assert!(m.start < m.end, "case {case}: bad range {:x}-{:x}", m.start, m.end);
+                assert!(m.start >= prev, "case {case}: not sorted");
+                prev = m.start;
+                if let Some(p) = &m.path {
+                    assert!(!p.is_empty(), "case {case}: empty path column must be None");
+                }
+            }
+
+            let modules = build_modules(&maps);
+            for (name, (path, base)) in &modules {
+                assert!(!name.is_empty(), "case {case}: empty module name");
+                assert!(path.is_absolute(), "case {case}: relative module path {path:?}");
+                assert!(maps.iter().any(|m| m.start == *base), "case {case}: base not from maps");
+            }
+        }
+    }
+
+    /// 畸形 ELF 头：随机字节 + 随机长度，`cached_bridge` 必须返回 Err 而不是 panic。
+    #[test]
+    fn prop_random_elf_headers_are_rejected_without_panic() {
+        let mut rng = Rng::new(0x5EED_0A60_0045);
+        let dir = std::env::temp_dir().join(format!("zl_elf_fuzz_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        for case in 0..200usize {
+            let mut bytes = Vec::new();
+            if rng.bool() {
+                bytes.extend_from_slice(b"\x7fELF");
+            }
+            let len = rng.below(120);
+            for _ in 0..len {
+                bytes.push((rng.next_u64() & 0xff) as u8);
+            }
+            let path = dir.join(format!("case_{case}.so"));
+            std::fs::write(&path, &bytes).unwrap();
+            let got = super::cached_bridge(path.to_str().unwrap());
+            assert!(got.is_err(), "case {case}: malformed ELF must be rejected");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

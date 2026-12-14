@@ -38,6 +38,13 @@ fn build_userspace(build_configs: &BuildConfigs) -> Result<()> {
     let ar = &find_ar(android_ndk)?;
     let linker = &find_linker(android_ndk, &build_configs.target)?;
 
+    // v0.6.0：PATHEXT 只在 Windows 宿主存在，Linux 构建机读到空串时不能拼出
+    // 尾随冒号（那会把空路径塞进 PATH，命令解析行为随 shell 不同而漂移）。
+    let path_env = match option_env!("PATHEXT").filter(|v| !v.is_empty()) {
+        Some(extra) => format!("{}:{}", env::var("PATH")?, extra),
+        None => env::var("PATH")?,
+    };
+
     let code = Command::new(env!("CARGO"))
         .current_dir(env!("PROJECT_ROOT"))
         .arg("build")
@@ -46,7 +53,7 @@ fn build_userspace(build_configs: &BuildConfigs) -> Result<()> {
         .env(format!("CARGO_TARGET_{}_AR", target_triple), ar)
         .env(format!("CARGO_TARGET_{}_LINKER", target_triple), linker)
         .env("PROFILE", build_configs.profile())
-        .env("PATH", format!("{}:{}", env::var("PATH")?, env!("PATHEXT")))
+        .env("PATH", path_env)
         .status()?
         .code().unwrap();
 

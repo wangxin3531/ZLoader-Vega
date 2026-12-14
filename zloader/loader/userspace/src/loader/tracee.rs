@@ -525,7 +525,7 @@ impl Tracee {
             let trace_buf_addr = wrapper.find_symbol_addr(lib, "ZLB_TRACE_BUF").ok();
             let trace_len_addr = wrapper.find_symbol_addr(lib, "ZLB_TRACE_LEN").ok();
             if trace_buf_addr.is_some() && trace_len_addr.is_some() {
-                dump_bridge_trace(&wrapper, self, lib, trace_buf_addr, trace_len_addr, None);
+                dump_bridge_trace(&wrapper, self, lib, trace_buf_addr, trace_len_addr, None, None);
             } else {
                 tlog(format!("[{pid}] CRASH: {lib} 未加载，无 bridge trace"));
             }

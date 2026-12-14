@@ -1,0 +1,5 @@
+# v0.6.0：锁定工具链。bpfel-unknown-none 上的 aya-ebpf 在新 nightly 会因
+# memcpy 签名（*mut u8 vs *mut c_void）编译失败，必须钉住这一版。
+[toolchain]
+channel = "nightly-2024-09-01"
+components = ["rust-src"]

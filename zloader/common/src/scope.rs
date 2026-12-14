@@ -241,6 +241,148 @@ pub fn keymint_scope(expand: bool, toml_targets: &[String]) -> Vec<String> {
     out
 }
 
+// ---------------------------------------------------------------------------
+// v0.6.0：三分区模型（核心系统 / 存储-FUSE / 普通应用）
+// ---------------------------------------------------------------------------
+
+/// 注入分区。一个模块只允许落在自己所属的分区集合里，绝不交叉串注：
+/// 存储层模块被注进 `system_server`、或系统模块被注进 MediaProvider，
+/// 都属于错位，必须被识别出来而不是当成"已正常运行"。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopePartition {
+    /// `system_server` / `uid:1000`
+    CoreSystem,
+    /// `com.android.providers.media.module` / `com.google.android.providers.media.module`
+    MediaFuse,
+    /// 普通应用（按包名或 allow.list）
+    App,
+}
+
+impl ScopePartition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CoreSystem => "core_system",
+            Self::MediaFuse => "media_fuse",
+            Self::App => "app",
+        }
+    }
+}
+
+impl ModuleCategory {
+    /// 类别到分区的固定映射：分类一旦确定，目标分区就不该再漂移。
+    pub fn partition(self) -> ScopePartition {
+        match self {
+            Self::KeymintSystem | Self::ApplistHide | Self::SeccompFilter => ScopePartition::CoreSystem,
+            Self::MediaProvider => ScopePartition::MediaFuse,
+            Self::Generic => ScopePartition::App,
+        }
+    }
+}
+
+/// MediaProvider 的两个包名（AOSP 与 Google 版）。
+pub const MEDIA_FUSE_TARGETS: [&str; 2] = [
+    "com.android.providers.media.module",
+    "com.google.android.providers.media.module",
+];
+
+/// 把一条作用域条目归到分区。无法识别的条目返回 None（不影响判定）。
+pub fn entry_partition(entry: &str) -> Option<ScopePartition> {
+    let e = entry.trim();
+    if e.is_empty() || e.starts_with('#') {
+        return None;
+    }
+    if e == "system_server" || e == "uid:1000" {
+        return Some(ScopePartition::CoreSystem);
+    }
+    if MEDIA_FUSE_TARGETS.contains(&e) {
+        return Some(ScopePartition::MediaFuse);
+    }
+    if e == "*" || e.starts_with("uid:") || e.contains('.') {
+        return Some(ScopePartition::App);
+    }
+    None
+}
+
+/// 分区错位检测：返回 `(应有分区, 实际分区)`。
+///
+/// 触发条件收得很窄，避免把合理的手工微调误判成错位：
+/// * 应有分区一个条目都没有，却存在别的分区条目（典型：FuseHide 只剩 system_server）；
+/// * 应有分区是 MediaFuse，但列表里混进了 CoreSystem（存储模块被注进 system_server）。
+pub fn scope_partition_conflict(
+    category: ModuleCategory,
+    entries: &[String],
+) -> Option<(ScopePartition, ScopePartition)> {
+    let expected = category.partition();
+    if expected == ScopePartition::App {
+        return None;
+    }
+    let mut has_expected = false;
+    let mut other: Option<ScopePartition> = None;
+    for e in entries {
+        match entry_partition(e) {
+            Some(p) if p == expected => has_expected = true,
+            Some(p) => {
+                if other.is_none() { other = Some(p); }
+            }
+            None => {}
+        }
+    }
+    if !has_expected {
+        if let Some(p) = other {
+            return Some((expected, p));
+        }
+    }
+    if expected == ScopePartition::MediaFuse
+        && entries.iter().any(|e| entry_partition(e) == Some(ScopePartition::CoreSystem))
+    {
+        return Some((expected, ScopePartition::CoreSystem));
+    }
+    None
+}
+
+/// 是否属于"可以安全自动纠正"的错位：只针对存储模块、且列表里全是
+/// core_system 条目（system_server / uid:1000）。这类列表几乎只能是旧版本
+/// 自动分类残留，不含任何用户自定义的包名，自动重置不会伤到手工微调。
+pub fn needs_auto_repair(category: ModuleCategory, entries: &[String]) -> bool {
+    if category != ModuleCategory::MediaProvider {
+        return false;
+    }
+    if entries.is_empty() {
+        return false;
+    }
+    let all_core = entries
+        .iter()
+        .filter(|e| !e.trim().is_empty() && !e.trim().starts_with('#'))
+        .all(|e| entry_partition(e) == Some(ScopePartition::CoreSystem));
+    all_core && scope_partition_conflict(category, entries).is_some()
+}
+
+/// 第三方模块自带的 Xposed scope 清单相对路径（模块目录内）。
+pub const META_SCOPE_PATH: &str = "META-INF/xposed/scope.list";
+
+/// 解析模块自带 scope.list。返回 None 表示"不要信这份清单"：
+/// 空文件、只剩注释、或出现任何通配符（`*` / 前缀通配）都直接回落自动分类，
+/// 避免第三方清单把整机进程一次性拉进注入范围。
+pub fn parse_meta_scope(text: &str) -> Option<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.contains('*') {
+            return None;
+        }
+        if !out.iter().any(|e| e == line) {
+            out.push(line.to_string());
+        }
+        if out.len() > 256 {
+            return None;
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,4 +561,215 @@ mod tests {
         assert!(is_framework_module("ZLoader_Core"));
     }
 
+    #[test]
+    fn partition_model_isolates_media_fuse_from_core_system() {
+        let fuse_only_system = vec!["system_server".to_string()];
+        assert_eq!(
+            scope_partition_conflict(ModuleCategory::MediaProvider, &fuse_only_system),
+            Some((ScopePartition::MediaFuse, ScopePartition::CoreSystem))
+        );
+        assert!(needs_auto_repair(ModuleCategory::MediaProvider, &fuse_only_system));
+
+        let correct = vec![
+            "com.android.providers.media.module".to_string(),
+            "com.google.android.providers.media.module".to_string(),
+        ];
+        assert_eq!(scope_partition_conflict(ModuleCategory::MediaProvider, &correct), None);
+        assert!(!needs_auto_repair(ModuleCategory::MediaProvider, &correct));
+    }
+
+    #[test]
+    fn partition_model_flags_cross_injection_but_keeps_manual_tuning() {
+        let mixed = vec![
+            "system_server".to_string(),
+            "com.android.providers.media.module".to_string(),
+        ];
+        assert_eq!(
+            scope_partition_conflict(ModuleCategory::MediaProvider, &mixed),
+            Some((ScopePartition::MediaFuse, ScopePartition::CoreSystem))
+        );
+        // 含自定义条目：报错但不自动重置
+        assert!(!needs_auto_repair(ModuleCategory::MediaProvider, &mixed));
+
+        let core = vec!["system_server".to_string()];
+        assert_eq!(scope_partition_conflict(ModuleCategory::KeymintSystem, &core), None);
+        assert_eq!(scope_partition_conflict(ModuleCategory::Generic, &core), None);
+        assert!(!needs_auto_repair(ModuleCategory::MediaProvider, &[]));
+    }
+
+    #[test]
+    fn entry_partition_maps_known_targets() {
+        assert_eq!(entry_partition("system_server"), Some(ScopePartition::CoreSystem));
+        assert_eq!(entry_partition("uid:1000"), Some(ScopePartition::CoreSystem));
+        assert_eq!(
+            entry_partition("com.google.android.providers.media.module"),
+            Some(ScopePartition::MediaFuse)
+        );
+        assert_eq!(entry_partition("com.example.app"), Some(ScopePartition::App));
+        assert_eq!(entry_partition("# comment"), None);
+        assert_eq!(entry_partition("   "), None);
+    }
+
+    #[test]
+    fn meta_scope_parses_plain_list_and_dedupes() {
+        let txt = "# from module\ncom.android.providers.media.module\n\n  system_server  \ncom.android.providers.media.module\n";
+        let got = parse_meta_scope(txt).unwrap();
+        assert_eq!(got, vec![
+            "com.android.providers.media.module".to_string(),
+            "system_server".to_string(),
+        ]);
+    }
+
+    #[test]
+    fn meta_scope_rejects_wildcards_and_empty() {
+        assert_eq!(parse_meta_scope("*"), None);
+        assert_eq!(parse_meta_scope("com.example.*"), None);
+        assert_eq!(parse_meta_scope("# only comments\n\n"), None);
+        let big: String = (0..300).map(|i| format!("com.example.p{i}\n")).collect();
+        assert!(parse_meta_scope(&big).is_none());
+    }
+
+}
+/// v0.6.0-R2 属性测试 2/5：三分区路由与元数据作用域。
+///
+/// 600 组随机 scope.list，固定种子 SplitMix64，零外部依赖、零联网。
+#[cfg(test)]
+mod prop_scope_tests {
+    use super::*;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 { 0 } else { (self.next_u64() % n as u64) as usize }
+        }
+    }
+
+    const POOL: [&str; 9] = [
+        "system_server",
+        "uid:1000",
+        "com.android.providers.media.module",
+        "com.google.android.providers.media.module",
+        "com.example.app",
+        "com.third.party",
+        "uid:10123",
+        "*",
+        "com.example.*",
+    ];
+
+    fn random_entry(rng: &mut Rng) -> String {
+        POOL[rng.below(POOL.len())].to_string()
+    }
+
+    #[test]
+    fn prop_parse_meta_scope_rejects_wildcards_and_overflow() {
+        for seed in 0..600u64 {
+            let mut rng = Rng::new(0x5EED_0A60_0002 ^ seed);
+            let lines = rng.below(330);
+            let mut text = String::new();
+            let mut logical: Vec<String> = Vec::new();
+            for _ in 0..lines {
+                match rng.below(5) {
+                    0 => text.push_str("# 注释行，不应参与判定\n"),
+                    1 => text.push('\n'),
+                    _ => {
+                        let e = random_entry(&mut rng);
+                        text.push_str(&e);
+                        text.push('\n');
+                        if !logical.iter().any(|x| *x == e) {
+                            logical.push(e);
+                        }
+                    }
+                }
+            }
+
+            let parsed = parse_meta_scope(&text);
+            let has_wildcard = logical.iter().any(|e| e.contains('*'));
+            if has_wildcard {
+                assert!(parsed.is_none(), "seed {seed}: 通配符必须整体拒绝");
+            } else if logical.len() > 256 {
+                assert!(parsed.is_none(), "seed {seed}: 超 256 条必须整体拒绝");
+            } else if logical.is_empty() {
+                assert!(parsed.is_none(), "seed {seed}: 空清单必须返回 None");
+            } else {
+                let got = parsed.expect("非通配、非空清单必须可解析");
+                assert_eq!(got.len(), logical.len(), "seed {seed}: 去重口径变了");
+                let mut seen = std::collections::HashSet::new();
+                for e in &got {
+                    assert!(!e.is_empty(), "seed {seed}: 空条目");
+                    assert!(!e.contains('*'), "seed {seed}: 通配符漏出 {e}");
+                    assert!(seen.insert(e.clone()), "seed {seed}: 重复条目 {e}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prop_partition_repair_rules_hold() {
+        for seed in 0..800u64 {
+            let mut rng = Rng::new(0x5EED_0A60_0022 ^ seed);
+            let n = rng.below(8);
+            let mut entries: Vec<String> = Vec::new();
+            for _ in 0..n {
+                entries.push(random_entry(&mut rng));
+            }
+            let non_empty: Vec<&String> =
+                entries.iter().filter(|e| !e.trim().is_empty() && !e.trim().starts_with('#')).collect();
+
+            let has_app = non_empty
+                .iter()
+                .any(|e| entry_partition(e) == Some(ScopePartition::App));
+            let all_core = !non_empty.is_empty()
+                && non_empty
+                    .iter()
+                    .all(|e| entry_partition(e) == Some(ScopePartition::CoreSystem));
+
+            // 1) 含任意 App 分区条目的手工清单，绝不自动纠偏。
+            if has_app {
+                assert!(
+                    !needs_auto_repair(ModuleCategory::MediaProvider, &entries),
+                    "seed {seed}: App 条目被误判成可自动纠偏 {entries:?}"
+                );
+            }
+
+            // 2) 全 CoreSystem 的 MediaProvider 清单必须判错位且可自动纠偏。
+            if all_core {
+                assert!(
+                    scope_partition_conflict(ModuleCategory::MediaProvider, &entries).is_some(),
+                    "seed {seed}: 全 core 列表未识别为错位 {entries:?}"
+                );
+                assert!(
+                    needs_auto_repair(ModuleCategory::MediaProvider, &entries),
+                    "seed {seed}: 全 core 列表未标记可纠偏 {entries:?}"
+                );
+            }
+
+            // 3) 非 MediaProvider 类别永不自动纠偏。
+            for category in [
+                ModuleCategory::KeymintSystem,
+                ModuleCategory::ApplistHide,
+                ModuleCategory::SeccompFilter,
+                ModuleCategory::Generic,
+            ] {
+                assert!(
+                    !needs_auto_repair(category, &entries),
+                    "seed {seed}: {category:?} 不应自动纠偏"
+                );
+            }
+
+            // 4) 无条目时既不报错位也不纠偏。
+            assert_eq!(scope_partition_conflict(ModuleCategory::MediaProvider, &[]), None);
+            assert!(!needs_auto_repair(ModuleCategory::MediaProvider, &[]));
+        }
+    }
 }

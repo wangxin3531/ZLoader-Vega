@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# v0.5.9: zl_scope_sync is now a zloader subcommand; thin forwarder.
+# v0.6.0: zl_scope_sync is now a zloader subcommand; thin forwarder.
 _dir=${0%/*}
 [ "$_dir" = "$0" ] && _dir=.
 _bin="$_dir/zloader"

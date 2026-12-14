@@ -36,7 +36,7 @@ root_pid_from() {
     done
     return 1
 }
-# v0.5.9-R2：统一 zloader 进程识别，覆盖模块 bin/zloader 与内置
+# v0.6.0-R2：统一 zloader 进程识别，覆盖模块 bin/zloader 与内置
 # /dev/zloader-builtin/zloader。仅认 uid=0 且 exe 以 */zloader 结尾的进程。
 zloader_pid_ok() {
     [ "${1:-}" = 0 ] || return 1

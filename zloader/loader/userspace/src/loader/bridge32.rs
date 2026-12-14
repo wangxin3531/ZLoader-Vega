@@ -282,7 +282,7 @@ pub fn handle_proc(pid: i32, config: &BridgeConfig, stop_ms: u32) -> Result<()> 
     }
 
     // restore context if anything error
-    if let Err(err) = load_bridge(&tracee, config) {
+    if let Err(err) = load_bridge(&tracee, config, &pkg, is_server) {
         tracee.set_regs(&backup)?;
         error!("error occurred while tracing process {}: {}", pid, err);
     }

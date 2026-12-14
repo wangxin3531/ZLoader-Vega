@@ -265,11 +265,51 @@ fn is_module_bind(root: &str, source: &str) -> bool {
     })
 }
 
+/// 大小写不敏感的子串匹配，零分配（`source` 只做 ASCII 名称比较）。
+fn contains_ascii_ci(hay: &str, needle: &str) -> bool {
+    let h = hay.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len())
+        .any(|w| w.iter().zip(n).all(|(a, b)| a.eq_ignore_ascii_case(b)))
+}
+
+/// v0.6.0-R2（Bug 3）：白名单四条规则的**必要条件**预筛。
+///
+/// 任何能被 `is_module_overlay` / `is_module_tmpfs` / `is_module_bind` /
+/// `is_under(mount_point, "/data/adb")` 命中的行，必然要么出现 `/data/adb`、
+/// `/debug_ramdisk`、`/adb/{modules,ksu,ap,meta}` 之一，要么是 overlay/tmpfs
+/// 且 source 写着某个管理器名字。不满足的行不可能产出目标，直接跳过，
+/// 省掉每行的 `Vec<&str>` + 多次 `decode_mountinfo_escapes` 堆分配。
+fn line_may_hit(line: &str) -> bool {
+    const PATH_MARKERS: [&str; 7] = [
+        "/data/adb",
+        "/debug_ramdisk",
+        "/adb/modules",
+        "/adb/ksu",
+        "/adb/ap",
+        "/adb/meta",
+        "/adb/",
+    ];
+    if PATH_MARKERS.iter().any(|m| line.contains(m)) {
+        return true;
+    }
+    // fstype 比较在 `is_module_overlay` / `is_module_tmpfs` 里是
+    // `eq_ignore_ascii_case`，预筛也必须大小写不敏感（OVERLAY / TMPFS 真的存在）。
+    (contains_ascii_ci(line, "overlay") || contains_ascii_ci(line, "tmpfs"))
+        && MODULE_SOURCES.iter().any(|m| contains_ascii_ci(line, m))
+}
+
 /// 双层严格挂载点过滤器：先黑名单永久否决，再按模块白名单四规则放行。
 pub fn select_safe_umount_targets(mountinfo: &str) -> Vec<String> {
     let mut selected = Vec::new();
 
     for line in mountinfo.lines() {
+        if !line_may_hit(line) {
+            continue;
+        }
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.len() < 10 {
             continue;
@@ -1049,10 +1089,15 @@ fn umount_in_current_namespace(baselines: &[MountBaseline]) -> (u32, usize, usiz
         Ok(text) => text,
         Err(_) => return (2, 0, 0),
     };
+    // v0.6.0-R2：先选目标，0 目标直接返回，不再为"空转"多跑一遍全表
+    // namespace 基线比对。护栏只在真要动手卸载时才需要。
+    let targets = select_safe_umount_targets(&mountinfo);
+    if targets.is_empty() {
+        return (1, 0, 0);
+    }
     if !mount_namespace_is_private(&mountinfo, baselines) {
         return (0, 0, 0);
     }
-    let targets = select_safe_umount_targets(&mountinfo);
     let (commands, attempted) = encode_umount_commands(&targets);
     if attempted == 0 {
         return (1, 0, 0);
@@ -2021,5 +2066,146 @@ mod property_tests {
         shutdown_worker();
         shutdown_worker();
         assert_eq!(umount_worker_mode(), UmountWorkerMode::Idle);
+    }
+}
+
+/// v0.6.0-R2（Bug 3）：预筛优化必须**零语义变化**。
+///
+/// 这里保留一份优化前的逐行实现作为参照（`select_safe_umount_targets_ref`），
+/// 用随机 mountinfo 语料做等价性属性测试。
+#[cfg(test)]
+mod prefilter_equivalence_tests {
+    use super::*;
+
+    /// 优化前实现：不做任何行级预筛。
+    fn select_safe_umount_targets_ref(mountinfo: &str) -> Vec<String> {
+        let mut selected = Vec::new();
+        for line in mountinfo.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() < 10 {
+                continue;
+            }
+            let root = decode_mountinfo_escapes(fields[3]);
+            let mount_point = decode_mountinfo_escapes(fields[4]);
+            let mount_opts = decode_mountinfo_escapes(fields[5]);
+            let Some(sep) = fields.iter().position(|f| *f == "-") else {
+                continue;
+            };
+            if sep + 2 >= fields.len() {
+                continue;
+            }
+            let fstype = fields[sep + 1];
+            let source = decode_mountinfo_escapes(fields[sep + 2]);
+            let super_opts = fields
+                .get(sep + 3)
+                .map(|s| decode_mountinfo_escapes(s))
+                .unwrap_or_default();
+            let opts = format!("{mount_opts},{super_opts}");
+            if (root != "/" && is_blocked_path(&root)) || is_blocked_path(&mount_point) {
+                continue;
+            }
+            let allow = is_module_overlay(fstype, &source, &opts)
+                || is_module_tmpfs(&mount_point, &source, fstype)
+                || is_module_bind(&root, &source)
+                || is_under(&mount_point, "/data/adb");
+            if allow {
+                selected.push(mount_point);
+            }
+        }
+        selected.sort_by(|a, b| {
+            let depth = |s: &str| s.bytes().filter(|b| *b == b'/').count();
+            depth(b)
+                .cmp(&depth(a))
+                .then_with(|| b.len().cmp(&a.len()))
+                .then_with(|| a.cmp(b))
+        });
+        selected.dedup();
+        selected
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 { 0 } else { (self.next_u64() % n as u64) as usize }
+        }
+    }
+
+    fn line(
+        root: &str, mount_point: &str, opts: &str, fstype: &str, source: &str, super_opts: &str,
+    ) -> String {
+        format!("101 1 0:44 {root} {mount_point} rw,relatime - {fstype} {source} {super_opts}\n")
+    }
+
+    #[test]
+    fn prop_prefilter_is_equivalent_to_full_scan() {
+        let roots = ["/", "/system", "/data", "/data/adb", "/data/adb/modules", "/vendor"];
+        let points = [
+            "/system", "/system/etc", "/vendor/lib64", "/data/adb", "/data/adb/modules",
+            "/data/adb/modules/foo/system/bin", "/debug_ramdisk", "/debug_ramdisk/foo",
+            "/mnt/pass_through/0/emulated", "/dev/memcg", "/storage/emulated",
+            "/my_product/app", "/data/app/~~abc", "/system_ext/lib",
+        ];
+        let fstypes = ["overlay", "tmpfs", "ext4", "f2fs", "erofs", "OVERLAY", "TMPFS"];
+        let sources = [
+            "/dev/block/dm-4", "KSU", "ksu", "APatch", "Magisk", "magic_mount", "overlay",
+            "/data/adb/modules", "/data/adb/modules/foo", "none", "zygisknext",
+        ];
+        let opt_sets = [
+            "rw", "rw,lowerdir=/data/adb/modules/foo", "rw,upperdir=/data/adb/zloader/upper",
+            "rw,workdir=/debug_ramdisk/work", "rw,LOWERDIR=/data/adb/meta/overlay",
+            "rw,lowerdir=/system/etc", "rw,seclabel", "",
+        ];
+
+        let mut rng = Rng(0x5EED_0A60_0006);
+        for case in 0..600usize {
+            let mut sample = String::new();
+            for _ in 0..rng.below(18) {
+                sample.push_str(&line(
+                    roots[rng.below(roots.len())],
+                    points[rng.below(points.len())],
+                    "rw",
+                    fstypes[rng.below(fstypes.len())],
+                    sources[rng.below(sources.len())],
+                    opt_sets[rng.below(opt_sets.len())],
+                ));
+            }
+            // 掺入畸形行：列数不足 / 缺 "-" / 空行 / 超长路径。
+            sample.push_str("101 1 0:44 /system rw\n");
+            sample.push_str("garbage line without separator\n");
+            sample.push('\n');
+            if case % 7 == 0 {
+                let long = format!("/system/{}", "a".repeat(200));
+                sample.push_str(&line("/", &long, "rw", "overlay", "KSU", "rw,lowerdir=/data/adb/modules/x"));
+            }
+
+            let fast = select_safe_umount_targets(&sample);
+            let slow = select_safe_umount_targets_ref(&sample);
+            assert_eq!(fast, slow, "case {case}: prefilter changed selection\n{sample}");
+        }
+    }
+
+    /// 真实设备 0 命中场景：整份 mountinfo 都不含模块标记，预筛应直接清空。
+    #[test]
+    fn plain_device_mountinfo_yields_nothing() {
+        let mut sample = String::new();
+        for mp in [
+            "/", "/system", "/vendor", "/product", "/data", "/cache", "/dev", "/proc", "/sys",
+            "/mnt/user/0/emulated", "/storage/emulated", "/apex/com.android.art",
+        ] {
+            sample.push_str(&line("/", mp, "rw", "ext4", "/dev/block/dm-1", "rw"));
+        }
+        assert!(select_safe_umount_targets(&sample).is_empty());
+        for line in sample.lines() {
+            if line.split_whitespace().count() >= 10 {
+                assert!(!line_may_hit(line), "普通系统挂载不该通过预筛: {line}");
+            }
+        }
     }
 }

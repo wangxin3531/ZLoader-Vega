@@ -275,7 +275,7 @@ mod runtime_state_tests {
             "custom", 2, 0, 11, 9, "persistent", 123, 0, 4, 30, 50, 1, "builtin", 6,
         );
         for line in [
-            "version=v0.5.9", "mode=tracepoint", "loader_mode=elf_loader", "btf=1",
+            "version=v0.6.0", "mode=tracepoint", "loader_mode=elf_loader", "btf=1",
             "circuit_open=0", "scope_count=7", "zn_modules=1", "crash_count=2",
             "lifecycle=late_load", "nested_zygote_skipped=3", "reload_count=4",
             "umount_mode=custom", "umount_scope=2", "umount_exclude_scope=0",

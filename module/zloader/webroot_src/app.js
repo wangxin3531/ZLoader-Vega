@@ -82,6 +82,8 @@ var I18N = {
     scopeRestoreAuto:"恢复自动归类", scopeRestoreHint:"删除当前手工作用域，按分类规则重新生成。", scopeRestoreDone:"已恢复自动归类并热刷", scopeRestoreFail:"恢复自动归类失败：",
     catKeymint:"密钥/系统", catApplist:"隐藏列表", catSeccomp:"Seccomp 过滤", catMedia:"存储路径 / MediaProvider", catGeneric:"通用模块",
     scopeEntriesHint:"点击只读查看当前生效作用域", umountTitle:"精准卸载", umountDefault:"精准卸载：默认关闭", umountWhitelist:"精准卸载：白名单 ", umountCount:" · 已卸载 ", umountTimes:" 次", umountHintOff:"umount.list 未生效", umountHintOn:"白名单卸载已生效", scopeActiveUnit:"条生效", noMatch:"没有匹配结果", emptyList:"列表为空",
+    scopeConflictHint:"分区错位：期望 {exp}，实际 {act}（{rp}）", scopeConflictRepaired:"已自动纠正", scopeConflictManual:"需手动确认", scopeResetAuto:"重置为自动分类",
+    earlyBootMissedHint:"早启动漏注：{mods} 已启用，但 {proc} 本轮没有被注入。请软重启后重新检查，不要直接结束该进程。", earlyBootMissedAction:"软重启重载",
     scopeReadonly:"只读", scopeReadonlyHint:"数据来自 root 侧 scope_detail.state，仅供查看，不支持增删改。", scopeUid:"UID", uidShort:"UID", sameUid:"同 UID", filterAll:"全部", filterSelected:"已选", filterUser:"用户应用", manualToggle:"手动输入", manualHint:"包名或 uid:xxxx", uidSearchHint:"搜索应用名、包名或 UID…", scenePreset:"场景预设", scenePresetHint:"四套一键夜景 / 通透 / 莫奈 / 极客主题", presetNight:"暗夜翡翠", presetGlass:"澎湃通透", presetMonet:"莫奈静谧", presetCompact:"极客紧凑", motionLevel:"动效档位", motionHint:"弹簧 / 简洁 / 减弱，尊重系统减少动效", motionSpring:"灵动弹簧", motionSimple:"简洁过渡", motionReduced:"减弱动效", densityLevel:"列表紧凑度", densityHint:"舒适留白或一屏看全", densityComfort:"舒适", densityCompact:"紧凑", umountPageTitle:"无痕卸载", umountPageHint:"只允许 UID 10000–89999 的普通应用；禁止 * 与系统 UID", umountStatSelected:"已选应用", umountStatChecked:"触发检查", umountStatCheckedUnit:"次", umountStatMounted:"卸载挂载", umountStatMountedUnit:"个", umountStatAvg:"平均", umountSelected:"已选", umountHotDone:"已即时热生效", umountNoApps:"没有符合安全护栏的应用", umountModeOff:"关闭", umountModeCustom:"自定义", umountModeGlobal:"全局卸载", umountOffTitle:"无痕卸载：已关闭", umountDefaultHint:"默认关闭 · 点击配置", umountCustomTitle:"自定义白名单", umountCustomUnit:"个应用", umountGlobalTitle:"全局卸载", umountGlobalScope:"全部普通应用", umountStatOff:"已关闭", umountStatCustom:"自定义", umountStatGlobal:"全局生效", umountGlobalExcept:"排除", umountGlobalExceptUnit:"个应用", umountGlobalListTitle:"勾选要排除的应用", umountStatInject:"注入平均", umountSaveExclude:"保存排除列表", umountModeHintOff:"卸载功能已关闭（默认），切换为「自定义」或「全局卸载」即可启用", umountModeHintGlobal:"默认对全部普通应用启用无痕卸载；勾选应用会写入例外清单，不再卸载。系统与孤立进程始终排除。",
     policyPreset:"运行策略预设", policyPresetHint:"一键组合加载器、卸载与作用域同步", policyStealth:"极简隐身", policyBalanced:"均衡日常", policyCompat:"兼容排障", policyAppliedHint:"策略已应用；加载器切换需重启生效，卸载与作用域已热生效", originLabel:"运行来源", originModule:"普通模块", originBuiltin:"内置加载", nativeSkip:"Native 跳过", scopeSyncTitle:"作用域同步", expandExternal:"自动同步外部模块作用域", expandExternalHint:"开启后同步第三方模块配置的普通 App；关闭时仅同步 Vector 作用域", expandExternalSaved:"已切换并触发零中断热刷", expandExternalFail:"切换失败：",
     syncScope:"一键同步并热刷", syncing:"正在同步作用域...", syncDone:"作用域已同步并热刷", syncFail:"同步失败：",
@@ -154,6 +156,8 @@ var I18N = {
     scopeRestoreAuto:"恢復自動歸類", scopeRestoreHint:"刪除目前手動作用域，依分類規則重新產生。", scopeRestoreDone:"已恢復自動歸類並熱刷", scopeRestoreFail:"恢復自動歸類失敗：",
     catKeymint:"密鑰/系統", catApplist:"隱藏清單", catSeccomp:"Seccomp 過濾", catMedia:"儲存路徑 / MediaProvider", catGeneric:"通用模組",
     scopeEntriesHint:"點擊以唯讀方式查看目前生效作用域", umountTitle:"精準卸載", umountDefault:"精準卸載：預設關閉", umountWhitelist:"精準卸載：白名單 ", umountCount:" · 已卸載 ", umountTimes:" 次", umountHintOff:"umount.list 未生效", umountHintOn:"白名單卸載已生效", scopeActiveUnit:"條生效", noMatch:"沒有符合的結果", emptyList:"清單為空",
+    scopeConflictHint:"分區錯位：期望 {exp}，實際 {act}（{rp}）", scopeConflictRepaired:"已自動糾正", scopeConflictManual:"需手動確認", scopeResetAuto:"重設為自動分類",
+    earlyBootMissedHint:"早啟動漏注：{mods} 已啟用，但 {proc} 本輪沒有被注入。請軟重啟後重新檢查，不要直接結束該程序。", earlyBootMissedAction:"軟重啟重載",
     scopeReadonly:"唯讀", scopeReadonlyHint:"資料來自 root 側 scope_detail.state，僅供檢視，不支援增刪改。", scopeUid:"UID", uidShort:"UID", sameUid:"同 UID", filterAll:"全部", filterSelected:"已選", filterUser:"使用者應用", manualToggle:"手動輸入", manualHint:"套件名或 uid:xxxx", uidSearchHint:"搜尋應用名稱、套件名或 UID…", scenePreset:"場景預設", scenePresetHint:"四套一鍵夜景 / 通透 / 莫奈 / 極客主題", presetNight:"暗夜翡翠", presetGlass:"澎湃通透", presetMonet:"莫奈靜謐", presetCompact:"極客緊湊", motionLevel:"動效檔位", motionHint:"彈簧 / 簡潔 / 減弱，尊重系統減少動效", motionSpring:"靈動彈簧", motionSimple:"簡潔過渡", motionReduced:"減弱動效", densityLevel:"清單緊湊度", densityHint:"舒適留白或一屏看全", densityComfort:"舒適", densityCompact:"緊湊", umountPageTitle:"無痕卸載", umountPageHint:"只允許 UID 10000–89999 的普通應用；禁止 * 與系統 UID", umountStatSelected:"已選應用", umountStatChecked:"觸發檢查", umountStatCheckedUnit:"次", umountStatMounted:"卸載掛載", umountStatMountedUnit:"個", umountStatAvg:"平均", umountSelected:"已選", umountHotDone:"已即時熱生效", umountNoApps:"沒有符合安全護欄的應用", umountModeOff:"關閉", umountModeCustom:"自訂", umountModeGlobal:"全域卸載", umountOffTitle:"無痕卸載：已關閉", umountDefaultHint:"預設關閉 · 點擊設定", umountCustomTitle:"自訂白名單", umountCustomUnit:"個應用", umountGlobalTitle:"全域卸載", umountGlobalScope:"全部一般應用", umountStatOff:"已關閉", umountStatCustom:"自訂", umountStatGlobal:"全域生效", umountGlobalExcept:"排除", umountGlobalExceptUnit:"個應用", umountGlobalListTitle:"勾選要排除的應用", umountStatInject:"注入平均", umountSaveExclude:"儲存排除清單", umountModeHintOff:"卸載功能已關閉（預設），切換為「自訂」或「全域卸載」即可啟用", umountModeHintGlobal:"預設對全部一般應用啟用無痕卸載；勾選應用會寫入例外清單，不再卸載。系統與孤立進程始終排除。",
     policyPreset:"執行策略預設", policyPresetHint:"一鍵組合載入器、卸載與作用域同步", policyStealth:"極簡隱身", policyBalanced:"均衡日常", policyCompat:"相容排障", policyAppliedHint:"策略已套用；載入器切換需重新啟動，卸載與作用域已熱生效", originLabel:"執行來源", originModule:"一般模組", originBuiltin:"內建載入", nativeSkip:"Native 跳過", scopeSyncTitle:"作用域同步", expandExternal:"自動同步外部模組作用域", expandExternalHint:"開啟後同步第三方模組設定的普通 App；關閉時僅同步 Vector 作用域", expandExternalSaved:"已切換並觸發零中斷熱刷", expandExternalFail:"切換失敗：",
     syncScope:"一鍵同步並熱刷", syncing:"正在同步作用域...", syncDone:"作用域已同步並熱刷", syncFail:"同步失敗：",
@@ -226,6 +230,8 @@ var I18N = {
     scopeRestoreAuto:"Restore auto-classification", scopeRestoreHint:"Delete the manual scope file and regenerate it from classification rules.", scopeRestoreDone:"Auto-classification restored and hot-applied", scopeRestoreFail:"Restore auto-classification failed: ",
     catKeymint:"Keymint/System", catApplist:"App list hide", catSeccomp:"Seccomp filter", catMedia:"Storage / MediaProvider", catGeneric:"Generic module",
     scopeEntriesHint:"Tap to view the active scope (read-only)", umountTitle:"Precise umount", umountDefault:"Precise umount: disabled by default", umountWhitelist:"Precise umount: whitelist ", umountCount:" · unmounted ", umountTimes:" times", umountHintOff:"umount.list is not active", umountHintOn:"Whitelist umount is active", scopeActiveUnit:"active", noMatch:"No matching entries", emptyList:"List is empty",
+    scopeConflictHint:"Partition mismatch: expected {exp}, got {act} ({rp})", scopeConflictRepaired:"auto-corrected", scopeConflictManual:"needs review", scopeResetAuto:"Reset to auto",
+    earlyBootMissedHint:"Early-boot miss: {mods} is enabled but {proc} was not injected this boot. Soft-reload and recheck; do not kill that process.", earlyBootMissedAction:"Soft reload",
     scopeReadonly:"Read-only", scopeReadonlyHint:"Sourced from root-side scope_detail.state. View only; no add, edit, or delete.", scopeUid:"UID", uidShort:"UID", sameUid:"Same UID", filterAll:"All", filterSelected:"Selected", filterUser:"User apps", manualToggle:"Manual", manualHint:"package or uid:xxxx", uidSearchHint:"Search app name, package, or UID…", scenePreset:"Scene presets", scenePresetHint:"Four one-tap night, glass, Monet, and compact themes", presetNight:"Night Emerald", presetGlass:"MIUIX Glass", presetMonet:"Material You", presetCompact:"Compact Pro", motionLevel:"Motion level", motionHint:"Spring, simple, or reduced; respects system reduced motion", motionSpring:"Spring", motionSimple:"Simple", motionReduced:"Reduced", densityLevel:"List density", densityHint:"Comfortable whitespace or more on one screen", densityComfort:"Comfortable", densityCompact:"Compact", umountPageTitle:"Umount", umountPageHint:"Only ordinary apps with UID 10000–89999; * and system UIDs are forbidden", umountStatSelected:"Selected apps", umountStatChecked:"Checks", umountStatCheckedUnit:"times", umountStatMounted:"Mounts removed", umountStatMountedUnit:"items", umountStatAvg:"avg", umountSelected:"Selected", umountHotDone:"Applied instantly", umountNoApps:"No app matches the safety guard", umountModeOff:"Off", umountModeCustom:"Custom", umountModeGlobal:"Global", umountOffTitle:"Umount: off", umountDefaultHint:"Off by default · tap to configure", umountCustomTitle:"Custom whitelist", umountCustomUnit:"apps", umountGlobalTitle:"Global umount", umountGlobalScope:"All ordinary apps", umountStatOff:"Off", umountStatCustom:"Custom", umountStatGlobal:"Global active", umountGlobalExcept:"Excluded", umountGlobalExceptUnit:"apps", umountGlobalListTitle:"Tick apps to exclude", umountStatInject:"inject avg", umountSaveExclude:"Save exceptions", umountModeHintOff:"Umount is off by default. Switch to Custom or Global to enable it.", umountModeHintGlobal:"Umount applies to all ordinary apps by default. Tick an app to add it to the exception list and leave it untouched. System and isolated processes are always excluded.",
     policyPreset:"Runtime policy", policyPresetHint:"One-tap loader, umount, and scope sync combo", policyStealth:"Stealth", policyBalanced:"Balanced", policyCompat:"Compatibility", policyAppliedHint:"Policy applied; loader changes need a reboot, umount and scope are live", originLabel:"Runtime origin", originModule:"Module", originBuiltin:"Built-in", nativeSkip:"Native skipped", scopeSyncTitle:"Scope Sync", expandExternal:"Auto-sync external module scopes", expandExternalHint:"When on, sync ordinary apps configured by third-party modules; when off, sync Vector scopes only", expandExternalSaved:"Toggled; zero-downtime reload triggered", expandExternalFail:"Toggle failed: ",
     syncScope:"Sync & Hot Reload", syncing:"Synchronizing scope...", syncDone:"Scope synced and hot-reloaded", syncFail:"Sync failed: ",
@@ -298,6 +304,8 @@ var I18N = {
     scopeRestoreAuto:"自動分類に戻す", scopeRestoreHint:"現在の手動スコープを削除し、分類ルールで再生成します。", scopeRestoreDone:"自動分類に戻し、反映しました", scopeRestoreFail:"自動分類への復元失敗: ",
     catKeymint:"鍵/システム", catApplist:"アプリ非表示", catSeccomp:"Seccomp フィルタ", catMedia:"ストレージ / MediaProvider", catGeneric:"汎用モジュール",
     scopeEntriesHint:"タップして現在の有効スコープを読み取り専用で表示", umountTitle:"精密アンマウント", umountDefault:"精密アンマウント：既定で無効", umountWhitelist:"精密アンマウント：ホワイトリスト ", umountCount:" · アンマウント ", umountTimes:" 回", umountHintOff:"umount.list は未適用", umountHintOn:"ホワイトリストアンマウント有効", scopeActiveUnit:"件有効", noMatch:"一致する項目がありません", emptyList:"リストは空です",
+    scopeConflictHint:"パーティション不一致：期待 {exp}、実際 {act}（{rp}）", scopeConflictRepaired:"自動修正済み", scopeConflictManual:"要確認", scopeResetAuto:"自動分類に戻す",
+    earlyBootMissedHint:"早期起動の注入漏れ：{mods} は有効ですが、今回は {proc} に注入されていません。ソフト再読み込み後に再確認してください。プロセスは終了しないでください。", earlyBootMissedAction:"ソフト再読み込み",
     scopeReadonly:"読み取り専用", scopeReadonlyHint:"root 側の scope_detail.state を参照。閲覧のみで、追加・編集・削除はできません。", scopeUid:"UID", uidShort:"UID", sameUid:"同一 UID", filterAll:"すべて", filterSelected:"選択済み", filterUser:"ユーザーアプリ", manualToggle:"手動入力", manualHint:"パッケージ名または uid:xxxx", uidSearchHint:"アプリ名・パッケージ名・UID を検索…", scenePreset:"シーンプリセット", scenePresetHint:"夜景・透過・モネ・コンパクトの4テーマ", presetNight:"ナイトエメラルド", presetGlass:"MIUIX Glass", presetMonet:"Material You", presetCompact:"Compact Pro", motionLevel:"モーション", motionHint:"スプリング / シンプル / 低減。システム設定を尊重", motionSpring:"スプリング", motionSimple:"シンプル", motionReduced:"低減", densityLevel:"リスト密度", densityHint:"ゆったり、または一画面に多く", densityComfort:"ゆったり", densityCompact:"コンパクト", umountPageTitle:"アンマウント", umountPageHint:"UID 10000–89999 の一般アプリのみ。* とシステム UID は禁止", umountStatSelected:"選択済みアプリ", umountStatChecked:"チェック", umountStatCheckedUnit:"回", umountStatMounted:"アンマウント", umountStatMountedUnit:"件", umountStatAvg:"平均", umountSelected:"選択済み", umountHotDone:"即時反映済み", umountNoApps:"安全ガードに合うアプリがありません", umountModeOff:"オフ", umountModeCustom:"カスタム", umountModeGlobal:"グローバル", umountOffTitle:"アンマウント：オフ", umountDefaultHint:"既定でオフ · タップして設定", umountCustomTitle:"カスタム許可リスト", umountCustomUnit:"個のアプリ", umountGlobalTitle:"グローバルアンマウント", umountGlobalScope:"すべての一般アプリ", umountStatOff:"オフ", umountStatCustom:"カスタム", umountStatGlobal:"グローバル有効", umountGlobalExcept:"除外", umountGlobalExceptUnit:"個のアプリ", umountGlobalListTitle:"除外するアプリを選択", umountStatInject:"注入平均", umountSaveExclude:"除外リストを保存", umountModeHintOff:"アンマウントは既定でオフです。「カスタム」または「グローバル」に切り替えると有効になります。", umountModeHintGlobal:"既定で全一般アプリをアンマウントします。アプリを選択すると例外リストに入り、アンマウントされません。システムと分離プロセスは常に除外されます。",
     policyPreset:"実行ポリシー", policyPresetHint:"ローダー・アンマウント・スコープを一括設定", policyStealth:"極簡ステルス", policyBalanced:"バランス", policyCompat:"互換診断", policyAppliedHint:"ポリシーを適用しました。ローダー変更は再起動が必要、アンマウントとスコープは即時反映", originLabel:"実行元", originModule:"通常モジュール", originBuiltin:"組み込み", nativeSkip:"Native スキップ", scopeSyncTitle:"スコープ同期", expandExternal:"外部モジュールのスコープを自動同期", expandExternalHint:"有効時はサードパーティモジュールが設定した通常アプリも同期し、無効時は Vector スコープのみ同期します", expandExternalSaved:"切替済み。無停止リロードを実行しました", expandExternalFail:"切替失敗: ",
     syncScope:"同期してホットリロード", syncing:"スコープを同期中...", syncDone:"スコープを同期しホットリロードしました", syncFail:"同期失敗: ",
@@ -794,7 +802,7 @@ function parseHome(out){
     running:false, disabled:false, watchdog:false, trying:false,
     bootGuard:0, bootTrip:false, conflict:false, conflictMods:"",
     useSysFlag:false, mode:"unknown", circuit:false, scopeCount:0,
-    crashCount:0, loaderMode:"elf_loader", version:"v0.5.9", uprobe:false, arch:"64",
+    crashCount:0, loaderMode:"elf_loader", version:"v0.6.0", uprobe:false, arch:"64",
     lifecycle:"unknown", reloadCount:0, nestedSkipped:0,
     telemRaw:"", telem:parseTelem(""),
     umountScope:0, umountOk:0, umountChecked:0, umountMode:"off",
@@ -820,7 +828,7 @@ function parseHome(out){
     d.scopeCount = parseInt(f[11], 10) || 0;
     d.crashCount = parseInt(f[12], 10) || 0;
     d.loaderMode = f[13] || "elf_loader";
-    d.version = f[14] || "v0.5.9";
+    d.version = f[14] || "v0.6.0";
     d.uprobe = f[15] === "1";
     d.arch = f[16] === "32" ? "64+32-bit" : "64-bit";
     d.lifecycle = f[17] || "unknown";
@@ -1088,7 +1096,7 @@ function renderHome(d){
   }
   document.getElementById("hero-orb").innerHTML = orbSvg;
   document.getElementById("hero-title").textContent = title;
-  var heroMeta = (d.version || "v0.5.9") + " · " + d.arch + " · " + (d.mode || "tracepoint")
+  var heroMeta = (d.version || "v0.6.0") + " · " + d.arch + " · " + (d.mode || "tracepoint")
       + " · " + (d.lifecycle || "unknown") + " · reload=" + (d.reloadCount || 0) + " · nested=" + (d.nestedSkipped || 0);
   if (d.zRssKb > 0) heroMeta += " · " + t("memLabel") + " " + (d.zRssKb / 1024).toFixed(1) + " MB · " + d.zThreads + " " + t("threadsLabel");
   document.getElementById("hero-meta").textContent = heroMeta;
@@ -1172,7 +1180,7 @@ function loadManagerStatus(){
 function loadHome(){
   return sh(homeCmd()).then(function(r){
     if (r.errno === 127) {
-      STATE.home = { running:true, disabled:false, watchdog:false, trying:false, bootGuard:0, bootTrip:false, conflict:false, conflictMods:"", useSysFlag:false, mode:"tracepoint", circuit:false, scopeCount:28, crashCount:0, loaderMode:"elf_loader", version:"v0.5.9", uprobe:false, arch:"64+32-bit",
+      STATE.home = { running:true, disabled:false, watchdog:false, trying:false, bootGuard:0, bootTrip:false, conflict:false, conflictMods:"", useSysFlag:false, mode:"tracepoint", circuit:false, scopeCount:28, crashCount:0, loaderMode:"elf_loader", version:"v0.6.0", uprobe:false, arch:"64+32-bit",
         lifecycle:"unknown", reloadCount:0, nestedSkipped:0, telemRaw:"", telem:parseTelem(""), forceUprobe:false, forceUprobeReason:"" };
       renderHome(STATE.home);
       loadManagerStatus();
@@ -1250,15 +1258,27 @@ function modulesCmd(){
       "fi; " +
       "org=; cat=; if [ -f $V/module_categories.state ]; then while IFS='|' read -r _cid _ccat _corig _csrc; do [ \"$_cid\" = \"$id\" ] && { cat=$_ccat; org=$_corig; break; }; done < $V/module_categories.state; fi; " +
       "echo \"SC|$id|$sm|$sn|$org|$cat\"; " +
-    "done";
+    "done; " +
+    // v0.6.0：分区错位与早启动漏注随模块列表一起带回，省一次 round-trip。
+    "if [ -f $V/scope_conflict.state ]; then while IFS= read -r _l; do [ -n \"$_l\" ] && echo \"CF|$_l\"; done < $V/scope_conflict.state; fi; " +
+    "if [ -f $V/missed_early_boot.state ]; then while IFS= read -r _l; do [ -n \"$_l\" ] && echo \"ME|$_l\"; done < $V/missed_early_boot.state; fi";
 }
 
 function parseModules(out){
   var status = {}, mods = [], enabled = {}, hasList = false, scopes = {}, primaryId = "";
+  var conflicts = {}, missed = "";
   (out || "").split("\n").forEach(function(l){
     if (l.indexOf("ST|") === 0) {
       var p = l.slice(3).split("|");
-      if (p[0]) status[p[0]] = { state: p[1] || "", detail: p.slice(2).join("|") };
+      if (p[0]) {
+        var det = p.slice(2);
+        var hits = "";
+        if (det.length >= 2 && String(det[1]).indexOf("hits=") === 0) {
+          hits = String(det[1]).slice(5);
+          det = [det[0]];
+        }
+        status[p[0]] = { state: p[1] || "", detail: det.join("|"), hits: hits };
+      }
     } else if (l.indexOf("PF|") === 0) {
       primaryId = l.slice(3).trim();
     } else if (l.indexOf("EL|") === 0) {
@@ -1271,6 +1291,15 @@ function parseModules(out){
     } else if (l.indexOf("SC|") === 0) {
       var s = l.slice(3).split("|");
       if (s[0]) scopes[s[0]] = { mode:s[1]||"global", count:parseInt(s[2], 10) || 0, origin:s[3]||"", category:s[4]||"" };
+    } else if (l.indexOf("CF|") === 0) {
+      // id|category|expected|actual|repaired|manual
+      var c = l.slice(3).split("|");
+      if (c[0] && MOD_ID_RE.test(c[0])) {
+        conflicts[c[0]] = { expected:c[2]||"", actual:c[3]||"", repaired:(c[4]||"") === "repaired" };
+      }
+    } else if (l.indexOf("ME|") === 0) {
+      var mline = l.slice(3).split("|");
+      if (mline.length >= 3) missed = { mods:mline[1]||"", proc:mline[2]||"" };
     }
   });
   mods.forEach(function(m){
@@ -1281,7 +1310,7 @@ function parseModules(out){
     m.scopeOrigin = sc.origin;
     m.category = sc.category;
   });
-  return { status: status, mods: mods, primaryId: primaryId };
+  return { status: status, mods: mods, primaryId: primaryId, conflicts: conflicts, missed: missed };
 }
 
 function scopeModeLabel(mode, count){
@@ -1323,6 +1352,41 @@ function statusBadgeHtml(id, st){
   return '<span class="tag pend">○ ' + esc(t("statusPending")) + '</span>';
 }
 
+var PARTITION_LABEL = { core_system:"core", media_fuse:"fuse", app:"app" };
+
+/// 把 `hits=core_system:system_server,media_fuse:...` 渲成一组小徽标。
+/// 只展示分区与进程名，绝不把完整 allow.list 之类的敏感清单塞进 WebView。
+function hitBadgeHtml(st){
+  if (!st || !st.hits) return "";
+  var seen = {}, out = "";
+  String(st.hits).split(",").forEach(function(raw){
+    var pair = raw.split(":");
+    var part = pair[0] || "";
+    var proc = pair.slice(1).join(":") || "";
+    if (!part || seen[raw]) return;
+    seen[raw] = 1;
+    var label = PARTITION_LABEL[part] || part;
+    var cls = part === "media_fuse" ? "tag accent" : (part === "core_system" ? "tag" : "tag");
+    out += '<span class="' + cls + '" title="' + esc(raw) + '">' + esc(label) + (proc ? " · " + esc(proc) : "") + '</span>';
+  });
+  return out;
+}
+
+/// 分区错位提示 + 一键重置。只对第三方模块出现；主框架不参与分类。
+function scopeConflictHtml(m, cf){
+  if (!cf) return "";
+  var need = cf.expected && cf.actual && cf.expected !== cf.actual;
+  if (!need) return "";
+  var desc = t("scopeConflictHint")
+    .replace("{exp}", esc(cf.expected))
+    .replace("{act}", esc(cf.actual))
+    .replace("{rp}", esc(cf.repaired ? t("scopeConflictRepaired") : t("scopeConflictManual")));
+  return '<div class="sec-note warn-note">' +
+      '<span>' + desc + '</span>' +
+      '<button class="btn sm" data-scope-restore="' + esc(m.id) + '">' + esc(t("scopeResetAuto")) + '</button>' +
+    '</div>';
+}
+
 function modCardHtml(m, isMain, st){
   var abbr = (m.name || m.id || "M").replace(/[^A-Za-z0-9\u4e00-\u9fa5]/g,"").slice(0,2).toUpperCase() || "MD";
   var archTags = "";
@@ -1346,14 +1410,30 @@ function modCardHtml(m, isMain, st){
           (isMain ? '<span class="tag accent">' + esc(t("mainTag")) + '</span>' : '') +
         '</div>' +
         '<div class="mod-id">' + esc(m.id) + '</div>' +
-        '<div class="mod-tags">' + statusBadgeHtml(m.id, st) + archTags + (isMain ? '' : categoryBadgeHtml(m) + scopeBadgeHtml(m)) + '</div>' +
+        '<div class="mod-tags">' + statusBadgeHtml(m.id, st) + (isMain ? '' : hitBadgeHtml(st)) + archTags + (isMain ? '' : categoryBadgeHtml(m) + scopeBadgeHtml(m)) + '</div>' +
       '</div>' +
     '</div>' +
+    (isMain ? '' : scopeConflictHtml(m, STATE.conflicts && STATE.conflicts[m.id])) +
     foot +
   '</div>';
 }
 
+/// 早启动漏注横幅：只在确实检测到漏注时出现，且明确告诉用户
+/// "别去强杀 MediaProvider"，避免用户按提示自己动手把存储搞崩。
+function renderEarlyBootBanner(missed){
+  var host = document.getElementById("early-boot-banner");
+  if (!host) return;
+  if (!missed) { host.innerHTML = ""; host.style.display = "none"; return; }
+  host.style.display = "";
+  host.innerHTML = '<div class="card"><div class="sec-note warn-note">' +
+    '<span>' + esc(t("earlyBootMissedHint").replace("{mods}", missed.mods || "").replace("{proc}", missed.proc || "")) + '</span>' +
+    '<button class="btn sm" data-soft-reboot="1">' + esc(t("earlyBootMissedAction")) + '</button>' +
+    '</div></div>';
+}
+
 function renderModules(d){
+  STATE.conflicts = d.conflicts || {};
+  renderEarlyBootBanner(d.missed);
   var main = [], third = [];
   (d.mods || []).forEach(function(m){
     if (PRIMARY_XP_IDS.indexOf(m.id) >= 0) main.push(m); else third.push(m);
@@ -1528,6 +1608,15 @@ function restoreAutoScope(id){
     closeSheet();
     toast(t("scopeRestoreDone"));
     loadScopeInit(); loadModules(); loadHome();
+  });
+}
+
+/// 漏注横幅上的「软重启」：只走已有的 --soft 重载，不碰 MediaProvider 进程。
+function softReloadNow(){
+  sh("sh " + MODDIR + "/bin/reload_zloader.sh --soft >/dev/null 2>&1; echo soft-reloaded").then(function(r){
+    if (r.errno === 127) return toast(t("noBridge"));
+    toast(t("softReloading"));
+    setTimeout(function(){ loadHome(); loadModules(); }, 800);
   });
 }
 
@@ -3166,6 +3255,10 @@ document.getElementById("view-modules").addEventListener("click", function(ev){
     openModuleScope(scBtn.getAttribute("data-module-scope"));
     return;
   }
+  var rsBtn = ev.target.closest("[data-scope-restore]");
+  if (rsBtn) { restoreAutoScope(rsBtn.getAttribute("data-scope-restore")); return; }
+  var srBtn = ev.target.closest("[data-soft-reboot]");
+  if (srBtn) { softReloadNow(); return; }
   var failTag = ev.target.closest("[data-fail-mod]");
   if (failTag) {
     openSheet(failTag.getAttribute("data-fail-mod") + " · " + t("failReason"), failTag.getAttribute("data-fail-reason"), false);

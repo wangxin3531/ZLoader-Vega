@@ -4,7 +4,7 @@ const BOOTLOOP_DETECT_THRESHOLD: usize = 3;
 // 非主动软重启的同批成对退出另用 3 秒防抖，避免一次重启被算成两次崩溃。
 const SOFT_REBOOT_GRACE_SECS: u64 = 20;
 const ZYGOTE_CRASH_PAIR_DEBOUNCE: Duration = Duration::from_secs(3);
-const RUNTIME_VERSION: &str = "v0.5.9";
+const RUNTIME_VERSION: &str = "v0.6.0";
 
 /// v0.5.3 R2：启动时读一次 sysconf(_SC_PAGESIZE)，之后只读缓存。
 static RUNTIME_PAGE_SIZE: OnceLock<u32> = OnceLock::new();
@@ -382,8 +382,9 @@ fn runtime_state_body(
     origin: &str, native_skip: u64,
 ) -> String {
     format!(
-        "version={RUNTIME_VERSION}\nmode={mode}\nloader_mode={loader_mode}\nbtf={}\npage_size={}\ncircuit_open={}\nscope_count={scope_count}\nzn_modules={zn_modules}\n{}crash_count={crash_count}\nlifecycle={lifecycle}\nnested_zygote_skipped={nested_zygote_skipped}\nreload_count={reload_count}\numount_mode={umount_mode}\numount_scope={umount_scope}\numount_exclude_scope={umount_exclude_scope}\numount_checked={umount_checked}\numount_ok={umount_ok}\numount_worker={umount_worker}\numount_avg_us={umount_avg_us}\ninject_avg_us={inject_avg_us}\ninject_samples={inject_samples}\ninject_p50_us={inject_p50_us}\ninject_p95_us={inject_p95_us}\nquarantined_count={quarantined}\norigin={origin}\nnative_skip={native_skip}\ndaemon_pid={}\npid_hide={}\nupdated_at={}\n",
+        "version={RUNTIME_VERSION}\nmode={mode}\nloader_mode={loader_mode}\nbtf={}\npage_size={}\ncircuit_open={}\nscope_count={scope_count}\nzn_modules={zn_modules}\n{}crash_count={crash_count}\nlifecycle={lifecycle}\nnested_zygote_skipped={nested_zygote_skipped}\nreload_count={reload_count}\numount_mode={umount_mode}\numount_scope={umount_scope}\numount_exclude_scope={umount_exclude_scope}\numount_checked={umount_checked}\numount_ok={umount_ok}\numount_worker={umount_worker}\numount_avg_us={umount_avg_us}\ninject_avg_us={inject_avg_us}\ninject_samples={inject_samples}\ninject_p50_us={inject_p50_us}\ninject_p95_us={inject_p95_us}\nquarantined_count={quarantined}\n{}\nuid1000_skip={}\norigin={origin}\nnative_skip={native_skip}\ndaemon_pid={}\npid_hide={}\nupdated_at={}\n",
         if btf { 1 } else { 0 }, runtime_page_size(), if circuit { 1 } else { 0 }, telem_line(),
+        crate::monitor::inject_seg_line(), crate::monitor::uid1000_skip_count(),
         std::process::id(), crate::pid_hide::status_label(), unix_epoch()
     )
 }

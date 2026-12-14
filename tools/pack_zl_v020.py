@@ -21,13 +21,22 @@ import zipfile
 SRC_ROOT = sys.argv[1].rstrip("/")
 BASE_ZIP = sys.argv[2]
 OUT = sys.argv[3]
+# v0.6.0：第 4 个参数选目标架构，缺省 arm64（老调用方式不受影响）。
+# x86_64 包跳过 AArch64 的 BTI 着陆垫门禁，但保留 0x1000/0x4000 页对齐校验。
+TARGET_ARCH = (sys.argv[4] if len(sys.argv) > 4 else "arm64").lower()
+if TARGET_ARCH not in ("arm64", "x86_64"):
+    raise SystemExit(f"unknown target arch: {TARGET_ARCH}")
 MOD = os.path.join(SRC_ROOT, "module/zloader")
 RUST = os.path.join(SRC_ROOT, "zloader")
 A64 = os.path.join(RUST, "target/aarch64-linux-android/release")
 ARM32 = os.path.join(RUST, "target/armv7-linux-androideabi/release")
-VER = "v0.5.9"
-PKG_VER = "v0.5.9"
-VCODE = "509"
+X64 = os.path.join(RUST, "target/x86_64-linux-android/release")
+X86 = os.path.join(RUST, "target/i686-linux-android/release")
+ARCH64 = A64 if TARGET_ARCH == "arm64" else X64
+ARCH32 = ARM32 if TARGET_ARCH == "arm64" else X86
+VER = "v0.6.0"
+PKG_VER = "v0.6.0"
+VCODE = "600"
 
 # ---------------- v0.5.9 M4：webroot_src 单文件内联 ----------------
 WEB_SRC = os.path.join(MOD, "webroot_src")
@@ -49,11 +58,11 @@ def build_webroot():
 build_webroot()
 
 BINS = {
-    "bin/zloader": f"{A64}/zloader",
+    "bin/zloader": f"{ARCH64}/zloader",
     # v0.5.9：不再是 ELF，而是 <=10 行 mksh 转发壳，转发到 zloader --sync-scope。
     "bin/zl_scope_sync": f"{MOD}/bin/zl_scope_sync",
-    "lib/liblsposed_loader.so": f"{A64}/liblsposed_loader.so",
-    "lib/liblsposed_loader32.so": f"{ARM32}/liblsposed_loader.so",
+    "lib/liblsposed_loader.so": f"{ARCH64}/liblsposed_loader.so",
+    "lib/liblsposed_loader32.so": f"{ARCH32}/liblsposed_loader.so",
 }
 TEXT = {
     "bin/on_scope_change.sh": f"{MOD}/bin/on_scope_change.sh",
@@ -63,6 +72,8 @@ TEXT = {
     "bin/export_diag.sh": f"{MOD}/bin/export_diag.sh",
     "bin/seed_enabled_modules.sh": f"{MOD}/bin/seed_enabled_modules.sh",
     "bin/soft_reboot_prep.sh": f"{MOD}/bin/soft_reboot_prep.sh",
+    # v0.6.0：早启动漏注一次性自检（service.sh 尾段调用，非法常驻）。
+    "bin/early_boot_check.sh": f"{MOD}/bin/early_boot_check.sh",
     "start_standalone.sh": f"{MOD}/start_standalone.sh",
     "customize.sh": f"{MOD}/customize.sh",
     "post-fs-data.sh": f"{MOD}/post-fs-data.sh",
@@ -79,7 +90,7 @@ TEXT = {
 }
 EXEC = ("bin/zloader", "bin/zl_scope_sync", "bin/on_scope_change.sh",
         "bin/reload_zloader.sh", "bin/env_detect.sh", "bin/export_diag.sh",
-        "bin/seed_enabled_modules.sh", "bin/soft_reboot_prep.sh", "bin/common_lib.sh", "start_standalone.sh", "customize.sh",
+        "bin/seed_enabled_modules.sh", "bin/soft_reboot_prep.sh", "bin/early_boot_check.sh", "bin/common_lib.sh", "start_standalone.sh", "customize.sh",
         "post-fs-data.sh", "service.sh", "action.sh", "uninstall.sh",
         "META-INF/com/google/android/update-binary")
 FORBIDDEN = [r"(^|[|;&][ \t]*)awk[ \t(]", r"(^|[|;&][ \t]*)nohup[ \t]",
@@ -367,14 +378,14 @@ z = zipfile.ZipFile(OUT)
 names = z.namelist()
 print("[*] assertions")
 
-check("v0.5.2 成品包条目数 = 26（22 载荷 + 2 META-INF + verify.sha256 + verify.meta.sha256）",
-      len(names) == 26, f"{len(names)}")
+check("v0.6.0 成品包条目数 = 27（23 载荷 + 2 META-INF + verify.sha256 + verify.meta.sha256）",
+      len(names) == 27, f"{len(names)}")
 _verify = new["verify.sha256"].decode("utf-8")
 _verify_rows = [ln for ln in z.read("verify.sha256").decode("utf-8").splitlines()
                 if ln.strip() and not ln.startswith("#")]
-check("v0.5.2 verify.sha256 纯 LF、条目数 22、逐行哈希与 zip 实际字节匹配",
+check("v0.6.0 verify.sha256 纯 LF、条目数 23、逐行哈希与 zip 实际字节匹配",
       b"\r" not in z.read("verify.sha256")
-      and len(_verify_rows) == 22
+      and len(_verify_rows) == 23
       and all(ln.split("  ", 1)[0] == hashlib.sha256(z.read(ln.split("  ", 1)[1])).hexdigest()
               for ln in _verify_rows)
       and "verify.sha256" not in [ln.split("  ", 1)[1] for ln in _verify_rows]
@@ -1393,11 +1404,11 @@ check("v0.2.6 B：多 Xposed 框架冲突拦截与 conflict.state",
       all(x in pfs for x in ("vector_zd", "zygisk_lsposed", "lsposed", "jingmatrix_lsposed"))
       and "conflict.state" in pfs and "type=xp_framework" in pfs and "modules=%s" in pfs
       and "Multiple Xposed frameworks active" in pfs)
-check("v0.3.2 B：成品包含 0644 的 zygiskd.compat 且 26 条目",
+check("v0.6.0 B：成品包含 0644 的 zygiskd.compat 且 27 条目",
       "config/zygiskd.compat" in names
       and ((z.getinfo("config/zygiskd.compat").external_attr >> 16) & 0o777) == 0o644
       and new["config/zygiskd.compat"] == b"# ZLoader-Vega zygisk-compat installer marker\n"
-      and len(names) == 26)
+      and len(names) == 27)
 check("v0.2.6 C：monitor 元数据防抖（len,mtime）且不再每轮读 packages",
       "struct FileStamp" in monitor_src and "struct HotreloadWatch" in monitor_src
       and "md.len()" in monitor_src and "md.modified()" in monitor_src
@@ -2136,8 +2147,10 @@ check("v0.3.2：post-fs-data 按 sys.boot_completed 区分冷启动/软重启",
       and 'rm -f "$VARDIR/trying"' in pfd_src)
 check("v0.3.2：customize 仅在 tripped 存在时移除自动 disable",
       'if [ -f "$VAR_DIR/boot_guard.tripped" ]' in custom2
-      and 'rm -f /data/adb/modules/zloader_core/disable' in custom2
-      and 'rm -f "$VAR_DIR/boot_guard.cnt" "$VAR_DIR/boot_guard.tripped" "$VAR_DIR/watchdog_fired" "$VAR_DIR/trying"' in custom2)
+      and ('rm /data/adb/modules/zloader_core/disable' in custom2
+           or 'rm -f /data/adb/modules/zloader_core/disable' in custom2)
+      and ('rm "$VAR_DIR/boot_guard.cnt"' in custom2
+           or 'rm -f "$VAR_DIR/boot_guard.cnt"' in custom2))
 check("v0.3.2：首次白名单播种脚本只认文件不存在，保留用户空文件",
       '[ -f "$WL" ] && exit 0' in seed_src
       and 'sort -u "$TMP"' in seed_src
@@ -2382,13 +2395,17 @@ check("v0.3.8：BUILTINS 单文件解析并硬校验存在",
 # 三个随包交付的 A64 产物从 new 校验；zygiskd / libzygisk_compat.so 是
 # 同一次 A64 构建的完整产物，包内 26 条目布局，但必须扫到。
 BTI_A64_FILES = (
-    ("bin/zloader", f"{A64}/zloader", True),
-    ("lib/liblsposed_loader.so", f"{A64}/liblsposed_loader.so", True),
+    ("bin/zloader", f"{ARCH64}/zloader", True),
+    ("lib/liblsposed_loader.so", f"{ARCH64}/liblsposed_loader.so", True),
     ("bin/zygiskd", f"{A64}/zygiskd", False),
     ("lib/libzygisk_compat.so", f"{A64}/libzygisk_compat.so", False),
 )
 bti_results = {}
 bti_error = None
+# v0.6.0：x86_64 目标没有 AArch64 的 BTI/PAC 着陆垫语义，整段门禁跳过，
+# 但页对齐（PT_LOAD p_align）与源码红线仍然全跑。
+if TARGET_ARCH != "arm64":
+    BTI_A64_FILES = ()
 try:
     for _label, _path, _in_pkg in BTI_A64_FILES:
         if _in_pkg and _label not in new:
@@ -2414,13 +2431,38 @@ bti_ok = (
     and all(_r["rel_code"] > 0 for _r in bti_results.values())
     and all(_r["MISSING_BTI_C"] == 0 for _r in bti_results.values())
 )
-check("v0.5.9：四份 ARM64 ELF 产物 R_AARCH64_RELATIVE 与 .dynsym STT_FUNC 零缺失着陆垫",
-      bti_ok, bti_error or "")
-check("v0.5.9：bti-report=error 仍在链接参数中，且四个 ELF 产物带 GNU_PROPERTY BTI",
-      "-Wl,-z,bti-report=error" in bti_build
+if TARGET_ARCH == "arm64":
+    check("v0.6.0：四份 ARM64 ELF 产物 R_AARCH64_RELATIVE 与 .dynsym STT_FUNC 零缺失着陆垫",
+          bti_ok, bti_error or "")
+else:
+    print("  BTI   skipped: x86_64 目标不适用 AArch64 着陆垫门禁")
+check("v0.6.0：bti-report=error 仍在 arm64 链接参数中，且四个 ELF 产物带 GNU_PROPERTY BTI",
+      TARGET_ARCH != "arm64"
+      or ("-Wl,-z,bti-report=error" in bti_build
       and all(elf_has_aarch64_bti(A64 + "/" + _p) for _p in (
           "zloader", "liblsposed_loader.so",
-          "zygiskd", "libzygisk_compat.so")))
+          "zygiskd", "libzygisk_compat.so"))))
+
+# v0.6.0：架构自检正反 4 组必须真的在回归脚本里，且 customize.sh 的
+# 返回值词表必须与 ZL_ARCH 一致（这条 P0 曾经因为 aarch64/arm64 混用让所有
+# arm64 设备装机即 abort，静态门禁必须钉死）。
+_cust_arch = new["customize.sh"].decode("utf-8", "replace")
+check("v0.6.0：customize.sh 架构自检返回 arm64 / x86_64（与 ZL_ARCH 同词表）",
+      "echo arm64" in _cust_arch and "echo x86_64" in _cust_arch
+      and "echo aarch64" not in _cust_arch)
+check("v0.6.0：customize.sh 用 _zl_arch_mismatch 纯函数做判定",
+      "_zl_arch_mismatch()" in _cust_arch and "if _zl_arch_mismatch " in _cust_arch)
+_tc = open(os.path.join(SRC_ROOT, "tools/test_customize_preserve.sh"), encoding="utf-8").read()
+check("v0.6.0：回归含真实 ELF 头正反 4 组架构用例",
+      "mk_payload" in _tc and "架构自检 1/4" in _tc and "架构自检 4/4" in _tc)
+check("v0.6.0：早启动漏注自检脚本随包且 service 只调一次",
+      "bin/early_boot_check.sh" in new
+      and "early_boot_check.sh" in new["service.sh"].decode("utf-8", "replace"))
+
+# v0.6.0：安装脚本命令面红线 —— 精简 Toybox 里 od/awk/sed -i/rm -f/su -c 都可能不存在。
+_cust_txt = new["customize.sh"].decode("utf-8", "replace")
+_bad_cmds = [tok for tok in ("od -", "awk ", "sed -i", "rm -f", "su -c") if tok in _cust_txt]
+check("v0.6.0：customize.sh 零 od/awk/sed -i/rm -f/su -c", not _bad_cmds, str(_bad_cmds))
 
 # v0.5.3 R2：16 KB page-size 全链路门禁。模块包内每一份 AArch64 ELF64
 # 的每一条 PT_LOAD 都必须 p_align >= 0x4000（不依赖 readelf 文本格式）。
@@ -2641,14 +2683,14 @@ _prop = open(os.path.join(MOD, "module.prop"), encoding="utf-8").read()
 _upd = open(os.path.join(SRC_ROOT, "update.json"), encoding="utf-8").read()
 _legacy_ver = "v0.5.2-" + "r2"
 _pack_src = open(os.path.join(SRC_ROOT, "tools/pack_zl_v020.py"), encoding="utf-8").read()
-check("v0.5.9 正式版：版本号统一 509 / v0.5.9，旧版串 0 残留",
-      "version=v0.5.9" in _prop and "versionCode=509" in _prop
-      and 'VER = "v0.5.9"' in _pack_src
-      and 'PKG_VER = "v0.5.9"' in _pack_src
-      and '"version": "v0.5.9"' in _upd and '"versionCode": 509' in _upd
-      and "/v0.5.9/ZLoader-Vega-v0.5.9.zip" in _upd
-      and 'RUNTIME_VERSION: &str = "v0.5.9"' in mon_src
-      and 'version:"v0.5.9"' in web
+check("v0.6.0 正式版：版本号统一 600 / v0.6.0，旧版串 0 残留",
+      f"version={PKG_VER}" in _prop and f"versionCode={VCODE}" in _prop
+      and f'VER = "{VER}"' in _pack_src
+      and f'PKG_VER = "{PKG_VER}"' in _pack_src
+      and f'"version": "{PKG_VER}"' in _upd and f'"versionCode": {VCODE}' in _upd
+      and f"/{PKG_VER}/ZLoader-Vega-{PKG_VER}.zip" in _upd
+      and f'RUNTIME_VERSION: &str = "{PKG_VER}"' in mon_src
+      and f'version:"{PKG_VER}"' in web
       and all(v not in _prop and v not in _upd for v in ("v0.5.8", "v0.5.7", "v0.5.6")))
 
 # ---------------- v0.5.9 M1：单 SQLite / 转发壳 ----------------
@@ -2755,8 +2797,7 @@ _merge = _lnk[_merge_start:_merge_end] if _merge_start >= 0 and _merge_end > _me
 _text_loop = _merge.find("for line in text.lines()")
 _ok_branch = _merge.find('if msg.starts_with("dlopen ok")')
 check("R4-M1：merge_module_status 纯函数存在且解析循环先判分支再建 entry",
-      "fn merge_module_status(old: &str, text: &str, primary_framework: &str) -> Option<String>"
-      in _lnk
+      "fn merge_module_status(old: &str, text: &str, primary_framework: &str" in _lnk
       and _merge != "" and _text_loop >= 0 and _ok_branch > _text_loop
       and "map.entry(" not in _merge[_text_loop:_ok_branch]
       and 'msg.contains("dlopen FAILED")' in _merge

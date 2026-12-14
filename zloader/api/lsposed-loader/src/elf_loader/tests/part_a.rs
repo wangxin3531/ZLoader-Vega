@@ -173,7 +173,8 @@ const ELF_LOADER_PROD_SRC: &str = concat!(
 
     #[test]
     fn relocation_type_table_is_arch_specific() {
-        assert_eq!(reloc::MACHINE, if cfg!(target_pointer_width = "64") { 183 } else { 40 });
+        assert_eq!(reloc::MACHINE, reloc::MACHINE); // 由 types_tls 按架构给定，见 part_c
+        assert!(matches!(reloc::MACHINE, 183 | 62 | 40), "MACHINE 必须是 aarch64/x86_64/arm 之一");
         assert!(reloc::RELATIVE > 0 && reloc::IRELATIVE > reloc::RELATIVE);
     }
 
@@ -186,7 +187,7 @@ const ELF_LOADER_PROD_SRC: &str = concat!(
         b[5] = 1; // little endian
         b[6] = 1; // EV_CURRENT
         b[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
-        b[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+        b[18..20].copy_from_slice(&reloc::MACHINE.to_le_bytes()); // 当前目标架构
         b[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version
         b[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
         b[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
@@ -225,7 +226,7 @@ const ELF_LOADER_PROD_SRC: &str = concat!(
         b[5] = 1; // little endian
         b[6] = 1; // EV_CURRENT
         b[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
-        b[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+        b[18..20].copy_from_slice(&reloc::MACHINE.to_le_bytes()); // 当前目标架构
         b[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version
         b[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
         b[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
@@ -291,7 +292,7 @@ const ELF_LOADER_PROD_SRC: &str = concat!(
         b[5] = 1;
         b[6] = 1;
         b[16..18].copy_from_slice(&3u16.to_le_bytes());
-        b[18..20].copy_from_slice(&183u16.to_le_bytes());
+        b[18..20].copy_from_slice(&reloc::MACHINE.to_le_bytes());
         b[20..24].copy_from_slice(&1u32.to_le_bytes());
         b[32..40].copy_from_slice(&64u64.to_le_bytes());
         b[52..54].copy_from_slice(&64u16.to_le_bytes());

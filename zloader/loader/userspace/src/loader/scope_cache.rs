@@ -152,6 +152,50 @@ impl ModuleScopesCache {
         }
         out
     }
+
+    /// v0.6.0-R2：该包名是否被**任意**模块的包名作用域显式点名。
+    ///
+    /// 只认 `ScopeRule::Match.packages`；`uid:1000` / `*` / `system_server`
+    /// 这类宽泛条目一律不算 —— 共享 uid=1000 的系统服务不能靠宽泛 uid 条目
+    /// 把自己拉进注入重路径。
+    fn explicit_pkg(&self, pkg: &str) -> bool {
+        if pkg.is_empty() {
+            return false;
+        }
+        self.lines.iter().any(|line| match &line.rule {
+            ScopeRule::Match { packages, .. } => packages.contains(pkg),
+            _ => false,
+        })
+    }
+}
+
+/// v0.6.0-R2：缓存读写收口。命中缓存直接闭包取值；失效时重建一次再取值。
+fn cached<R>(f: impl FnOnce(&ModuleScopesCache) -> R) -> R {
+    let valid = {
+        let guard = MODULE_SCOPES_CACHE
+            .get_or_init(|| RwLock::new(ModuleScopesCache::default()))
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.is_valid_for_current_files()
+    };
+    if valid {
+        let guard = MODULE_SCOPES_CACHE
+            .get()
+            .expect("initialized above")
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        return f(&guard);
+    }
+
+    let (enabled_text, enabled_path) = read_enabled_modules_with_path();
+    let built = build_module_scopes_cache(&enabled_text, enabled_path, &module_scopes_dir());
+    let out = f(&built);
+    *MODULE_SCOPES_CACHE
+        .get()
+        .expect("initialized above")
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = built;
+    out
 }
 
 fn build_module_scopes_cache(
@@ -193,34 +237,13 @@ fn build_module_scopes_cache(
 
 /// 生产热路径：模块作用域缓存。首次或文件变化时重建，其余时间纯内存过滤。
 pub(crate) fn filter_modules_for_process_cached(pkg: &str, uid: u32, is_server: bool) -> String {
-    let valid = {
-        let guard = MODULE_SCOPES_CACHE
-            .get_or_init(|| RwLock::new(ModuleScopesCache::default()))
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.is_valid_for_current_files()
-    };
-    if valid {
-        let output = {
-            let guard = MODULE_SCOPES_CACHE
-                .get()
-                .expect("initialized above")
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            guard.filter(pkg, uid, is_server)
-        };
-        return crate::quarantine::filter_enabled_modules(&output, uid);
-    }
-
-    let (enabled_text, enabled_path) = read_enabled_modules_with_path();
-    let built = build_module_scopes_cache(&enabled_text, enabled_path, &module_scopes_dir());
-    let output = built.filter(pkg, uid, is_server);
-    *MODULE_SCOPES_CACHE
-        .get()
-        .expect("initialized above")
-        .write()
-        .unwrap_or_else(|e| e.into_inner()) = built;
+    let output = cached(|cache| cache.filter(pkg, uid, is_server));
     crate::quarantine::filter_enabled_modules(&output, uid)
+}
+
+/// v0.6.0-R2（Bug 2）：包名是否被显式点名（不看 uid 通配）。
+pub(crate) fn pkg_explicitly_scoped(pkg: &str) -> bool {
+    cached(|cache| cache.explicit_pkg(pkg))
 }
 
 fn module_id_is_safe(id: &str) -> bool {

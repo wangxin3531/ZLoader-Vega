@@ -621,6 +621,33 @@ struct ModuleScopeState {
     category: common::scope::ModuleCategory,
     origin: &'static str,
     source: String,
+    /// v0.6.0：本轮发现的分区错位（应有, 实际）与是否已自动纠偏。
+    conflict: Option<(common::scope::ScopePartition, common::scope::ScopePartition, bool)>,
+}
+
+/// 错位汇总落盘路径；`diag.rs` 与 WebUI 都读这一份。
+fn scope_conflict_state_path() -> String {
+    format!("{}/scope_conflict.state", vardir())
+}
+
+fn write_scope_conflict_state(states: &[ModuleScopeState]) -> Result<()> {
+    let mut lines: Vec<String> = states
+        .iter()
+        .filter_map(|s| {
+            let (expected, actual, repaired) = s.conflict?;
+            Some(format!(
+                "{}|{}|{}|{}|{}",
+                s.id.replace('|', "/"),
+                s.category.as_str(),
+                expected.as_str(),
+                actual.as_str(),
+                if repaired { "repaired" } else { "manual" }
+            ))
+        })
+        .collect();
+    lines.sort();
+    let content = if lines.is_empty() { String::new() } else { lines.join("\n") + "\n" };
+    write_atomic(&scope_conflict_state_path(), &content)
 }
 
 /// 对一个已启用模块做分类并生成/保留作用域文件。
@@ -642,15 +669,71 @@ fn classify_and_bridge(
     let rt_auto = rt_text.as_deref().and_then(auto_header).is_some();
     let has_manual = (cfg_text.is_some() && !cfg_auto) || (rt_text.is_some() && !rt_auto);
     if has_manual {
+        // v0.6.0：手工文件仍优先，但必须先过三分区错位检测 —— 旧版本自动分类
+        // 残留的"FuseHide 只写了 system_server"会被当成用户手调而永久生效，
+        // 结果 FuseHide 注进 system_server 报 ok，真正的 media.module 一次没注。
+        let manual_text = cfg_text.as_deref().or(rt_text.as_deref()).unwrap_or("");
+        let manual_entries: Vec<String> = manual_text
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        if let Some((expected, actual)) =
+            common::scope::scope_partition_conflict(category, &manual_entries)
+        {
+            eprintln!(
+                "SCOPE_CONFLICT|{}|expected={}|actual={}",
+                meta.id,
+                expected.as_str(),
+                actual.as_str()
+            );
+            // 只自动纠正"存储模块 + 列表全是 core_system 条目"这一种旧版残留；
+            // 含任何自定义包名的手工微调一律原样保留，交给"一键重置"入口。
+            if common::scope::needs_auto_repair(category, &manual_entries) && !dry_run {
+                let _ = fs::remove_file(&cfg_file);
+                let _ = fs::remove_file(&rt_file);
+                eprintln!("SCOPE_REPAIRED|{}|reason=stale_core_only_list", meta.id);
+                // 纠偏后继续走自动分类，但把"刚刚纠偏过"记在结果里，
+                // 否则 diag 与 WebUI 只能看到一次 stderr，看不到已修复的事实。
+                let mut repaired = classify_and_bridge(meta, config_scopes, runtime_scopes, dry_run)?;
+                repaired.conflict = Some((expected, actual, true));
+                return Ok(repaired);
+            }
+            // 只有"该在 media_fuse 却写成了 core_system"这一类才是必须上报的错位；
+            // 手工指向普通应用（actual=app）保留用户意图，仅在日志里留痕。
+            if actual == common::scope::ScopePartition::CoreSystem {
+                return Ok(ModuleScopeState {
+                    id: meta.id.clone(),
+                    category,
+                    origin: "manual-conflict",
+                    source: "manual".to_string(),
+                    conflict: Some((expected, actual, false)),
+                });
+            }
+        }
         return Ok(ModuleScopeState {
             id: meta.id.clone(),
             category,
             origin: "manual",
             source: "manual".to_string(),
+            conflict: None,
         });
     }
 
-    let (entries, source) = match category {
+    // v0.6.0：模块自带 META-INF/xposed/scope.list 时优先采用（标记 module_meta），
+    // 少维护一份按模块 ID 硬编码的分类表；通配符滥用/空清单一律忽略回落自动分类。
+    // 密钥类模块例外：它的目标由 injector.toml 的 system_app_contexts 决定，不能覆盖。
+    let meta_entries = meta
+        .dir
+        .as_deref()
+        .and_then(|dir| read_file_if_regular(&dir.join(common::scope::META_SCOPE_PATH)))
+        .and_then(|text| common::scope::parse_meta_scope(&text));
+
+    let (entries, source) = match meta_entries {
+        Some(entries) if category != common::scope::ModuleCategory::KeymintSystem => {
+            (entries, "module_meta".to_string())
+        }
+        _ => match category {
         common::scope::ModuleCategory::KeymintSystem => match keymint_injector_scope(meta) {
             Some(entries) => (entries, "bridged:injector.toml".to_string()),
             None => (vec![SYSTEM_SCOPE_ENTRY.to_string()], "default".to_string()),
@@ -674,6 +757,7 @@ fn classify_and_bridge(
             Some((entries, path)) => (entries, format!("bridged:{path}")),
             None => (vec!["*".to_string()], "default".to_string()),
         },
+        }
     };
     let content = auto_scope_content(category, &source, &entries);
 
@@ -689,6 +773,7 @@ fn classify_and_bridge(
         category,
         origin: "auto",
         source,
+        conflict: None,
     })
 }
 
@@ -896,6 +981,48 @@ fn write_atomic(path: &str, content: &str) -> Result<()> {
     Ok(())
 }
 
+/// v0.6.0：`zloader --reset-scope <id>` —— 把一个模块的错位手工清单
+/// 清掉并立刻重跑一次自动分类。
+///
+/// 这是 WebUI「重置为自动分类」按钮的唯一后端入口。只接受单个模块 ID
+/// （字符集做白名单校验，不接受路径分隔符与通配符），避免被当成任意删文件
+/// 的接口；删除范围严格限定在该模块两份 `.list` 上。
+pub fn maybe_run_reset_scope() -> Option<i32> {
+    if std::env::args().nth(1).as_deref() != Some("--reset-scope") {
+        return None;
+    }
+    let Some(id) = std::env::args().nth(2) else {
+        eprintln!("RESET_SCOPE_FAIL|missing module id");
+        return Some(2);
+    };
+    if !valid_module_id(&id) || id == "." || id == ".." {
+        eprintln!("RESET_SCOPE_FAIL|invalid module id: {id}");
+        return Some(2);
+    }
+    let cfg = persistent_scopes_dir();
+    let rt = module_scopes_dir();
+    let mut removed = 0u32;
+    for dir in [&cfg, &rt] {
+        let f = dir.join(format!("{id}.list"));
+        if f.is_file() && fs::remove_file(&f).is_ok() {
+            removed += 1;
+        }
+    }
+    // 冲突记录里这一行也跟着过期；文件不存在时无副作用。
+    let _ = fs::remove_file(scope_conflict_state_path());
+
+    match run(&[] as &[String]) {
+        Ok(()) => {
+            println!("RESET_SCOPE_OK|{id}|removed={removed}");
+            Some(0)
+        }
+        Err(e) => {
+            eprintln!("RESET_SCOPE_FAIL|{e:#}");
+            Some(1)
+        }
+    }
+}
+
 /// `main()` 最前面的分发口：`zloader --sync-scope [原有参数...]`。
 pub fn maybe_run_sync_scope() -> Option<i32> {
     if std::env::args().nth(1).as_deref() != Some("--sync-scope") {
@@ -941,6 +1068,9 @@ fn run(args: &[String]) -> Result<()> {
     if auto_classify {
         let metas = enabled_module_metas(&enabled);
         auto_states = auto_classify_modules(&metas, &config_scopes, &runtime_scopes, dry_run)?;
+        if !dry_run {
+            write_scope_conflict_state(&auto_states)?;
+        }
         if !dry_run {
             write_module_categories_state(&auto_states)?;
         }

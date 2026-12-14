@@ -718,6 +718,60 @@ pub(crate) fn umount_exclude_scope_count() -> usize {
     UMOUNT_EXCLUDE_SCOPE_COUNT.load(Ordering::Relaxed)
 }
 
+/// v0.6.0-R2：注入窗口分段计时槽位（微秒）。
+pub(crate) const SEG_STOP: usize = 0;
+pub(crate) const SEG_SPEC: usize = 1;
+pub(crate) const SEG_ELF: usize = 2;
+pub(crate) const SEG_BOOT: usize = 3;
+pub(crate) const SEG_TRACE: usize = 4;
+pub(crate) const SEG_UMOUNT: usize = 5;
+const SEG_COUNT: usize = 6;
+const SEG_LABELS: [&str; SEG_COUNT] = ["stop", "spec", "elf", "boot", "trace", "umount"];
+
+static SEG_TOTAL_US: [AtomicU64; SEG_COUNT] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+];
+static SEG_SAMPLES: [AtomicU64; SEG_COUNT] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+];
+/// v0.6.0-R2（Bug 2）：共享 uid=1000 被判定为空派发而放行的次数。
+static UID1000_SKIP: AtomicU64 = AtomicU64::new(0);
+
+/// 记一段注入子阶段耗时。`seg` 越界直接忽略，绝不 panic。
+pub(crate) fn note_inject_seg(seg: usize, elapsed_us: u64) {
+    if seg >= SEG_COUNT {
+        return;
+    }
+    SEG_TOTAL_US[seg].fetch_add(elapsed_us, Ordering::Relaxed);
+    SEG_SAMPLES[seg].fetch_add(1, Ordering::Relaxed);
+}
+
+/// `inject_seg_us=stop=..,spec=..,elf=..,boot=..,trace=..,umount=..`（各自均值）。
+pub(crate) fn inject_seg_line() -> String {
+    let mut out = String::from("inject_seg_us=");
+    for i in 0..SEG_COUNT {
+        if i > 0 {
+            out.push(',');
+        }
+        let n = SEG_SAMPLES[i].load(Ordering::Relaxed);
+        let avg = if n == 0 { 0 } else { SEG_TOTAL_US[i].load(Ordering::Relaxed) / n };
+        out.push_str(SEG_LABELS[i]);
+        out.push('=');
+        out.push_str(&avg.to_string());
+    }
+    out
+}
+
+pub(crate) fn note_uid1000_skip() {
+    UID1000_SKIP.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn uid1000_skip_count() -> u64 {
+    UID1000_SKIP.load(Ordering::Relaxed)
+}
+
 pub(crate) fn note_umount_checked(elapsed_us: u64) {
     UMOUNT_CHECKED_COUNT.fetch_add(1, Ordering::Relaxed);
     UMOUNT_TOTAL_US.fetch_add(elapsed_us, Ordering::Relaxed);

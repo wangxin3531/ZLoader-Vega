@@ -6,6 +6,7 @@ use std::io::IoSlice;
 use std::{mem, ptr};
 use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use anyhow::{anyhow, bail, Context, Result};
 use jni_sys::JNINativeInterface__1_6;
 use libloading::Symbol;

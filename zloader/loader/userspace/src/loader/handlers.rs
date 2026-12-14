@@ -2,6 +2,23 @@
 // 禁止在注入窗口读取目标进程 /proc/<pid>/ns/*：首次 lookup 会触发
 // proc_ns_instantiate()/proc_pid_make_inode() 提前实例化并写入 i_ctime。
 
+/// v0.6.0-R2（Bug 2）纯判定：这个进程是否真的需要载荷。
+///
+/// * `system_server` 永远要；
+/// * 普通 App 按 LSPosed uid 作用域；
+/// * **共享 `uid=1000` 的非 server 进程**必须被包名显式点名，否则一律不要 ——
+///   否则 `com.oplus.healthservice` 这类服务每次启动都会走完整 ptrace +
+///   私有 ELF 加载，下发的却是空载荷（RMX5060 实测一半以上注入都是这种）。
+fn wants_payload(uid: u32, is_server: bool, lsposed_uid: bool, pkg_explicitly_scoped: bool) -> bool {
+    if is_server {
+        return true;
+    }
+    if uid == 1000 {
+        return lsposed_uid && pkg_explicitly_scoped;
+    }
+    lsposed_uid
+}
+
 /// v0.2.0 tracepoint 档注入入口。
 ///
 /// 与 uprobe 档的区别：
@@ -53,9 +70,17 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
     // want=0 表示不是 system_server / LSPosed uid；再把模块清单按本进程作用域过滤，
     // 若两边都为空，这单派发就是纯空转：立刻 SIGCONT 放行，不 ptrace、不 attach、
     // 不 dlopen，避免再给 libandroid_runtime.so 添匿名可执行页。
-    let want = is_server || crate::monitor::is_lsposed_uid(uid as i32);
+    // v0.6.0-R2（Bug 2）：`uid=1000` 被几十个系统服务共享（com.oplus.healthservice …），
+    // 旧的 `is_lsposed_uid(1000)==true` 把所有这类进程都拉进重路径，实际下发的却是
+    // `want=1, modules=0` 的空载荷。现在共享 uid 必须靠**包名**显式点名才算想要。
+    let lsposed_uid = crate::monitor::is_lsposed_uid(uid as i32);
+    let pkg_scoped = crate::loader::pkg_explicitly_scoped(&pkg);
+    let want = wants_payload(uid, is_server, lsposed_uid, pkg_scoped);
     let filtered_mods = filter_modules_for_process_cached(&pkg, uid, is_server);
     if !want && non_comment_lines(&filtered_mods) == 0 {
+        if uid == 1000 && !is_server {
+            crate::monitor::note_uid1000_skip();
+        }
         maybe_umount_for_uid(pid, uid, is_server, "empty_dispatch");
         if let Err(err) = kill(Pid::from_raw(pid), Signal::SIGCONT) {
             tlog(format!("[{pid}] skip empty_dispatch: SIGCONT failed: {err}"));
@@ -76,18 +101,25 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
     let seinfo_c = CString::new(seinfo.as_str()).map_err(|_| anyhow!("seinfo 含 NUL"))?;
 
     let tracee = Tracee::new_at(pid, stop_ms);
+    let t_stop = Instant::now();
     tracee.attach()?;
+    crate::monitor::note_inject_seg(crate::monitor::SEG_STOP, t_stop.elapsed().as_micros() as u64);
     let backup = tracee.regs()?;
 
     let res = (|| -> Result<()> {
         // Build7：只读定位 SpecializeCommon 的运行区间，再沿 x29 链找它保存 LR 的栈槽。
         // 不挂 uprobe、不写 libandroid_runtime.so，进程里不会多出可执行页。
-        let spec = spec_range(pid);
+        // v0.6.0-R2：一次读 `/proc/<pid>/maps`，三个判定共用同一份快照。
+        // 旧实现 spec_range / rw_stack_range / is_exec_addr 各读一次，
+        // 单次注入多出 2 次 open+read+解析（maps 通常 30–80 KB）。
+        let t_spec = Instant::now();
+        let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default();
+        let spec = spec_range_in(&maps, pid);
         let mut decided: Option<(usize, usize)> = None; // (lr_slot, orig_lr)
         if let Some((lo, hi)) = spec {
             let fp0 = backup.regs.regs[29] as usize;
             let sp = backup.sp();
-            match rw_stack_range(pid, sp) {
+            match rw_stack_range_in(&maps, sp) {
                 Some((stack_lo, stack_hi)) => {
                     match walk_spec_lr_bounded(
                         |a| tracee.peek(a).ok(),
@@ -99,7 +131,7 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
                         stack_lo,
                         stack_hi,
                     ) {
-                        Some((slot, orig)) if is_exec_addr(pid, orig) => {
+                        Some((slot, orig)) if is_exec_addr_in(&maps, orig) => {
                             tlog(format!(
                                 "[{pid}] tp: spec frame fp={:#x} lr_slot={:#x} orig_lr={:#x} range=[{lo:#x},{hi:#x}) stack=[{stack_lo:#x},{stack_hi:#x})",
                                 slot.wrapping_sub(8),
@@ -123,9 +155,12 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
         } else {
             tlog(format!("[{pid}] tp: 读不到 SpecializeCommon 符号/基址，退回同步 post"));
         }
+        crate::monitor::note_inject_seg(crate::monitor::SEG_SPEC, t_spec.elapsed().as_micros() as u64);
 
         let mut wrapper = TraceeWrapper::new(&tracee)?;
+        let t_elf = Instant::now();
         remote_dlopen(&mut wrapper, &config.library)?;
+        crate::monitor::note_inject_seg(crate::monitor::SEG_ELF, t_elf.elapsed().as_micros() as u64);
         let library = PathBuf::from(&config.library);
         let library = library.file_name().unwrap().to_str().unwrap().to_string();
 
@@ -136,6 +171,7 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
         let trace_len_addr = wrapper.find_symbol_addr(&library, "ZLB_TRACE_LEN").ok();
 
         // 真实返回地址一次写进 ZLB_BOOT_CFG.return_addr：trampoline 执行完 after 后跳回它。
+        let t_boot = Instant::now();
         write_boot_cfg(
             &wrapper,
             &library,
@@ -146,6 +182,7 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
             &pkg,
             decided.map(|(_, o)| o).unwrap_or(0),
         )?;
+        crate::monitor::note_inject_seg(crate::monitor::SEG_BOOT, t_boot.elapsed().as_micros() as u64);
         tlog(format!(
             "[{pid}] tp: boot cfg done (uid={uid} pkg={pkg} server={is_server} ret={:#x})",
             decided.map(|(_, o)| o).unwrap_or(0)
@@ -180,7 +217,17 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
         tlog_debug!("[{pid}] tp: pre done");
 
         // v0.3.8：首次同步读。必须在 detach 之前、pre 已写完状态之后。
-        dump_bridge_trace(&wrapper, &tracee, &library, trace_buf_addr, trace_len_addr, Some(uid));
+        let t_trace = Instant::now();
+        dump_bridge_trace(
+            &wrapper,
+            &tracee,
+            &library,
+            trace_buf_addr,
+            trace_len_addr,
+            Some(uid),
+            Some((pkg.as_str(), is_server)),
+        );
+        crate::monitor::note_inject_seg(crate::monitor::SEG_TRACE, t_trace.elapsed().as_micros() as u64);
         tlog_debug!("[{pid}] tp: trace read once in first injection window");
 
         let pac = if config.pac != PacMode::None {
@@ -249,8 +296,15 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
     // TASK_TRACED 暂停态，直接完成 mount namespace 卸载，随后由 Tracee::drop()
     // 的 detach(None) 统一解除 ptrace 并放行；ResumeGuard 只在异常退出时兜底
     // SIGCONT，绝不与 PTRACE_DETACH(SIGSTOP) 形成信号竞态。
+    // 计时器故意放在分支外一行：既保留 `if injected_ok {` 与卸载调用的
+    // 相邻字面量（打包门禁靠它做回归绊线），也让含入分支的开销算进 umount 段。
+    let t_umount = Instant::now();
     if injected_ok {
         maybe_umount_for_uid(pid, uid, is_server, "post_inject");
+        crate::monitor::note_inject_seg(
+            crate::monitor::SEG_UMOUNT,
+            t_umount.elapsed().as_micros() as u64,
+        );
     }
     res
 }

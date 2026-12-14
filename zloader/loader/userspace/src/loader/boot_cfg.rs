@@ -322,7 +322,14 @@ fn inject_bridge_runtime_config(
     }
 }
 
-fn load_bridge(tracee: &Tracee, config: &BridgeConfig) -> Result<()> {
+fn load_bridge(
+    tracee: &Tracee,
+    config: &BridgeConfig,
+    pkg: &str,
+    // 目前只用于 trace 标签的语义对齐；保留参数是为了让 32/64 位两条
+    // 调用点与 `dump_bridge_trace` 的身份口径保持同源。
+    _is_server: bool,
+) -> Result<()> {
     let mut regs = tracee.regs()?;
 
     // **不要**把 pc/sp 复位到函数入口。
@@ -462,7 +469,15 @@ fn load_bridge(tracee: &Tracee, config: &BridgeConfig) -> Result<()> {
     );
 
     // 读 bridge 的 trace 缓冲区（bridge 自己写不出去，由 root 侧读出来落盘）
-    dump_bridge_trace(&wrapper, tracee, library, None, None, Some(target_uid));
+    dump_bridge_trace(
+        &wrapper,
+        tracee,
+        library,
+        None,
+        None,
+        Some(target_uid),
+        Some((pkg, is_server)),
+    );
 
     // skip return address (*)
     if cfg!(target_arch = "x86_64") {

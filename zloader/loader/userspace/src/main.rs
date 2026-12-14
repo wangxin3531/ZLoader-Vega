@@ -115,6 +115,9 @@ fn main() -> Result<()> {
     if let Some(code) = sync_scope::maybe_run_sync_scope() {
         std::process::exit(code);
     }
+    if let Some(code) = sync_scope::maybe_run_reset_scope() {
+        std::process::exit(code);
+    }
     if let Some(code) = log_rotate::maybe_run_rotate_logs() {
         std::process::exit(code);
     }

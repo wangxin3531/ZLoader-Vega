@@ -450,12 +450,107 @@ fn active_primary_framework_id() -> Option<String> {
     crate::monitor::active_primary_framework_id()
 }
 
+/// `hits=` 第 4 段的解析：老文件没有这一段时返回空。
+fn parse_hits_field(field: &str) -> Vec<String> {
+    let Some(rest) = field.strip_prefix("hits=") else {
+        return Vec::new();
+    };
+    rest.split(',')
+        .map(|s| sanitize_hit(s, 48))
+        .filter(|s| !s.is_empty() && !is_placeholder_hit(s))
+        .take(MAX_HITS)
+        .collect()
+}
+
+/// 命中进程标识上限，防止状态文件被长进程名撑爆。
+const MAX_HITS: usize = 6;
+
+/// 命中标签一律清洗成单行、无分隔符、无 NUL 的短串。
+///
+/// 状态文件是 `|` 分隔的纯文本：标签里混进 `|`、`,`、换行或 NUL 会把整行
+/// 结构撑坏，历史脏数据也可能带着这些字节，所以入口和读回两条路都过这里。
+fn sanitize_hit(raw: &str, max: usize) -> String {
+    raw.trim()
+        .chars()
+        .map(|c| match c {
+            '|' | ',' | '\n' | '\r' | '\0' => '/',
+            c if c.is_control() => '/',
+            c => c,
+        })
+        .take(max)
+        .collect()
+}
+
+/// 失败原因同走一套清洗：单行、无分隔符、无控制字符、长度封顶。
+fn sanitize_reason(raw: &str) -> String {
+    sanitize_hit(raw, 60)
+}
+
+fn note_hit(hits: &mut Vec<String>, hit: &str) {
+    let clean = sanitize_hit(hit, 48);
+    if clean.is_empty() || is_placeholder_hit(&clean) || hits.iter().any(|h| *h == clean) {
+        return;
+    }
+    if hits.len() >= MAX_HITS {
+        return;
+    }
+    hits.push(clean);
+}
+
+/// zygote / usap 占位名：注入窗口里这些进程还没执行 `setArgV0`，
+/// `/proc/<pid>/cmdline` 读到的仍是父进程名字。绝不能写进 `hits=`。
+const PLACEHOLDER_PROC_NAMES: [&str; 6] =
+    ["zygote", "zygote64", "usap32", "usap64", "app_zygote", "webview_zygote"];
+
+fn is_placeholder_proc_name(name: &str) -> bool {
+    PLACEHOLDER_PROC_NAMES.iter().any(|p| name == *p)
+}
+
+/// `hits=` 里历史遗留的占位命中（如 `app:zygote64`）。
+fn is_placeholder_hit(hit: &str) -> bool {
+    hit.rsplit(':').next().is_some_and(|name| is_placeholder_proc_name(name.trim()))
+}
+
+fn partition_of_pkg(pkg: &str) -> &'static str {
+    if pkg.contains("providers.media") {
+        "media_fuse"
+    } else {
+        "app"
+    }
+}
+
+/// 归到一个分区标签：`core_system:system_server`、
+/// `media_fuse:com.android.providers.media.module`、`app:<包名>`。
+///
+/// v0.6.0-R2（Bug 1）：**优先用调用方解析好的真实身份**。`SpecializeCommon`
+/// 停点处子进程还没 `exec` 完、也没执行 `setArgV0`，`/proc/<pid>/cmdline`
+/// 仍是 `zygote64`；旧实现据此把 MediaProvider 的注入记成 `app:zygote64`，
+/// 直接导致 early_boot_check 误报漏注。只有调用方拿不到包名时才回退读
+/// `/proc`，并且显式过滤 zygote/usap 占位名。
+fn process_hit_tag(pid: i32, pkg: Option<&str>, is_server: bool) -> Option<String> {
+    if is_server {
+        return Some("core_system:system_server".to_string());
+    }
+    if let Some(pkg) = pkg.map(str::trim).filter(|p| !p.is_empty()) {
+        if !is_placeholder_proc_name(pkg) {
+            return Some(format!("{}:{pkg}", partition_of_pkg(pkg)));
+        }
+    }
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let first = raw.split(|b| *b == 0).next()?;
+    let name = std::str::from_utf8(first).ok()?.trim();
+    if name.is_empty() || is_placeholder_proc_name(name) {
+        return None;
+    }
+    Some(format!("{}:{name}", partition_of_pkg(name)))
+}
+
 /// v0.2.6：把目标进程 `ZLB_TRACE_BUF` 里的模块加载结果汇总到 root 侧
 /// `/data/adb/zloader-vector/module_status.state`。
 ///
 /// 目标 App 侧仍然只写自己的匿名 trace 缓冲，零文件 I/O、零新增 SELinux
 /// 访问；落盘动作全部发生在 root 的 zloader 进程里。
-fn merge_module_status(old: &str, text: &str, primary_framework: &str) -> Option<String> {
+fn merge_module_status(old: &str, text: &str, primary_framework: &str, hit: Option<&str>) -> Option<String> {
     use std::collections::BTreeMap;
 
     let primary_framework = primary_framework.to_string();
@@ -465,6 +560,8 @@ fn merge_module_status(old: &str, text: &str, primary_framework: &str) -> Option
         ok: bool,
         count: u64,
         reason: String,
+        /// v0.6.0：实际命中的目标进程，形如 `core_system:system_server`。
+        hits: Vec<String>,
     }
 
     let mut map: BTreeMap<String, Entry> = BTreeMap::new();
@@ -473,13 +570,17 @@ fn merge_module_status(old: &str, text: &str, primary_framework: &str) -> Option
     // 只接受完整的 ok/fail 记录。旧版 `fail|` 的空原因记录属于脏数据，
     // 必须在合并阶段丢弃，否则升级后 WebUI 会继续显示 Unknown。
     for line in old.lines() {
-        let mut it = line.splitn(3, '|');
+        let mut it = line.splitn(4, '|');
         let (Some(id), Some(state), Some(detail)) = (it.next(), it.next(), it.next()) else {
             continue;
         };
+        let hits_field = it.next().unwrap_or("");
         if id.is_empty() {
             continue;
         }
+        // 第 4 段是 v0.6.0 才有的 `hits=...`；老文件没有这一段，按空处理，
+        // 保证滚动升级时旧状态不丢。
+        let hits = parse_hits_field(hits_field);
         let id = if id == "LSPosed" { primary_framework.as_str() } else { id };
         match state {
             "ok" => {
@@ -489,11 +590,12 @@ fn merge_module_status(old: &str, text: &str, primary_framework: &str) -> Option
                         ok: true,
                         count: detail.trim().parse().unwrap_or(0),
                         reason: String::new(),
+                        hits,
                     },
                 );
             }
             "fail" => {
-                let reason = detail.trim();
+                let reason = sanitize_reason(detail);
                 if reason.is_empty() {
                     continue;
                 }
@@ -502,7 +604,8 @@ fn merge_module_status(old: &str, text: &str, primary_framework: &str) -> Option
                     Entry {
                         ok: false,
                         count: 0,
-                        reason: reason.to_string(),
+                        reason,
+                        hits,
                     },
                 );
             }
@@ -528,13 +631,12 @@ fn merge_module_status(old: &str, text: &str, primary_framework: &str) -> Option
             entry.ok = true;
             entry.count = entry.count.saturating_add(1);
             entry.reason.clear();
+            if let Some(hit) = hit {
+                note_hit(&mut entry.hits, hit);
+            }
         } else if msg.contains("dlopen FAILED") {
             let reason = msg.split_once("err=").map(|(_, r)| r).unwrap_or(msg).trim();
-            let short: String = reason
-                .chars()
-                .map(|c| if c == '|' || c == '\n' || c == '\r' { '/' } else { c })
-                .take(60)
-                .collect();
+            let short: String = sanitize_reason(reason);
             let entry = map.entry(id.to_string()).or_insert_with(Entry::default);
             entry.ok = false;
             entry.count = 0;
@@ -551,16 +653,21 @@ fn merge_module_status(old: &str, text: &str, primary_framework: &str) -> Option
 
     let mut body = String::new();
     for (id, entry) in &map {
-        if entry.ok {
-            body.push_str(&format!("{id}|ok|{}\n", entry.count.max(1)));
+        let hits = if entry.hits.is_empty() {
+            String::new()
         } else {
-            body.push_str(&format!("{id}|fail|{}\n", entry.reason));
+            format!("|hits={}", entry.hits.join(","))
+        };
+        if entry.ok {
+            body.push_str(&format!("{id}|ok|{}{hits}\n", entry.count.max(1)));
+        } else {
+            body.push_str(&format!("{id}|fail|{}{hits}\n", entry.reason));
         }
     }
     Some(body)
 }
 
-fn update_module_status(text: &str) {
+fn update_module_status(text: &str, pid: i32, pkg: Option<&str>, is_server: bool) {
     use std::sync::Mutex;
 
     static STATUS_LOCK: Mutex<()> = Mutex::new(());
@@ -569,7 +676,8 @@ fn update_module_status(text: &str) {
 
     let path = format!("{}/module_status.state", crate::monitor::state_dir());
     let old = std::fs::read_to_string(&path).unwrap_or_default();
-    let Some(body) = merge_module_status(&old, text, &primary_framework) else {
+    let hit = process_hit_tag(pid, pkg, is_server);
+    let Some(body) = merge_module_status(&old, text, &primary_framework, hit.as_deref()) else {
         return;
     };
 
@@ -623,6 +731,7 @@ fn dump_bridge_trace(
     trace_buf_addr: Option<usize>,
     trace_len_addr: Option<usize>,
     uid: Option<u32>,
+    ident: Option<(&str, bool)>,
 ) {
     let buf_addr = match trace_buf_addr {
         Some(addr) => addr,
@@ -682,7 +791,8 @@ fn dump_bridge_trace(
     if let Ok(text) = std::str::from_utf8(&out) {
         // v0.2.6：先在 root 侧汇总 module_status.state，再决定是否把明细写进
         // inject.log。状态透明不依赖 debug.flag，默认路径也能看到 ✓/✗。
-        update_module_status(text);
+        let (pkg, is_server) = ident.unwrap_or(("", false));
+        update_module_status(text, tracee.pid.as_raw(), Some(pkg).filter(|p| !p.is_empty()), is_server);
         if let Some(uid) = uid {
             if text.contains("prss ok") {
                 crate::quarantine::clear_pending_start(uid);
@@ -773,7 +883,7 @@ fn dump_trace_later(pid: i32, library: &str, trace_buf_addr: Option<usize>, trac
 
     if let Ok(wrapper) = TraceeWrapper::new(&tracee) {
         tlog(format!("[{pid}] late-trace (poss window):"));
-        dump_bridge_trace(&wrapper, &tracee, library, trace_buf_addr, trace_len_addr, None);
+        dump_bridge_trace(&wrapper, &tracee, library, trace_buf_addr, trace_len_addr, None, None);
     }
 
     // 不在这里显式 detach：交给 Tracee::drop —— 它 detach 后会读回 TracerPid
@@ -792,6 +902,7 @@ mod module_status_tests {
             "mod[oh_my_keymint]: 未在白名单，跳过\n\
              mod[oh_my_keymint]: no ABI-compatible .so, skip (debug)\n",
             "vector_zd",
+            None,
         );
         assert_eq!(out, None, "skip-only trace must not create any entry");
     }
@@ -803,6 +914,7 @@ mod module_status_tests {
             "mod[oh_my_keymint]: dlopen ok\n\
              mod[oh_my_keymint]: 未在白名单，跳过\n",
             "vector_zd",
+            None,
         );
         assert_eq!(out.as_deref(), Some("oh_my_keymint|ok|1\n"));
     }
@@ -814,10 +926,53 @@ mod module_status_tests {
             "mod[a]: dlopen FAILED err=foo|bar\n\
              mod[b]: dlopen FAILED\n",
             "vector_zd",
+            None,
         )
         .expect("failed modules must produce a body");
         assert!(out.contains("a|fail|foo/bar\n"), "{out}");
         assert!(out.contains("b|fail|dlopen FAILED\n"), "{out}");
+    }
+
+    #[test]
+    fn hits_record_target_process_per_module() {
+        let out = merge_module_status(
+            "",
+            "mod[zygisk_fusehide]: dlopen ok (index=1)\n",
+            "vector_zd",
+            Some("media_fuse:com.android.providers.media.module"),
+        )
+        .unwrap();
+        assert_eq!(
+            out, "zygisk_fusehide|ok|1|hits=media_fuse:com.android.providers.media.module\n"
+        );
+    }
+
+    #[test]
+    fn hits_accumulate_dedupe_and_survive_legacy_lines() {
+        // 老文件没有 hits 段，升级后先保留老命中，再叠加本轮新命中。
+        let old = "mod_a|ok|2|hits=core_system:system_server\n";
+        let out = merge_module_status(old, "mod[mod_a]: dlopen ok\n", "vector_zd",
+                                     Some("core_system:system_server")).unwrap();
+        assert_eq!(out, "mod_a|ok|3|hits=core_system:system_server\n");
+
+        let out = merge_module_status(old, "mod[mod_a]: dlopen ok\n", "vector_zd",
+                                     Some("app:com.example")).unwrap();
+        assert_eq!(
+            out, "mod_a|ok|3|hits=core_system:system_server,app:com.example\n"
+        );
+    }
+
+    #[test]
+    fn hits_reject_pipe_and_cap_length() {
+        let out = merge_module_status("", "mod[m]: dlopen ok\n", "vector_zd",
+                                     Some("app:a|b,c")).unwrap();
+        // 竖线和逗号都被换成斜杠，避免破坏 `|` 分隔的结构
+        assert!(out.contains("hits=app:a/b/c"), "{out}");
+        let long = "x".repeat(80);
+        let out = merge_module_status("", "mod[m]: dlopen ok\n", "vector_zd",
+                                     Some(long.as_str())).unwrap();
+        let hits = out.split("hits=").nth(1).unwrap().trim();
+        assert!(hits.chars().count() <= 48, "{hits}");
     }
 
     #[test]
@@ -827,20 +982,160 @@ mod module_status_tests {
             old,
             "mod[oh_my_keymint]: no ABI-compatible .so, skip (debug)\n",
             "vector_zd",
+            None,
         );
         assert_eq!(out.as_deref(), Some("hma_oss_zygisk|ok|8\n"));
 
         let only_dirty = "oh_my_keymint|fail|\n";
         assert_eq!(
-            merge_module_status(only_dirty, "mod[oh_my_keymint]: 未在白名单，跳过\n", "vector_zd"),
+            merge_module_status(only_dirty, "mod[oh_my_keymint]: 未在白名单，跳过\n", "vector_zd", None),
             Some(String::new()),
             "all-dirty old file must request an atomic clear"
         );
     }
 
+    /// v0.6.0-R2（Bug 1 回归）：历史遗留的 `app:zygote64` 必须在合并时清掉，
+    /// 真实包名的命中优先于 `/proc` 占位名。
+    #[test]
+    fn placeholder_hits_are_purged_and_real_identity_wins() {
+        let old = "zygisk_fusehide|ok|3|hits=app:zygote64,media_fuse:com.android.providers.media.module\n";
+        let out = merge_module_status(old, "mod[zygisk_fusehide]: dlopen ok\n", "vector_zd", None).unwrap();
+        assert_eq!(
+            out,
+            "zygisk_fusehide|ok|4|hits=media_fuse:com.android.providers.media.module\n"
+        );
+        // 即便调用方传了占位命中，也不能落盘。
+        let out = merge_module_status("", "mod[m]: dlopen ok\n", "vector_zd", Some("app:zygote64")).unwrap();
+        assert_eq!(out, "m|ok|1\n");
+    }
+
+    #[test]
+    fn process_hit_tag_uses_real_identity() {
+        // MediaProvider 在 SpecializeCommon 停点处 cmdline 仍是 zygote64，
+        // 只有调用方给的真实 pkg 能把它归到 media_fuse。
+        assert_eq!(
+            super::process_hit_tag(-1, Some("com.android.providers.media.module"), false).as_deref(),
+            Some("media_fuse:com.android.providers.media.module")
+        );
+        assert_eq!(
+            super::process_hit_tag(-1, Some("com.example.app"), false).as_deref(),
+            Some("app:com.example.app")
+        );
+        assert_eq!(
+            super::process_hit_tag(-1, Some("android"), true).as_deref(),
+            Some("core_system:system_server")
+        );
+        // 占位名不能当身份用；pid 不存在时只能拿不到标签。
+        assert_eq!(super::process_hit_tag(-1, Some("zygote64"), false), None);
+        assert_eq!(super::process_hit_tag(-1, None, false), None);
+    }
+
+    /// v0.6.0-R2 属性测试 1/5：状态合并与命中标签。
+    /// 800 组随机样本，固定种子，零外部依赖。
+    #[test]
+    fn prop_merge_module_status_invariants() {
+        use super::{is_placeholder_hit, merge_module_status, MAX_HITS};
+        use crate::loader::prop_support::Rng;
+
+        const IDS: [&str; 5] = ["mod_a", "LSPosed", "zygisk_fusehide", "oh_my_keymint", ""];
+        const PARTS: [&str; 4] = ["app", "media_fuse", "core_system", "weird"];
+        const NAMES: [&str; 6] = [
+            "zygote64", "zygote", "usap32", "com.android.providers.media.module",
+            "com.example.app", "system_server",
+        ];
+        let alphabet = b"abZ09_-.:|, \n\0/()";
+
+        let mut rng = Rng::new(0x5EED_0A60_0001);
+        for case in 0..800usize {
+            let mut old = String::new();
+            for _ in 0..rng.below(4) {
+                let id = IDS[rng.below(IDS.len())];
+                match rng.below(3) {
+                    0 => old.push_str(&format!("{id}|ok|{}\n", rng.below(7))),
+                    1 => {
+                        let reason = rng.string(alphabet, 10).replace('\n', "");
+                        old.push_str(&format!("{id}|fail|{reason}\n"));
+                    }
+                    _ => {
+                        let hits = rng.string(alphabet, 24).replace('\n', "");
+                        old.push_str(&format!("{id}|ok|1|hits={hits}\n"));
+                    }
+                }
+            }
+
+            let mut text = String::new();
+            for _ in 0..rng.below(4) {
+                let id = IDS[rng.below(IDS.len())];
+                match rng.below(4) {
+                    0 => text.push_str(&format!("mod[{id}]: dlopen ok\n")),
+                    1 => {
+                        let err = rng.string(alphabet, 12).replace('\n', "");
+                        text.push_str(&format!("mod[{id}]: dlopen FAILED err={err}\n"));
+                    }
+                    2 => text.push_str(&format!("mod[{id}]: 未在白名单，跳过\n")),
+                    _ => text.push_str(&format!("noise {}\n", rng.string(alphabet, 6).replace('\n', ""))),
+                }
+            }
+
+            let hit = if rng.bool() {
+                Some(format!(
+                    "{}:{}",
+                    PARTS[rng.below(PARTS.len())],
+                    NAMES[rng.below(NAMES.len())]
+                ))
+            } else {
+                None
+            };
+
+            let out = merge_module_status(&old, &text, "vector_zd", hit.as_deref());
+            let Some(body) = out else { continue };
+
+            assert!(!body.contains('\0'), "case {case}: NUL leaked: {body:?}");
+            assert!(!body.contains(":zygote"), "case {case}: placeholder hit: {body:?}");
+            assert!(!body.contains(":usap"), "case {case}: placeholder hit: {body:?}");
+
+            let mut seen_ids = std::collections::HashSet::new();
+            for line in body.lines() {
+                let mut it = line.splitn(4, '|');
+                let id = it.next().unwrap_or("");
+                let state = it.next().unwrap_or("");
+                let detail = it.next().unwrap_or("");
+                let extra = it.next().unwrap_or("");
+                assert!(!id.is_empty(), "case {case}: empty id in {line:?}");
+                assert!(seen_ids.insert(id.to_string()), "case {case}: dup id {id}");
+                assert!(state == "ok" || state == "fail", "case {case}: bad state {line:?}");
+                if state == "fail" {
+                    assert!(!detail.trim().is_empty(), "case {case}: empty fail reason {line:?}");
+                }
+                if let Some(hits) = extra.strip_prefix("hits=") {
+                    let items: Vec<&str> = hits.split(',').filter(|s| !s.is_empty()).collect();
+                    assert!(items.len() <= MAX_HITS, "case {case}: too many hits {line:?}");
+                    let unique: std::collections::HashSet<&str> = items.iter().copied().collect();
+                    assert_eq!(unique.len(), items.len(), "case {case}: dup hits {line:?}");
+                    for h in items {
+                        assert!(!h.contains('|'), "case {case}: pipe in hit {h:?}");
+                        assert!(!is_placeholder_hit(h), "case {case}: placeholder {h:?}");
+                        assert!(h.chars().count() <= 48, "case {case}: hit too long {h:?}");
+                    }
+                } else {
+                    assert!(extra.is_empty(), "case {case}: junk 4th field {line:?}");
+                }
+            }
+
+            // 解析 → 序列化 → 再解析必须幂等。空 body 表示"请求原子清空"，
+            // 再合并时旧文件已是空串，返回 None（不产生多余磁盘 I/O）同样算幂等。
+            let again = merge_module_status(&body, "", "vector_zd", None);
+            if body.is_empty() {
+                assert_eq!(again, None, "case {case}: empty body must not resurrect rows");
+            } else {
+                assert_eq!(again.as_deref(), Some(body.as_str()), "case {case}: not idempotent");
+            }
+        }
+    }
+
     #[test]
     fn lsposed_alias_maps_to_primary_framework() {
-        let out = merge_module_status("", "mod[LSPosed]: dlopen ok\n", "vector_zd");
+        let out = merge_module_status("", "mod[LSPosed]: dlopen ok\n", "vector_zd", None);
         assert_eq!(out.as_deref(), Some("vector_zd|ok|1\n"));
     }
 }

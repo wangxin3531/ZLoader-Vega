@@ -17,6 +17,9 @@ use bridge::ApiBridge;
 use crate::api::ZygiskModule;
 use crate::common::DaemonSocketAction;
 
+#[cfg(all(test, not(target_os = "android")))]
+mod host_shims;
+
 mod api;
 mod dlfcn;
 mod logs;

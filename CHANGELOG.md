@@ -1,3 +1,13 @@
+## v0.6.0 Zygisk 生态适配、原生诊断重载与三分区收口 (versionCode=600)
+
+- **R2 六个真机 Bug 修复（RMX5060 诊断包）**：`process_hit_tag` 改为优先使用 `handlers.rs` 已解析的真实 `(pkg, is_server)`，只有拿不到包名时才回退 `/proc/<pid>/cmdline` 并显式过滤 `zygote/zygote64/usap32/usap64` 占位名，历史 `app:zygote64` 脏命中在合并时清洗；共享 `uid=1000` 的非 `system_server` 进程必须被包名作用域显式点名才置 `want=1`，否则走 `empty_dispatch`（新增 `uid1000_skip=` 计数），`com.oplus.healthservice` 这类系统服务不再空注；注入热路径把 `spec_range` / `rw_stack_range` / `is_exec_addr` 三处 `/proc/<pid>/maps` 读取合并为一次快照，并新增 `inject_seg_us=stop/spec/elf/boot/trace/umount` 微秒分段遥测；`umount` 增加白名单必要条件预筛与 0 目标短路（不再为空转跑 namespace 基线比对），`NothingToUmount` 回到亚毫秒量级；`stage.rs` 接受 `--moddir`（等同 `--modroot`），开机不再 `STAGE_FAIL|未知参数 --moddir`；`early_boot_check.sh` 同时识别 `# auto-classified: media_provider` 注释头与正文里的 MediaProvider 包名（无注释头纯包名清单不再漏判）；`quarantine.state` 加载时按内存口径回写，消除磁盘有条目、`quarantined_count=0` 的分裂。
+
+- **R2 离线属性测试套件（5 组，固定种子 SplitMix64）**：状态合并与命中标签（800 组：零 panic、无空原因 `fail|`、无 `app:zygote64`、`hits<=6` 且去重、解析→序列化→再解析幂等）、三分区路由与 `parse_meta_scope`（600+800 组：通配符/超 256 条必拒，含 App 条目绝不自动纠偏，全 CoreSystem 的 MediaProvider 必判错位）、共享 UID 分流（1000 组：空载荷绝不进 ptrace）、`/proc/pid/maps` 与畸形 ELF/RELR（800+200+600 组：零 panic、区间有序、畸形头一律 `Err`）、`umount` 预筛与全扫描等价性（600 组语料逐条比对，含 `OVERLAY`/`TMPFS` 大小写）。
+
+- **R1 装机 P0 修复**：`customize.sh` 的 `_zl_elf_arch()` 返回 `aarch64` 而架构门是 `ZL_ARCH=arm64`，真实 arm64 设备 100% `abort`。返回值统一到 `arm64`/`x86_64` 词表，判定抽成纯函数 `_zl_arch_mismatch()`；回归夹具改为构造真实 ELF 头并补正反 4 组断言与真包实跑。
+
+- **R1 Stage A 四项**：`module_status.state` 增 `hits=分区:进程名`（最多 6 条、每条 ≤48 字符、兼容老文件）；新增 `bin/early_boot_check.sh` 早启动漏注一次性自检（只写 `missed_early_boot.state`，绝不强杀 MediaProvider）；`diag` 增 `scope_partitions` 段与第 7 条摘要；WebUI 增分区徽标、错位重置（`zloader --reset-scope`）与漏注横幅（软重启）。
+
 ## v0.5.9 架构大整理与极致瘦身 (versionCode=509)
 
 - **R5 清理 SUSFS 死分支**：删除 `pid_hide.rs` 中无效的 `ksu_susfs --help` / `hide_pid` 自动探测死分支与 `PidHideStatus::Susfs`，PID 隐藏接入收口为 `ZLOADER_HIDE_PID_NODE` 内核节点直写和 `<vardir>/hide_pid.sh` 通用外部钩子两条零耦合通道。同步删除 `run_capture()`、`susfs_help_has_hide_pid()`、`SUSFS_CANDIDATES`，枚举紧凑重排为 `none/node/hook/disabled/hook_err`；契约第 7 节、单测（新增 `node_metadata_validation`、`returns_none_without_channels`）与反向防回退门禁同步更新。

@@ -341,18 +341,7 @@ impl ModuleQuarantine {
 
     /// v0.5.5：只落盘已隔离项；空列表写空文件，原子覆盖，绝不删文件。
     fn persist_locked(&self, state: &State) {
-        let mut body = String::new();
-        for (key, entry) in &state.entries {
-            if !entry.quarantined {
-                continue;
-            }
-            let reason = entry.reason.replace('|', "_");
-            body.push_str(&format!(
-                "module={}|uid={}|reason={}|failures={}|ts={}\n",
-                key.module, key.uid, reason, entry.failures, entry.last_failed_at
-            ));
-        }
-        write_atomic(&quarantine_state_path(), &body);
+        write_atomic(&quarantine_state_path(), &serialize_state(state));
     }
 
     /// v0.5.5：同一 UID 30 秒内再次冷启且上次未收到 `prss ok`，把上次注入的
@@ -460,6 +449,50 @@ impl ModuleQuarantine {
     }
 }
 
+/// v0.6.0-R2（Bug 6）：内存态与磁盘文件共用的序列化口径。
+///
+/// 只有 `quarantined` 条目落盘；`|` 归一成 `_` 保住字段分隔。
+fn serialize_state(state: &State) -> String {
+    // 排序后再写：HashMap 迭代顺序不稳定，不排序会让"磁盘 vs 内存"的
+    // 一致性比对每次都判定为不同，白写一次文件。
+    let mut lines: Vec<String> = state
+        .entries
+        .iter()
+        .filter(|(_, entry)| entry.quarantined)
+        .map(|(key, entry)| {
+            let reason = entry.reason.replace('|', "_");
+            format!(
+                "module={}|uid={}|reason={}|failures={}|ts={}",
+                key.module, key.uid, reason, entry.failures, entry.last_failed_at
+            )
+        })
+        .collect();
+    lines.sort();
+    let mut body = String::new();
+    for line in lines {
+        body.push_str(&line);
+        body.push('\n');
+    }
+    body
+}
+
+/// 加载持久化隔离状态，并把**磁盘**归一到与内存完全一致的口径。
+///
+/// 旧版本可能写过解析器会丢弃的条目（uid 非法、核心模块、缺字段），
+/// 那些行既不会进 `count()`，也不会被后续 persist 覆盖，于是出现
+/// `quarantine.state` 有 1 条、`runtime_state quarantined_count=0` 的口径分裂。
+fn load_persisted_state() -> State {
+    let path = quarantine_state_path();
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let state = parse_persisted_state(&text);
+    let body = serialize_state(&state);
+    if !text.is_empty() && body != text {
+        // 只回写、不删文件：空态写空文件同样满足"不残留假记录"。
+        write_atomic(&path, &body);
+    }
+    state
+}
+
 static GLOBAL_QUARANTINE: OnceLock<Mutex<ModuleQuarantine>> = OnceLock::new();
 
 /// 解析持久化隔离状态；只恢复 quarantined 条目，非法/核心模块一律丢弃。
@@ -506,9 +539,7 @@ fn parse_persisted_state(text: &str) -> State {
 fn global() -> &'static Mutex<ModuleQuarantine> {
     GLOBAL_QUARANTINE.get_or_init(|| {
         #[cfg(not(test))]
-        let state = std::fs::read_to_string(quarantine_state_path())
-            .map(|text| parse_persisted_state(&text))
-            .unwrap_or_default();
+        let state = load_persisted_state();
         #[cfg(test)]
         let state = State::default();
         Mutex::new(ModuleQuarantine { state: Mutex::new(state) })
@@ -744,6 +775,27 @@ mod tests {
         }
         assert!(!q.is_quarantined("demo", 10123), "confirmed starts must not accumulate ANR");
         assert_eq!(q.count(), 0);
+    }
+
+    /// v0.6.0-R2（Bug 6）：磁盘里的过期条目必须被归一到内存口径，
+    /// 否则会出现 `quarantine.state` 有 1 条、`quarantined_count=0` 的分裂。
+    #[test]
+    fn persisted_state_normalizes_stale_entries() {
+        // uid=0 的行解析器会丢弃（不是 1000 也不是应用 uid），磁盘必须跟着清空。
+        let stale = "module=hma_oss_zygisk|uid=0|reason=legacy|failures=3|ts=1\n";
+        let state = parse_persisted_state(stale);
+        assert_eq!(state.entries.len(), 0);
+        assert_eq!(serialize_state(&state), "");
+
+        // 合法条目：解析 → 序列化保持同口径（顺序稳定）。
+        let good = "module=mod_a|uid=10123|reason=dlopen_failed|failures=3|ts=7\n";
+        let state = parse_persisted_state(good);
+        assert_eq!(state.entries.len(), 1);
+        assert_eq!(serialize_state(&state), good);
+
+        // 混合：只留合法行。
+        let mixed = format!("{stale}{good}");
+        assert_eq!(serialize_state(&parse_persisted_state(&mixed)), good);
     }
 
     #[test]

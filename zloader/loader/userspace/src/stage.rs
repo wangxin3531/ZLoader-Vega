@@ -29,8 +29,19 @@ use anyhow::{anyhow, bail, Context, Result};
 const STAGE_FLAG: &str = "--stage";
 /// 本模块自身的模块 id；既不参与播种，也不镜像目录。
 const SELF_ID: &str = "zloader_core";
+/// 载荷 ABI 表：v0.6.0 之前这里写死 arm64/armeabi-v7a 两套名字，x86_64 机器
+/// 上候选表全落空、第三方模块也永远暂存不到。现在把"名字"和"选哪套名字"分开：
+/// 运行时只看 `host_abi()`，单测可以在宿主上把四条分支都跑一遍。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PayloadAbi {
+    Arm64,
+    Arm32,
+    X86_64,
+    X86,
+}
+
 /// 主框架候选（顺序即优先级），与旧 shell 的 9 条 `-f` 探测一一对应。
-const FRAMEWORK_CANDIDATES: &[&str] = &[
+const FW_ARM64: &[&str] = &[
     "vector_zd/zygisk/arm64-v8a.so",
     "zygisk_vector/zygisk/arm64-v8a.so",
     "zygisk_vector/extras/lsposed/liblspd.so",
@@ -41,14 +52,95 @@ const FRAMEWORK_CANDIDATES: &[&str] = &[
     "jingmatrix_lsposed/zygisk/arm64-v8a.so",
     "jingmatrix_lsposed/extras/lsposed/liblspd.so",
 ];
+/// x86_64 与 arm64 是同一组模块目录，只有 `zygisk/*.so` 的 ABI 名不同；
+/// `extras/lsposed/liblspd.so` 不带 ABI 名，原样保留。
+const FW_X86_64: &[&str] = &[
+    "vector_zd/zygisk/x86_64.so",
+    "zygisk_vector/zygisk/x86_64.so",
+    "zygisk_vector/extras/lsposed/liblspd.so",
+    "zygisk_lsposed/zygisk/x86_64.so",
+    "zygisk_lsposed/extras/lsposed/liblspd.so",
+    "lsposed/zygisk/x86_64.so",
+    "lsposed/extras/lsposed/liblspd.so",
+    "jingmatrix_lsposed/zygisk/x86_64.so",
+    "jingmatrix_lsposed/extras/lsposed/liblspd.so",
+];
 /// 32 位主载荷候选：只有 `zygisk/armeabi-v7a.so` 这一种形态。
-const FRAMEWORK32_CANDIDATES: &[&str] = &[
+const FW_ARM32: &[&str] = &[
     "vector_zd/zygisk/armeabi-v7a.so",
     "zygisk_vector/zygisk/armeabi-v7a.so",
     "zygisk_lsposed/zygisk/armeabi-v7a.so",
     "lsposed/zygisk/armeabi-v7a.so",
     "jingmatrix_lsposed/zygisk/armeabi-v7a.so",
 ];
+/// x86_64 设备上的 32 位兼容层用 `x86.so`。
+const FW_X86: &[&str] = &[
+    "vector_zd/zygisk/x86.so",
+    "zygisk_vector/zygisk/x86.so",
+    "zygisk_lsposed/zygisk/x86.so",
+    "lsposed/zygisk/x86.so",
+    "jingmatrix_lsposed/zygisk/x86.so",
+];
+
+impl PayloadAbi {
+    pub(crate) fn primary_so(self) -> &'static str {
+        match self {
+            PayloadAbi::Arm64 => "arm64-v8a.so",
+            PayloadAbi::X86_64 => "x86_64.so",
+            PayloadAbi::Arm32 => "armeabi-v7a.so",
+            PayloadAbi::X86 => "x86.so",
+        }
+    }
+
+    /// 第二位宽（32 位兼容）载荷名。arm64 设备上就是 armeabi-v7a.so。
+    pub(crate) fn secondary_so(self) -> &'static str {
+        match self {
+            PayloadAbi::Arm64 => "armeabi-v7a.so",
+            PayloadAbi::Arm32 => "armeabi-v7a.so",
+            PayloadAbi::X86_64 => "x86.so",
+            PayloadAbi::X86 => "x86.so",
+        }
+    }
+}
+
+pub(crate) fn framework_candidates(abi: PayloadAbi) -> &'static [&'static str] {
+    match abi {
+        PayloadAbi::Arm64 => FW_ARM64,
+        PayloadAbi::X86_64 => FW_X86_64,
+        PayloadAbi::Arm32 => FW_ARM32,
+        PayloadAbi::X86 => FW_X86,
+    }
+}
+
+pub(crate) fn framework32_candidates(abi: PayloadAbi) -> &'static [&'static str] {
+    match abi {
+        PayloadAbi::Arm64 => FW_ARM32,
+        PayloadAbi::Arm32 => FW_ARM32,
+        PayloadAbi::X86_64 => FW_X86,
+        PayloadAbi::X86 => FW_X86,
+    }
+}
+
+/// 64 位进程的主 ABI。stage 跑在 64 位 loader 里，编译期确定，不需要探测。
+pub(crate) fn host_abi() -> PayloadAbi {
+    #[cfg(target_arch = "aarch64")]
+    { PayloadAbi::Arm64 }
+    #[cfg(target_arch = "x86_64")]
+    { PayloadAbi::X86_64 }
+    #[cfg(target_arch = "arm")]
+    { PayloadAbi::Arm32 }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "arm")))]
+    { PayloadAbi::Arm64 }
+}
+
+/// 32 位兼容 loader 用的 ABI。
+pub(crate) fn host_abi32() -> PayloadAbi {
+    #[cfg(target_arch = "x86_64")]
+    { PayloadAbi::X86 }
+    #[cfg(not(target_arch = "x86_64"))]
+    { PayloadAbi::Arm32 }
+}
+
 /// 已知注入器/主框架：不当第三方模块暂存，也不写进播种白名单。
 const RESERVED_IDS: &[&str] = &[
     "vector_zd", "zloader_core", "zygisk_vector", "zygisk_lsposed",
@@ -151,6 +243,9 @@ fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<StageOptions> {
             "--vardir" => opts.vardir = PathBuf::from(it.next().ok_or_else(|| anyhow!("--vardir 缺值"))?),
             "--lspdir" => opts.lspdir = PathBuf::from(it.next().ok_or_else(|| anyhow!("--lspdir 缺值"))?),
             "--modroot" => opts.modroot = PathBuf::from(it.next().ok_or_else(|| anyhow!("--modroot 缺值"))?),
+            // v0.6.0-R2（Bug 4）：兼容历史调用方传的 `--moddir`。语义等同 `--modroot`，
+            // 只做接受与校验，避免开机 `STAGE_FAIL|未知参数 --moddir`。
+            "--moddir" => opts.modroot = PathBuf::from(it.next().ok_or_else(|| anyhow!("--moddir 缺值"))?),
             "--loader" => opts.loader = Some(PathBuf::from(it.next().ok_or_else(|| anyhow!("--loader 缺值"))?)),
             "--loader32" => opts.loader32 = Some(PathBuf::from(it.next().ok_or_else(|| anyhow!("--loader32 缺值"))?)),
             "--packages" => opts.packages = PathBuf::from(it.next().ok_or_else(|| anyhow!("--packages 缺值"))?),
@@ -295,7 +390,7 @@ fn sorted_subdirs(root: &Path) -> Vec<(String, PathBuf)> {
 }
 
 fn stage_framework(o: &StageOptions, lspdir: &Path) -> Result<String> {
-    for rel in FRAMEWORK_CANDIDATES {
+    for rel in framework_candidates(host_abi()) {
         let mut parts = rel.splitn(2, '/');
         let (Some(id), Some(tail)) = (parts.next(), parts.next()) else { continue };
         let dir = o.modroot.join(id);
@@ -359,7 +454,7 @@ fn stage_framework32(o: &StageOptions, lspdir: &Path) -> Result<()> {
     if loader32.is_file() {
         copy_file(&loader32, &lspdir.join("liblsposed_loader32.so"), 0o644)?;
     }
-    for rel in FRAMEWORK32_CANDIDATES {
+    for rel in framework32_candidates(host_abi()) {
         let mut parts = rel.splitn(2, '/');
         let (Some(id), Some(tail)) = (parts.next(), parts.next()) else { continue };
         let dir = o.modroot.join(id);
@@ -385,13 +480,13 @@ fn stage_third_party(o: &StageOptions, lspdir: &Path) -> Result<()> {
         if module_disabled(&dir) {
             continue;
         }
-        let so64 = dir.join("zygisk/arm64-v8a.so");
+        let so64 = dir.join(format!("zygisk/{}", host_abi().primary_so()));
         if safe_source(&so64, &dir) {
             copy_file(&so64, &lspdir.join("modules").join(format!("{id}.so")), 0o644)
                 .with_context(|| format!("暂存 64 位 Zygisk 模块 {id}"))?;
         }
         if with32 {
-            let so32 = dir.join("zygisk/armeabi-v7a.so");
+            let so32 = dir.join(format!("zygisk/{}", host_abi().secondary_so()));
             if safe_source(&so32, &dir) {
                 copy_file(&so32, &lspdir.join("modules32").join(format!("{id}.so")), 0o644)
                     .with_context(|| format!("暂存 32 位 Zygisk 模块 {id}"))?;
@@ -416,7 +511,9 @@ fn seed_enabled_modules(o: &StageOptions) -> Result<()> {
         if module_disabled(&dir) {
             continue;
         }
-        if dir.join("zygisk/arm64-v8a.so").is_file() || dir.join("zygisk/armeabi-v7a.so").is_file() {
+        if dir.join(format!("zygisk/{}", host_abi().primary_so())).is_file()
+            || dir.join(format!("zygisk/{}", host_abi().secondary_so())).is_file()
+        {
             ids.insert(id);
         }
     }
@@ -752,6 +849,25 @@ fn chcon_tree(dir: &Path) {
 mod tests {
     use super::*;
 
+    /// v0.6.0-R2（Bug 4）：开机 `STAGE_FAIL|未知参数 --moddir` 回归。
+    /// `--moddir` 必须被当作 `--modroot` 接受，缺值仍然报错。
+    #[test]
+    fn parse_args_accepts_legacy_moddir() {
+        // 与入口一致：`--stage` 在 dispatch 处被剥掉（`args().skip(2)`），
+        // 这里传入的只是它后面的参数序列。
+        let opts = parse_args(
+            ["--mirror-only", "--vardir", "/data/adb/zloader-vector", "--moddir", "/data/adb/modules/zloader"]
+                .iter()
+                .map(|s| s.to_string()),
+        )
+        .expect("--moddir 必须被接受");
+        assert_eq!(opts.modroot, PathBuf::from("/data/adb/modules/zloader"));
+        assert!(opts.mirror_only);
+        assert_eq!(opts.vardir, PathBuf::from("/data/adb/zloader-vector"));
+
+        assert!(parse_args(["--moddir"].iter().map(|s| s.to_string())).is_err());
+    }
+
     struct TempRoot(PathBuf);
 
     impl TempRoot {
@@ -826,14 +942,14 @@ mod tests {
     fn stage_stages_framework_loader_and_third_party() {
         let root = TempRoot::new("full");
         let mut o = base_opts(&root);
-        touch(&o.modroot.join("zygisk_vector/zygisk/arm64-v8a.so"), b"FW64");
+        touch(&o.modroot.join(format!("{}/zygisk/{}", "zygisk_vector", host_abi().primary_so())), b"FW64");
         touch(&o.modroot.join("zygisk_vector/disable"), b"");
-        touch(&o.modroot.join("lsposed/zygisk/arm64-v8a.so"), b"FW64-LSP");
+        touch(&o.modroot.join(format!("{}/zygisk/{}", "lsposed", host_abi().primary_so())), b"FW64-LSP");
         touch(&o.modroot.join("lsposed/extras/lsposed/liblspd.so"), b"FW64-EXTRA");
         touch(&o.modroot.join("zloader_core/lib/liblsposed_loader.so"), b"LOADER");
-        touch(&o.modroot.join("my_mod/zygisk/arm64-v8a.so"), b"TP");
-        touch(&o.modroot.join("my_mod/zygisk/armeabi-v7a.so"), b"TP32");
-        touch(&o.modroot.join("bad..id/zygisk/arm64-v8a.so"), b"BAD");
+        touch(&o.modroot.join(format!("{}/zygisk/{}", "my_mod", host_abi().primary_so())), b"TP");
+        touch(&o.modroot.join(format!("{}/zygisk/{}", "my_mod", host_abi().secondary_so())), b"TP32");
+        touch(&o.modroot.join(format!("{}/zygisk/{}", "bad..id", host_abi().primary_so())), b"BAD");
         o.force_32bit = true;
 
         let r = run_stage(&o).unwrap();
@@ -851,8 +967,8 @@ mod tests {
     fn stage_respects_disable_and_priority() {
         let root = TempRoot::new("prio");
         let mut o = base_opts(&root);
-        touch(&o.modroot.join("vector_zd/zygisk/arm64-v8a.so"), b"V");
-        touch(&o.modroot.join("zygisk_vector/zygisk/arm64-v8a.so"), b"Z");
+        touch(&o.modroot.join(format!("{}/zygisk/{}", "vector_zd", host_abi().primary_so())), b"V");
+        touch(&o.modroot.join(format!("{}/zygisk/{}", "zygisk_vector", host_abi().primary_so())), b"Z");
         touch(&o.modroot.join("zygisk_vector/remove"), b"");
         let r = run_stage(&o).unwrap();
         assert_eq!(r.primary, "vector_zd");
@@ -866,10 +982,10 @@ mod tests {
     fn stage_seeds_whitelist_only_when_missing() {
         let root = TempRoot::new("seed");
         let o = base_opts(&root);
-        touch(&o.modroot.join("alpha/zygisk/arm64-v8a.so"), b"a");
-        touch(&o.modroot.join("beta/zygisk/armeabi-v7a.so"), b"b");
+        touch(&o.modroot.join(format!("{}/zygisk/{}", "alpha", host_abi().primary_so())), b"a");
+        touch(&o.modroot.join(format!("{}/zygisk/{}", "beta", host_abi().secondary_so())), b"b");
         touch(&o.modroot.join("gamma/module.prop"), b"g");
-        touch(&o.modroot.join("zloader_probe/zygisk/arm64-v8a.so"), b"p");
+        touch(&o.modroot.join(format!("{}/zygisk/{}", "zloader_probe", host_abi().primary_so())), b"p");
         fs::create_dir_all(&o.vardir).unwrap();
 
         run_stage(&o).unwrap();
@@ -913,7 +1029,7 @@ mod tests {
         let o = base_opts(&root);
         fs::create_dir_all(&o.vardir).unwrap();
         fs::write(o.vardir.join("enabled_modules.list"), b"alpha\n").unwrap();
-        touch(&o.modroot.join("alpha/zygisk/arm64-v8a.so"), b"a");
+        touch(&o.modroot.join(format!("{}/zygisk/{}", "alpha", host_abi().primary_so())), b"a");
         touch(&o.modroot.join("alpha/res/raw/data.bin"), b"payload");
         // 模拟 Root 管理器解包：目录 0700、文件 0600。
         fs::set_permissions(o.modroot.join("alpha/res"), fs::Permissions::from_mode(0o700)).unwrap();
@@ -942,7 +1058,7 @@ mod tests {
         let dir = o.modroot.join("evil_mod");
         touch(&dir.join("zygisk/legit.so"), b"L");
         fs::create_dir_all(dir.join("zygisk")).unwrap();
-        symlink("/etc/passwd", dir.join("zygisk/arm64-v8a.so")).unwrap();
+        symlink("/etc/passwd", dir.join(format!("zygisk/{}", host_abi().primary_so()))).unwrap();
         touch(&o.vardir.join("enabled_modules.list"), b"evil_mod\n");
         touch(&dir.join("res/ok.bin"), b"OK");
         fs::create_dir_all(dir.join("res")).unwrap();
@@ -961,9 +1077,9 @@ mod tests {
         let root = TempRoot::new("bits");
         let mut o = base_opts(&root);
         o.force_32bit = true;
-        touch(&o.modroot.join("both/zygisk/arm64-v8a.so"), b"B64");
-        touch(&o.modroot.join("both/zygisk/armeabi-v7a.so"), b"B32");
-        touch(&o.modroot.join("only32/zygisk/armeabi-v7a.so"), b"O32");
+        touch(&o.modroot.join(format!("{}/zygisk/{}", "both", host_abi().primary_so())), b"B64");
+        touch(&o.modroot.join(format!("{}/zygisk/{}", "both", host_abi().secondary_so())), b"B32");
+        touch(&o.modroot.join(format!("{}/zygisk/{}", "only32", host_abi().secondary_so())), b"O32");
         run_stage(&o).unwrap();
         assert_eq!(fs::read(o.lspdir.join("modules/both.so")).unwrap(), b"B64");
         assert_eq!(fs::read(o.lspdir.join("modules32/both.so")).unwrap(), b"B32");
@@ -975,9 +1091,9 @@ mod tests {
     fn stage_is_idempotent_across_two_runs() {
         let root = TempRoot::new("idem");
         let o = base_opts(&root);
-        touch(&o.modroot.join("zygisk_vector/zygisk/arm64-v8a.so"), b"FW");
+        touch(&o.modroot.join(format!("{}/zygisk/{}", "zygisk_vector", host_abi().primary_so())), b"FW");
         touch(&o.modroot.join("zloader_core/lib/liblsposed_loader.so"), b"LD");
-        touch(&o.modroot.join("mod_a/zygisk/arm64-v8a.so"), b"A");
+        touch(&o.modroot.join(format!("{}/zygisk/{}", "mod_a", host_abi().primary_so())), b"A");
         touch(&o.modroot.join("mod_a/res/data.bin"), b"DATA");
         // 首跑建立白名单，第二次走同一条路径复算。
         let r1 = run_stage(&o).unwrap();
@@ -1030,7 +1146,7 @@ mod tests {
         fs::create_dir_all(o.vardir.join("scopes")).unwrap();
         fs::write(o.vardir.join("scopes/com.example.app.list"), b"*").unwrap();
         fs::write(o.vardir.join("enabled_modules.list"), b"alpha\n").unwrap();
-        touch(&o.modroot.join("alpha/zygisk/arm64-v8a.so"), b"a");
+        touch(&o.modroot.join(format!("{}/zygisk/{}", "alpha", host_abi().primary_so())), b"a");
         touch(&o.modroot.join("alpha/webroot/index.html"), b"<html>");
         touch(&o.modroot.join("alpha/module.prop"), b"prop");
         touch(&o.modroot.join("alpha/classes.dex"), b"dex");
@@ -1065,11 +1181,11 @@ mod tests {
     fn stage_mirror_only_keeps_payload() {
         let root = TempRoot::new("mirroronly");
         let mut o = base_opts(&root);
-        touch(&o.modroot.join("vector_zd/zygisk/arm64-v8a.so"), b"V");
+        touch(&o.modroot.join(format!("{}/zygisk/{}", "vector_zd", host_abi().primary_so())), b"V");
         run_stage(&o).unwrap();
         let before = fs::read(o.lspdir.join("liblsposed.so")).unwrap();
         o.mirror_only = true;
-        fs::remove_file(o.modroot.join("vector_zd/zygisk/arm64-v8a.so")).unwrap();
+        fs::remove_file(o.modroot.join(format!("{}/zygisk/{}", "vector_zd", host_abi().primary_so()))).unwrap();
         let r = run_stage(&o).unwrap();
         assert_eq!(r.primary, "none");
         assert_eq!(fs::read(o.lspdir.join("liblsposed.so")).unwrap(), before);

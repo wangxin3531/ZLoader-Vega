@@ -691,7 +691,13 @@ cat > "$AC/fake/stat" <<'EOS'
 #!/bin/sh
 echo 0
 EOS
-chmod 0755 "$AC/fake/stat" "$AC/bin/soft_reboot_prep.sh"
+# 宿主机上任何命令行含 bin/zloader 的进程都会让 action_zloader_pid 误判"已在跑"，
+# 从而跳过拉起分支、不调 soft_reboot_prep。用例只验证拉起路径，这里显式隔离。
+cat > "$AC/fake/pgrep" <<'EOS'
+#!/bin/sh
+exit 1
+EOS
+chmod 0755 "$AC/fake/stat" "$AC/fake/pgrep" "$AC/bin/soft_reboot_prep.sh"
 : > "$AC/soft.log"
 PATH="$AC/fake:$PATH" ZLOADER_VARDIR="$AC/var" SOFTLOG="$AC/soft.log" \
     sh "$AC/action.sh" > "$AC/auto.out" 2>&1 || fail "action 无参自动拉起执行失败"
@@ -895,5 +901,111 @@ if ! (
     fail "zloader_all_pids 路径/uid 识别不符合预期"
 fi
 ok "zloader 进程识别：模块路径与 /dev/zloader-builtin/zloader 均命中，非 root/非 zloader 拒绝且成功返回"
+
+# v0.6.0 P0：架构自检必须正反 4 组全对。
+# 老用例没拦住 P0，因为夹具里的假 bin/zloader 没有 ELF 头，
+# _zl_elf_arch 直接 return 1 短路了整段校验。
+sed -n '/^_zl_elf_arch()/,/^_zl_arch_mismatch/p' "$SRC" | sed '$d' > "$TMP/elf_arch.sh"
+sed -n '/^_zl_arch_mismatch()/,/^}/p' "$SRC" >> "$TMP/elf_arch.sh"
+grep -Fq 'echo arm64' "$TMP/elf_arch.sh" || fail "无法截取 _zl_elf_arch / 架构名未统一为 arm64"
+
+# 构造真实 ELF 头：e_ident(16) + e_type(2, ET_DYN) + e_machine 低字节。
+mk_payload() {
+    {
+        printf '\177ELF'
+        printf '\001\001\001\000\000\000\000\000\000\000\000\000'
+        printf '\003\000'
+        printf "$2"
+    } > "$1"
+}
+mk_payload "$TMP/pl_arm64" '\267'
+mk_payload "$TMP/pl_x64" '>'
+
+_arch_of() {
+    ( . "$TMP/elf_arch.sh"; _zl_elf_arch "$1" )
+}
+_mismatch() {
+    ( . "$TMP/elf_arch.sh"; _zl_arch_mismatch "$1" "$2" )
+}
+
+# 1) ARCH=arm64 + arm64 载荷 → 必须放过
+[ "$(_arch_of "$TMP/pl_arm64")" = "arm64" ] || fail "arm64 载荷未被识别为 arm64：$(_arch_of "$TMP/pl_arm64")"
+! _mismatch arm64 arm64 || fail "ARCH=arm64 + arm64 载荷被误判 mismatch"
+ok "架构自检 1/4：ARCH=arm64 + arm64 载荷 → PASS"
+
+# 2) ARCH=arm64 + x86_64 载荷 → 必须 abort
+_mismatch x86_64 arm64 || fail "ARCH=arm64 + x86_64 载荷未判 mismatch"
+ok "架构自检 2/4：ARCH=arm64 + x86_64 载荷 → abort mismatch"
+
+# 3) ARCH=x86_64 + x86_64 载荷 → 必须放过
+[ "$(_arch_of "$TMP/pl_x64")" = "x86_64" ] || fail "x86_64 载荷未被识别为 x86_64"
+! _mismatch x86_64 x86_64 || fail "ARCH=x86_64 + x86_64 载荷被误判 mismatch"
+ok "架构自检 3/4：ARCH=x86_64 + x86_64 载荷 → PASS"
+
+# 4) ARCH=x86_64 + arm64 载荷 → 必须 abort
+_mismatch arm64 x86_64 || fail "ARCH=x86_64 + arm64 载荷未判 mismatch"
+ok "架构自检 4/4：ARCH=x86_64 + arm64 载荷 → abort mismatch"
+
+# 5) 真包实跑：拿构建产物里的真实 bin/zloader 过一遍函数，ARCH=arm64 必须 rc=0。
+REAL_ZL="$ROOT/zloader/target/aarch64-linux-android/release/zloader"
+if [ -f "$REAL_ZL" ]; then
+    _real=$(_arch_of "$REAL_ZL")
+    [ "$_real" = "arm64" ] || fail "真实构建产物架构识别错误：$_real"
+    ! _mismatch "$_real" arm64 || fail "真实 arm64 产物在 ARCH=arm64 下被误判 mismatch"
+    ok "架构自检（真实产物）：$REAL_ZL → arm64，ARCH=arm64 rc=0"
+else
+    ok "架构自检（真实产物）：跳过（$REAL_ZL 未构建）"
+fi
+
+# ---------------------------------------------------------------------------
+# v0.6.0-R2（Bug 5）：early_boot_check.sh 四格矩阵
+#   有注释头 / 无注释头纯包名 / 已命中 media_fuse / 无 MediaFuse 模块
+# ---------------------------------------------------------------------------
+EB="$ROOT/module/zloader/bin/early_boot_check.sh"
+MM="com.android.providers.media.module"
+
+# _run_eb <case> <scope_file_name> <scope_body> <module_status_body>
+_run_eb() {
+    _c=$1; _name=$2; _body=$3; _st=$4
+    _v="$TMP/eb_$_c/var"
+    mkdir -p "$_v/scopes"
+    printf '%s' "$_body" > "$_v/scopes/$_name"
+    if [ -n "$_st" ]; then
+        printf '%s' "$_st" > "$_v/module_status.state"
+    fi
+    ZLOADER_VARDIR="$_v" ZLOADER_EARLY_BOOT_PID_OVERRIDE=4242 \
+        sh "$EB" >"$TMP/eb_$_c.log" 2>&1 || fail "early_boot_check $_c 执行失败"
+}
+
+# 1) 有注释头 + 未命中 → 必须落盘告警
+_run_eb hdr "fusehide.list" '# auto-classified: media_provider
+com.android.providers.media.module
+' 'zygisk_fusehide|ok|2|hits=core_system:system_server
+'
+[ -f "$TMP/eb_hdr/var/missed_early_boot.state" ] || fail "有注释头 + 未命中：漏注告警未生成"
+ok "早启动自检 1/4：注释头 + 未命中 → missed_early_boot"
+
+# 2) 无注释头、纯包名清单（真机 zaldsu_fusehide.list）+ 未命中 → 必须落盘
+_run_eb plain "zaldsu_fusehide.list" "$MM
+" 'zygisk_fusehide|ok|2|hits=core_system:system_server
+'
+[ -f "$TMP/eb_plain/var/missed_early_boot.state" ] || fail "无注释头纯包名：漏注告警未生成（Bug 5 未修）"
+ok "早启动自检 2/4：无注释头纯包名 + 未命中 → missed_early_boot"
+
+# 3) 有注释头 + 已命中 media_fuse → 不得告警
+_run_eb hit "fusehide.list" '# auto-classified: media_provider
+com.android.providers.media.module
+' "zygisk_fusehide|ok|2|hits=media_fuse:$MM
+"
+[ ! -f "$TMP/eb_hit/var/missed_early_boot.state" ] || fail "已命中 media_fuse 却仍报漏注"
+ok "早启动自检 3/4：已命中 media_fuse → 不告警"
+
+# 4) 没有 MediaFuse 模块 → 不得告警，且清掉历史文件
+_run_eb none "other_module.list" '# auto-classified: generic
+com.example.app
+' 'other_module|ok|1|hits=app:com.example.app
+'
+[ ! -f "$TMP/eb_none/var/missed_early_boot.state" ] || fail "无 MediaFuse 模块却生成告警"
+ok "早启动自检 4/4：无 MediaFuse 模块 → 不告警"
 
 echo "ALL PASS ($pass cases)"

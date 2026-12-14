@@ -767,3 +767,85 @@ impl RemoteImage {
         })
     }
 }
+
+/// v0.6.0-R2 属性测试 4b/5：RELR / 段表畸形输入。
+///
+/// 600 组随机字节与随机段表，`parse_relr_entries` 必须只返回 Err 或安全跳过，
+/// 绝不 panic、绝不整数溢出。TLS_DESC / 未对齐 target 走同一套 `le*` 边界读。
+#[cfg(test)]
+mod relr_prop_tests {
+    use super::{parse_relr_entries, vaddr_to_file_off, RSeg, RRel};
+
+    struct Rng(u64);
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            if n == 0 { 0 } else { (self.next_u64() % n as u64) as usize }
+        }
+    }
+
+    fn random_segments(rng: &mut Rng) -> Vec<RSeg> {
+        let n = rng.below(4);
+        let mut segs = Vec::new();
+        for _ in 0..n {
+            let offset = rng.below(512);
+            let vaddr = rng.below(0x4000);
+            let filesz = rng.below(512);
+            let memsz = filesz + rng.below(64);
+            segs.push(RSeg {
+                offset,
+                vaddr,
+                filesz,
+                memsz,
+                flags: (rng.next_u64() & 0x7) as u32,
+            });
+        }
+        segs
+    }
+
+    #[test]
+    fn prop_relr_never_panics_on_malformed_tables() {
+        let mut rng = Rng(0x5EED_0A60_0005);
+        for case in 0..600usize {
+            let len = rng.below(600);
+            let mut data = Vec::with_capacity(len);
+            for _ in 0..len {
+                data.push((rng.next_u64() & 0xff) as u8);
+            }
+            let segs = random_segments(&mut rng);
+            let is64 = rng.next_u64() & 1 == 1;
+            let vaddr = match rng.below(4) {
+                0 => 0,
+                1 => rng.below(0x4000),
+                2 => usize::MAX - rng.below(16),
+                _ => 0x1000 + rng.below(0x100),
+            };
+            let size = rng.below(0x200);
+
+            let mut relocs: Vec<RRel> = Vec::new();
+            let res = parse_relr_entries(&data, vaddr, size, is64, &segs, &mut relocs);
+            if res.is_ok() {
+                // Ok 路径只在段表覆盖内产生条目，数量受 size/ptr 约束。
+                let ptr = if is64 { 8 } else { 4 };
+                assert!(
+                    relocs.len() <= size / ptr + size / ptr * (ptr * 8),
+                    "case {case}: unreasonable reloc count {}",
+                    relocs.len()
+                );
+                // 每条 r_offset 都必须是 checked_add 出来的，不能是 0 之外的溢出值。
+                for r in &relocs {
+                    assert!(r.offset != usize::MAX, "case {case}: overflow sentinel leaked");
+                }
+            }
+
+            // 纯函数辅助：任意 vaddr 都不能 panic。
+            let _ = vaddr_to_file_off(&segs, vaddr);
+        }
+    }
+}

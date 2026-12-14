@@ -61,8 +61,8 @@ const VER_NDX_GLOBAL: u16 = 1;
 // bionic 的 RTLD_NOLOAD；不同 libc 头文件未必导出，固定该 ABI 值。
 const RTLD_NOLOAD: libc::c_int = 0x0004;
 
-// 重定位类型
-#[cfg(target_pointer_width = "64")]
+// 重定位类型（按架构分别定义；v0.6.0 之前这里按位宽分，x86_64 会错拿 aarch64 常量）
+#[cfg(all(target_pointer_width = "64", target_arch = "aarch64"))]
 mod reloc {
     pub const RELATIVE: u32 = 1027; // R_AARCH64_RELATIVE
     pub const GLOB_DAT: u32 = 1025; // R_AARCH64_GLOB_DAT
@@ -73,7 +73,26 @@ mod reloc {
     pub const TLS_DTPREL: u32 = 1029;
     pub const TLS_TPREL: u32 = 1030;
     pub const TLS_DESC: u32 = 1031;
-    pub const MACHINE: u16 = 183;
+    pub const MACHINE: u16 = 183; // EM_AARCH64
+    pub const SYM_INDEX_SHIFT: u64 = 32;
+    pub const TYPE_MASK: u64 = 0xffff_ffff;
+}
+
+/// x86_64 的 reloc 编号与 aarch64 完全不同（都是 System V ABI 的 x86 侧定义），
+/// 之前按 `target_pointer_width == "64"` 分档会让 x86_64 误用 aarch64 的常量：
+/// machine 校验会先把 x86_64 ELF 拒掉，即使绕过也会按错误编号重定位。
+#[cfg(all(target_pointer_width = "64", target_arch = "x86_64"))]
+mod reloc {
+    pub const RELATIVE: u32 = 8; // R_X86_64_RELATIVE
+    pub const GLOB_DAT: u32 = 6; // R_X86_64_GLOB_DAT
+    pub const JUMP_SLOT: u32 = 7; // R_X86_64_JUMP_SLOT
+    pub const ABS: u32 = 1; // R_X86_64_64
+    pub const IRELATIVE: u32 = 37; // R_X86_64_IRELATIVE
+    pub const TLS_DTPMOD: u32 = 16; // R_X86_64_DTPMOD64
+    pub const TLS_DTPREL: u32 = 17; // R_X86_64_DTPOFF64
+    pub const TLS_TPREL: u32 = 18; // R_X86_64_TPOFF64
+    pub const TLS_DESC: u32 = 36; // R_X86_64_TLSDESC
+    pub const MACHINE: u16 = 62; // EM_X86_64
     pub const SYM_INDEX_SHIFT: u64 = 32;
     pub const TYPE_MASK: u64 = 0xffff_ffff;
 }
@@ -350,7 +369,16 @@ fn thread_pointer() -> usize {
         core::arch::asm!("mrc p15, 0, {}, c13, c0, 3", out(reg) tp);
         return tp;
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+    // x86_64：fs 段基址就是线程指针（glibc/bionic 都在 fs:0 存 TCB 自指针，
+    // 两者数值相同）。不能用 %fs:0 之外的花样，也不能直接返回 0：TPOFF/TLSDESC
+    // 的"私有 TLS 块 + 相对 TP 的偏移"模型全部依赖这个值。
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let tp: usize;
+        core::arch::asm!("mov {}, fs:0", out(reg) tp, options(nostack, preserves_flags));
+        return tp;
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm", target_arch = "x86_64")))]
     {
         0
     }
@@ -508,6 +536,51 @@ extern "C" {
     fn zlb_tlsdesc_resolver_trampoline(desc: *const TlsDesc) -> usize;
 }
 
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    r#"
+.text
+.global zlb_tlsdesc_resolver_trampoline
+.hidden zlb_tlsdesc_resolver_trampoline
+.hidden zlb_tlsdesc_resolver_body
+.type zlb_tlsdesc_resolver_trampoline, @function
+zlb_tlsdesc_resolver_trampoline:
+    push    rcx
+    push    rdx
+    push    rsi
+    push    rdi
+    push    r8
+    push    r9
+    push    r10
+    push    r11
+    sub     rsp, 8
+    mov     rdi, rax
+    call    zlb_tlsdesc_resolver_body
+    add     rsp, 8
+    pop     r11
+    pop     r10
+    pop     r9
+    pop     r8
+    pop     rdi
+    pop     rsi
+    pop     rdx
+    pop     rcx
+    ret
+.size zlb_tlsdesc_resolver_trampoline, .-zlb_tlsdesc_resolver_trampoline
+"#
+);
+
+#[cfg(target_arch = "x86_64")]
+extern "C" {
+    fn zlb_tlsdesc_resolver_trampoline(desc: *const TlsDesc) -> usize;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "C" fn zlb_tlsdesc_resolver_body(desc: *const TlsDesc) -> usize {
+    tlsdesc_resolve_packed(desc, true)
+}
+
 #[cfg(target_arch = "aarch64")]
 #[no_mangle]
 pub extern "C" fn zlb_tlsdesc_resolver_body(desc: *const TlsDesc) -> usize {
@@ -546,7 +619,7 @@ pub extern "C" fn zlb_tlsdesc_resolver_body(desc: *const TlsDesc) -> usize {
     tlsdesc_resolve_packed(desc, false)
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[inline]
 fn tlsdesc_resolve_packed(desc: *const TlsDesc, _is64: bool) -> usize {
     if desc.is_null() { return 0; }
@@ -572,7 +645,7 @@ fn tlsdesc_resolve_packed(desc: *const TlsDesc, _is64: bool) -> usize {
     }
 }
 
-#[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "arm", target_arch = "x86_64")))]
 #[inline]
 fn tlsdesc_resolver(_desc: *const TlsDesc) -> usize { 0 }
 

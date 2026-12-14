@@ -161,6 +161,8 @@ pub fn run_diag(o: &DiagOptions) -> Result<DiagOutcome> {
     write_conflict(&mut doc, o);
     section(&mut doc, "flags");
     policy.write_flags(&mut doc, o);
+    section(&mut doc, "scope_partitions");
+    write_scope_partitions(&mut doc, o);
     section(&mut doc, "scope_lists");
     write_scope_lists(&mut doc, o);
     section(&mut doc, "processes");
@@ -198,11 +200,25 @@ pub fn run_diag(o: &DiagOptions) -> Result<DiagOutcome> {
         format!("DIAG_SUM|Root: {}", env.root_mgr),
         format!("DIAG_SUM|ZLoader: {zl_ver} · origin={origin} · lifecycle={life} · mode={mode} · alive={alive}"),
         format!("DIAG_SUM|状态: crash={crash} · circuit={circuit} · quarantine={quar} · native_skip={nskip}"),
+        format!("DIAG_SUM|分区: {}", partition_brief(&o.vardir)),
         format!("DIAG_SUM|文件: {filename}"),
     ];
     let ok_line = format!("DIAG_OK|{}|{}|{}", out.display(), size, model);
 
     Ok(DiagOutcome { out, size, model, root_mgr: env.root_mgr, summary, ok_line })
+}
+
+/// 一句话概括分区健康状况，供 DIAG_SUM 使用。
+fn partition_brief(vardir: &Path) -> String {
+    let missed = fs::read_to_string(vardir.join("missed_early_boot.state")).unwrap_or_default();
+    let conflict = fs::read_to_string(vardir.join("scope_conflict.state")).unwrap_or_default();
+    let n_conflict = conflict.lines().filter(|l| !l.trim().is_empty()).count();
+    let n_repaired = conflict
+        .lines()
+        .filter(|l| l.trim_end().ends_with("repaired"))
+        .count();
+    let early = if missed.trim().is_empty() { "ok" } else { "missed_early_boot" };
+    format!("early={early} · conflict={n_conflict} · repaired={n_repaired}")
 }
 
 fn pick_outdir(o: &DiagOptions) -> Result<PathBuf> {
@@ -493,6 +509,56 @@ fn write_conflict(d: &mut String, o: &DiagOptions) {
     match fs::read_to_string(&p) {
         Ok(text) => d.push_str(&text),
         Err(_) => d.push_str("none\n"),
+    }
+}
+
+/// v0.6.0：分区命中 / 错位 / 早启动漏注汇总。
+///
+/// 三段都直接读 v0.5.9 之后新增的状态文件，缺文件就写 `none` —— 诊断包
+/// 必须能在任何版本组合下都完整生成，不能因为少一个文件就整段缺失。
+fn write_scope_partitions(d: &mut String, o: &DiagOptions) {
+    // 1) module_status 里每个模块实际命中的进程（hits= 段）。
+    let status = fs::read_to_string(o.vardir.join("module_status.state")).unwrap_or_default();
+    let mut hits: Vec<String> = Vec::new();
+    for line in status.lines() {
+        let mut it = line.splitn(4, '|');
+        let (Some(id), Some(state), Some(_detail), Some(fourth)) =
+            (it.next(), it.next(), it.next(), it.next())
+        else {
+            continue;
+        };
+        if let Some(rest) = fourth.strip_prefix("hits=") {
+            if !rest.trim().is_empty() {
+                hits.push(format!("{id}\t{state}\t{rest}"));
+            }
+        }
+    }
+    if hits.is_empty() {
+        d.push_str("hits: none\n");
+    } else {
+        for h in &hits {
+            d.push_str(&format!("hits: {h}\n"));
+        }
+    }
+
+    // 2) 分区错位（含已自动纠偏）。
+    let conflict = fs::read_to_string(o.vardir.join("scope_conflict.state")).unwrap_or_default();
+    if conflict.trim().is_empty() {
+        d.push_str("conflict: none\n");
+    } else {
+        for line in conflict.lines() {
+            d.push_str(&format!("conflict: {line}\n"));
+        }
+    }
+
+    // 3) 早启动漏注。
+    let missed = fs::read_to_string(o.vardir.join("missed_early_boot.state")).unwrap_or_default();
+    if missed.trim().is_empty() {
+        d.push_str("missed_early_boot: none\n");
+    } else {
+        for line in missed.lines() {
+            d.push_str(&format!("missed_early_boot: {line}\n"));
+        }
     }
 }
 
@@ -1144,7 +1210,7 @@ mod tests {
         }
         assert!(text.contains("id=alpha|name=Alpha/Mod|ver=1.2|disabled=1|zygisk=1"), "module_inventory 行不符");
         assert!(text.contains("id=beta|name=Beta|ver=2.0|disabled=0|zygisk=0"));
-        assert_eq!(out.summary.len(), 6);
+        assert_eq!(out.summary.len(), 7, "摘要行数变了要同步这里：状态/分区各一行");
         assert!(out.summary.iter().all(|l| l.starts_with("DIAG_SUM|")));
         assert!(out.ok_line.starts_with("DIAG_OK|"));
         assert!(out.ok_line.ends_with(&out.model));

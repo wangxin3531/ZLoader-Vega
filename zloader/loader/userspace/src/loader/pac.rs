@@ -1,6 +1,11 @@
 
 fn module_base(pid: i32, needle: &str) -> Option<usize> {
     let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
+    module_base_in(&maps, needle)
+}
+
+/// v0.6.0-R2：纯函数版本，供同一次注入复用同一份 maps 文本。
+fn module_base_in(maps: &str, needle: &str) -> Option<usize> {
     for line in maps.lines() {
         if !line.contains(needle) {
             continue;
@@ -26,8 +31,13 @@ fn module_base(pid: i32, needle: &str) -> Option<usize> {
 ///
 /// 只接受 `rw` 映射（Guard Page 是 `--`/`---`，不会命中）；返回的 `hi` 是
 /// 半开区间末端，帧指针校验必须保证 `fp + 16 <= hi`。
+#[allow(dead_code)]
 fn rw_stack_range(pid: i32, sp: usize) -> Option<(usize, usize)> {
     let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
+    rw_stack_range_in(&maps, sp)
+}
+
+fn rw_stack_range_in(maps: &str, sp: usize) -> Option<(usize, usize)> {
     for line in maps.lines() {
         let mut it = line.split_whitespace();
         let (Some(range), Some(perms)) = (it.next(), it.next()) else { continue };
@@ -45,6 +55,11 @@ fn rw_stack_range(pid: i32, sp: usize) -> Option<(usize, usize)> {
 }
 
 fn spec_range(pid: i32) -> Option<(usize, usize)> {
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
+    spec_range_in(&maps, pid)
+}
+
+fn spec_range_in(maps: &str, pid: i32) -> Option<(usize, usize)> {
     const LIB: &str = "/system/lib64/libandroid_runtime.so";
     // Itanium C++ ABI 名字修饰：_ZN12_GLOBAL__N_116SpecializeCommonE
     const MANGLED: &str = "_ZN12_GLOBAL__N_116SpecializeCommonE";
@@ -71,17 +86,23 @@ fn spec_range(pid: i32) -> Option<(usize, usize)> {
     });
 
     let (val, size) = resolved?;
-    let base = module_base(pid, "libandroid_runtime.so")?;
+    let _ = pid;
+    let base = module_base_in(maps, "libandroid_runtime.so")?;
     let lo = base.wrapping_add(val);
     // st_size==0 的库按 0x2000 兜底：SpecializeCommon 函数体较大，0x800 可能截断。
     let size = if size == 0 { 0x2000 } else { size };
     Some((lo, lo.wrapping_add(size)))
 }
 
+#[allow(dead_code)]
 fn is_exec_addr(pid: i32, addr: usize) -> bool {
     let Ok(maps) = std::fs::read_to_string(format!("/proc/{pid}/maps")) else {
         return false;
     };
+    is_exec_addr_in(&maps, addr)
+}
+
+fn is_exec_addr_in(maps: &str, addr: usize) -> bool {
     let a = addr & LOW48;
     for line in maps.lines() {
         let mut it = line.split_whitespace();

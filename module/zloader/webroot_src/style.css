@@ -899,3 +899,29 @@ html[data-motion="reduced"] *::after{animation-duration:.01ms!important;animatio
 .health-row b{color:var(--text,#f1f5f9);font-weight:600}
 .health-q{font-family:ui-monospace,monospace;font-size:12px;word-break:break-all}
 .health-actions{margin-top:12px;display:flex;gap:10px}
+
+/* v0.6.0：分区错位 / 早启动漏注提示条。
+   不改动既有 .card 视觉，只在卡片内侧加一条低调的警示行，
+   避免整页红色告警把正常状态也一起淹没。 */
+.sec-note{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:10px;
+  flex-wrap:wrap;
+  padding:10px 12px;
+  margin-top:8px;
+  border-radius:12px;
+  font-size:12px;
+  line-height:1.5;
+  background:var(--accent-soft);
+  color:var(--text-dim);
+  border:1px solid var(--accent-border);
+}
+.sec-note span{flex:1 1 180px;min-width:0}
+.warn-note{
+  background:var(--warn-soft,rgba(245,158,11,0.12));
+  border-color:var(--warn-border,rgba(245,158,11,0.32));
+  color:var(--warn-text,#b45309);
+}
+.sec-note .btn.sm{flex:0 0 auto;white-space:nowrap}
