@@ -46,6 +46,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 // 多线程写 /proc/self/attr/sockcreate 需串行化（进程全局属性）
 
+/// v0.2（ZLD-100）：`REQ_FORCE_UNMOUNT` 的真正执行者由宿主（loader）注入。
+///
+/// companion 是独立 crate，不能反向依赖 loader 的 `umount`；用一个函数指针
+/// 把「root 侧卸挂」能力接进来，保持 crate 依赖单向。
+static FORCE_UNMOUNT_HANDLER: OnceLock<fn(i32, u32) -> bool> = OnceLock::new();
+
+/// 注册强制卸载回调。重复注册被忽略（保留首个，进程内只有 loader 会调）。
+pub fn set_force_unmount_handler(f: fn(i32, u32) -> bool) {
+    let _ = FORCE_UNMOUNT_HANDLER.set(f);
+}
+
 include!("allow.rs");
 include!("protocol.rs");
 include!("workers.rs");

@@ -225,22 +225,23 @@
 - `zloader/loader/userspace/src/quarantine.rs::filter_preserves_comments_order_and_other_modules`
 - `zloader/loader/userspace/src/quarantine.rs::reset_clears_latches_and_counters`
 
-## INV-12 `verify.meta.sha256` 全量覆盖 META-INF 且与包内字节逐一对齐
+## INV-12 双清单分工：`verify.sha256` 锁常驻载荷，`verify.meta.sha256` 锁刷入期安装器
 
-**声明**：模块包的 `verify.sha256` 覆盖 22 个载荷条目，`verify.meta.sha256` 覆盖 2 个 `META-INF` 引导文件；两条清单均为纯 LF，哈希按 ZIP 实际解压字节计算，任一文件缺失、篡改或换行污染都必须被 `customize.sh` 与打包门禁双重拦截。
+**声明**：v0.6.1 模块包（27 条目）的 `verify.sha256` 以 `# salt:<32hex>` + 乱序盲化去路径格式覆盖 20 个常驻只读载荷（不含 Root 管理器安装后自动删除的 `customize.sh`）；`verify.meta.sha256` 覆盖 2 个 `META-INF` 引导文件与 `customize.sh` 共 3 条。两条清单均为纯 LF，哈希按 ZIP 实际解压字节计算，任一文件缺失、篡改或换行污染都必须被 `customize.sh` 与打包门禁双重拦截。
 
 **前置条件与断言**：
 
-- 成品包条目数恒为 26（22 载荷 + 2 `META-INF` + `verify.sha256` + `verify.meta.sha256`）。
-- `verify.sha256` 22 行、`verify.meta.sha256` 2 行，均为小写 SHA-256 + 两个空格 + 相对路径。
-- `customize.sh` 在安装期读取 `$ZIPFILE` 内两条清单并逐条比对；`META-INF` 不落入 `$MODPATH` 后仍可校验。
-- 断言：任意一条哈希被替换、文件被追加 CR、条目缺失，安装器必须 `abort`；正常包全量比对通过。
+- 成品包条目数恒为 27（23 载荷 + 2 `META-INF` + `verify.sha256` + `verify.meta.sha256`）。
+- `verify.sha256` 共 21 行（1 行 salt + 20 行纯 64 位小写 hex）；`verify.meta.sha256` 共 3 行（`sha256  path`，含 `customize.sh`）。
+- `customize.sh` 在刷入期校验常驻 20 条，并从 `$ZIPFILE` 流式校验 3 条刷入期安装器；`customize.sh` 与 `config/scopes/*` 属于运行期可变白名单，缺失或补回均不触发误熔断。
+- 断言：任意一条哈希被替换、文件被追加 CR、条目缺失，安装器必须 `abort`；正常包全量比对通过；刷入通过后清理 `integrity.tripped` / `boot_guard.tripped` / `boot_guard.cnt` / `trying` / `zloader.exit`。
 
-**证明要点 / 边界反例**：以 ZIP 条目枚举 + 逐条哈希复算证明；反例是 `META-INF` 被安装器解压后路径变化、用 mtime 代替内容哈希、清单自身被 `verify.sha256` 自引用。
+**证明要点 / 边界反例**：以 ZIP 条目枚举 + 逐条哈希复算证明；反例是 `customize.sh` 被管理器删除后仍计入运行期 20 项导致 `protected_count_mismatch`、`META-INF` 被安装器解压后路径变化、用 mtime 代替内容哈希、清单自身被 `verify.sha256` 自引用。
 
 **1-to-1 自动化映射**：
 
-- `tools/pack_zl_v020.py::v0.5.2 成品包条目数 = 26`
-- `tools/pack_zl_v020.py::v0.5.2 verify.sha256 纯 LF、条目数 22`
-- `tools/pack_zl_v020.py::v0.5.2 verify.meta.sha256 纯 LF、2 条 META-INF`
-- `tools/test_customize_preserve.sh` 用例：`verify.sha256 / verify.meta.sha256 自校验：合法/篡改/缺失/META 拦截均正确`
+- `xbuild/src/pack/checks.rs::v0.6.1 成品包条目数 = 27`
+- `xbuild/src/pack/checks.rs::v0.6.1 verify.sha256 纯 LF、首行 salt + 20 行纯 64 位小写 hex 盲化乱序，整包反验通过`
+- `xbuild/src/pack/checks.rs::v0.6.1 verify.meta.sha256 纯 LF、3 条刷入期清单（2 META-INF + customize.sh）`
+- `zloader/loader/userspace/src/integrity.rs::valid_20_and_variable_whitelist_not_fused`
+- `tools/test_customize_preserve.sh` 用例：`双清单 verify.sha256(20)/verify.meta.sha256(3) 自校验：合法/白名单/篡改/增删/坏盐/缺行/缺失/安装器拦截均正确`

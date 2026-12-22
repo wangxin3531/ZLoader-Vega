@@ -700,12 +700,19 @@ fn update_module_status(text: &str, pid: i32, pkg: Option<&str>, is_server: bool
 /// `debug_enabled()` 判断之内，默认配置下热路径真正零堆分配。
 ///
 /// 用法与 `format!` 完全一致：`tlog_debug!("[{}] filtered out", tracee.pid);`
+#[cfg(feature = "zld-debug")]
 macro_rules! tlog_debug {
     ($($arg:tt)*) => {
         if common::logcfg::debug_enabled() {
             tlog(format!($($arg)*));
         }
     };
+}
+
+/// 普通版在编译期移除高噪逐次注入 debug 日志；Debug 版保留 debug.flag trace 开关。
+#[cfg(not(feature = "zld-debug"))]
+macro_rules! tlog_debug {
+    ($($arg:tt)*) => {{ () }};
 }
 
 /// 读 `/proc/<pid>/status` 里的 `TracerPid`。

@@ -1,6 +1,6 @@
 {
-  "version": "v0.6.0",
-  "versionCode": 600,
-  "zipUrl": "https://github.com/wangxin3531/ZLoader-Vega/releases/download/v0.6.0/ZLoader-Vega-v0.6.0.zip",
+  "version": "v0.6.1-100-4d910-release",
+  "versionCode": 601,
+  "zipUrl": "https://github.com/wangxin3531/ZLoader-Vega/releases/download/v0.6.1-100-4d910-release/ZLoader-Vega-v0.6.1-100-4d910-release.zip",
   "changelog": "https://raw.githubusercontent.com/wangxin3531/ZLoader-Vega/main/CHANGELOG.md"
 }

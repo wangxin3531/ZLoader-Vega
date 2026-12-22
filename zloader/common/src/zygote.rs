@@ -508,6 +508,43 @@ pub fn inject_slots(sdk: i32, actual_argc: usize, is_32: bool) -> Option<usize> 
     }
 }
 
+/// vega101 W5：副 Zygote 黑名单文件名（位于 vardir）。
+pub const ZYGOTE_BLACKLIST_FILE: &str = "zygote_blacklist.list";
+
+/// 解析副 Zygote 黑名单：每行一个进程名，忽略空行、`#` 注释与行尾注释；
+/// 仅接受 1–32 位安全进程名字符，保留首次出现顺序并去重。
+pub fn parse_zygote_blacklist(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() || line.len() > 32 {
+            continue;
+        }
+        if !line.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-') {
+            continue;
+        }
+        let name = line.to_ascii_lowercase();
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// 判断进程名（/proc/pid/comm 或 argv0）是否命中黑名单。
+pub fn is_zygote_blacklisted(comm: &[u8], blacklist: &[String]) -> bool {
+    let end = comm.iter().position(|b| *b == 0).unwrap_or(comm.len());
+    let mut c = &comm[..end];
+    while let [rest @ .., last] = c {
+        if *last == b'\n' || *last == b'\r' { c = rest; } else { break; }
+    }
+    if c.is_empty() { return false; }
+    let s = String::from_utf8_lossy(c).to_ascii_lowercase();
+    // argv0 可能是绝对路径，取 basename 比对。
+    let base = s.rsplit('/').next().unwrap_or(&s);
+    blacklist.iter().any(|b| b == &s || b == base)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -896,5 +933,30 @@ mod nested_zygote_tests {
         let normal = SpecializeArgs::from_with_sdk(vals.as_mut_ptr(), 35);
         assert!(!normal.is_child_zygote());
         assert!(!SpecializeArgs::default().is_child_zygote());
+    }
+}
+
+
+#[cfg(test)]
+mod zygote_blacklist_tests {
+    use super::*;
+
+    #[test]
+    fn parse_blacklist_filters_comments_invalid_and_dedups() {
+        let t = "# vendor\nzygote_ocomp\n usap64 \nusap64\nbad name\n\nfoo/bar\nZygote_Ocomp # tail\n";
+        assert_eq!(parse_zygote_blacklist(t), vec!["zygote_ocomp", "usap64"]);
+        assert!(parse_zygote_blacklist("").is_empty());
+        assert!(parse_zygote_blacklist(&"a".repeat(33)).is_empty());
+    }
+
+    #[test]
+    fn blacklist_matches_comm_with_nul_newline_and_argv0_path() {
+        let bl = vec!["zygote_ocomp".to_string(), "usap64".to_string()];
+        assert!(is_zygote_blacklisted(b"zygote_ocomp\0", &bl));
+        assert!(is_zygote_blacklisted(b"usap64\n", &bl));
+        assert!(is_zygote_blacklisted(b"/system/bin/zygote_ocomp", &bl));
+        assert!(!is_zygote_blacklisted(b"zygote64", &bl));
+        assert!(!is_zygote_blacklisted(b"", &bl));
+        assert!(!is_zygote_blacklisted(b"zygote_ocomp", &[]));
     }
 }

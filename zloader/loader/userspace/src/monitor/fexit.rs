@@ -45,6 +45,7 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
     // ZN 清单必须在 eBPF 前置挂载前扫描，决定是否挂 sched_process_exec。
     refresh_zn_manifest();
     refresh_umount_mode();
+    init_global_policy();
     refresh_umount_manifest();
 
     // v0.5.5：开机自愈 v2。上一轮若触发 boot guard/watchdog，则只隔离
@@ -712,9 +713,12 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
         let res: Result<()> = try {
             match event {
                 EbpfEvent::ZygoteStarted(pid) => {
+                    // vega101 W5：动态启动的副 Zygote 也受 blacklist 约束。
+                    let comm = std::fs::read(format!("/proc/{pid}/comm")).unwrap_or_default();
+                    let blacklisted = is_zygote_blacklisted_name(&comm);
                     // v0.5.3 R2：eBPF 已校验 tid==tgid==event.pid；用户态再用
                     // PPid/Uid/Tgid 三条件复核，挡住 AppZygote/WebViewZygote 与仿冒者。
-                    if !is_main_zygote_pid(pid) {
+                    if !is_main_zygote_pid(pid) || blacklisted {
                         remove_zygote_pid_from_map(pid);
                         main_zygote_pids.remove(&pid);
                         note_nested_zygote_skip();
@@ -874,7 +878,18 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                     let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
                         .map(|p| p.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    let matched = find_staged_zn_entry(&exe);
+                    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_default();
+                    let cmdline0 = std::fs::read(format!("/proc/{pid}/cmdline"))
+                        .ok()
+                        .and_then(|raw| {
+                            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                            let s = String::from_utf8_lossy(&raw[..end]).trim().to_string();
+                            (!s.is_empty()).then_some(s)
+                        })
+                        .unwrap_or_default();
+                    let matched = find_staged_zn_entry(&exe, &comm, &cmdline0, None);
                     if matched.is_none() {
                         // eBPF 按 comm hash 触发，路径/同名 basename 可能更宽；
                         // 用户态必须二次精确校验，不匹配立即放行。

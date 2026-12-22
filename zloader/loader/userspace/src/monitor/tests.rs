@@ -272,10 +272,11 @@ mod runtime_state_tests {
     fn runtime_state_formats_lifecycle_and_reload_counters() {
         let body = runtime_state_body(
             "tracepoint", "elf_loader", false, 2, 7, LIFECYCLE_LATE_LOAD, 3, 4, 1, true,
-            "custom", 2, 0, 11, 9, "persistent", 123, 0, 4, 30, 50, 1, "builtin", 6,
+            "custom", 2, 0, 11, 9, "persistent", 123, 0, 4, 30, 50, 60, 1, "builtin", 6,
         );
+        let expected_version = format!("version={}", crate::ZL_VERSION);
         for line in [
-            "version=v0.6.0", "mode=tracepoint", "loader_mode=elf_loader", "btf=1",
+            expected_version.as_str(), "mode=tracepoint", "loader_mode=elf_loader", "btf=1",
             "circuit_open=0", "scope_count=7", "zn_modules=1", "crash_count=2",
             "lifecycle=late_load", "nested_zygote_skipped=3", "reload_count=4",
             "umount_mode=custom", "umount_scope=2", "umount_exclude_scope=0",
@@ -299,13 +300,13 @@ mod runtime_state_tests {
         for mode in ["fexit", "kretprobe"] {
             let exact = runtime_state_body(
                 mode, "default", false, 0, 0, LIFECYCLE_ACTIVE, 0, 0, 0, true,
-                "off", 0, 0, 0, 0, "idle", 0, 0, 0, 0, 0, 0, "module", 0,
+                "off", 0, 0, 0, 0, "idle", 0, 0, 0, 0, 0, 0, 0, "module", 0,
             );
             assert!(exact.lines().any(|l| l == format!("mode={mode}")), "missing mode={mode}: {exact}");
         }
         let open = runtime_state_body(
             "uprobe_fallback", "default", true, 9, 0, LIFECYCLE_CIRCUIT_OPEN, 0, 1, 0, false,
-            "global", 0, 3, 0, 0, "fork", 77, 42, 3, 40, 70, 0, "module", 0,
+            "global", 0, 3, 0, 0, "fork", 77, 42, 3, 40, 70, 80, 0, "module", 0,
         );
         assert!(open.contains("circuit_open=1"));
         assert!(open.contains("lifecycle=circuit_open"));
@@ -319,7 +320,7 @@ mod runtime_state_tests {
         assert!(open.lines().any(|l| l == "inject_p95_us=70"));
         let uprobe = runtime_state_body(
             "uprobe", "default", false, 0, 0, LIFECYCLE_ACTIVE, 0, 0, 0, true,
-            "off", 0, 0, 0, 0, "idle", 0, 0, 0, 0, 0, 0, "module", 0,
+            "off", 0, 0, 0, 0, "idle", 0, 0, 0, 0, 0, 0, 0, "module", 0,
         );
         assert!(uprobe.lines().any(|l| l == "mode=uprobe"));
         assert!(uprobe.lines().any(|l| l == "btf=1"));
@@ -353,10 +354,11 @@ mod runtime_state_tests {
         for v in 1..=20u64 {
             note_inject_avg_us(v * 10);
         }
-        let (n, p50, p95) = inject_percentiles_us();
+        let (n, p50, p95, p99) = inject_percentiles3_us();
         assert_eq!(n, 20);
         assert_eq!(p50, 100, "sorted 10..200, index 9 must be 100");
         assert_eq!(p95, 190, "index 18 must be 190");
+        assert_eq!(p99, 200, "index 19 (p99 nearest-rank) must be 200");
     }
 
     #[test]

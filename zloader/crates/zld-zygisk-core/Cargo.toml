@@ -1,0 +1,20 @@
+[package]
+name = "zld-zygisk-core"
+version = "0.2.0"
+edition = "2021"
+description = "ZLoader-Vega / XLoader M4 公共纯 Rust Zygisk 兼容层（v0.2 合同）"
+license = "GPL-3.0-only"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+lzma-rs = "0.3"
+anyhow = "1"
+bridge = { path = "../../api/bridge" }
+common = { path = "../../common" }
+fragile = "2.0"
+jni-sys = "0.4"
+libc = "0.2"
+log = "0.4.21"
+memfd = "0.6"

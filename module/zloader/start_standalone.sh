@@ -91,7 +91,7 @@ prepare_standalone_mirror() {
     log "- zygisk modules deployed: 64=$_n64 32=$_n32"
     _wl="$VARDIR/enabled_modules.list"
     if [ ! -f "$_wl" ]; then cp -f "$_ids" "$_wl" 2>/dev/null || : > "$_wl"; chmod 0644 "$_wl" 2>/dev/null; log "- enabled_modules.list seeded"; fi
-    if [ -f "$_wl" ]; then cp -f "$_wl" "$MIRROR_DIR/enabled_modules.list" 2>/dev/null; chmod 0644 "$MIRROR_DIR/enabled_modules.list" 2>/dev/null; chcon u:object_r:system_file:s0 "$MIRROR_DIR/enabled_modules.list" 2>/dev/null; else rm -f "$MIRROR_DIR/enabled_modules.list" 2>/dev/null; fi
+    if [ -f "$_wl" ]; then cp -f "$_wl" "$MIRROR_DIR/enabled_modules.list" 2>/dev/null; chmod 0644 "$MIRROR_DIR/enabled_modules.list" 2>/dev/null; chcon u:object_r:system_file:s0 "$MIRROR_DIR/enabled_modules.list" 2>/dev/null; else rm "$MIRROR_DIR/enabled_modules.list" 2>/dev/null || :; fi
     SCOPE_SRC="$VARDIR/scopes"; SCOPE_DST="$MIRROR_DIR/scopes"
     rm -rf "$SCOPE_DST"; mkdir -p "$SCOPE_SRC" "$SCOPE_DST" 2>/dev/null
     for _sf in "$SCOPE_SRC"/*.list; do
@@ -126,8 +126,8 @@ cmd_start() {
     run_standalone_scope_sync
     [ -n "${MIRROR_DIR:-}" ] && generate_standalone_lsposed_uids "$MIRROR_DIR" 2>/dev/null && log "- lsposed_uids.list refreshed after scope sync"
     for _op in $(root_pid_from '[z]l_companion'); do kill -9 "$_op" 2>/dev/null; done
-    rm -f "$VARDIR/standalone_companion.pid" "$VARDIR/companion.pid" "$VARDIR/companion.out" "$VARDIR/companion.log" "$VARDIR/companion_broker.sock" 2>/dev/null
-    rm -f /dev/zloader-lsposed/companion.sock /debug_ramdisk/zloader-lsposed/companion.sock 2>/dev/null
+    rm "$VARDIR/standalone_companion.pid" "$VARDIR/companion.pid" "$VARDIR/companion.out" "$VARDIR/companion.log" "$VARDIR/companion_broker.sock" 2>/dev/null || :
+    rm /dev/zloader-lsposed/companion.sock /debug_ramdisk/zloader-lsposed/companion.sock 2>/dev/null || :
     if detect_primary_framework; then
         _daemon=$(primary_daemon "$PRIMARY_ID"); export VECTOR_VARDIR
         case "$PRIMARY_ID" in vector_zd|zygisk_vector) mkdir -p "$VECTOR_VARDIR" 2>/dev/null; : > "$VECTOR_VARDIR/late_inject" ;; esac
@@ -146,7 +146,7 @@ cmd_start() {
         set --
         [ -f "$MIRROR_DIR/liblsposed_loader.so" ] && set -- "$@" "$MIRROR_DIR/liblsposed_loader.so"
         [ "$RUNTIME_MODE" != persistent ] && set -- "$@" --late-inject-ss
-        export ZLOADER_VARDIR="$VARDIR" ZLOADER_MODULES_DIR="$MODULES_DIR" ZLB_NOLOAD=1
+        export ZLOADER_MODDIR="$MODDIR" ZLOADER_VARDIR="$VARDIR" ZLOADER_MODULES_DIR="$MODULES_DIR" ZLB_NOLOAD=1
         setsid "$MODDIR/bin/zloader" "$@" </dev/null >>"$VARDIR/zloader.out" 2>&1 &
         _zp=$!; echo "$_zp" > "$VARDIR/standalone_zloader.pid"; log "- zloader started pid=$_zp (mode=$RUNTIME_MODE)"
         if ! alive_pid "$VARDIR/standalone_zloader.pid" "bin/zloader"; then _zp2=""; for _zp2 in $(zloader_all_pids); do break; done; [ -n "$_zp2" ] && echo "$_zp2" > "$VARDIR/standalone_zloader.pid"; fi
@@ -159,10 +159,10 @@ cmd_stop() {
         _pf="$VARDIR/standalone_$_e.pid"; [ -f "$_pf" ] || continue
         case "$_e" in zloader) _pat='bin/zloader' ;; vectord) _pat='vectord' ;; lspd) _pat='lspd' ;; vectorsup) _pat='vector_zd/service.sh' ;; esac
         if alive_pid "$_pf" "$_pat"; then read -r _p < "$_pf"; kill "$_p" 2>/dev/null; log "- stopped $_e pid=$_p"; else log "- $_e not alive (stale pidfile dropped)"; fi
-        rm -f "$_pf"
+        rm "$_pf" 2>/dev/null || :
     done
-    rm -f "$VARDIR/standalone.active" "$VARDIR/standalone.lock" "$VARDIR"/standalone_*.lock 2>/dev/null
-    [ -n "${VECTOR_VARDIR:-}" ] && [ -f "$VECTOR_VARDIR/late_inject" ] && rm -f "$VECTOR_VARDIR/late_inject"
+    rm "$VARDIR/standalone.active" "$VARDIR/standalone.lock" "$VARDIR"/standalone_*.lock 2>/dev/null || :
+    [ -n "${VECTOR_VARDIR:-}" ] && [ -f "$VECTOR_VARDIR/late_inject" ] && rm "$VECTOR_VARDIR/late_inject" 2>/dev/null || :
     log "- standalone stop done"
 }
 

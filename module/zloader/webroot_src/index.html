@@ -1,0 +1,887 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>z-loader</title>
+<style>
+:root{
+  --font:"MiSans","PingFang SC","HarmonyOS Sans SC","Noto Sans SC","Segoe UI",Roboto,sans-serif;
+  --mono:ui-monospace,"SFMono-Regular","JetBrains Mono",Menlo,Consolas,monospace;
+  --bg:#0d1016;--surface:#161b24;--surface2:#1e2532;--surface3:#283142;
+  --text:#f0f4f9;--text2:#94a1b5;--text3:#68758a;--line:rgba(255,255,255,.065);
+  --accent:#4a8df8;--accent-soft:rgba(74,141,248,.16);
+  --ok:#34d399;--ok-soft:rgba(52,211,153,.14);
+  --warn:#fbbf24;--warn-soft:rgba(251,191,36,.14);
+  --bad:#f87171;--bad-soft:rgba(248,113,113,.14);
+  --tee:#c084fc;--tee-soft:rgba(192,132,252,.14);
+  --hma:#38bdf8;--hma-soft:rgba(56,189,248,.14);
+  --fuse:#fbbf24;--fuse-soft:rgba(251,191,36,.14);
+  --hero-ok-bg:linear-gradient(140deg,#123222 0%,#0f2419 100%);
+  --hero-ok-border:rgba(52,211,153,.22);
+  --hero-ok-fg:#34d399;
+  --glass-bg:rgba(22,27,36,.44);--glass-line:rgba(255,255,255,.16);
+  --glass-active:rgba(255,255,255,.14);--glass-shadow:0 14px 36px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.16);
+  --card-shadow:0 2px 10px rgba(0,0,0,.18);
+  --r-lg:22px;--r-md:14px;--r-sm:11px;--tab-h:68px;
+}
+html[data-theme="light"]{
+  --bg:#f2f3f7;--surface:#ffffff;--surface2:#f4f5f9;--surface3:#e6e9f0;
+  --text:#161b26;--text2:#5d687b;--text3:#8c96a8;--line:rgba(15,23,42,.06);
+  --accent:#2563eb;--accent-soft:rgba(37,99,235,.10);
+  --ok:#16a34a;--ok-soft:rgba(22,163,74,.10);
+  --warn:#d97706;--warn-soft:rgba(217,119,6,.10);
+  --bad:#dc2626;--bad-soft:rgba(220,38,38,.10);
+  --hero-ok-bg:linear-gradient(140deg,#dff8e4 0%,#cef2d6 100%);
+  --hero-ok-border:rgba(22,163,74,.18);
+  --hero-ok-fg:#1aa948;
+  --glass-bg:rgba(255,255,255,.42);--glass-line:rgba(255,255,255,.82);
+  --glass-active:rgba(255,255,255,.68);--glass-shadow:0 10px 28px rgba(15,23,42,.12),inset 0 1px 0 rgba(255,255,255,.95);
+  --card-shadow:0 2px 8px rgba(15,23,42,.04);
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;padding:0;min-height:100%;background:var(--bg);color:var(--text);font-family:var(--font);font-size:14.5px;line-height:1.45;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+button,input{font:inherit;color:inherit}
+button{cursor:pointer;border:0;background:none;padding:0;transition:transform .14s cubic-bezier(.2,.8,.2,1),background-color .16s ease,color .16s ease,opacity .16s ease}
+button:active{transform:scale(.965)}
+svg{display:block;flex-shrink:0}
+
+.zv-shell{min-height:100vh;display:flex;flex-direction:column;padding-bottom:calc(var(--tab-h) + 38px + env(safe-area-inset-bottom))}
+.zv-topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:calc(20px + env(safe-area-inset-top)) 22px 8px;max-width:720px;width:100%;margin:0 auto}
+.zv-page-title{font-size:28px;font-weight:600;letter-spacing:-.45px;line-height:1.2;margin:0}
+.zv-icon-btn{width:40px;height:40px;border-radius:50%;background:transparent;display:grid;place-items:center;flex-shrink:0;color:var(--text);opacity:.85}
+.zv-icon-btn:active{background:var(--surface2);opacity:1}
+
+.zv-main{width:100%;max-width:720px;margin:0 auto;padding:10px 16px 26px;display:flex;flex-direction:column;gap:14px;flex:1}
+.zv-card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-lg);padding:16px 18px;display:flex;flex-direction:column;gap:12px;box-shadow:var(--card-shadow)}
+.zv-card.group{padding:6px 18px;gap:0}
+.zv-card-hd{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.zv-card-title{font-size:15px;font-weight:600;letter-spacing:-.1px}
+.zv-card-sub{font-size:12.5px;color:var(--text2);margin-top:2px;line-height:1.4}
+
+.zv-hero-card{position:relative;overflow:hidden;border-radius:var(--r-lg);padding:20px 22px;background:var(--hero-ok-bg);border:1px solid var(--hero-ok-border);color:var(--text);display:flex;flex-direction:column;gap:4px;min-height:118px;justify-content:space-between;box-shadow:var(--card-shadow)}
+.zv-hero-card.bad{background:var(--bad-soft);border-color:rgba(248,113,113,.24)}
+.zv-hero-card h2{margin:0;font-size:20px;font-weight:600;letter-spacing:-.2px}
+.zv-hero-card .ver{font-family:var(--mono);font-size:12px;font-weight:500;color:var(--text2);margin-top:4px;word-break:break-all;max-width:78%}
+.zv-hero-card .api{font-family:var(--mono);font-size:13px;font-weight:600;margin-top:16px;opacity:.92}
+.zv-hero-wm{position:absolute;right:14px;bottom:-22px;width:96px;height:96px;color:var(--hero-ok-fg);opacity:.22;pointer-events:none}
+.zv-hero-card.bad .zv-hero-wm{color:var(--bad)}
+
+.zv-info-row{display:flex;align-items:center;gap:14px;padding:13px 0;border-bottom:1px solid var(--line)}
+.zv-info-row:last-child{border-bottom:0}
+.zv-info-ico{width:34px;height:34px;border-radius:10px;background:var(--surface2);display:grid;place-items:center;flex-shrink:0;color:var(--text);opacity:.92}
+.zv-info-txt{min-width:0;flex:1}
+.zv-info-txt b{display:block;font-size:14.5px;font-weight:600;color:var(--text);letter-spacing:-.1px}
+.zv-info-txt small{display:block;font-size:12.5px;color:var(--text2);margin-top:2px;font-family:var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+.zv-seg{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;padding:4px;border-radius:13px;background:var(--surface2);border:1px solid var(--line)}
+.zv-seg.cols2{grid-template-columns:repeat(2,1fr);padding:0;background:none;border:0;gap:10px}
+.zv-seg.cols4{grid-template-columns:repeat(4,1fr)}
+.zv-seg-btn{padding:9px 8px;border-radius:10px;font-size:13px;font-weight:500;color:var(--text2);text-align:center;white-space:nowrap}
+.zv-seg-btn.on{background:var(--surface);color:var(--text);font-weight:600;box-shadow:0 2px 6px rgba(0,0,0,.18)}
+html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
+
+.zv-mod-list{display:flex;flex-direction:column;gap:12px}
+.zv-mod-card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-lg);padding:16px 18px;display:flex;flex-direction:column;gap:12px;box-shadow:var(--card-shadow)}
+.zv-mod-top{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.zv-mod-info{min-width:0;flex:1}
+.zv-mod-name{font-size:15.5px;font-weight:600;color:var(--text);line-height:1.3;letter-spacing:-.1px}
+
+.zv-hero-meta{font-size:12px;color:var(--text2);font-family:var(--mono);margin-top:4px}
+.zv-stat-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-top:2px}
+.zv-stat{background:var(--surface2);border:1px solid var(--line);border-radius:var(--r-md);padding:13px 14px;display:flex;flex-direction:column;gap:3px}
+.zv-stat-num{font-size:20px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:-.3px;line-height:1.15;font-family:var(--mono)}
+.zv-stat-lbl{font-size:11.5px;color:var(--text2);font-weight:500}
+.zv-mod-id{font-family:var(--mono);font-size:12px;color:var(--text2);margin-top:3px}
+.zv-badges{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.zv-badge{display:inline-flex;align-items:center;padding:2.5px 9px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap}
+.zv-badge.tee{background:var(--tee-soft);color:var(--tee)}
+.zv-badge.hma{background:var(--hma-soft);color:var(--hma)}
+.zv-badge.fusehide{background:var(--fuse-soft);color:var(--fuse)}
+.zv-badge.core{background:var(--accent-soft);color:var(--accent)}
+.zv-badge.app{background:var(--surface3);color:var(--text2)}
+.zv-badge.cnt{background:var(--surface2);color:var(--text2);border:1px solid var(--line);font-family:var(--mono)}
+.zv-preview-chips{display:flex;flex-wrap:wrap;gap:6px;padding-top:10px;border-top:1px solid var(--line)}
+.zv-preview-chip{font-family:var(--mono);font-size:11.5px;color:var(--text2);background:var(--surface2);border:1px solid var(--line);border-radius:999px;padding:3px 10px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+.zv-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:9px 15px;border-radius:999px;font-size:13px;font-weight:600;background:var(--surface2);border:1px solid var(--line);color:var(--text);white-space:nowrap;flex-shrink:0}
+.zv-btn.pri{background:var(--accent);border-color:transparent;color:#fff;box-shadow:0 3px 12px rgba(59,130,246,.28)}
+.zv-btn.danger{background:var(--bad-soft);border-color:rgba(239,68,68,.24);color:var(--bad)}
+.zv-btn.full{width:100%;padding:12px 16px}
+
+.zv-editor{position:fixed;inset:0;z-index:50;background:var(--bg);display:flex;flex-direction:column}
+.zv-editor-hd{display:flex;align-items:center;gap:10px;padding:calc(12px + env(safe-area-inset-top)) 14px 12px;background:var(--glass-bg);backdrop-filter:blur(20px) saturate(1.9);-webkit-backdrop-filter:blur(20px) saturate(1.9);border-bottom:1px solid var(--glass-line);flex-shrink:0;z-index:2}
+.zv-editor-title{min-width:0;flex:1}
+.zv-editor-title b{display:block;font-size:16px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.zv-editor-title small{display:block;font-size:11.5px;color:var(--text2);font-family:var(--mono)}
+.zv-editor-body{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:14px 16px 106px;display:flex;flex-direction:column;gap:12px;max-width:720px;width:100%;margin:0 auto}
+.zv-editor-foot{position:fixed;left:0;right:0;bottom:0;z-index:55;display:flex;gap:10px;padding:12px 16px calc(12px + env(safe-area-inset-bottom));background:var(--glass-bg);backdrop-filter:blur(20px) saturate(1.9);-webkit-backdrop-filter:blur(20px) saturate(1.9);border-top:1px solid var(--glass-line)}
+
+.zv-scope-tags{display:flex;flex-wrap:wrap;gap:7px}
+.zv-scope-tag{display:inline-flex;align-items:center;gap:6px;padding:6px 11px;border-radius:999px;background:var(--accent-soft);color:var(--accent);font-family:var(--mono);font-size:12px;font-weight:600;max-width:100%}
+.zv-scope-tag span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:210px}
+.zv-scope-tag b{font-style:normal;opacity:.85;font-size:14px;line-height:1}
+
+.zv-search-wrap{position:relative;display:flex;align-items:center}
+.zv-search{width:100%;padding:12px 38px 12px 14px;border-radius:var(--r-md);border:1px solid var(--line);background:var(--surface2);color:var(--text);font-size:14px;outline:none;transition:border-color .16s ease,box-shadow .16s ease}
+.zv-search:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.zv-search-clear{position:absolute;right:8px;width:26px;height:26px;border-radius:50%;background:var(--surface3);color:var(--text2);font-size:14px;display:none;place-items:center}
+.zv-search-clear.show{display:grid}
+
+.zv-list-meta{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 4px}
+.zv-link-btn{font-size:12.5px;font-weight:600;color:var(--accent);padding:4px 8px;border-radius:8px;background:var(--accent-soft)}
+.zv-app-list{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-lg);overflow:hidden;flex-shrink:0}
+.zv-app-row{width:100%;display:flex;align-items:center;gap:12px;padding:12px 14px;border-bottom:1px solid var(--line);text-align:left;background:transparent}
+.zv-app-row:last-child{border-bottom:0}
+.zv-app-row.on{background:var(--accent-soft)}
+.zv-app-ico{width:40px;height:40px;border-radius:11px;overflow:hidden;flex-shrink:0;position:relative;display:grid;place-items:center;font-size:16px;font-weight:700;color:#fff;background:linear-gradient(135deg,#3b82f6,#6366f1)}
+.zv-app-ico img{width:100%;height:100%;object-fit:cover;position:absolute;inset:0}
+.zv-app-meta{min-width:0;flex:1;display:flex;flex-direction:column;gap:2px}
+.zv-app-name{font-size:15px;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.zv-app-pkg{font-family:var(--mono);font-size:11.5px;color:var(--text2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.zv-check{width:22px;height:22px;border-radius:7px;border:2px solid var(--text2);flex-shrink:0;display:grid;place-items:center;color:#fff;font-size:13px;font-weight:800;opacity:.65}
+.zv-app-row.on .zv-check{background:var(--accent);border-color:var(--accent);opacity:1}
+
+.zv-row-item{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0;border-bottom:1px solid var(--line)}
+.zv-row-item:last-child{border-bottom:0;padding-bottom:2px}
+.zv-row-item:first-child{padding-top:2px}
+.zv-diag-pre{margin:10px 0 0;padding:12px;border-radius:12px;background:var(--surface2);border:1px solid var(--line);font-family:var(--mono);font-size:11px;line-height:1.5;white-space:pre-wrap;word-break:break-all;max-height:280px;overflow:auto;color:var(--text2)}
+.zv-row-txt{min-width:0;flex:1}
+.zv-row-txt b{display:block;font-size:14.5px;font-weight:600}
+.zv-row-txt small{display:block;font-size:12px;color:var(--text2);margin-top:2px}
+
+.zv-switch{width:48px;height:28px;border-radius:999px;background:var(--surface3);position:relative;flex-shrink:0;transition:background .18s}
+.zv-switch i{position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;background:#fff;transition:transform .18s;box-shadow:0 1px 3px rgba(0,0,0,.25)}
+.zv-switch.on{background:var(--accent)}
+.zv-switch.on i{transform:translateX(20px)}
+
+.zv-lang-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+.zv-kv{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 14px;border-radius:var(--r-md);background:var(--surface2);border:1px solid var(--line)}
+.zv-kv-info{min-width:0}
+.zv-kv-info small{display:block;font-size:11.5px;color:var(--text2)}
+.zv-kv-info b{display:block;font-size:15px;font-weight:700;font-family:var(--mono);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+.zv-footer{text-align:center;font-size:11.5px;color:var(--text3);padding:10px 16px 6px}
+
+.zv-tabs-wrap{position:fixed;left:0;right:0;bottom:calc(14px + env(safe-area-inset-bottom));z-index:30;display:flex;justify-content:center;padding:0 18px;pointer-events:none}
+.zv-tabs{pointer-events:auto;width:100%;max-width:420px;display:grid;grid-template-columns:repeat(4,1fr);padding:5px;border-radius:999px;background:var(--glass-bg);backdrop-filter:blur(20px) saturate(1.9);-webkit-backdrop-filter:blur(20px) saturate(1.9);border:1px solid var(--glass-line);box-shadow:var(--glass-shadow)}
+.zv-tab{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;height:52px;border-radius:999px;font-size:11px;font-weight:500;color:var(--text2);transition:background .18s,color .18s}
+.zv-tab .ico{position:relative;display:grid;place-items:center;width:24px;height:22px}
+.zv-tab .num{position:absolute;top:-5px;right:-9px;min-width:16px;height:16px;padding:0 4px;border-radius:999px;background:var(--accent);color:#fff;font-size:9.5px;font-weight:700;font-style:normal;display:grid;place-items:center;line-height:1}
+.zv-tab.on{background:var(--glass-active);color:var(--text);font-weight:600}
+
+.zv-toast{position:fixed;left:50%;bottom:calc(var(--tab-h) + 36px + env(safe-area-inset-bottom));transform:translateX(-50%) translateY(6px);z-index:90;background:#1e293b;color:#f8fafc;padding:10px 18px;border-radius:999px;font-size:13px;font-weight:600;box-shadow:0 8px 24px rgba(0,0,0,.35);white-space:nowrap;opacity:0;pointer-events:none;transition:opacity .2s ease,transform .2s ease}
+.zv-toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<div id="toast" class="zv-toast"></div>
+<script>
+(function () {
+  'use strict';
+
+  var MODDIR = window.ZLOADER_MODDIR || '/data/adb/modules/zloader_core';
+  var VARDIR = window.ZLOADER_VARDIR || '/data/adb/zloader-vector';
+  var BIN = MODDIR + '/bin/zloader';
+  var QQ_GROUP = '1136233660';
+  var AUTHOR = 'wangxin3531 / Mufanc';
+  var cbSeq = 0;
+
+  var SVG = {
+    refresh: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>',
+    back: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5"/><path d="M12 19l-7-7 7-7"/></svg>',
+    home: '<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"/></svg>',
+    scope: '<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></svg>',
+    tools: '<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>',
+    settings: '<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>',
+    cpu: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>',
+    layers: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>',
+    shield: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
+    apps: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="6" height="6" rx="1.5"/><rect x="14" y="4" width="6" height="6" rx="1.5"/><rect x="4" y="14" width="6" height="6" rx="1.5"/><rect x="14" y="14" width="6" height="6" rx="1.5"/></svg>',
+    unmount: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>'
+  };
+
+  var MOCK_DATA = {
+    meta: { moduleName: 'z-loader', version: 'v0.6.1-100-00000-release', versionCode: 601, author: AUTHOR, qqGroup: QQ_GROUP },
+    runtime: {
+      running: true, daemonPid: 1089, daemonProcName: 'ZLoader code', lifecycle: 'active',
+      counts: { core: 1, media: 2, app: 26, modules: 3 },
+      debug: { rssKb: 18432, p50Us: 112, p95Us: 340, crashCount: 0, quarantinedCount: 0, skipCount: 14, umountOk: 28 }
+    },
+    globalUmount: { mode: 'whitelist' },
+    umountScope: ['com.example.keep'],
+    debugVisible: false,
+    zygoteBlacklist: [],
+    flags: { use_uprobe: false, use_system_linker: false, no_self_unload: false, anon: true },
+    modules: [
+      { id: 'hma_oss_zygisk', name: 'HMA-OSS Zygisk', category: 'hma', source: 'auto', scopeEntries: ['uid:1000'], preset: ['uid:1000'], presetCount: 1 },
+      { id: 'oh_my_keymint', name: 'CustomMyKeymint', category: 'tee', source: 'manual', scopeEntries: ['com.oplus.engineermode'] },
+      { id: 'zaldsu_fusehide', name: 'ZALDSu FuseHide (Managed Bridge)', category: 'fusehide', source: 'manual', scopeEntries: ['com.android.providers.media.module', 'com.google.android.providers.media.module'] }
+    ],
+    apps: [
+      { pkg: 'com.android.providers.media.module', uid: 10275, label: '媒体存储', isSystem: true },
+      { pkg: 'com.google.android.providers.media.module', uid: 10276, label: 'Google 媒体存储', isSystem: true },
+      { pkg: 'com.oplus.engineermode', uid: 1000, label: '工程模式', isSystem: true },
+      { pkg: 'ai.x.grok', uid: 10393, label: 'Grok', isSystem: false },
+      { pkg: 'ai.x.grok.bot', uid: 10330, label: 'Grok Bot', isSystem: false },
+      { pkg: 'bin.mt.plus.canary', uid: 10319, label: 'MT 管理器', isSystem: false },
+      { pkg: 'com.tencent.mm', uid: 10288, label: '微信', isSystem: false },
+      { pkg: 'com.coolapk.market', uid: 10312, label: '酷安', isSystem: false },
+      { pkg: 'com.termux', uid: 10341, label: 'Termux', isSystem: false },
+      { pkg: 'android.ext.services', uid: 10190, label: 'Android 扩展服务', isSystem: true }
+    ]
+  };
+
+  var state = {
+    tab: 'overview',
+    theme: loadPref('zl.theme', 'dark'),
+    lang: loadPref('zl.lang', 'zh-CN'),
+    debugVisible: loadPref('zl.debug', '0') === '1',
+    data: JSON.parse(JSON.stringify(MOCK_DATA)),
+    editingModId: null,
+    editingUmount: false,
+    diagPreview: '',
+    draftEntries: [],
+    appFilter: 'all',
+    appQuery: '',
+    isMock: !(window.ksu && typeof window.ksu.exec === 'function')
+  };
+
+  var I18N = {
+    'zh-CN': {
+      tab_ov: '概览', tab_sc: '作用域', tab_tl: '工具', tab_st: '设置',
+      running: '运行中', stopped: '未运行', ov_title: '运行概览', ov_sub: '守护状态与当前作用域统计',
+      pid_lbl: '守护 PID', mod_on: '已启用模块', core: '核心系统', media: '媒体融合', app: '应用', app_total: '应用总数',
+      um_title: '全局卸载 (U)', um_sub: '切换后立即写入 umount 模式并热更新', um_off: '关闭', um_def: '默认', um_wl: '白名单',
+      dbg_title: '调试遥测', dbg_sub: '已在工具页开启详情显示',
+      mod_title: '模块作用域', mod_sub: '点击「作用域」进入独立编辑页面', btn_scope: '作用域', empty_scope: '暂未配置作用域',
+      tl_disp: '显示与维护', tl_ops: '作用域与热更新',
+      st_theme: '主题模式', th_sys: '跟随系统', th_light: '浅色', th_dark: '深色',
+      st_lang: '语言', st_about: '关于与交流', author: '作者', qq: 'QQ 讨论群', copy: '复制',
+      open_repo: '打开项目仓库', open_qq: '打开 QQ 群',
+      ed_covered: '已覆盖作用域', ed_clear: '清空', ed_empty: '当前未勾选任何作用域条目',
+      ed_search: '搜索应用名 / 包名 / UID...', ed_cancel: '取消', ed_save: '保存并热更新',
+      f_all: '全部', f_sel: '已选', f_sys: '系统', f_usr: '用户',
+      sel_filtered: '全选当前', no_match: '无匹配应用'
+    },
+    'zh-TW': {
+      tab_ov: '總覽', tab_sc: '作用域', tab_tl: '工具', tab_st: '設定',
+      running: '執行中', stopped: '未執行', ov_title: '執行總覽', ov_sub: '守護狀態與目前作用域統計',
+      pid_lbl: '守護 PID', mod_on: '已啟用模組', core: '核心系統', media: '媒體融合', app: '應用', app_total: '應用總數',
+      um_title: '全域卸載 (U)', um_sub: '切換後立即寫入 umount 模式並熱更新', um_off: '關閉', um_def: '預設', um_wl: '白名單',
+      dbg_title: '除錯遙測', dbg_sub: '已在工具頁開啟詳情顯示',
+      mod_title: '模組作用域', mod_sub: '點擊「作用域」進入獨立編輯頁面', btn_scope: '作用域', empty_scope: '暫未設定作用域',
+      tl_disp: '顯示與維護', tl_ops: '作用域與熱更新',
+      st_theme: '主題模式', th_sys: '跟隨系統', th_light: '淺色', th_dark: '深色',
+      st_lang: '語言', st_about: '關於與交流', author: '作者', qq: 'QQ 討論群', copy: '複製',
+      open_repo: '開啟專案倉庫', open_qq: '開啟 QQ 群',
+      ed_covered: '已覆蓋作用域', ed_clear: '清空', ed_empty: '目前未勾選任何作用域項目',
+      ed_search: '搜尋應用名 / 套件名 / UID...', ed_cancel: '取消', ed_save: '儲存並熱更新',
+      f_all: '全部', f_sel: '已選', f_sys: '系統', f_usr: '使用者',
+      sel_filtered: '全選目前', no_match: '無符合應用'
+    },
+    'en': {
+      tab_ov: 'Overview', tab_sc: 'Scopes', tab_tl: 'Tools', tab_st: 'Settings',
+      running: 'Active', stopped: 'Stopped', ov_title: 'Runtime Overview', ov_sub: 'Daemon state and active scope summary',
+      pid_lbl: 'Daemon PID', mod_on: 'Modules', core: 'Core', media: 'MediaFuse', app: 'Apps', app_total: 'Total Apps',
+      um_title: 'Global Umount (U)', um_sub: 'Applies umount mode immediately with hot reload', um_off: 'Off', um_def: 'Default', um_wl: 'Whitelist',
+      dbg_title: 'Debug Telemetry', dbg_sub: 'Enabled from Tools page',
+      mod_title: 'Module Scopes', mod_sub: 'Tap Scope to open the dedicated editor', btn_scope: 'Scope', empty_scope: 'No scope configured',
+      tl_disp: 'Display & Engine', tl_ops: 'Scopes & Hot Reload',
+      st_theme: 'Theme', th_sys: 'System', th_light: 'Light', th_dark: 'Dark',
+      st_lang: 'Language', st_about: 'About & Community', author: 'Author', qq: 'QQ Group', copy: 'Copy',
+      open_repo: 'Open Repository', open_qq: 'Open QQ Group',
+      ed_covered: 'Covered Scopes', ed_clear: 'Clear', ed_empty: 'No scope entries selected',
+      ed_search: 'Search label / package / UID...', ed_cancel: 'Cancel', ed_save: 'Save & Reload',
+      f_all: 'All', f_sel: 'Selected', f_sys: 'System', f_usr: 'User',
+      sel_filtered: 'Select all', no_match: 'No matching apps'
+    },
+    'ja': {
+      tab_ov: '概要', tab_sc: 'スコープ', tab_tl: 'ツール', tab_st: '設定',
+      running: '稼働中', stopped: '停止中', ov_title: '稼働概要', ov_sub: 'デーモン状態とスコープ集計',
+      pid_lbl: 'PID', mod_on: '有効モジュール', core: 'コア', media: 'メディア', app: 'アプリ', app_total: '総アプリ数',
+      um_title: '全体アンマウント (U)', um_sub: '切替後すぐに反映しホットリロードします', um_off: 'オフ', um_def: '標準', um_wl: 'ホワイトリスト',
+      dbg_title: 'デバッグテレメトリ', dbg_sub: 'ツール画面で詳細表示が有効です',
+      mod_title: 'モジュールスコープ', mod_sub: '「スコープ」で専用編集画面を開きます', btn_scope: 'スコープ', empty_scope: '未設定',
+      tl_disp: '表示とメンテナンス', tl_ops: 'スコープとリロード',
+      st_theme: 'テーマ', th_sys: 'システム', th_light: 'ライト', th_dark: 'ダーク',
+      st_lang: '言語', st_about: '情報とコミュニティ', author: '作者', qq: 'QQ グループ', copy: 'コピー',
+      open_repo: 'リポジトリを開く', open_qq: 'QQ グループを開く',
+      ed_covered: '適用済みスコープ', ed_clear: 'クリア', ed_empty: '選択されたスコープはありません',
+      ed_search: 'アプリ名 / パッケージ / UID...', ed_cancel: 'キャンセル', ed_save: '保存して反映',
+      f_all: 'すべて', f_sel: '選択済', f_sys: 'システム', f_usr: 'ユーザー',
+      sel_filtered: '表示中を全選択', no_match: '一致するアプリなし'
+    }
+  };
+  function tr(k) {
+    var d = I18N[state.lang] || I18N['zh-CN'];
+    return d[k] || I18N['zh-CN'][k] || k;
+  }
+
+  function loadPref(k, d) { try { var v = localStorage.getItem(k); return v !== null ? v : d; } catch (_) { return d; } }
+  function savePref(k, v) { try { localStorage.setItem(k, String(v)); } catch (_) {} }
+  function esc(s) { return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+
+  var toastTimer = null;
+  function toast(msg) {
+    var el = document.getElementById('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.classList.remove('show'); }, 2200);
+  }
+
+  function applyTheme() {
+    var t = state.theme;
+    if (t === 'system') {
+      t = (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark';
+    }
+    document.documentElement.dataset.theme = t;
+    document.documentElement.lang = state.lang;
+  }
+  if (window.matchMedia) {
+    try {
+      window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', function () {
+        if (state.theme === 'system') applyTheme();
+      });
+    } catch (_) {}
+  }
+
+  function execCmd(cmd) {
+    return new Promise(function (resolve) {
+      if (!window.ksu || typeof window.ksu.exec !== 'function') {
+        return resolve({ code: -1, out: '', err: 'mock' });
+      }
+      var done = false, name = '__zlCb' + (++cbSeq);
+      var timer = setTimeout(function () { finish(-2, '', 'timeout'); }, 6000);
+      function finish(c, o, e) {
+        if (done) return; done = true; clearTimeout(timer);
+        try { delete window[name]; } catch (_) {}
+        resolve({ code: c | 0, out: o || '', err: e || '' });
+      }
+      window[name] = finish;
+      try {
+        var ret = window.ksu.exec(cmd, '{}', name);
+        if (ret && typeof ret.then === 'function') {
+          ret.then(function (r) { finish(r && r.errno, r && r.stdout, r && r.stderr); }, function (er) { finish(-3, '', String(er)); });
+        }
+      } catch (err) { finish(-4, '', String(err)); }
+    });
+  }
+
+  function callApi(args) {
+    return execCmd('ZLOADER_VARDIR=' + VARDIR + ' ' + BIN + ' --webui-json ' + args);
+  }
+
+  function safeParse(s, fallback) { try { return JSON.parse(s); } catch (_) { return fallback; } }
+
+  function enrichAppLabels(apps) {
+    if (!window.ksu || typeof window.ksu.getPackagesInfo !== 'function' || !apps.length) return apps;
+    try {
+      var pkgs = apps.map(function (a) { return a.pkg; });
+      var raw = window.ksu.getPackagesInfo(JSON.stringify(pkgs));
+      var info = safeParse(raw, []);
+      var map = {};
+      if (Array.isArray(info)) {
+        info.forEach(function (it) { if (it && it.packageName && it.appLabel) map[it.packageName] = it.appLabel; });
+      }
+      return apps.map(function (a) {
+        var lbl = (a.label && a.label !== a.pkg) ? a.label : (map[a.pkg] || a.label || a.pkg);
+        return Object.assign({}, a, { label: lbl });
+      });
+    } catch (_) { return apps; }
+  }
+
+  async function refreshData() {
+    if (state.isMock) { toast('演示模式：已刷新'); render(); return; }
+    var res = await Promise.all([callApi('status'), callApi('modules'), callApi('apps'), callApi('umount-scope')]);
+    var st = safeParse(res[0].out, {});
+    var md = safeParse(res[1].out, {});
+    var ap = safeParse(res[2].out, {});
+    var um = safeParse(res[3].out, {});
+    if (st && st.ok !== undefined) {
+      state.data.meta = Object.assign({}, state.data.meta, st.meta || {});
+      if (st.version) state.data.meta.version = st.version;
+      state.data.runtime = {
+        running: (st.pid || 0) > 0,
+        daemonPid: st.pid || 0,
+        daemonProcName: (st.runtime && st.runtime.daemonProcName) || 'ZLoader code',
+        lifecycle: st.lifecycle || 'active',
+        counts: {
+          core: (st.zones && st.zones.core) || 0,
+          media: (st.zones && st.zones.media) || 0,
+          app: (st.zones && st.zones.app) || 0,
+          modules: (md.modules && md.modules.length) || 0
+        },
+        debug: {
+          rssKb: st.rss_kb || 0, p50Us: st.inject_p50_us || 0, p95Us: st.inject_p95_us || 0,
+          crashCount: st.crash_count || 0, quarantinedCount: st.quarantined_count || 0,
+          skipCount: (st.native_skip || 0) + (st.uid1000_skip || 0), umountOk: st.umount_ok || 0
+        }
+      };
+      if (st.flags) state.data.flags = Object.assign({}, state.data.flags, st.flags);
+      state.data.zygoteBlacklist = Array.isArray(st.zygoteBlacklist) ? st.zygoteBlacklist : [];
+      if (st.globalUmount && st.globalUmount.mode) state.data.globalUmount.mode = st.globalUmount.mode;
+      if (Array.isArray(st.umountScopeEntries)) state.data.umountScope = st.umountScopeEntries.slice();
+    }
+    if (um && Array.isArray(um.entries)) state.data.umountScope = um.entries.slice();
+    if (Array.isArray(md.modules)) {
+      state.data.modules = md.modules.map(function (m) {
+        var preset = Array.isArray(m.preset) ? m.preset.slice() : [];
+        return {
+          id: m.id, name: m.name || m.id,
+          category: m.category || guessCat(m.id, m.entries || []),
+          source: m.source || 'manual',
+          scopeEntries: Array.isArray(m.entries) ? m.entries : (Array.isArray(m.scopeEntries) ? m.scopeEntries : []),
+          preset: preset,
+          presetCount: preset.length || m.presetCount || 0
+        };
+      });
+    }
+    if (Array.isArray(ap.apps)) {
+      state.data.apps = enrichAppLabels(ap.apps.map(function (a) {
+        return { pkg: a.pkg, uid: a.uid || 0, label: a.label || a.pkg, isSystem: !!(a.system || a.isSystem) };
+      }));
+    }
+    toast('已同步最新状态');
+    render();
+  }
+
+  function guessCat(id, entries) {
+    var l = String(id || '').toLowerCase();
+    if (l.indexOf('fusehide') >= 0 || entries.some(function (e) { return e.indexOf('providers.media.module') >= 0; })) return 'fusehide';
+    if (l.indexOf('hma') >= 0 || l.indexOf('hidemyapp') >= 0) return 'hma';
+    if (l.indexOf('keymint') >= 0 || l.indexOf('tricky') >= 0 || l.indexOf('tee') >= 0) return 'tee';
+    if (entries.indexOf('uid:1000') >= 0) return 'core';
+    return 'app';
+  }
+  function catLabel(c) { return { tee: 'TEE', hma: 'HMA', fusehide: 'FuseHide', core: '核心', app: '应用' }[c] || '应用'; }
+  function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
+  function copyText(txt, label) {
+    var done = '已复制' + (label ? '：' + label : '：' + txt);
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt).then(function () { toast(done); }, function () { fallbackCopy(txt, done); });
+    } else fallbackCopy(txt, done);
+  }
+  function fallbackCopy(txt, done) {
+    var ta = document.createElement('textarea'); ta.value = txt; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); toast(done || ('已复制：' + txt)); } catch (_) { toast('复制失败'); }
+    document.body.removeChild(ta);
+  }
+  function echoResult(res, okMsg) {
+    var t = state.isMock ? '' : (((res && (res.out || res.err)) || '').trim());
+    if (!t) t = okMsg;
+    return t.length > 180 ? t.slice(-180) : t;
+  }
+
+  function renderTopBar() {
+    var titleMap = { overview: 'z-loader', scope: tr('tab_sc'), tools: tr('tab_tl'), settings: tr('tab_st') };
+    return '<header class="zv-topbar">' +
+      '<h1 class="zv-page-title">' + esc(titleMap[state.tab] || 'z-loader') + '</h1>' +
+      '<button class="zv-icon-btn" data-act="refresh" aria-label="refresh">' + SVG.refresh + '</button>' +
+    '</header>';
+  }
+
+  function renderOverview() {
+    var rt = state.data.runtime, c = rt.counts, um = state.data.globalUmount.mode;
+    var checkSvg = rt.running
+      ? '<svg class="zv-hero-wm" viewBox="0 0 100 100" fill="none"><circle cx="50" cy="50" r="42" stroke="currentColor" stroke-width="7"/><path d="M31 51l13 13 26-28" stroke="currentColor" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+      : '<svg class="zv-hero-wm" viewBox="0 0 100 100" fill="none"><circle cx="50" cy="50" r="42" stroke="currentColor" stroke-width="7"/><path d="M35 35l30 30M65 35L35 65" stroke="currentColor" stroke-width="8" stroke-linecap="round"/></svg>';
+
+    var h = '<section class="zv-hero-card' + (rt.running ? '' : ' bad') + '">' +
+      '<div><h2>' + tr(rt.running ? 'running' : 'stopped') + '</h2><div class="ver">' + esc(state.data.meta.version) + '</div></div>' +
+      '<div class="api">v' + esc(state.data.meta.versionCode) + '</div>' + checkSvg +
+    '</section>';
+
+    function infoRow(ico, title, sub) {
+      return '<div class="zv-info-row"><div class="zv-info-ico">' + ico + '</div><div class="zv-info-txt"><b>' + title + '</b><small>' + esc(sub) + '</small></div></div>';
+    }
+
+    h += '<section class="zv-card group">' +
+      infoRow(SVG.cpu, tr('pid_lbl') + ' · ' + rt.daemonProcName, String(rt.daemonPid)) +
+      infoRow(SVG.layers, tr('mod_on'), c.modules + ' 个活跃模块') +
+      infoRow(SVG.shield, tr('core') + ' / ' + tr('media') + ' / ' + tr('app'), c.core + ' / ' + c.media + ' / ' + c.app) +
+    '</section>';
+
+    h += '<section class="zv-card group">' +
+      infoRow(SVG.apps, tr('app_total'), state.data.apps.length + ' 个已扫描应用') +
+      infoRow(SVG.unmount, tr('um_title'), tr(um === 'off' ? 'um_off' : um === 'default' ? 'um_def' : 'um_wl')) +
+    '</section>';
+
+    h += '<section class="zv-card">' +
+      '<div><div class="zv-card-title">' + tr('um_title') + '</div><div class="zv-card-sub">' + tr('um_sub') + '</div></div>' +
+      '<div class="zv-seg">' +
+        [['off', 'um_off'], ['default', 'um_def'], ['whitelist', 'um_wl']].map(function (p) {
+          return '<button class="zv-seg-btn' + (um === p[0] ? ' on' : '') + '" data-act="umount" data-mode="' + p[0] + '">' + tr(p[1]) + '</button>';
+        }).join('') +
+      '</div></section>';
+
+    if (state.debugVisible) {
+      var d = rt.debug;
+      h += '<section class="zv-card">' +
+        '<div class="zv-card-hd"><div><div class="zv-card-title">' + tr('dbg_title') + '</div><div class="zv-card-sub">' + tr('dbg_sub') + '</div></div></div>' +
+        '<div class="zv-stat-grid">' +
+          '<div class="zv-stat"><div class="zv-stat-num">' + (d.rssKb / 1024).toFixed(1) + 'M</div><div class="zv-stat-lbl">RSS</div></div>' +
+          '<div class="zv-stat"><div class="zv-stat-num">' + d.p50Us + '/' + d.p95Us + '</div><div class="zv-stat-lbl">P50/P95 (µs)</div></div>' +
+          '<div class="zv-stat"><div class="zv-stat-num">' + d.crashCount + ' / ' + d.quarantinedCount + '</div><div class="zv-stat-lbl">Crash / Quar</div></div>' +
+          '<div class="zv-stat"><div class="zv-stat-num">' + d.skipCount + ' / ' + d.umountOk + '</div><div class="zv-stat-lbl">Skip / Umount</div></div>' +
+        '</div></section>';
+    }
+    return h;
+  }
+
+  function renderModules() {
+    var mods = state.data.modules;
+    var ums = state.data.umountScope || [];
+    var umChips = ums.length
+      ? ums.slice(0, 3).map(function (e) { return '<span class="zv-preview-chip">' + esc(e) + '</span>'; }).join('') +
+        (ums.length > 3 ? '<span class="zv-preview-chip">+' + (ums.length - 3) + '</span>' : '')
+      : '<span class="zv-preview-chip">' + tr('empty_scope') + '</span>';
+    var h = '<section class="zv-card"><div class="zv-card-hd"><div><div class="zv-card-title">' + tr('mod_title') + '</div><div class="zv-card-sub">' + tr('mod_sub') + '</div></div></div></section>';
+    h += '<div class="zv-mod-list">' +
+      '<div class="zv-mod-card"><div class="zv-mod-top"><div class="zv-mod-info">' +
+        '<div class="zv-mod-name">' + tr('um_title') + '</div>' +
+        '<div class="zv-mod-id">umount_scope.list · ' + ums.length + '</div>' +
+        '<div class="zv-badges"><span class="zv-badge core">' + tr('um_wl') + '</span><span class="zv-badge cnt">' + ums.length + '</span></div></div>' +
+        '<button class="zv-btn pri" data-act="open-umount">' + tr('btn_scope') + '</button></div>' +
+        '<div class="zv-preview-chips">' + umChips + '</div></div>';
+    mods.forEach(function (m) {
+      var chips = m.scopeEntries.length
+        ? m.scopeEntries.slice(0, 3).map(function (e) { return '<span class="zv-preview-chip">' + esc(e) + '</span>'; }).join('') +
+          (m.scopeEntries.length > 3 ? '<span class="zv-preview-chip">+' + (m.scopeEntries.length - 3) + '</span>' : '')
+        : '<span class="zv-preview-chip">' + tr('empty_scope') + '</span>';
+      h += '<div class="zv-mod-card">' +
+        '<div class="zv-mod-top">' +
+          '<div class="zv-mod-info"><div class="zv-mod-name">' + esc(m.name) + '</div><div class="zv-mod-id">' + esc(m.id) + ' · ' + esc(m.source) + '</div>' +
+          '<div class="zv-badges"><span class="zv-badge ' + esc(m.category) + '">' + catLabel(m.category) + '</span><span class="zv-badge cnt">' + m.scopeEntries.length + '</span></div></div>' +
+          '<button class="zv-btn pri" data-act="open-scope" data-id="' + esc(m.id) + '">' + tr('btn_scope') + '</button>' +
+        '</div>' +
+        '<div class="zv-preview-chips">' + chips + '</div></div>';
+    });
+    h += '</div>';
+    return h;
+  }
+
+  function renderTools() {
+    var f = state.data.flags;
+    function sw(key, title, desc, val) {
+      return '<div class="zv-row-item"><div class="zv-row-txt"><b>' + title + '</b><small>' + desc + '</small></div>' +
+        '<button class="zv-switch' + (val ? ' on' : '') + '" data-act="toggle-flag" data-key="' + key + '"><i></i></button></div>';
+    }
+    return '<section class="zv-card"><div class="zv-card-title">' + tr('tl_disp') + '</div>' +
+      sw('debugVisible', '显示调试详情', '开启后在总览页展示 RSS、注入耗时与遥测数据', state.debugVisible) +
+      sw('use_uprobe', '换挡（强制 Uprobe）', '异常内核环境下切换为 Uprobe 挂钩档位', f.use_uprobe) +
+      sw('use_system_linker', '换加载器（系统 Linker）', '遇特殊兼容问题时回退到系统动态链接器', f.use_system_linker) +
+      sw('no_self_unload', '禁止自卸载（no_self_unload）', '保持模块常驻，禁止卸载后自动解除注入', f.no_self_unload) +
+      sw('anon', '匿名内存映射', '降低模块映射在内存中的可见特征', f.anon) +
+    '</section>' +
+    '<section class="zv-card"><div class="zv-card-title">副 Zygote 黑名单</div>' +
+      ['zygote_ocomp', 'usap64', 'usap32'].map(function (nm) {
+        var on = (state.data.zygoteBlacklist || []).indexOf(nm) >= 0;
+        return '<div class="zv-row-item"><div class="zv-row-txt"><b>' + nm + '</b><small>按需跳过该副 Zygote，避免 RMX5060 等 ColorOS/RealmeUI 机型误注</small></div>' +
+          '<button class="zv-switch' + (on ? ' on' : '') + '" data-act="toggle-zblack" data-name="' + nm + '"><i></i></button></div>';
+      }).join('') +
+    '</section>' +
+    '<section class="zv-card"><div class="zv-card-title">' + tr('tl_ops') + '</div>' +
+      '<div class="zv-row-item"><div class="zv-row-txt"><b>识别并同步其他模块作用域</b><small>调用 zl_scope_sync 扫描模块并写入白名单</small></div><button class="zv-btn pri" data-act="sync-scope">同步</button></div>' +
+      '<div class="zv-row-item"><div class="zv-row-txt"><b>零中断热更新（软重载）</b><small>向守护发送 SIGUSR1 刷新配置，不重启服务</small></div><button class="zv-btn" data-act="soft-reload">重载</button></div>' +
+      '<div class="zv-row-item"><div class="zv-row-txt"><b>日志轮转</b><small>调用 zloader --rotate-logs 立即轮转运行日志</small></div><button class="zv-btn" data-act="rotate-logs">轮转</button></div>' +
+      '<div class="zv-row-item"><div class="zv-row-txt"><b>修复早启动漏注 / 解除熔断</b><small>清理早启动漏注与隔离残留标记，并解除熔断状态</small></div><button class="zv-btn" data-act="repair-early-boot">修复</button></div>' +
+      '<div class="zv-row-item"><div class="zv-row-txt"><b>生成诊断摘要</b><small>调用 zloader --diag 导出当前状态快照并回显</small></div><button class="zv-btn" data-act="diag">导出</button></div>' +
+    '</section>' +
+    (state.diagPreview
+      ? '<section class="zv-card"><div class="zv-card-hd"><div class="zv-card-title">诊断摘要回显（最近 1800 字符）</div>' +
+        '<button class="zv-btn pri" data-act="copy-diag">一键复制</button></div>' +
+        '<pre class="zv-diag-pre">' + esc(state.diagPreview) + '</pre></section>'
+      : '');
+  }
+
+  function renderSettings() {
+    return '<section class="zv-card"><div class="zv-card-title">' + tr('st_theme') + '</div>' +
+      '<div class="zv-seg">' +
+        [['system', 'th_sys'], ['light', 'th_light'], ['dark', 'th_dark']].map(function (p) {
+          return '<button class="zv-seg-btn' + (state.theme === p[0] ? ' on' : '') + '" data-act="theme" data-val="' + p[0] + '">' + tr(p[1]) + '</button>';
+        }).join('') +
+      '</div></section>' +
+    '<section class="zv-card"><div class="zv-card-title">' + tr('st_lang') + '</div>' +
+      '<div class="zv-lang-grid">' +
+        ['zh-CN|中文（简体）', 'zh-TW|中文（繁體）', 'en|English', 'ja|日本語'].map(function (p) {
+          var s = p.split('|'); return '<button class="zv-btn' + (state.lang === s[0] ? ' pri' : '') + '" data-act="lang" data-val="' + s[0] + '">' + s[1] + '</button>';
+        }).join('') +
+      '</div></section>' +
+    '<section class="zv-card"><div class="zv-card-title">' + tr('st_about') + '</div>' +
+      '<div class="zv-kv"><div class="zv-kv-info"><small>' + tr('author') + '</small><b>' + esc(AUTHOR) + '</b></div><button class="zv-btn" data-act="copy" data-val="' + esc(AUTHOR) + '">' + tr('copy') + '</button></div>' +
+      '<div class="zv-kv"><div class="zv-kv-info"><small>' + tr('qq') + '</small><b>' + QQ_GROUP + '</b></div><button class="zv-btn" data-act="copy" data-val="' + QQ_GROUP + '">' + tr('copy') + '</button></div>' +
+      '<div class="zv-seg cols2"><button class="zv-btn full" data-act="open-repo">' + tr('open_repo') + '</button><button class="zv-btn pri full" data-act="open-qq">' + tr('open_qq') + '</button></div>' +
+      '<div class="zv-hero-meta" style="text-align:center;margin-top:2px">' + esc(state.data.meta.version) + ' · v' + esc(state.data.meta.versionCode) + '</div>' +
+    '</section>';
+  }
+
+  function getFilteredApps() {
+    var q = state.appQuery.trim().toLowerCase();
+    return state.data.apps.filter(function (a) {
+      var sel = state.draftEntries.indexOf(a.pkg) >= 0;
+      if (state.appFilter === 'selected' && !sel) return false;
+      if (state.appFilter === 'system' && !a.isSystem) return false;
+      if (state.appFilter === 'user' && a.isSystem) return false;
+      if (!q) return true;
+      return (a.label || '').toLowerCase().indexOf(q) >= 0 || a.pkg.toLowerCase().indexOf(q) >= 0 || String(a.uid).indexOf(q) >= 0;
+    });
+  }
+
+  function buildAppRowsHtml(filtered) {
+    if (!filtered.length) return '<div style="padding:28px;text-align:center;color:var(--text2)">' + tr('no_match') + '</div>';
+    var MAX_ROWS = 200;
+    var slice = filtered.length > MAX_ROWS ? filtered.slice(0, MAX_ROWS) : filtered;
+    var html = slice.map(function (a) {
+      var on = state.draftEntries.indexOf(a.pkg) >= 0;
+      var ch = (a.label || a.pkg).charAt(0).toUpperCase();
+      var hue = hueFor(a.pkg);
+      var iconUrl = 'ksu://icon/' + a.pkg;
+      return '<button class="zv-app-row' + (on ? ' on' : '') + '" data-act="toggle-entry" data-entry="' + esc(a.pkg) + '">' +
+        '<div class="zv-app-ico" style="background:hsl(' + hue + ',62%,46%)">' + esc(ch) +
+          '<img src="' + esc(iconUrl) + '" loading="lazy" alt="" onerror="this.style.display=\'none\'">' +
+        '</div>' +
+        '<div class="zv-app-meta"><div class="zv-app-name">' + esc(a.label || a.pkg) + '</div><div class="zv-app-pkg">' + esc(a.pkg) + ' · UID ' + a.uid + '</div></div>' +
+        '<div class="zv-check">' + (on ? '✓' : '') + '</div></button>';
+    }).join('');
+    if (filtered.length > MAX_ROWS) {
+      html += '<div style="padding:14px;text-align:center;font-size:12px;color:var(--text2)">已显示前 ' + MAX_ROWS + ' / ' + filtered.length + ' 项，输入关键词可精确定位</div>';
+    }
+    return html;
+  }
+
+  function updateScopeList() {
+    var filtered = getFilteredApps();
+    var listEl = document.getElementById('zv-app-list');
+    var metaEl = document.getElementById('zv-match-count');
+    var clrEl = document.getElementById('zv-search-clear');
+    if (listEl) listEl.innerHTML = buildAppRowsHtml(filtered);
+    if (metaEl) metaEl.textContent = filtered.length + ' / ' + state.data.apps.length;
+    if (clrEl) clrEl.classList.toggle('show', state.appQuery.length > 0);
+  }
+
+  function renderScopeEditor() {
+    var isUm = state.editingUmount;
+    var mod = isUm ? { id: 'umount_scope.list', name: tr('um_title'), category: 'core', preset: [] }
+      : state.data.modules.find(function (m) { return m.id === state.editingModId; });
+    if (!mod) return '';
+    var filtered = getFilteredApps();
+    var presetBtn = (!isUm && mod.preset && mod.preset.length > 0)
+      ? '<button class="zv-btn" data-act="apply-preset">套用推荐预设</button>' : '';
+
+    var tags = state.draftEntries.length
+      ? state.draftEntries.map(function (e) {
+          return '<button class="zv-scope-tag" data-act="toggle-entry" data-entry="' + esc(e) + '"><span>' + esc(e) + '</span><b>×</b></button>';
+        }).join('')
+      : '<div class="zv-card-sub">' + tr('ed_empty') + '</div>';
+
+    return '<div class="zv-editor">' +
+      '<div class="zv-editor-hd">' +
+        '<button class="zv-icon-btn" data-act="close-scope" aria-label="back">' + SVG.back + '</button>' +
+        '<div class="zv-editor-title"><b>' + esc(mod.name) + '</b><small>' + esc(mod.id) + ' · ' + state.draftEntries.length + '</small></div>' +
+        '<span class="zv-badge ' + esc(mod.category) + '">' + catLabel(mod.category) + '</span>' +
+      '</div>' +
+      '<div class="zv-editor-body">' +
+        '<section class="zv-card"><div class="zv-card-hd"><div class="zv-card-title">' + tr('ed_covered') + '</div>' +
+          '<div style="display:flex;gap:6px">' + presetBtn +
+          (state.draftEntries.length ? '<button class="zv-btn danger" data-act="clear-scope">' + tr('ed_clear') + '</button>' : '') +
+          '</div></div><div class="zv-scope-tags">' + tags + '</div></section>' +
+        '<div class="zv-search-wrap">' +
+          '<input id="zv-search" class="zv-search" type="search" placeholder="' + tr('ed_search') + '" value="' + esc(state.appQuery) + '">' +
+          '<button id="zv-search-clear" class="zv-search-clear' + (state.appQuery ? ' show' : '') + '" data-act="clear-search" aria-label="clear">×</button>' +
+        '</div>' +
+        '<div class="zv-seg cols4">' +
+          [['all', 'f_all'], ['selected', 'f_sel'], ['system', 'f_sys'], ['user', 'f_usr']].map(function (p) {
+            return '<button class="zv-seg-btn' + (state.appFilter === p[0] ? ' on' : '') + '" data-act="filter" data-val="' + p[0] + '">' + tr(p[1]) + '</button>';
+          }).join('') +
+        '</div>' +
+        '<div class="zv-list-meta">' +
+          '<span id="zv-match-count" class="zv-card-sub">' + filtered.length + ' / ' + state.data.apps.length + '</span>' +
+          '<button class="zv-link-btn" data-act="select-filtered">' + tr('sel_filtered') + '</button>' +
+        '</div>' +
+        '<div id="zv-app-list" class="zv-app-list">' + buildAppRowsHtml(filtered) + '</div>' +
+      '</div>' +
+      '<div class="zv-editor-foot">' +
+        '<button class="zv-btn" style="flex:1" data-act="close-scope">' + tr('ed_cancel') + '</button>' +
+        '<button class="zv-btn pri" style="flex:2" data-act="save-scope">' + tr('ed_save') + '</button>' +
+      '</div></div>';
+  }
+
+  function render() {
+    applyTheme();
+    var body = state.tab === 'overview' ? renderOverview()
+      : state.tab === 'scope' ? renderModules()
+      : state.tab === 'tools' ? renderTools()
+      : renderSettings();
+
+    var modCount = (state.data.modules && state.data.modules.length) || 0;
+    var tabs = [['overview', SVG.home, 'tab_ov'], ['scope', SVG.scope, 'tab_sc'], ['tools', SVG.tools, 'tab_tl'], ['settings', SVG.settings, 'tab_st']].map(function (t) {
+      var badge = (t[0] === 'scope' && modCount > 0) ? '<i class="num">' + modCount + '</i>' : '';
+      return '<button class="zv-tab' + (state.tab === t[0] ? ' on' : '') + '" data-act="tab" data-tab="' + t[0] + '"><span class="ico">' + t[1] + badge + '</span>' + tr(t[2]) + '</button>';
+    }).join('');
+
+    document.getElementById('root').innerHTML =
+      '<div class="zv-shell">' + renderTopBar() +
+        '<main class="zv-main">' + body + '<div class="zv-footer">z-loader · ZLoader-Vega</div></main>' +
+        '<div class="zv-tabs-wrap"><nav class="zv-tabs">' + tabs + '</nav></div>' +
+      '</div>' + ((state.editingModId || state.editingUmount) ? renderScopeEditor() : '');
+  }
+
+  document.addEventListener('click', async function (ev) {
+    var el = ev.target.closest ? ev.target.closest('[data-act]') : null;
+    if (!el) return;
+    var act = el.dataset.act;
+
+    if (act === 'tab') { state.tab = el.dataset.tab; render(); }
+    else if (act === 'refresh') { await refreshData(); }
+    else if (act === 'theme') { state.theme = el.dataset.val; savePref('zl.theme', state.theme); render(); }
+    else if (act === 'lang') { state.lang = el.dataset.val; savePref('zl.lang', state.lang); toast('语言已切换'); render(); }
+    else if (act === 'copy') { copyText(el.dataset.val); }
+    else if (act === 'open-qq') {
+      var uri = 'mqqapi://card/show_pslcard?src_type=internal&version=1&uin=' + QQ_GROUP + '&card_type=group&source=qrcode';
+      if (!state.isMock) await execCmd("am start -a android.intent.action.VIEW -d '" + uri + "'");
+      copyText(QQ_GROUP);
+    }
+    else if (act === 'open-repo') {
+      var u = 'ht' + 'tps://github.com/wangxin3531/ZLoader-Vega';
+      if (!state.isMock) await execCmd("am start -a android.intent.action.VIEW -d '" + u + "'");
+      else toast('已触发打开项目仓库');
+    }
+    else if (act === 'umount') {
+      state.data.globalUmount.mode = el.dataset.mode;
+      if (!state.isMock) await callApi('set-global-umount ' + el.dataset.mode);
+      toast('全局卸载已切换：' + el.dataset.mode); render();
+    }
+    else if (act === 'open-scope') {
+      var m = state.data.modules.find(function (x) { return x.id === el.dataset.id; });
+      if (!m) return;
+      state.editingUmount = false;
+      state.editingModId = m.id;
+      state.draftEntries = m.scopeEntries.slice();
+      state.appFilter = 'all'; state.appQuery = '';
+      render();
+    }
+    else if (act === 'open-umount') {
+      state.editingModId = null;
+      state.editingUmount = true;
+      state.draftEntries = (state.data.umountScope || []).slice();
+      state.appFilter = 'all'; state.appQuery = '';
+      render();
+    }
+    else if (act === 'close-scope') { state.editingModId = null; state.editingUmount = false; render(); }
+    else if (act === 'apply-preset') {
+      var pm = state.data.modules.find(function (x) { return x.id === state.editingModId; });
+      if (!pm || !pm.preset || !pm.preset.length) return;
+      state.draftEntries = pm.preset.slice();
+      toast('已套用推荐预设，保存后生效'); render();
+    }
+    else if (act === 'clear-scope') { state.draftEntries = []; render(); }
+    else if (act === 'clear-search') {
+      state.appQuery = '';
+      var si = document.getElementById('zv-search');
+      if (si) { si.value = ''; si.focus(); }
+      updateScopeList();
+    }
+    else if (act === 'select-filtered') {
+      getFilteredApps().forEach(function (a) {
+        if (state.draftEntries.indexOf(a.pkg) < 0) state.draftEntries.push(a.pkg);
+      });
+      toast('已添加当前匹配应用');
+      render();
+    }
+    else if (act === 'filter') { state.appFilter = el.dataset.val; render(); }
+    else if (act === 'toggle-entry') {
+      var entry = el.dataset.entry, idx = state.draftEntries.indexOf(entry);
+      if (idx >= 0) state.draftEntries.splice(idx, 1); else state.draftEntries.push(entry);
+      render();
+    }
+    else if (act === 'save-scope') {
+      if (state.editingUmount) {
+        state.data.umountScope = state.draftEntries.slice();
+        if (!state.isMock) {
+          var upayload = JSON.stringify({ entries: state.data.umountScope }).replace(/'/g, '');
+          await callApi("set-umount-scope '" + upayload + "'");
+        }
+        state.editingUmount = false;
+        toast('全局卸载白名单已保存并热更新'); render();
+        return;
+      }
+      var mod = state.data.modules.find(function (x) { return x.id === state.editingModId; });
+      if (!mod) return;
+      mod.scopeEntries = state.draftEntries.slice();
+      if (!state.isMock) {
+        var payload = JSON.stringify({ entries: mod.scopeEntries }).replace(/'/g, '');
+        await callApi('set-scope ' + mod.id + " '" + payload + "'");
+      }
+      state.editingModId = null;
+      toast('作用域已保存并热更新'); render();
+    }
+    else if (act === 'toggle-flag') {
+      var k = el.dataset.key;
+      if (k === 'debugVisible') {
+        state.debugVisible = !state.debugVisible; savePref('zl.debug', state.debugVisible ? '1' : '0');
+        toast(state.debugVisible ? '已开启总览调试详情' : '已隐藏总览调试详情');
+      } else {
+        state.data.flags[k] = !state.data.flags[k];
+        if (!state.isMock) await callApi('set-flag ' + k + ' ' + (state.data.flags[k] ? 'on' : 'off'));
+        toast(k + ' 已' + (state.data.flags[k] ? '开启' : '关闭'));
+      }
+      render();
+    }
+    else if (act === 'toggle-zblack') {
+      var zn = el.dataset.name;
+      var zl = state.data.zygoteBlacklist || (state.data.zygoteBlacklist = []);
+      var zi = zl.indexOf(zn);
+      if (zi >= 0) zl.splice(zi, 1); else zl.push(zn);
+      if (!state.isMock) await callApi('set-zygote-blacklist ' + zn + ' ' + (zi < 0 ? 'on' : 'off'));
+      toast(zn + ' 副 Zygote 跳过已' + (zi < 0 ? '开启' : '关闭'));
+      render();
+    }
+    else if (act === 'sync-scope') {
+      if (!state.isMock) await execCmd(MODDIR + '/bin/zl_scope_sync');
+      toast('已完成作用域扫描与同步'); if (!state.isMock) await refreshData();
+    }
+    else if (act === 'soft-reload') {
+      var sr = state.isMock ? { code: 0, out: '' } : await execCmd(MODDIR + '/bin/reload_zloader.sh --soft');
+      toast(echoResult(sr, '已触发零中断软重载'));
+    }
+    else if (act === 'rotate-logs') {
+      var rr = state.isMock ? { code: 0, out: '' } : await execCmd('ZLOADER_VARDIR=' + VARDIR + ' ' + BIN + ' --rotate-logs');
+      toast(echoResult(rr, '日志轮转完成'));
+    }
+    else if (act === 'repair-early-boot') {
+      if (state.isMock) { toast('已修复早启动漏注并解除熔断'); }
+      else {
+        var rp = await callApi('repair-early-boot');
+        var rj = safeParse(rp.out, {});
+        toast((rj && rj.ok) ? ('已修复早启动漏注并解除熔断（清理 ' + (rj.repaired || 0) + ' 项）') : echoResult(rp, '修复失败'));
+      }
+    }
+    else if (act === 'diag') {
+      var dres = state.isMock ? { code: 0, out: 'DIAG_SUM|mock\nDIAG_OK|/data/adb/zloader-vector/diag/mock.txt' }
+        : await execCmd('ZLOADER_VARDIR=' + VARDIR + ' ' + BIN + ' --diag');
+      var dout = ((dres && (dres.out || dres.err)) || '').trim();
+      state.diagPreview = (dout || 'DIAG_FAIL|no output').slice(-1800);
+      toast('诊断摘要已生成'); render();
+    }
+    else if (act === 'copy-diag') {
+      if (state.diagPreview) copyText(state.diagPreview, '诊断摘要');
+    }
+  });
+
+  document.addEventListener('input', function (ev) {
+    if (ev.target && ev.target.id === 'zv-search') {
+      state.appQuery = ev.target.value;
+      updateScopeList();
+    }
+  });
+
+  render();
+  if (!state.isMock) refreshData();
+})();
+</script>
+</body>
+</html>

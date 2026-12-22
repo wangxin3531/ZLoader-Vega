@@ -1,4 +1,16 @@
 
+/// vega101 W2：进入目标 App 前的 FD 清理计划（纯函数）。
+/// stdin/stdout/stderr 与模块显式列入 `exempt_fds` 的 FD 必须保留；
+/// 其余内部临时 FD（例如未及时 close 的 memfd）一律列入关闭列表。
+/// 生产路径中 companion 控制通道由 after_specialize 封口关闭，memfd 在映射后立即 close。
+pub fn planned_internal_fds_to_close(open_internal: &[i32], exempt_fds: &[i32]) -> Vec<i32> {
+    open_internal
+        .iter()
+        .copied()
+        .filter(|fd| *fd > 2 && !exempt_fds.contains(fd))
+        .collect()
+}
+
 // 禁止在注入窗口读取目标进程 /proc/<pid>/ns/*：首次 lookup 会触发
 // proc_ns_instantiate()/proc_pid_make_inode() 提前实例化并写入 i_ctime。
 
@@ -37,7 +49,10 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
     // v0.4.9：Name/PPid 都从这一份 status 里取，不再额外读 comm 与 stat。
     let (comm, parent) = parse_proc_status_meta(&status);
     let parent_comm = parent.map(proc_comm).unwrap_or_default();
-    let nested = common::zygote::is_nested_zygote_comm(&comm)
+    let blacklisted = crate::monitor::is_zygote_blacklisted_name(&comm)
+        || crate::monitor::is_zygote_blacklisted_name(&parent_comm);
+    let nested = blacklisted
+        || common::zygote::is_nested_zygote_comm(&comm)
         || common::zygote::is_nested_zygote_comm(&parent_comm);
     // app_zygote 运行在宿主 App 的普通 UID 下（如 10335 / 10400），
     // 不能靠 is_isolated_app 识别；停点处 Groups 为空是 child zygote 的
@@ -386,4 +401,16 @@ pub fn handle_native_exec(pid: i32, library: &str, library32: &str) -> Result<()
 #[cfg(not(target_arch = "aarch64"))]
 pub fn handle_native_exec(_pid: i32, _library: &str, _library32: &str) -> Result<()> {
     bail!("handle_native_exec 仅支持 aarch64")
+}
+
+#[cfg(test)]
+mod fd_cleanup_tests {
+    use super::planned_internal_fds_to_close;
+
+    #[test]
+    fn internal_fd_cleanup_skips_std_and_exempt() {
+        assert_eq!(planned_internal_fds_to_close(&[0, 1, 2, 7, 9], &[9]), vec![7]);
+        assert_eq!(planned_internal_fds_to_close(&[], &[]), Vec::<i32>::new());
+        assert_eq!(planned_internal_fds_to_close(&[3, 4], &[3, 4]), Vec::<i32>::new());
+    }
 }

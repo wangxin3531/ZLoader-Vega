@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# ZLoader-Vega v0.6.0 一键脱敏诊断包（薄入口：原生 --diag 优先）
+# ZLoader-Vega ZLD-100 一键脱敏诊断包（薄入口：原生 --diag 优先）
 # 只采集排障必需的工程信息；不读设备唯一标识、不联网、不上传。
 VARDIR=${ZLOADER_VARDIR:-/data/adb/zloader-vector}
 if [ -z "$MODDIR" ]; then

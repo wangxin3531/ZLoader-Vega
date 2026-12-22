@@ -27,12 +27,12 @@ for _mod in "$MODDIR" /data/adb/modules/*; do
     [ -f "$_mod/sepolicy.rule" ] && apply_rules_file "$_mod/sepolicy.rule"
 done
 echo 0 > "$VARDIR/boot_guard.cnt" 2>/dev/null
-rm -f "$VARDIR/trying" 2>/dev/null
+rm "$VARDIR/trying" 2>/dev/null || :
 log "- boot_guard.cnt reset, trying cleared"
 log "- running post-fs-data.sh"
 ZLB_SOFT_PREP=1 sh "$MODDIR/post-fs-data.sh" >> "$LOG" 2>&1
 log "- post-fs-data.sh returned"
-rm -f "$VARDIR/standalone.active" 2>/dev/null
+rm "$VARDIR/standalone.active" 2>/dev/null || :
 log "- running service.sh"
 sh "$MODDIR/service.sh" >> "$LOG" 2>&1
 log "- service.sh returned"

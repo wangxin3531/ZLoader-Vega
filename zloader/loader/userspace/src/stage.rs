@@ -304,7 +304,7 @@ fn pick_lspdir() -> Result<PathBuf> {
     let mut last = None;
     for base in ["/dev", "/debug_ramdisk"] {
         let dir = Path::new(base).join("zloader-lsposed");
-        match reset_dir(&dir) {
+        match ensure_dir(&dir) {
             Ok(()) => return Ok(dir),
             Err(e) => last = Some(e),
         }
@@ -1189,6 +1189,25 @@ mod tests {
         let r = run_stage(&o).unwrap();
         assert_eq!(r.primary, "none");
         assert_eq!(fs::read(o.lspdir.join("liblsposed.so")).unwrap(), before);
+    }
+
+    #[test]
+    fn mirror_only_preserves_existing_payload_via_ensure_dir() {
+        let root = TempRoot::new("mirror_empty_lspdir");
+        let mut o = base_opts(&root);
+        let lsp = root.path().join("lsp_preexisting");
+        fs::create_dir_all(lsp.join("modules")).unwrap();
+        touch(&lsp.join("liblsposed_loader.so"), b"LOADER_KEEP");
+        touch(&lsp.join("liblsposed.so"), b"FW_KEEP");
+        touch(&lsp.join("modules/demo.so"), b"MOD_KEEP");
+        ensure_dir(&lsp).unwrap();
+        o.lspdir = lsp.clone();
+        o.mirror_only = true;
+        let r = run_stage(&o).unwrap();
+        assert_eq!(r.primary, "none");
+        assert_eq!(fs::read(lsp.join("liblsposed_loader.so")).unwrap(), b"LOADER_KEEP");
+        assert_eq!(fs::read(lsp.join("liblsposed.so")).unwrap(), b"FW_KEEP");
+        assert_eq!(fs::read(lsp.join("modules/demo.so")).unwrap(), b"MOD_KEEP");
     }
 
     #[test]

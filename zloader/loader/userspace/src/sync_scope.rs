@@ -230,7 +230,9 @@ fn read_module_meta(id: &str) -> ModuleMeta {
     }
 }
 
-fn enabled_module_metas(enabled: &str) -> Vec<ModuleMeta> {
+/// 过滤 enabled_modules.list 中非法/框架模块 ID，保留原顺序与去重语义。
+fn enabled_module_ids(enabled: &str, roots: &[PathBuf]) -> Vec<String> {
+    let _ = roots;
     let mut ids: Vec<String> = Vec::new();
     for raw in enabled.lines() {
         let id = raw.trim();
@@ -246,7 +248,14 @@ fn enabled_module_metas(enabled: &str) -> Vec<ModuleMeta> {
         }
     }
     ids.sort();
-    ids.into_iter().map(|id| read_module_meta(&id)).collect()
+    ids
+}
+
+fn enabled_module_metas(enabled: &str) -> Vec<ModuleMeta> {
+    enabled_module_ids(enabled, &module_search_dirs())
+        .into_iter()
+        .map(|id| read_module_meta(&id))
+        .collect()
 }
 
 fn auto_header(text: &str) -> Option<&str> {
@@ -817,6 +826,37 @@ fn write_module_categories_state(states: &[ModuleScopeState]) -> Result<()> {
     )
 }
 
+/// vega101：把自动发现的常规 Zygisk/ZN 模块合并进 enabled_modules.list 文本。
+/// 返回（合并后文本，新增 ID 列表）；保留原顺序、注释，新增追加并排序。
+fn merge_discovered_enabled_ids(enabled: &str, discovered: &[String]) -> (String, Vec<String>) {
+    let mut present: HashSet<String> = HashSet::new();
+    for raw in enabled.lines() {
+        let id = raw.trim();
+        if !id.is_empty() && !id.starts_with('#') {
+            present.insert(id.to_string());
+        }
+    }
+    let mut added: Vec<String> = Vec::new();
+    for id in discovered {
+        if module_id_is_safe(id) && !common::scope::is_framework_module(id) && present.insert(id.clone()) {
+            added.push(id.clone());
+        }
+    }
+    added.sort();
+    if added.is_empty() {
+        return (enabled.to_string(), Vec::new());
+    }
+    let mut out = enabled.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    for id in &added {
+        out.push_str(id);
+        out.push('\n');
+    }
+    (out, added)
+}
+
 /// 读取已启用模块清单；运行时文件缺失时回退到 tmpfs 镜像。
 fn enabled_modules_text() -> String {
     let runtime = format!("{}/enabled_modules.list", vardir());
@@ -1061,7 +1101,18 @@ fn run(args: &[String]) -> Result<()> {
         }
     };
 
-    let enabled = enabled_modules_text();
+    let mut enabled = enabled_modules_text();
+    // vega101：新刷入的常规 Zygisk/ZN 模块自动纳入 ZLoader code 管理并归类。
+    let discovered = common::zn_manifest::discover_zn_module_ids(&module_search_dirs());
+    let (merged_enabled, added_ids) = merge_discovered_enabled_ids(&enabled, &discovered);
+    if !added_ids.is_empty() {
+        enabled = merged_enabled;
+        if !dry_run {
+            let path = format!("{}/enabled_modules.list", vardir());
+            write_atomic(&path, &enabled)?;
+            println!("AUTO_DISCOVERED|{}", added_ids.join(","));
+        }
+    }
     let config_scopes = persistent_scopes_dir();
     let runtime_scopes = module_scopes_dir();
     let mut auto_states: Vec<ModuleScopeState> = Vec::new();
@@ -1762,3 +1813,26 @@ system_app_contexts = { "com.oplus.engineermode" = "u:r:engineermode_app:s0" }
     }
 
 }
+
+
+#[cfg(test)]
+mod auto_discovery_tests {
+    use super::*;
+
+    #[test]
+    fn merges_discovered_modules_once_preserving_existing_lines() {
+        let (t, added) = merge_discovered_enabled_ids(
+            "# header\nmod_a\n",
+            &["hma_oss_zygisk".into(), "mod_a".into(), "oh_my_keymint".into(), "zloader_core".into()],
+        );
+        assert_eq!(added, vec!["hma_oss_zygisk", "oh_my_keymint"]);
+        assert!(t.starts_with("# header\nmod_a\n"));
+        assert!(t.contains("hma_oss_zygisk\n"));
+        assert!(t.contains("oh_my_keymint\n"));
+        assert!(!t.contains("zloader_core"));
+        let (t2, added2) = merge_discovered_enabled_ids(&t, &["hma_oss_zygisk".into()]);
+        assert!(added2.is_empty());
+        assert_eq!(t2, t);
+    }
+}
+

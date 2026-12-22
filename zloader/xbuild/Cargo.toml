@@ -13,6 +13,12 @@ mozdevice = "0.5"
 shell-quote = "0.5"
 strum = "0.26"
 strum_macros = "0.26"
+sha2 = "0.10"
+zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
+flate2 = "1"
+crc32fast = "1"
+base64 = "0.21"
+regex = "1"
 
 
 [dev-dependencies]

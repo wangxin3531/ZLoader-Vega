@@ -281,6 +281,7 @@ fn init_reload_count() {
 }
 
 fn handle_soft_reload() {
+    crate::integrity::check_or_fuse("pre_reload");
     let n = bump_reload_count();
     let cleared = crate::quarantine::reset();
     if cleared > 0 {

@@ -20,6 +20,19 @@ mod filter;
 mod sync_scope;
 mod log_rotate;
 mod pid_hide;
+mod webui_json;
+mod integrity;
+
+/// v0.6.1 正式版语义版本串（最终包名由打包器附加 5 位静态载荷摘要与 release 后缀）。
+#[cfg(feature = "zld-debug")]
+pub const ZL_VERSION: &str = "v0.6.1-100";
+#[cfg(not(feature = "zld-debug"))]
+pub const ZL_VERSION: &str = "v0.6.1-100";
+
+#[cfg(feature = "zld-debug")]
+pub const ZL_DEBUG_BUILD: bool = true;
+#[cfg(not(feature = "zld-debug"))]
+pub const ZL_DEBUG_BUILD: bool = false;
 
 #[derive(Parser, Debug)]
 struct Args {
@@ -48,7 +61,7 @@ fn init_logger() {
 /// 早先它会在开机几分钟后**无声消失**（zloader.out 只有 0 字节），
 /// 现场完全没有可查的证据。这里把退出码和原因同时写到 stderr（= zloader.out）
 /// 和独立文件 zloader.exit，并带上时间戳，方便脚本与人工对照。
-fn log_exit(code: i32, reason: &str) {
+pub(crate) fn log_exit(code: i32, reason: &str) {
     use std::io::Write;
 
     let now = std::time::SystemTime::now()
@@ -101,6 +114,11 @@ core::arch::global_asm!(
 fn main() -> Result<()> {
     // v0.5.7：`zloader --stage` 是 post-fs-data 的同步暂存入口，必须排在
     // umount / companion / Tokio / logger 之前 —— 它跑完就退出，不需要常驻。
+    // zld100-debug：WebUI 数据子命令（--webui-json）同样必须在 clap / Tokio 之前。
+    if let Some(code) = webui_json::maybe_run() {
+        std::process::exit(code);
+    }
+
     if let Some(code) = stage::maybe_run_stage() {
         std::process::exit(code);
     }
@@ -165,9 +183,35 @@ async fn async_main() -> Result<()> {
         }
     };
 
+    // v0.6.1：启动入口完整性门禁（只核对 $MODDIR 20 个常驻静态载荷；失败即熔断退 88）。
+    let moddir = integrity::effective_moddir();
+    let vardir = integrity::effective_vardir();
+    if let Err(e) = integrity::verify_module_dir(&moddir, &vardir) {
+        integrity::fuse_and_exit("startup", e.code());
+    }
+    let _integrity_guard = integrity::spawn_guard(moddir, vardir);
+
     // v0.5.9-R4：先自写权威 zloader.pid（消除 setsid 二次 fork 的短暂失配），
     // 再做一次有界 PID 隐藏登记；失败只告警，绝不阻断守护启动。
     pid_hide::on_daemon_start();
+
+    // v0.2（ZLD-100）：把 root 侧卸挂能力注入 broker，供兼容层的
+    // `setOption(FORCE_DENYLIST_UNMOUNT)` 走 0x04 命令真实联动。
+    companion::set_force_unmount_handler(|pid, uid| {
+        match crate::umount::umount_process_mounts(pid, uid) {
+            Ok(report) => {
+                log::info!(
+                    "[broker] force unmount pid={pid} uid={uid} outcome={:?} elapsed_us={}",
+                    report.outcome, report.elapsed_us
+                );
+                true
+            }
+            Err(err) => {
+                log::warn!("[broker] force unmount pid={pid} uid={uid} failed: {err:#}");
+                false
+            }
+        }
+    });
 
     // v0.3.1：原 zl_companion 的 broker / module dir / fork worker 已并入本进程。
     // 必须在 monitor 之前起，确保脚本等待的 $VARDIR/companion_broker.sock 尽快出现。

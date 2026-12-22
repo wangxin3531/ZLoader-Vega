@@ -73,6 +73,7 @@ printf '1\n' > "$case1/var/boot_guard.cnt"
 : > "$case1/var/boot_guard.tripped"
 : > "$case1/var/watchdog_fired"
 : > "$case1/var/trying"
+: > "$case1/var/zloader.exit"
 sha_before=$(sha256sum "$case1/var/allow.list" | cut -d' ' -f1)
 run_case upgrade "$case1/var" "$case1/old"
 allow_after=$(sha256sum "$case1/var/allow.list" | cut -d' ' -f1)
@@ -96,6 +97,7 @@ grep -qx 'old-only' "$case1/var/zn_modules.list" || fail "zn_modules.list 内容
 [ ! -e "$case1/var/boot_guard.tripped" ] || fail "boot_guard.tripped 未清理"
 [ ! -e "$case1/var/watchdog_fired" ] || fail "watchdog_fired 未清理"
 [ ! -e "$case1/var/trying" ] || fail "trying 未清理"
+[ ! -e "$case1/var/zloader.exit" ] || fail "zloader.exit 未清理"
 grep -Fq 'Preserved existing scope:' "$case1/out.log" || fail "缺少保留回显"
 grep -Fq 'allow.list: 3 entries' "$case1/out.log" || fail "allow.list 行数回显错误"
 grep -Fq 'umount.list: 1 entries' "$case1/out.log" || fail "umount.list 行数回显错误"
@@ -616,7 +618,7 @@ grep -Fq 'sepolicy patch "$_awt_line"' "$COMMON" || fail "start_standalone 未�
 grep -Fq 'sepolicy live "$_awt_line"' "$COMMON" || fail "start_standalone 缺少 live 回退"
 grep -Fq 'date +%s > "$VARDIR/soft_reboot.ts"' "$SOFT" || fail "soft_reboot_prep 未写 soft_reboot.ts"
 grep -Fq 'chmod 0644 "$VARDIR/soft_reboot.ts"' "$SOFT" || fail "soft_reboot.ts 未设 0644"
-grep -Fq 'rm -f "$VARDIR/standalone.active"' "$SOFT" || fail "soft_reboot_prep 未清理 standalone.active"
+grep -Fq 'rm "$VARDIR/standalone.active" 2>/dev/null || :' "$SOFT" || fail "soft_reboot_prep 未清理 standalone.active"
 ok "临时 Root：ksud patch 优先 + soft_reboot.ts + standalone.active 清理"
 
 # v0.4.5-R6 用例 22：五框架主载荷探测、LSPosed 2.2 与无 XP 独立模式的 id 同步。
@@ -798,24 +800,85 @@ grep -Fq '. "$MODDIR/bin/common_lib.sh"' "$SERVICE" || fail "service 未 source 
 sh -n "$SERVICE" || fail "service.sh 语法失败"
 ok "service 统一 source common_lib 且无重复 helper"
 
-# v0.5.0-R3 用例 30：verify.sha256 刷入自校验（30-A 合法、30-B 篡改、30-C 缺清单）。
+# v0.6.1 用例 30：双清单刷入自校验（verify 20 条盲化 + meta 3 条安装器，跳过可变白名单）。
 sed -n '/^verify_package_integrity() {/,/^}/p' "$SRC" > "$TMP/verify_fn.sh"
 [ -s "$TMP/verify_fn.sh" ] || fail "无法提取 verify_package_integrity"
+gen_blind_manifest() {
+    python3 - "$1" <<'PYGEN'
+import hashlib, os, sys
+root = sys.argv[1]
+skip = {"customize.sh", "verify.sha256", "verify.meta.sha256", "module.prop", ".module.prop.tmp",
+        "config/allow.list", "disable", "remove", "update", "skip_mount"}
+salt = "00112233445566778899aabbccddeeff"
+names = []
+for base, _, files in os.walk(root):
+    for f in files:
+        p = os.path.join(base, f)
+        rel = os.path.relpath(p, root).replace(os.sep, "/")
+        if rel in skip or rel.startswith("config/scopes/") or not os.path.isfile(p):
+            continue
+        names.append(rel)
+rows = []
+for rel in sorted(names, reverse=True):
+    raw = hashlib.sha256(open(os.path.join(root, rel), "rb").read()).hexdigest()
+    rows.append(hashlib.sha256(f"{salt}:{rel}:{raw}\n".encode()).hexdigest())
+with open(os.path.join(root, "verify.sha256"), "w") as f:
+    f.write(f"# salt:{salt}\n")
+    for r in rows:
+        f.write(r + "\n")
+PYGEN
+}
 v30="$TMP/v30"
-mkdir -p "$v30/mp"
-printf 'alpha\n' > "$v30/mp/payload-a.bin"
-printf 'beta\n' > "$v30/mp/payload-b.bin"
-( cd "$v30/mp" && sha256sum payload-a.bin payload-b.bin > "$v30/mp/verify.sha256" )
+mkdir -p "$v30/mp/config"
+i=1
+while [ "$i" -le 20 ]; do
+    printf 'payload-%02d\n' "$i" > "$v30/mp/payload-$(printf '%02d' "$i").bin"
+    i=$((i + 1))
+done
+printf 'id=zloader_core\nversion=old\n' > "$v30/mp/module.prop"
+printf 'com.example.allow\n' > "$v30/mp/config/allow.list"
+printf 'tmp\n' > "$v30/mp/.module.prop.tmp"
+printf '#!/sbin/sh\n' > "$v30/mp/customize.sh"
+mkdir -p "$v30/mp/config/scopes"
+printf 'com.example.scope\n' > "$v30/mp/config/scopes/demo.list"
+gen_blind_manifest "$v30/mp"
+[ "$(wc -l < "$v30/mp/verify.sha256" | tr -d ' ')" = "21" ] || fail "夹具清单不是 salt+20 行"
 ( MODPATH="$v30/mp"; unset ZLOADER_SKIP_VERIFY; . "$TMP/verify_fn.sh"; verify_package_integrity ) > "$v30/a.log" 2>&1 \
-    || fail "30-A 合法清单未通过"
+    || fail "30-A 合法盲化清单未通过"
 grep -Fq 'Integrity check passed' "$v30/a.log" || fail "30-A 缺少通过回显"
-
-printf 'alphb\n' > "$v30/mp/payload-a.bin"
+# 运行期可变白名单（module.prop / allow.list / .module.prop.tmp）变化不得误报。
+printf 'id=zloader_core\nversion=edited\n' > "$v30/mp/module.prop"
+printf 'com.example.allow2\n' > "$v30/mp/config/allow.list"
+printf 'tmp2\n' > "$v30/mp/.module.prop.tmp"
+( MODPATH="$v30/mp"; unset ZLOADER_SKIP_VERIFY; . "$TMP/verify_fn.sh"; verify_package_integrity ) > "$v30/a2.log" 2>&1 \
+    || fail "30-A2 可变白名单变化触发误报"
+printf 'alphb\n' > "$v30/mp/payload-01.bin"
 if ( MODPATH="$v30/mp"; unset ZLOADER_SKIP_VERIFY; . "$TMP/verify_fn.sh"; verify_package_integrity ) > "$v30/b.log" 2>&1; then
     fail "30-B 单字节篡改未被拦截"
 fi
-grep -Fq 'payload-a.bin' "$v30/b.log" || fail "30-B 未指出被篡改文件"
-
+grep -Fq 'Integrity check FAILED' "$v30/b.log" || fail "30-B 缺少失败回显"
+printf 'payload-01\n' > "$v30/mp/payload-01.bin"
+printf 'extra\n' > "$v30/mp/extra.bin"
+if ( MODPATH="$v30/mp"; unset ZLOADER_SKIP_VERIFY; . "$TMP/verify_fn.sh"; verify_package_integrity ) > "$v30/b2.log" 2>&1; then
+    fail "30-B2 新增受保护文件未被拦截"
+fi
+rm -rf "$v30/mp/extra.bin"
+rm -rf "$v30/mp/payload-20.bin"
+if ( MODPATH="$v30/mp"; unset ZLOADER_SKIP_VERIFY; . "$TMP/verify_fn.sh"; verify_package_integrity ) > "$v30/b3.log" 2>&1; then
+    fail "30-B3 删除受保护文件未被拦截"
+fi
+printf 'payload-20\n' > "$v30/mp/payload-20.bin"
+cp "$v30/mp/verify.sha256" "$v30/good.verify"
+printf '# salt:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\n' > "$v30/mp/verify.sha256"
+tail -n 20 "$v30/good.verify" >> "$v30/mp/verify.sha256"
+if ( MODPATH="$v30/mp"; unset ZLOADER_SKIP_VERIFY; . "$TMP/verify_fn.sh"; verify_package_integrity ) > "$v30/b4.log" 2>&1; then
+    fail "30-B4 坏 salt 未被拦截"
+fi
+head -n 20 "$v30/good.verify" > "$v30/mp/verify.sha256"
+if ( MODPATH="$v30/mp"; unset ZLOADER_SKIP_VERIFY; . "$TMP/verify_fn.sh"; verify_package_integrity ) > "$v30/b5.log" 2>&1; then
+    fail "30-B5 缺一条盲化记录未被拦截"
+fi
+cp "$v30/good.verify" "$v30/mp/verify.sha256"
 rm -f "$v30/mp/verify.sha256"
 if ( MODPATH="$v30/mp"; unset ZLOADER_SKIP_VERIFY; . "$TMP/verify_fn.sh"; verify_package_integrity ) > "$v30/c.log" 2>&1; then
     fail "30-C 缺失清单未被拦截"
@@ -825,22 +888,27 @@ grep -Fq 'Integrity manifest missing' "$v30/c.log" || fail "30-C 缺少缺失清
 # 30-D：$ZIPFILE 内 META-INF 单字节篡改必须被流式拦截。
 v30d="$v30/d"
 mkdir -p "$v30d/mp" "$v30d/x/META-INF/com/google/android"
-printf 'alpha\n' > "$v30d/mp/payload-a.bin"
-printf 'beta\n' > "$v30d/mp/payload-b.bin"
-( cd "$v30d/mp" && sha256sum payload-a.bin payload-b.bin > verify.sha256 )
+i=1
+while [ "$i" -le 20 ]; do
+    printf 'payload-%02d\n' "$i" > "$v30d/mp/payload-$(printf '%02d' "$i").bin"
+    i=$((i + 1))
+done
+printf '#!/sbin/sh\n# installer copy\n' > "$v30d/mp/customize.sh"
+gen_blind_manifest "$v30d/mp"
 cp "$SRC_DIR/META-INF/com/google/android/update-binary" "$v30d/x/META-INF/com/google/android/update-binary"
 cp "$SRC_DIR/META-INF/com/google/android/updater-script" "$v30d/x/META-INF/com/google/android/updater-script"
-( cd "$v30d/x" && sha256sum META-INF/com/google/android/update-binary META-INF/com/google/android/updater-script > "$v30d/mp/verify.meta.sha256" )
+cp "$SRC_DIR/customize.sh" "$v30d/x/customize.sh"
+( cd "$v30d/x" && sha256sum META-INF/com/google/android/update-binary META-INF/com/google/android/updater-script customize.sh > "$v30d/mp/verify.meta.sha256" )
 make_meta_zip() {
     _out=$1
     rm -f "$_out"
     if command -v python3 >/dev/null 2>&1; then
-        ( cd "$v30d/x" && python3 -m zipfile -c "$_out" META-INF ) \
+        ( cd "$v30d/x" && python3 -m zipfile -c "$_out" META-INF customize.sh ) \
             || fail "30-D python3 -m zipfile 构造失败"
     elif command -v zip >/dev/null 2>&1; then
         ( cd "$v30d/x" && zip -q "$_out" \
             META-INF/com/google/android/update-binary \
-            META-INF/com/google/android/updater-script ) \
+            META-INF/com/google/android/updater-script customize.sh ) \
             || fail "30-D zip 构造失败"
     else
         fail "30-D 需要 python3 -m zipfile 或 zip 构造模拟包"
@@ -851,13 +919,29 @@ make_meta_zip "$v30d/pkg.zip"
     || fail "30-D 合法 ZIP 未通过"
 grep -Fq 'Integrity check passed' "$v30d/ok.log" || fail "30-D 合法 ZIP 缺少通过回显"
 
+printf 'X' >> "$v30d/x/customize.sh"
+make_meta_zip "$v30d/pkg.zip"
+if ( MODPATH="$v30d/mp"; ZIPFILE="$v30d/pkg.zip"; unset ZLOADER_SKIP_VERIFY; . "$TMP/verify_fn.sh"; verify_package_integrity ) > "$v30d/bad_cz.log" 2>&1; then
+    fail "30-D customize.sh 单字节篡改未被拦截"
+fi
+grep -Fq 'customize.sh' "$v30d/bad_cz.log" || fail "30-D 未指出被篡改的 customize.sh"
+cp "$SRC_DIR/customize.sh" "$v30d/x/customize.sh"
+# 仅 2 条 META 安装器清单也必须被拦截（要求恰好 3 条）。
+cp "$v30d/mp/verify.meta.sha256" "$v30d/good.meta"
+head -n 2 "$v30d/good.meta" > "$v30d/mp/verify.meta.sha256"
+make_meta_zip "$v30d/pkg.zip"
+if ( MODPATH="$v30d/mp"; ZIPFILE="$v30d/pkg.zip"; unset ZLOADER_SKIP_VERIFY; . "$TMP/verify_fn.sh"; verify_package_integrity ) > "$v30d/bad_meta_count.log" 2>&1; then
+    fail "30-D verify.meta.sha256 缺条未被拦截"
+fi
+grep -Fq 'expected 3 installer entries' "$v30d/bad_meta_count.log" || fail "30-D 缺少 3 条安装器计数回显"
+cp "$v30d/good.meta" "$v30d/mp/verify.meta.sha256"
 printf 'X' >> "$v30d/x/META-INF/com/google/android/update-binary"
 make_meta_zip "$v30d/pkg.zip"
 if ( MODPATH="$v30d/mp"; ZIPFILE="$v30d/pkg.zip"; unset ZLOADER_SKIP_VERIFY; . "$TMP/verify_fn.sh"; verify_package_integrity ) > "$v30d/bad.log" 2>&1; then
     fail "30-D META-INF 单字节篡改未被拦截"
 fi
 grep -Fq 'update-binary' "$v30d/bad.log" || fail "30-D 未指出被篡改的 META-INF 文件"
-ok "verify.sha256 / verify.meta.sha256 自校验：合法/篡改/缺失/META 拦截均正确"
+ok "双清单 verify.sha256(20)/verify.meta.sha256(3) 自校验：合法/白名单/篡改/增删/坏盐/缺行/缺失/安装器拦截均正确"
 
 # v0.5.0 用例 29：不变量文档存在且编号完整（v0.5.2 扩至 12 条）。
 DOC="$ROOT/docs/INVARIANTS.md"

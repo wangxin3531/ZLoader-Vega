@@ -58,7 +58,7 @@ ensure_staging() {
     ensure_zn_modules || return 1
     publish_lsposed_uids || return 1
     ensure_dynamic_execmem || return 1
-    if [ -f "$VARDIR/enabled_modules.list" ]; then cp -f "$VARDIR/enabled_modules.list" "$LSPDIR/enabled_modules.list" 2>/dev/null; chmod 0644 "$LSPDIR/enabled_modules.list" 2>/dev/null; else rm -f "$LSPDIR/enabled_modules.list" 2>/dev/null; fi
+    if [ -f "$VARDIR/enabled_modules.list" ]; then cp -f "$VARDIR/enabled_modules.list" "$LSPDIR/enabled_modules.list" 2>/dev/null; chmod 0644 "$LSPDIR/enabled_modules.list" 2>/dev/null; else rm "$LSPDIR/enabled_modules.list" 2>/dev/null || :; fi
     chmod 0755 "$LSPDIR" 2>/dev/null
     for _f in liblsposed_loader.so liblsposed.so primary_framework.id liblsposed_loader32.so liblsposed32.so; do [ -f "$LSPDIR/$_f" ] && chmod 0644 "$LSPDIR/$_f" 2>/dev/null; done
     chcon -R u:object_r:system_file:s0 "$LSPDIR" 2>/dev/null
@@ -89,7 +89,7 @@ _zp=$(zloader_pid)
 if [ -n "$_zp" ]; then
     kill -TERM "$_zp" 2>/dev/null; _wait=0
     while [ "$_wait" -lt 10 ] && kill -0 "$_zp" 2>/dev/null; do /system/bin/sleep 0.2; _wait=$((_wait+1)); done
-    kill -9 "$_zp" 2>/dev/null; rm -f "$VARDIR/zloader.pid"
+    kill -9 "$_zp" 2>/dev/null; rm "$VARDIR/zloader.pid" 2>/dev/null || :
 fi
 for zp in $(zloader_all_pids); do kill -TERM "$zp" 2>/dev/null; done
 _wait=0; while [ "$_wait" -lt 10 ]; do _alive=0; for zp in $(zloader_all_pids); do _alive=1; break; done; [ "$_alive" = 0 ] && break; /system/bin/sleep 0.2; _wait=$((_wait+1)); done
@@ -100,13 +100,13 @@ if [ "$LATE_MODE" = 1 ] || ! staging_ready; then
     else echo "NOT_READY (boot_completed=0)"; exit 0; fi
 fi
 [ "$LATE_MODE" = 1 ] && { late_conflict_check || { echo CONFLICT_ABORT; exit 0; }; }
-[ "$LATE_MODE" = 1 ] && { echo 0 > "$VARDIR/boot_guard.cnt" 2>/dev/null; rm -f "$VARDIR/trying" 2>/dev/null; }
+[ "$LATE_MODE" = 1 ] && { echo 0 > "$VARDIR/boot_guard.cnt" 2>/dev/null; rm "$VARDIR/trying" 2>/dev/null || :; }
 [ -x "$MODDIR/bin/seed_enabled_modules.sh" ] && ZLOADER_VARDIR="$VARDIR" ZLOADER_LSPDIR="$LSPDIR" "$MODDIR/bin/seed_enabled_modules.sh" >> "$VARDIR/seed.log" 2>&1 || true
 apply_boot_plan_engine
 if [ -f "$LSPDIR/liblsposed_loader.so" ] && ! zloader_pid; then
     export ZLB_NOLOAD=1
     if [ "$LATE_MODE" = 1 ]; then export ZLB_LATE_LOAD=1 ZLB_LIFECYCLE=late_load; fi
-    setsid "$MODDIR/bin/zloader" "$LSPDIR/liblsposed_loader.so" </dev/null >>"$VARDIR/zloader.out" 2>&1 &
+    ZLOADER_MODDIR="$MODDIR" ZLOADER_VARDIR="$VARDIR" setsid "$MODDIR/bin/zloader" "$LSPDIR/liblsposed_loader.so" </dev/null >>"$VARDIR/zloader.out" 2>&1 &
     ZPID=$!; echo "$ZPID" > "$VARDIR/zloader.pid"
     [ -f /sys/fs/cgroup/cgroup.procs ] && echo "$ZPID" > /sys/fs/cgroup/cgroup.procs 2>/dev/null
     date +%s > "$VARDIR/zloader_last"; /system/bin/sleep 1

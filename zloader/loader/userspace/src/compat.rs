@@ -220,7 +220,7 @@ fn running_zygotes() -> (Vec<i32>, Vec<i32>) {
             continue;
         };
         let argv0 = cmdline.split(|b| *b == 0).next().unwrap_or(&[]);
-        if argv0.ends_with(b"zygote64") {
+        if argv0.ends_with(b"zygote64") || argv0.ends_with(b"zygote_ocomp") {
             z64.push(pid);
         } else if argv0.ends_with(b"zygote") || argv0.ends_with(b"zygote32") {
             z32.push(pid);
@@ -287,8 +287,12 @@ pub fn begin() {
         None => "unknown (config.gz unreadable)",
     };
 
+    #[cfg(feature = "zld-debug")]
+    const PREFLIGHT_HEADER: &str = "=== z-loader v0.6.1-100 · Pre-flight 体检 ===";
+    #[cfg(not(feature = "zld-debug"))]
+    const PREFLIGHT_HEADER: &str = "=== z-loader v0.6.1-100 · Pre-flight 体检 ===";
     let text = format!(
-        "=== ZLoader-Vega v0.6.0 · Pre-flight 体检 ===\n\
+        "{PREFLIGHT_HEADER}\n\
          time          : {}\n\
          device        : {} {}\n\
          soc           : {} / {} / {}\n\

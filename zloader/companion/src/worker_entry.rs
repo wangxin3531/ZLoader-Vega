@@ -78,10 +78,18 @@ pub fn maybe_run_companion_worker() -> Option<i32> {
         return Some(127);
     };
 
+    // W3（ZLD-100）：分离式短命派发（ksud 一类外部拉起方）不希望父进程退出
+    // 时被内核连坐，可用 `ZLD_NO_PDEATHSIG=1` 显式关掉。未设置时保持 v0.6.0
+    // 的 `PR_SET_PDEATHSIG(SIGKILL)` 行为，零回归。
+    let no_pdeathsig = std::env::var_os("ZLD_NO_PDEATHSIG")
+        .map(|v| v == "1")
+        .unwrap_or(false);
     unsafe {
-        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong);
-        if libc::getppid() == 1 {
-            libc::_exit(0);
+        if !no_pdeathsig {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong);
+            if libc::getppid() == 1 {
+                libc::_exit(0);
+            }
         }
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
@@ -293,7 +301,11 @@ fn serve_persistent_worker(path: &str, ctrl_fd: c_int) -> i32 {
 // ---------------------------------------------------------------------------
 
 pub fn start() {
-    log("=== zloader companion start (v0.6.0 内置 broker + 临时 Root 单守护) ===");
+    #[cfg(feature = "zld-debug")]
+    const START_MSG: &str = "=== zloader companion start (v0.6.1-100 内置 broker + 临时 Root 单守护) ===";
+    #[cfg(not(feature = "zld-debug"))]
+    const START_MSG: &str = "=== zloader companion start (v0.6.1-100 内置 broker + 临时 Root 单守护) ===";
+    log(START_MSG);
     // 记下自己的域：万一 sockcreate 失败，排查 sepolicy 时需要知道 socket 实际落在哪个域
     if let Ok(ctx) = fs::read_to_string("/proc/self/context") {
         log(&format!("self context: {}", ctx.trim()));
@@ -465,6 +477,7 @@ fn run_legacy_listener(payload_entry: Option<usize>) {
         }
 
         set_recv_timeout_ms(client_fd, PEEK_TIMEOUT_MS);
+        set_send_timeout_ms(client_fd, PEEK_TIMEOUT_MS);
 
         // ---- P0 闸门 1：对端身份。必须在任何 peek / read / open 之前做 ----
         // 拿不到凭据或不在准入集合内：直接 close，不回任何字节（连 REPL_FAIL 都不给，

@@ -184,6 +184,31 @@ fn close_client(fd: c_int, inode: Option<u64>) {
     }
 }
 
+/// vega101 W3：1.5s 收发超时常量。
+pub(crate) const SOCKET_GUARD_TIMEOUT_MS: i64 = 1_500;
+
+/// vega101 W3：socket 号指向的 peercred UID 是否在基础 guard 白名单（root/系统）。
+/// 作用域内的普通 App UID 由 allow.list 的 peer_allowed 另行放行。
+pub fn socket_guard_uid_allowed(uid: u32) -> bool {
+    uid == 0 || uid == 1000
+}
+
+pub(crate) fn set_send_timeout_ms(fd: c_int, ms: i64) {
+    let tv = libc::timeval {
+        tv_sec: (ms / 1000) as _,
+        tv_usec: ((ms % 1000) * 1000) as _,
+    };
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDTIMEO,
+            &tv as *const _ as *const c_void,
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+}
+
 fn set_recv_timeout_ms(fd: c_int, ms: i64) {
     // 32 位（armv7）下 time_t/suseconds_t 都是 32 位，必须显式收窄才能两端通编
     let tv = libc::timeval {
@@ -532,3 +557,36 @@ impl WorkerSlots {
 }
 
 static WORKER_SLOTS: WorkerSlots = WorkerSlots::new(MAX_COMPANION_WORKERS);
+
+
+#[cfg(test)]
+mod socket_guard_tests {
+    use super::*;
+
+    #[test]
+    fn socket_guard_uid_policy_allows_root_and_system_only() {
+        assert!(socket_guard_uid_allowed(0));
+        assert!(socket_guard_uid_allowed(1000));
+        assert!(!socket_guard_uid_allowed(10001));
+        assert!(!socket_guard_uid_allowed(2000));
+    }
+
+    #[test]
+    fn set_send_timeout_is_applied_to_socketpair() {
+        let mut pair = [-1 as c_int; 2];
+        let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr()) };
+        assert_eq!(rc, 0);
+        set_send_timeout_ms(pair[0], SOCKET_GUARD_TIMEOUT_MS);
+        set_recv_timeout_ms(pair[1], SOCKET_GUARD_TIMEOUT_MS);
+        let mut tv: libc::timeval = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
+        let rc2 = unsafe {
+            libc::getsockopt(pair[0], libc::SOL_SOCKET, libc::SO_SNDTIMEO,
+                &mut tv as *mut _ as *mut c_void, &mut len)
+        };
+        assert_eq!(rc2, 0);
+        assert_eq!(tv.tv_sec, 1);
+        assert_eq!(tv.tv_usec, 500_000);
+        unsafe { libc::close(pair[0]); libc::close(pair[1]); }
+    }
+}

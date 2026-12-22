@@ -8,6 +8,10 @@ MODDIR=${0%/*}
 VARDIR=${ZLOADER_VARDIR:-/data/adb/zloader-vector}
 export ZLOADER_VARDIR="$VARDIR"
 
+echo "provider=ZLoader code"
+echo "compat_abi=zygisk_v1_to_v5"
+echo "zn_api=v4"
+
 action_zloader_pid() {
     _ap=$(cat "$VARDIR/zloader.pid" 2>/dev/null)
     case "$_ap" in
@@ -94,6 +98,6 @@ fi
 if [ -f "$STATE_DIR/circuit_open.state" ]; then
     echo "---"
     echo "circuit open detected; clearing $STATE_DIR/circuit_open.state"
-    rm -f "$STATE_DIR/circuit_open.state"
+    rm "$STATE_DIR/circuit_open.state" 2>/dev/null || :
     echo "done; daemon will resume injection on next loop"
 fi

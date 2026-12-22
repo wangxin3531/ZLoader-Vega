@@ -21,6 +21,8 @@ xbuild = "run --package xbuild --"
 PROJECT_ROOT = { value = ".", relative = true }
 EBPF_TARGET = "bpfel-unknown-none"
 PROFILE = "debug"  # overridden to "release" by build_windows.ps1
+# R23 abi.rs 的 fd 计数单测与新增文件夹具并行时会互相关闭/打开 fd；串行跑单测固定结果。
+RUST_TEST_THREADS = { value = "1", force = true }
 
 # crates.io was unreachable / extremely slow from this host (see notes).
 [source.crates-io]

@@ -5,6 +5,17 @@ PLAN_DIR=/data/adb/zloader-vector
 MODULES_SCAN=${ZLOADER_MODULES_DIR:-/data/adb/modules}
 _HARD=0
 
+# v0.6.1：仅当旧目录的 module.prop 精确匹配上一版 ZLoader Compat Shim 特征时清理；
+# 真实 ZygiskNext（id=zygisksu 但 name/version 不同）绝不触碰。
+_zl_old_shim=/data/adb/modules/zygisksu
+if [ -f "$_zl_old_shim/module.prop" ] \
+    && grep -Fxq 'id=zygisksu' "$_zl_old_shim/module.prop" 2>/dev/null \
+    && grep -Fxq 'name=ZLoader code (Compat Shim)' "$_zl_old_shim/module.prop" 2>/dev/null \
+    && grep -Fxq 'version=vega101' "$_zl_old_shim/module.prop" 2>/dev/null; then
+    rm -rf "$_zl_old_shim"
+    ui_print "- Removed legacy ZLoader compat shim"
+fi
+
 _zl_hard_fail() {
     _HARD=1
     ui_print "! [FAIL] $1"
@@ -288,8 +299,9 @@ if [ "${ROOT_TYPE:-}" = "temp_root" ] && [ "${PLAN_DIR:-/data/adb/zloader-vector
     VAR_DIR=$PLAN_DIR
 fi
 
-# v0.5.0 修订版：刷入期强制校验包内载荷；纯 mksh/toybox，零 local / [[ / 数组。
-# 安装器解压时会丢弃 META-INF，所以 verify.sha256 只覆盖 22 个载荷文件。
+# v0.6.1 双清单：verify.sha256 锁定 20 个常驻只读载荷（首行随机盐 + 20 行纯 hex
+# 盲化值 salt:rel:raw_sha256，无路径无空格）；verify.meta.sha256 流式校验
+# $ZIPFILE 内 3 条刷入期安装器（2 条 META-INF + customize.sh）。纯 mksh/toybox。
 verify_package_integrity() {
     if [ "${ZLOADER_SKIP_VERIFY:-0}" = "1" ]; then
         ui_print "- Integrity check skipped (ZLOADER_SKIP_VERIFY=1)"
@@ -298,29 +310,69 @@ verify_package_integrity() {
     command -v sha256sum >/dev/null 2>&1 || abort "! sha256sum unavailable: cannot verify package"
     [ -s "$MODPATH/verify.sha256" ] || abort "! Integrity manifest missing: verify.sha256"
 
-    _zl_verify_count=0
-    while IFS= read -r _zl_line; do
-        [ -n "$_zl_line" ] || continue
+    _zl_salt=""
+    _zl_have_salt=0
+    _zl_rows=0
+    _zl_seen=" "
+    while IFS= read -r _zl_line || [ -n "$_zl_line" ]; do
+        [ -n "$_zl_line" ] || abort "! Integrity manifest malformed: empty line"
         case "$_zl_line" in
-            \#*) continue ;;
+            *"$(printf '\r')"*) abort "! Integrity manifest malformed: CR" ;;
         esac
-        _zl_hash=${_zl_line%%  *}
-        _zl_rel=${_zl_line#*  }
-        [ "$_zl_hash" != "$_zl_line" ] && [ -n "$_zl_hash" ] && [ -n "$_zl_rel" ] \
-            || abort "! Integrity manifest malformed: $_zl_line"
-        [ -f "$MODPATH/$_zl_rel" ] \
-            || abort "! Integrity check FAILED: $_zl_rel"
-        _zl_actual=$(sha256sum "$MODPATH/$_zl_rel" 2>/dev/null)
-        _zl_actual=${_zl_actual%% *}
-        [ "$_zl_actual" = "$_zl_hash" ] \
-            || abort "! Integrity check FAILED: $_zl_rel"
-        _zl_verify_count=$((_zl_verify_count + 1))
+        if [ "$_zl_have_salt" = "0" ]; then
+            case "$_zl_line" in
+                '# salt:'*) ;;
+                *) abort "! Integrity manifest malformed: missing salt header" ;;
+            esac
+            _zl_salt=${_zl_line#'# salt:'}
+            [ "${#_zl_salt}" -eq 32 ] || abort "! Integrity manifest malformed: bad salt length"
+            case "$_zl_salt" in
+                *[!0-9a-f]*) abort "! Integrity manifest malformed: bad salt" ;;
+            esac
+            _zl_have_salt=1
+            continue
+        fi
+        [ "${#_zl_line}" -eq 64 ] || abort "! Integrity manifest malformed: bad blinded row length"
+        case "$_zl_line" in
+            *[!0-9a-f]*) abort "! Integrity manifest malformed: bad blinded row" ;;
+        esac
+        case "$_zl_seen" in
+            *" $_zl_line "*) abort "! Integrity manifest malformed: duplicate row" ;;
+        esac
+        _zl_seen="$_zl_seen$_zl_line "
+        _zl_rows=$((_zl_rows + 1))
     done < "$MODPATH/verify.sha256"
+    [ "$_zl_have_salt" = "1" ] || abort "! Integrity manifest malformed: no salt"
+    [ "$_zl_rows" -eq 20 ] || abort "! Integrity manifest malformed: expected 20 rows, got $_zl_rows"
 
-    # v0.5.1：再校验 $ZIPFILE 内的 META-INF；该目录不会被安装器解压到 $MODPATH。
+    _zl_checked=0
+    _zl_found=$(find "$MODPATH" -type f 2>/dev/null)
+    for _zl_f in $_zl_found; do
+        _zl_rel=${_zl_f#"$MODPATH"/}
+        case "$_zl_rel" in
+            customize.sh|verify.sha256|verify.meta.sha256|module.prop|.module.prop.tmp|config/allow.list|config/scopes/*|disable|remove|update|skip_mount)
+                continue ;;
+        esac
+        _zl_raw=$(sha256sum "$_zl_f" 2>/dev/null)
+        _zl_raw=${_zl_raw%% *}
+        [ "${#_zl_raw}" -eq 64 ] || abort "! Integrity check FAILED: cannot hash protected payload"
+        _zl_blind=$(printf '%s:%s:%s\n' "$_zl_salt" "$_zl_rel" "$_zl_raw" | sha256sum)
+        _zl_blind=${_zl_blind%% *}
+        case "$_zl_seen" in
+            *" $_zl_blind "*) ;;
+            *) abort "! Integrity check FAILED: protected payload mismatch" ;;
+        esac
+        _zl_checked=$((_zl_checked + 1))
+    done
+    [ "$_zl_checked" -eq 20 ] \
+        || abort "! Integrity check FAILED: expected 20 protected files, got $_zl_checked"
+
+    # 再校验 $ZIPFILE 内 3 条刷入期安装器（2 条 META-INF + customize.sh）；
+    # 该目录不会被安装器解压到 $MODPATH，必须直接从 ZIP 流式读取。
     if [ -n "${ZIPFILE:-}" ] && [ -r "$ZIPFILE" ] && command -v unzip >/dev/null 2>&1; then
         [ -s "$MODPATH/verify.meta.sha256" ] \
             || abort "! Integrity manifest missing: verify.meta.sha256"
+        _zl_meta_rows=0
         while IFS= read -r _zl_line; do
             [ -n "$_zl_line" ] || continue
             case "$_zl_line" in
@@ -334,24 +386,32 @@ verify_package_integrity() {
             _zl_actual=${_zl_actual%% *}
             [ "$_zl_actual" = "$_zl_hash" ] \
                 || abort "! Integrity check FAILED: $_zl_rel"
-            _zl_verify_count=$((_zl_verify_count + 1))
+            _zl_meta_rows=$((_zl_meta_rows + 1))
+            _zl_checked=$((_zl_checked + 1))
         done < "$MODPATH/verify.meta.sha256"
+        [ "$_zl_meta_rows" -eq 3 ] \
+            || abort "! Integrity check FAILED: expected 3 installer entries, got $_zl_meta_rows"
     fi
 
-    [ "$_zl_verify_count" -gt 0 ] \
+    [ "$_zl_checked" -ge 20 ] \
         || abort "! Integrity check FAILED: no files verified"
-    ui_print "- Integrity check passed ($_zl_verify_count files verified)"
+    ui_print "- Integrity check passed ($_zl_checked files verified)"
 }
 
 verify_package_integrity
 
 # v0.3.1：只有 tripped 存在（上次确实触发了熔断）才联动移除自动写入的 disable；
 # 用户手动关闭模块留下的 disable 不在此列，绝不能被一次刷机顺手打开。
-if [ -f "$VAR_DIR/boot_guard.tripped" ]; then
+if [ -f "$VAR_DIR/boot_guard.tripped" ] || [ -f "$VAR_DIR/integrity.tripped" ]; then
     rm /data/adb/modules/zloader_core/disable 2>/dev/null
     ui_print "- boot guard tripped marker found; auto-disable removed"
 fi
-rm "$VAR_DIR/boot_guard.cnt" "$VAR_DIR/boot_guard.tripped" "$VAR_DIR/watchdog_fired" "$VAR_DIR/trying" 2>/dev/null
+rm -f "$VAR_DIR/integrity.tripped" \
+      "$VAR_DIR/boot_guard.tripped" \
+      "$VAR_DIR/boot_guard.cnt" \
+      "$VAR_DIR/trying" \
+      "$VAR_DIR/zloader.exit" \
+      "$VAR_DIR/watchdog_fired" 2>/dev/null
 ui_print "- boot guard state reset"
 
 # v0.3.5 任务 A：覆盖安装保留用户已有作用域与开关。
@@ -459,6 +519,7 @@ fi
 if [ -f "$MODPATH/bin/export_diag.sh" ]; then
     set_perm "$MODPATH/bin/export_diag.sh" 0 0 0755
 fi
+
 
 # v0.4.5 修订版：安装收尾即完成一次安全热部署。只在开机完成、无 boot_stage_ok、
 # 未显式禁用自动拉起且当前没有 root zloader 时，才在后台起一次性协程。

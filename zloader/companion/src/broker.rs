@@ -44,6 +44,59 @@ fn recv_msg_with_fd(sock: c_int, buf: &mut [u8]) -> (isize, Option<c_int>) {
     (n, got_fd)
 }
 
+/// vega101 W3：accept 后立即校验 peercred 并设置 1.5s 收发超时，防异常连接挂死守护。
+/// 仅允许 root（uid=0）或 system（uid=1000）；其他 UID 一律拒绝。
+pub fn enforce_socket_guard(fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if cred.uid != 0 && cred.uid != 1000 && !socket_guard_uid_allowed(cred.uid) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "non-root peer rejected",
+        ));
+    }
+    set_recv_timeout_ms(fd, SOCKET_GUARD_TIMEOUT_MS);
+    set_send_timeout_ms(fd, SOCKET_GUARD_TIMEOUT_MS);
+    Ok(())
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    #[test]
+    fn enforce_socket_guard_rejects_non_root_host_peer() {
+        let mut pair = [-1 as c_int; 2];
+        let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr()) };
+        assert_eq!(rc, 0);
+        let res = enforce_socket_guard(pair[0]);
+        let host_uid = unsafe { libc::getuid() };
+        if host_uid != 0 && host_uid != 1000 {
+            assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        } else {
+            assert!(res.is_ok());
+        }
+        unsafe { libc::close(pair[0]); libc::close(pair[1]); }
+    }
+
+    #[test]
+    fn enforce_socket_guard_rejects_invalid_fd() {
+        assert!(enforce_socket_guard(-1).is_err());
+    }
+}
+
 /// 服务一个由 zloader 经 pidfd_getfd 转交的持久化多路复用匿名控制通道。
 /// 目标进程退出或桥接库自卸载关闭对端时立即 EOF 退出，零线程/fd 泄漏。
 fn serve_brokered_client(ctrl_fd: c_int, cred: libc::ucred, payload_entry: Option<usize>) {
@@ -150,6 +203,38 @@ fn serve_brokered_client(ctrl_fd: c_int, cred: libc::ucred, payload_entry: Optio
                     let _ = write_all(ctrl_fd, &[REPL_FAIL]);
                 }
             }
+            REQ_FORCE_UNMOUNT => {
+                if let Some(fd) = pass_fd {
+                    unsafe { libc::close(fd) };
+                }
+                // 只允许「进程给自己申请卸载」：root 可代办，其余必须 uid 自证。
+                let parsed = id
+                    .split_once(':')
+                    .and_then(|(p, u)| Some((p.parse::<i32>().ok()?, u.parse::<u32>().ok()?)));
+                let Some((pid, target_uid)) = parsed else {
+                    log_err(&format!("[broker] REQ_FORCE_UNMOUNT 载荷非法: {id:?}"));
+                    let _ = write_all(ctrl_fd, &[REPL_FAIL]);
+                    continue;
+                };
+                if pid <= 0 || (cred.uid != 0 && cred.uid != target_uid) {
+                    log_err(&format!(
+                        "[broker] REQ_FORCE_UNMOUNT 拒绝: cred_uid={} target_uid={target_uid} pid={pid}",
+                        cred.uid
+                    ));
+                    let _ = write_all(ctrl_fd, &[REPL_FAIL]);
+                    continue;
+                }
+                let Some(handler) = FORCE_UNMOUNT_HANDLER.get() else {
+                    log_err("[broker] REQ_FORCE_UNMOUNT 未注册执行器");
+                    let _ = write_all(ctrl_fd, &[REPL_FAIL]);
+                    continue;
+                };
+                let ok = handler(pid, target_uid);
+                log(&format!(
+                    "[broker] REQ_FORCE_UNMOUNT pid={pid} uid={target_uid} ok={ok}"
+                ));
+                let _ = write_all(ctrl_fd, if ok { &[REPL_OK] } else { &[REPL_FAIL] });
+            }
             REQ_PRIMARY_COMPANION => {
                 let Some(pair_fd) = pass_fd else {
                     let _ = write_all(ctrl_fd, &[REPL_FAIL]);
@@ -234,7 +319,12 @@ fn run_broker_loop(payload_entry: Option<usize>) {
             std::thread::sleep(std::time::Duration::from_millis(50));
             continue;
         }
-        set_recv_timeout_ms(cfd, REQ_TIMEOUT_MS);
+        // vega101 W3：accept 后先过 peercred + 1.5s 收发超时 guard，再严格校验 root。
+        if let Err(e) = enforce_socket_guard(cfd) {
+            log_err(&format!("[broker] socket guard 拒绝连接: {e}"));
+            unsafe { libc::close(cfd) };
+            continue;
+        }
         // 严格只放行 root (uid == 0) 的 zloader 进程
         match peer_cred(cfd) {
             Some(c) if c.uid == 0 => {}

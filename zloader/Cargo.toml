@@ -1,11 +1,35 @@
 [workspace]
 resolver = "2"
-members = ["xbuild", "common", "loader/*", "api/*", "companion"]
+members = ["xbuild", "common", "loader/userspace", "loader/common", "api/bridge", "api/lsposed-loader", "companion", "crates/zld-zygisk-core"]
 exclude = ["loader/ebpf"]
 
 [profile.dev]
-lto = true
+# 4 GB 构建机在 LTO 链接 zld-zygisk-core 的大型测试二进制时会 OOM；dev/test 关闭 LTO，
+# 成品仍走 [profile.release] 的 lto = true + opt-level = "z"。
+lto = false
 codegen-units = 4
+
+# 打包器/门禁运行时在开发构建下也做优化：单版 skip-build 目标 < 5 秒。
+[profile.dev.package.xbuild]
+opt-level = 2
+
+# 门禁/打包运行时依赖：压缩、哈希、正则走优化代码，避免 debug 依赖拖慢单版打包。
+[profile.dev.package.flate2]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.crc32fast]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.regex]
+opt-level = 3
+[profile.dev.package.regex-automata]
+opt-level = 3
+[profile.dev.package.regex-syntax]
+opt-level = 3
+[profile.dev.package.zip]
+opt-level = 3
 
 [profile.release]
 opt-level = "z"

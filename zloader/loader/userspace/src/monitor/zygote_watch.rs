@@ -1,4 +1,20 @@
 
+/// vega101 W5：从 `$VARDIR/zygote_blacklist.list` 读取副 Zygote 黑名单。
+pub(crate) fn zygote_blacklist_path() -> String {
+    format!("{}/{}", state_dir(), common::zygote::ZYGOTE_BLACKLIST_FILE)
+}
+
+pub(crate) fn load_zygote_blacklist() -> Vec<String> {
+    std::fs::read_to_string(zygote_blacklist_path())
+        .map(|t| common::zygote::parse_zygote_blacklist(&t))
+        .unwrap_or_default()
+}
+
+pub(crate) fn is_zygote_blacklisted_name(name: &[u8]) -> bool {
+    let bl = load_zygote_blacklist();
+    !bl.is_empty() && common::zygote::is_zygote_blacklisted(name, &bl)
+}
+
 /// 从 `/proc/<pid>/status` 严格核验线程组主进程身份。
 ///
 /// 只接受 `PPid == 1 && Uid == 0 && Tgid == pid`：这同时排除 AppZygote、
@@ -50,6 +66,7 @@ fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<HashSet<i32>> {
 
     let mut seeded = 0;
     let mut main_zygote_pids = HashSet::new();
+    let blacklist = load_zygote_blacklist();
 
     for entry in std::fs::read_dir("/proc")? {
         let Ok(entry) = entry else { continue };
@@ -61,6 +78,13 @@ fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<HashSet<i32>> {
             .map(|s| s.trim_end_matches('\n').to_string())
             .unwrap_or_default();
         let comm_bytes = comm.as_bytes();
+
+        // vega101 W5：用户黑名单命中（如 zygote_ocomp/usap64）直接跳过并计数。
+        if !blacklist.is_empty() && common::zygote::is_zygote_blacklisted(comm_bytes, &blacklist) {
+            NESTED_ZYGOTE_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            debug!("skip blacklisted zygote pid={pid} comm={comm:?}");
+            continue;
+        }
 
         // v0.2.8：嵌套 Zygote 只跳过、只计数，绝不写 ZYGOTE_PID。
         // 先于任何 argv0 判断，避免 app_zygote 被前缀 `zygote` 吞掉。
@@ -81,8 +105,13 @@ fn seed_existing_zygotes(bpf: &mut Ebpf) -> Result<HashSet<i32>> {
         }
         let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else { continue };
         let argv0 = cmdline.split(|b| *b == 0).next().unwrap_or(&[]);
-        let comm_is_main = comm == "zygote64" || comm == "zygote"
-            || (comm == "main" && (argv0 == b"zygote64" || argv0 == b"zygote"));
+        if !blacklist.is_empty() && common::zygote::is_zygote_blacklisted(argv0, &blacklist) {
+            NESTED_ZYGOTE_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            debug!("skip blacklisted zygote argv0 pid={pid} argv0={argv0:?}");
+            continue;
+        }
+        let comm_is_main = comm == "zygote64" || comm == "zygote" || comm == "zygote_ocomp"
+            || (comm == "main" && (argv0 == b"zygote64" || argv0 == b"zygote" || argv0 == b"zygote_ocomp"));
         if comm_is_main && is_main_zygote_pid(pid) {
             // v1.3.2 P2：只做 map seeding，不再在此 spawn catch-up 注入实验线程。
             // 真正的注入由 ZygoteStarted 事件 + uprobe 全局钩子负责，避免开机期重复 ptrace。

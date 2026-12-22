@@ -1,18 +1,18 @@
 //! 仅宿主机单测（x86_64 Linux）使用的链接桩。
 //!
-//! `cargo test` 会把整个 crate 链接成一个普通 Linux 可执行文件，而 bionic 专有
-//! 符号（`__android_log_write`、`android_dlopen_ext`）在宿主机 libc 里并不存在，
-//! 于是链接直接失败。这里给出**只用于测试链接**的空实现：不参与 android 构建，
-//! 不改变任何运行语义（单测路径不会真的写 logcat 或 dlopen 系统 so）。
-//!
-//! 边界：这只是让 `elf_loader` 的纯逻辑单测能在 x86_64 宿主跑起来的桥，
-//! 不是"在 Linux 上模拟 bionic"。任何依赖真实 bionic 行为的断言都不该写进单测。
+//! `cargo test` 会把 cdylib 链接成普通 Linux 可执行文件，bionic 专有符号
+//! （`__android_log_write`、`android_dlopen_ext`）在宿主 libc 里不存在。
+//! 这里只给**测试链接**用的空实现，不参与 android 构建，不改变运行语义。
 #![cfg(all(test, not(target_os = "android")))]
 
 use std::ffi::{c_char, c_int, c_void};
 
 #[no_mangle]
-pub extern "C" fn __android_log_write(_prio: c_int, _tag: *const c_char, _text: *const c_char) -> c_int {
+pub extern "C" fn __android_log_write(
+    _prio: c_int,
+    _tag: *const c_char,
+    _text: *const c_char,
+) -> c_int {
     0
 }
 

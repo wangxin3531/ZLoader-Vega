@@ -5,6 +5,7 @@ cd "$MODDIR" || exit 0
 
 LOG=/data/adb/zloader-vector.log
 VARDIR=${ZLOADER_VARDIR:-/data/adb/zloader-vector}
+export ZLOADER_MODDIR="$MODDIR" ZLOADER_VARDIR="$VARDIR"
 SLEEP=/system/bin/sleep
 LOCK="$VARDIR/supervisor.lock"
 mkdir -p "$VARDIR"
@@ -23,7 +24,9 @@ RUNTIME_MODE=${RUNTIME_MODE:-persistent}
 # v0.6.0：作用域镜像收口到 `zloader --stage --mirror-only`（v0.5.7 实机 1.76 ms）。
 # 二进制不可用时直接跳过：持久化真源仍是 VARDIR/scopes，不再保留 Shell 复制实现。
 if [ -x "$MODDIR/bin/zloader" ]; then
-    "$MODDIR/bin/zloader" --stage --mirror-only --vardir "$VARDIR" >>"$LOG" 2>&1
+    _svc_lsp=/dev/zloader-lsposed
+    [ -d "$_svc_lsp" ] || _svc_lsp=/debug_ramdisk/zloader-lsposed
+    "$MODDIR/bin/zloader" --stage --mirror-only --vardir "$VARDIR" --lspdir "$_svc_lsp" >>"$LOG" 2>&1
 fi
 
 # v0.6.0：日志策略解析与轮转收口到 `zloader --rotate-logs`，语义不变：
@@ -140,6 +143,10 @@ if [ "$1" = "--supervise" ]; then
     # pgrep + fork，既唤醒了 CPU 又给日志刷了噪声。
     while true; do
         [ -e "$MODDIR/disable" ] && exit 0
+        [ -f "$VARDIR/integrity.tripped" ] && exit 0
+        if [ -f "$VARDIR/zloader.exit" ] && grep -q 'reason=integrity_fuse_tripped' "$VARDIR/zloader.exit" 2>/dev/null; then
+            exit 0
+        fi
 
         # 每轮重读日志策略并按策略轮转（原生单进程，零 stat/tail/cut fork）
         rotate_all_logs
@@ -153,11 +160,11 @@ if [ "$1" = "--supervise" ]; then
         # 1) 开机完成后一次性热重载（post-fs-data 阶段第三方 App 的 UID 还没解析出来，
         #    那时同步等于白做；boot_reloaded 保证每次开机只做一次）
         if [ ! -e "$VARDIR/boot_reloaded" ]; then
-            rm -f "$VARDIR/trying"
+            rm "$VARDIR/trying" 2>/dev/null || :
             touch "$VARDIR/boot_reloaded"
             # v0.2.0 boot_guard：开机确认完成，清零连续失败计数并撤销告警标记
             echo 0 > "$VARDIR/boot_guard.cnt"
-            rm -f "$VARDIR/boot_guard.tripped" "$VARDIR/watchdog_fired"
+            rm "$VARDIR/boot_guard.tripped" "$VARDIR/watchdog_fired" 2>/dev/null || :
             echo "$(date '+%m-%d %H:%M:%S') boot completed; auto-syncing scope (hot-reload, no restart)" >> "$LOG"
             "$SLEEP" 3
             # 只需 zl_scope_sync 重写 allow.list，zloader 内置热更新会自行检测变更
@@ -212,7 +219,7 @@ if [ "$1" = "--supervise" ]; then
                     [ -f "$_lsp/liblsposed_loader.so" ] || _lsp=/debug_ramdisk/zloader-lsposed
                     if [ -f "$_lsp/liblsposed_loader.so" ]; then
                         export ZLB_NOLOAD=1
-                        setsid "$MODDIR/bin/zloader" "$_lsp/liblsposed_loader.so" </dev/null >>"$VARDIR/zloader.out" 2>&1 &
+                        ZLOADER_MODDIR="$MODDIR" ZLOADER_VARDIR="$VARDIR" setsid "$MODDIR/bin/zloader" "$_lsp/liblsposed_loader.so" </dev/null >>"$VARDIR/zloader.out" 2>&1 &
                         _new=$!
                         echo "$_new" > "$VARDIR/zloader.pid"
                         echo "===== $(date '+%m-%d %H:%M:%S') zloader supervised start pid=$_new =====" >> "$LOG"
@@ -223,6 +230,8 @@ if [ "$1" = "--supervise" ]; then
                             [ -n "$_zp" ] && echo "$_zp" > "$VARDIR/zloader.pid"
                         fi
                         "$SLEEP" 4
+                        if [ -e "$MODDIR/disable" ] || [ -f "$VARDIR/integrity.tripped" ]; then exit 0; fi
+                        if [ -f "$VARDIR/zloader.exit" ] && grep -q 'reason=integrity_fuse_tripped' "$VARDIR/zloader.exit" 2>/dev/null; then exit 0; fi
                         update_desc
                     fi
                 fi

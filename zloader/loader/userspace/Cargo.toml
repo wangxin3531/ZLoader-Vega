@@ -8,6 +8,10 @@ rust-version = "1.77.0"
 name = "zloader"
 path = "src/main.rs"
 
+[features]
+default = []
+zld-debug = ["companion/zld-debug"]
+
 [dependencies]
 android_logger = "0.13"
 anyhow = "1"
@@ -29,6 +33,7 @@ nix = { version = "0.28", features = ["fs", "resource", "process", "signal", "ui
 object = "0.34"
 procfs = "0.16"
 rusqlite = { version = "0.31", features = ["bundled"] }
+sha2 = "0.10"
 notify = "6.1"
 rustix = { version = "0.38", features = ["thread"] }
 tokio = { version = "1.36", features = ["full"] }

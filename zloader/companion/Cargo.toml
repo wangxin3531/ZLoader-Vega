@@ -8,6 +8,10 @@ rust-version = "1.77.0"
 name = "companion"
 path = "src/lib.rs"
 
+[features]
+default = []
+zld-debug = []
+
 [dependencies]
 libc = "0.2"
 common = { path = "../common" }

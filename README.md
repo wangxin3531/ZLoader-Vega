@@ -43,8 +43,9 @@ specialize 阶段完成载荷装载；本身不是 Zygisk 实现，但提供
 7. **低开销与全量自校验**：始终 5 张 eBPF Map（4 显式 + aya-log）；
    最近 20 次冷启注入耗时透出 p50/p95，
    `BOOT_CFG_SIZE == 4168`；无后台轮询线程，静置 10 秒零额外唤醒；
-   模块包 26 文件全量覆盖 `verify.sha256`（22 载荷）与
-   `verify.meta.sha256`（2 个 `META-INF` 引导文件），安装期逐字节复核。
+   模块包 27 条目双清单：`verify.sha256` 以随机盐乱序盲化锁定 20 个常驻只读载荷，
+   `verify.meta.sha256` 锁定 2 个 `META-INF` 引导文件与一次性 `customize.sh`（3 条），
+   安装期逐字节复核、运行期在启动/开机后/reload/周期节点复核。
 8. **原生诊断与毫秒热重载（v0.5.8）**：`zloader --diag` 用单进程、零 `getprop`/`grep` fork 采集 18 个 section 并输出原有 `DIAG_SUM|`/`DIAG_OK|` 协议；`zloader --reload --soft` 直接定位守护 PID 发 `SIGUSR1`，WebUI 热重载不再起 shell；两者在二进制缺失或异常时由 `export_diag.sh` / `reload_zloader.sh` 无缝回退旧路径。Root 识别升级为 ZALDSu / FinaSU / SukiSU / KernelSU Next / KernelSU / APatch / Magisk 精准变体，`stage.rs` 增加 32/64 混装、幂等与符号链接逃逸防护。
 
 ## 支持环境
@@ -109,7 +110,7 @@ cd zloader
 ZL_CARGO_BIN=/path/to/cargo bash scripts/build_linux.sh all release
 ZL_CARGO_BIN=/path/to/cargo bash scripts/build_armv7_linux.sh
 cd ..
-python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.9.zip
+cargo run --manifest-path zloader/Cargo.toml -p xbuild --offline -- pack --src-root . --base-zip /path/to/ZLoader-Vega-ZLD-100.zip --variant debug
 ```
 
 构建需要 Android NDK、Rust nightly 与 `bpf-linker`；模块包与源码包的

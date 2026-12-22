@@ -7,6 +7,7 @@ cd "$MODDIR" || exit 0
 LOG=/data/adb/zloader-vector.log
 VARDIR=${ZLOADER_VARDIR:-/data/adb/zloader-vector}
 
+
 # beta9: 统一环境探测。常驻路径的 VARDIR 已按原默认值设好，档位判定沿用之。
 if [ -f "$MODDIR/bin/env_detect.sh" ]; then
     . "$MODDIR/bin/env_detect.sh"
@@ -32,11 +33,11 @@ fi
 # 0. 开机先清残留锁（防止跨重启 PID 复用误判）；同时清"本次开机已热重载"标记，
 #    让 service.sh 在 boot_completed 后必定再热重载一次
 rm -rf "$VARDIR/supervisor.lock" "$VARDIR/reload.lock" "$VARDIR/scope_watch.lock"
-rm -f "$VARDIR/boot_reloaded"
+rm "$VARDIR/boot_reloaded" 2>/dev/null || :
 # beta9: 上一轮遗留的初始化完成标记必须先清掉，避免热拉起档位误判
-rm -f "$VARDIR/boot_stage_ok"
+rm "$VARDIR/boot_stage_ok" 2>/dev/null || :
 # v0.2.8：late-load 标记/退避只属于上一次运行，开机必须清掉，避免误判本次档位。
-rm -f "$VARDIR/late_load.flag" "$VARDIR/late_stage_last" "$VARDIR/late_stage_ok"
+rm "$VARDIR/late_load.flag" "$VARDIR/late_stage_last" "$VARDIR/late_stage_ok" 2>/dev/null || :
 mkdir -p "$VARDIR"
 
 # 0.5 读取日志策略：clean_on_boot=1 时启动守护前原地清空上一轮旧运行日志
@@ -55,7 +56,7 @@ LOG_MAX=$((LOG_MAX_KB * 1024))
 if [ "$CLEAN_ON_BOOT" = "1" ]; then
     for _lf in "$VARDIR/inject.log" "$VARDIR/seed.log" "$VARDIR/zloader.out"; do
         : > "$_lf" 2>/dev/null
-        rm -f "$_lf.1" 2>/dev/null
+        rm "$_lf.1" 2>/dev/null || :
     done
 fi
 
@@ -91,7 +92,7 @@ case "$_bc" in
 esac
 if [ "$_bc" = "1" ]; then
     echo 0 > "$BG_CNT" 2>/dev/null
-    rm -f "$VARDIR/trying" 2>/dev/null
+    rm "$VARDIR/trying" 2>/dev/null || :
     echo "boot_guard: sys.boot_completed=1 (soft restart / manual run), counter reset"
 else
     BG_N=0
@@ -116,7 +117,7 @@ else
         printf 'timestamp=%s\nreason=boot_failed_once\n' "$(date +%s)" > "$BG_TRIP" 2>/dev/null
         set_desc "[❌ Disabled] Boot-loop protection triggered after 1 failed boot; module disabled. Supports Android 12–17 (ARM64/ARM32, Kernel 5.10–6.x)."
         touch "$MODDIR/disable"
-        rm -f "$VARDIR/trying"
+        rm "$VARDIR/trying" 2>/dev/null || :
         echo 0 > "$BG_CNT" 2>/dev/null
         exit 0
     fi
@@ -251,7 +252,7 @@ if [ -n "$PAYLOAD_SRC" ]; then
     printf '%s\n' "$PRIMARY_ID" > "$LSPDIR/primary_framework.id"
     chmod 0644 "$LSPDIR/primary_framework.id"
 else
-    rm -f "$LSPDIR/primary_framework.id" "$LSPDIR/liblsposed.so" 2>/dev/null
+    rm "$LSPDIR/primary_framework.id" "$LSPDIR/liblsposed.so" 2>/dev/null || :
 fi
 chmod 0755 "$LSPDIR"
 chmod 0644 "$LSPDIR/liblsposed_loader.so"
@@ -265,7 +266,7 @@ ZNDIR="$LSPDIR/zn_modules"
 rm -rf "$ZNDIR" 2>/dev/null
 mkdir -p "$ZNDIR" 2>/dev/null
 chmod 0755 "$ZNDIR" 2>/dev/null
-rm -f "$LSPDIR/zn_modules.list" 2>/dev/null
+rm "$LSPDIR/zn_modules.list" 2>/dev/null || :
 chcon -R u:object_r:system_file:s0 "$ZNDIR" 2>/dev/null
 
 # 5.4a v0.3.1：首次安装白名单自动播种。必须在 5.6 同步与 zl_scope_sync 之前，
@@ -378,7 +379,7 @@ if [ -f "$WL_SRC" ]; then
     fi
 else
     # 源文件不存在则清掉旧副本，避免白名单已清空却仍残留生效
-    rm -f "$LSPDIR/enabled_modules.list" 2>/dev/null
+    rm "$LSPDIR/enabled_modules.list" 2>/dev/null || :
     echo "enabled list absent: 第三方模块保持关闭"
 fi
 
@@ -495,7 +496,7 @@ for mod in /data/adb/modules/*; do
             cnt=$((cnt + 1))
         fi
     done < "$MIRROR_LIST"
-    rm -f "$MIRROR_LIST"
+    rm "$MIRROR_LIST" 2>/dev/null || :
     [ "$cnt" -gt 0 ] && echo "mirrored module dir: $mod_id ($cnt files)"
 done
 chcon -R u:object_r:system_file:s0 "$MODDIRS" 2>/dev/null
@@ -523,7 +524,7 @@ LSP_TMP="$LSPDIR/.lsposed_uids.list.tmp"
 PKG_LIST=/data/system/packages.list
 ALLOW_SRC="$VARDIR/allow.list"
 if [ -d "$LSPDIR" ]; then
-    rm -f "$LSP_TMP" 2>/dev/null
+    rm "$LSP_TMP" 2>/dev/null || :
     echo 1000 > "$LSP_TMP"
     if [ -f "$ALLOW_SRC" ]; then
         if grep -qx '\*' "$ALLOW_SRC" 2>/dev/null; then
@@ -569,7 +570,7 @@ if [ -d "$LSPDIR" ]; then
         chcon u:object_r:system_file:s0 "$LSPDIR/anon_thirdparty.flag" 2>/dev/null
         echo "anon_thirdparty: on（第三方 .so 映射匿名化）"
     else
-        rm -f "$LSPDIR/anon_thirdparty.flag" 2>/dev/null
+        rm "$LSPDIR/anon_thirdparty.flag" 2>/dev/null || :
         echo "anon_thirdparty: off"
     fi
 fi
@@ -597,9 +598,9 @@ fi
 #    启动前清理升级遗留的旧 zl_companion 进程、PID 与 socket，避免旧实例抢占
 #    companion_broker.sock 或让 ps 里继续出现第二个“守护”。
 for p in $(root_pids '[z]l_companion'); do kill -9 "$p" 2>/dev/null; done
-rm -f "$VARDIR/companion.pid" "$VARDIR/standalone_companion.pid" 2>/dev/null
-rm -f "$VARDIR/companion.skip" "$VARDIR/companion.out" "$VARDIR/companion.log" 2>/dev/null
-rm -f "$VARDIR/companion_broker.sock" "$LSPDIR/companion.sock" 2>/dev/null
+rm "$VARDIR/companion.pid" "$VARDIR/standalone_companion.pid" 2>/dev/null || :
+rm "$VARDIR/companion.skip" "$VARDIR/companion.out" "$VARDIR/companion.log" 2>/dev/null || :
+rm "$VARDIR/companion_broker.sock" "$LSPDIR/companion.sock" 2>/dev/null || :
 
 _builtin_alive=0
 _cur_pids=$(zloader_all_pids)
@@ -615,7 +616,7 @@ if [ "$_builtin_alive" = "1" ]; then
     echo "builtin takeover: skip module daemon launch"
 else
     for p in $(zloader_all_pids); do kill -9 "$p" 2>/dev/null; done
-    setsid "$MODDIR/bin/zloader" "$LSPDIR/liblsposed_loader.so" </dev/null >>"$VARDIR/zloader.out" 2>&1 &
+    ZLOADER_MODDIR="$MODDIR" ZLOADER_VARDIR="$VARDIR" setsid "$MODDIR/bin/zloader" "$LSPDIR/liblsposed_loader.so" </dev/null >>"$VARDIR/zloader.out" 2>&1 &
     echo "zloader started pid=$!"
     echo $! > "$VARDIR/zloader.pid"
 fi
@@ -626,7 +627,7 @@ if [ -n "$(zloader_all_pids)" ]; then
     if [ "$_bc" != "1" ]; then
         echo "trying" > "$VARDIR/trying"
     else
-        rm -f "$VARDIR/trying" 2>/dev/null
+        rm "$VARDIR/trying" 2>/dev/null || :
     fi
     # beta9: 初始化成功落盘标记，供 env_detect 区分常驻与开机后热拉起
     : > "$VARDIR/boot_stage_ok"

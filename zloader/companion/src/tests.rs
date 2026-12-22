@@ -338,6 +338,16 @@ mod tests {
         assert!(worker_module_id("/dev/zloader-lsposed/modules/a.so").is_none());
     }
 
+    /// zld100-debug：本文件里所有 `fork()` 的子进程都会继承测试进程当时打开的全部 fd
+    /// （含别的用例 socketpair 的 client 端），导致“对端 close 后 peer 读到 EOF”这类
+    /// 断言在并行测试下随机失败。所有 fork 用例与本文件唯一的“跨进程 fd 继承敏感”用例
+    /// 共享同一把互斥锁，串行化 fork 与 EOF 观察窗口。
+    static FORK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn fork_guard() -> std::sync::MutexGuard<'static, ()> {
+        FORK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn precise_wait_does_not_reap_sibling() {
         let wanted = unsafe { libc::fork() };
@@ -372,6 +382,7 @@ mod tests {
 
     #[test]
     fn worker_with_detached_thread_stays_alive_until_thread_exits() {
+        let _fork = fork_guard();
         let pid = unsafe { libc::fork() };
         if pid == 0 {
             let mut tid: libc::pthread_t = unsafe { std::mem::zeroed() };
@@ -407,6 +418,7 @@ mod tests {
 
     #[test]
     fn forked_worker_crash_is_reaped_without_zombie() {
+        let _fork = fork_guard();
         let pid = unsafe { libc::fork() };
         if pid == 0 {
             // 模拟第三方模块 .so 崩溃：只终止子进程，不执行任何清理逻辑
@@ -505,6 +517,7 @@ mod tests {
 
     #[test]
     fn persistent_worker_reuses_pid_and_keeps_state() {
+        let _fork = fork_guard();
         let id = format!("v039_reuse_{}", std::process::id());
         let state = test_tmp_path("reuse");
         let _ = fs::remove_file(&state);
@@ -533,6 +546,7 @@ mod tests {
 
     #[test]
     fn persistent_worker_crash_is_replaced_by_new_pid() {
+        let _fork = fork_guard();
         let id = format!("v039_crash_{}", std::process::id());
         let first_state = test_tmp_path("crash_first");
         let second_state = test_tmp_path("crash_second");
@@ -603,6 +617,7 @@ mod tests {
 
     #[test]
     fn persistent_worker_closes_client_fd_after_sync_entry() {
+        let _fork = fork_guard();
         let (client, peer) = test_seqpair();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
@@ -624,8 +639,26 @@ mod tests {
         assert!(flags >= 0, "F_GETFL 失败: {}", std::io::Error::last_os_error());
         let rc = unsafe { libc::fcntl(peer, libc::F_SETFL, flags | libc::O_NONBLOCK) };
         assert_eq!(rc, 0, "F_SETFL 失败: {}", std::io::Error::last_os_error());
+        // zld100-debug：并行用例里别处的 fork 子进程会在 fork→execve 的极短窗口内
+        // 继承这条 socket（两端都是 SOCK_CLOEXEC，execve 即释放）。因此把单次 read
+        // 改为有界重试：真正的“未关闭”会一直 EAGAIN 直到超时，而继承副本在毫秒级消失。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
         let mut byte = 0u8;
-        let n = unsafe { libc::read(peer, &mut byte as *mut _ as *mut c_void, 1) };
+        let n = loop {
+            let n = unsafe { libc::read(peer, &mut byte as *mut _ as *mut c_void, 1) };
+            if n == 0 {
+                break 0;
+            }
+            let err = std::io::Error::last_os_error();
+            if n < 0
+                && matches!(err.raw_os_error(), Some(libc::EAGAIN) | Some(libc::EWOULDBLOCK))
+                && std::time::Instant::now() < deadline
+            {
+                unsafe { libc::usleep(2_000) };
+                continue;
+            }
+            break n;
+        };
         assert_eq!(
             n, 0,
             "client_fd 未关闭：peer read 应为 EOF(0)，实际 {n} errno={}",
@@ -636,6 +669,7 @@ mod tests {
 
     #[test]
     fn module_a_worker_crash_does_not_affect_module_b() {
+        let _fork = fork_guard();
         let a = format!("v039_iso_a_{}", std::process::id());
         let b = format!("v039_iso_b_{}", std::process::id());
         let sa = test_tmp_path("iso_a");

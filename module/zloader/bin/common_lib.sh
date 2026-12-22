@@ -168,11 +168,11 @@ sync_primary_framework() {
         chmod 0644 "$1/liblsposed32.so" 2>/dev/null
         chcon u:object_r:system_file:s0 "$1/liblsposed32.so" 2>/dev/null
     else
-        rm -f "$1/liblsposed32.so" 2>/dev/null
+        rm "$1/liblsposed32.so" 2>/dev/null || :
     fi
     return 0
 }
-clear_primary_framework() { rm -f "$1/liblsposed.so" "$1/primary_framework.id" "$1/liblsposed32.so" 2>/dev/null; }
+clear_primary_framework() { rm "$1/liblsposed.so" "$1/primary_framework.id" "$1/liblsposed32.so" 2>/dev/null || :; }
 primary_daemon() { case "$1" in vector_zd|zygisk_vector) echo vectord ;; *) echo lspd ;; esac; }
 sync_primary_identity() {
     _spi_src=$(find_payload) || _spi_src=""
@@ -182,7 +182,7 @@ sync_primary_identity() {
         printf '%s\n' "$_spi_id" > "$LSPDIR/primary_framework.id" 2>/dev/null
         chmod 0644 "$LSPDIR/liblsposed.so" "$LSPDIR/primary_framework.id" 2>/dev/null
     else
-        rm -f "$LSPDIR/primary_framework.id" "$LSPDIR/liblsposed.so" 2>/dev/null
+        rm "$LSPDIR/primary_framework.id" "$LSPDIR/liblsposed.so" 2>/dev/null || :
         echo "late staging: no XP framework payload, standalone mode"
     fi
     chcon u:object_r:system_file:s0 "$LSPDIR/liblsposed.so" 2>/dev/null
@@ -322,7 +322,7 @@ late_conflict_check() {
         printf 'type=xp_framework\nmodules=%s\ntimestamp=%s\n' "$_lc_ids" "$(date +%s)" > "$VARDIR/conflict.state" 2>/dev/null
         echo "CONFLICT_ABORT xp_framework:$_lc_ids"; return 1
     fi
-    rm -f "$VARDIR/conflict.state" 2>/dev/null
+    rm "$VARDIR/conflict.state" 2>/dev/null || :
     return 0
 }
 

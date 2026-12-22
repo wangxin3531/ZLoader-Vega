@@ -26,6 +26,8 @@ const SOCKCREATE_PROC: &str = "/proc/self/attr/sockcreate";
 const REQ_MODULE_DIR: u8 = 0x01;
 const REQ_COMPANION: u8 = 0x02;
 const REQ_PRIMARY_COMPANION: u8 = 0x03;
+/// v0.2（ZLD-100）：`setOption(FORCE_DENYLIST_UNMOUNT)` 请求，payload 为 `"<pid>:<uid>"`。
+const REQ_FORCE_UNMOUNT: u8 = 0x04;
 const REPL_OK: u8 = b'K';
 const REPL_FAIL: u8 = 0xFF;
 const MAX_ID_LEN: usize = 63;
@@ -320,7 +322,7 @@ fn broker_can_open_session(uid: u32) -> bool {
 fn broker_cmd_allowed(uid: u32, cmd: u8) -> bool {
     match cmd {
         REQ_PRIMARY_COMPANION => broker_can_open_session(uid),
-        REQ_MODULE_DIR | REQ_COMPANION => broker_peer_allowed(uid),
+        REQ_MODULE_DIR | REQ_COMPANION | REQ_FORCE_UNMOUNT => broker_peer_allowed(uid),
         _ => false,
     }
 }

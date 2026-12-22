@@ -52,10 +52,11 @@ and recorded in `primary_framework.id`.
 7. **Low overhead and full self-verification**: always five eBPF maps (four
    explicit + aya-log); the last 20 cold-start injection latencies expose
    p50/p95, `BOOT_CFG_SIZE == 4168`, no background polling thread,
-   and zero extra wakeups during a 10-second idle window. The 26-file module
-   package is fully covered by `verify.sha256` (22 payload files) and
-   `verify.meta.sha256` (2 `META-INF` bootstrap files), verified byte-for-byte
-   at install time.
+   and zero extra wakeups during a 10-second idle window. The 27-entry module
+   package uses a split manifest: `verify.sha256` locks 20 resident read-only
+   payloads with salted, shuffled blinding; `verify.meta.sha256` covers two
+   `META-INF` bootstrap files plus the one-shot `customize.sh` (3 entries),
+   verified byte-for-byte at install time and rechecked at runtime.
 8. **Native diagnostics and millisecond soft reload (v0.5.8)**: `zloader --diag` collects all 18 sections in one process with zero `getprop`/`grep` forks and keeps the original `DIAG_SUM|`/`DIAG_OK|` protocol; `zloader --reload --soft` locates the daemon PID and sends `SIGUSR1` without spawning a shell; both fall back to the legacy shell paths when the binary is missing or fails. Root detection now distinguishes ZALDSu / FinaSU / SukiSU / KernelSU Next / KernelSU / APatch / Magisk, and `stage.rs` adds 32/64 mixed, idempotency, and symlink-escape guards.
    directory prefix marks the instance as `builtin`, with `origin` / `native_skip` exposed in
    `runtime_state`; `zloader --stage` performs the whole boot staging pass in one process (payloads,
@@ -128,7 +129,7 @@ cd zloader
 ZL_CARGO_BIN=/path/to/cargo bash scripts/build_linux.sh all release
 ZL_CARGO_BIN=/path/to/cargo bash scripts/build_armv7_linux.sh
 cd ..
-python3 tools/pack_zl_v020.py . /path/to/ZLoader-Vega-v0.5.9.zip
+cargo run --manifest-path zloader/Cargo.toml -p xbuild --offline -- pack --src-root . --base-zip /path/to/ZLoader-Vega-ZLD-100.zip --version ZLD-100-B-debug-recB --version-code 1002
 ```
 
 The build requires the Android NDK, Rust nightly, and `bpf-linker`. SHA-256

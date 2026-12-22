@@ -44,7 +44,7 @@ done
 
 # 首次安装若一个第三方模块都没有，不落空文件：以后首次出现模块时仍能自动播种。
 if [ "$COUNT" -le 0 ]; then
-    rm -f "$TMP" "$SORTED" 2>/dev/null
+    rm "$TMP" "$SORTED" 2>/dev/null || :
     echo "seed: no enabled third-party zygisk module; enabled_modules.list left absent" >> "$SEED_LOG" 2>/dev/null
     exit 0
 fi
@@ -56,11 +56,11 @@ if mv -f "$SORTED" "$WL" 2>/dev/null; then
     chcon u:object_r:system_file:s0 "$WL" 2>/dev/null
     echo "seed: enabled_modules.list created with $COUNT module(s) from $MODROOT" >> "$SEED_LOG" 2>/dev/null
 else
-    rm -f "$TMP" "$SORTED" 2>/dev/null
+    rm "$TMP" "$SORTED" 2>/dev/null || :
     echo "! seed: rename to $WL failed" >> "$SEED_LOG" 2>/dev/null
     exit 0
 fi
-rm -f "$TMP" 2>/dev/null
+rm "$TMP" 2>/dev/null || :
 
 # 同步到 tmpfs：未显式传 LSPDIR 时按已部署 loader 的位置探测。
 if [ -z "$LSPDIR" ]; then

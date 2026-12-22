@@ -77,6 +77,10 @@ pub fn run_reload(o: &ReloadOptions) -> i32 {
         println!("DISABLED");
         return 0;
     }
+    if let Err(code) = crate::integrity::pre_reload_check(&o.moddir, &o.vardir) {
+        println!("SOFT_RELOAD_FAILED_INTEGRITY {code}");
+        return code;
+    }
     let me = std::process::id();
     let pid = from_pid_file(o, me).or_else(|| {
         let cands = scan_candidates(&o.proc_root);
@@ -192,7 +196,7 @@ mod tests {
             moddir: root.path().join("mod"),
             proc_root: root.path().join("proc"),
         };
-        fs::create_dir_all(&o.vardir).unwrap();
+        crate::integrity::fixture_valid_module(&o.moddir, &o.vardir);
         fs::create_dir_all(&o.proc_root).unwrap();
         fs::write(o.vardir.join("zloader.pid"), b"1\n").unwrap();
         assert_eq!(run_reload(&o), 1);

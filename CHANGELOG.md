@@ -1,3 +1,37 @@
+## v0.6.1-100-4d910-release (versionCode=601)
+
+- 修复部分 Root 管理器在刷入后删除 customize.sh 时，运行期误报受保护文件数量不符并退出的问题。
+- 将校验清单拆分为 20 项运行期常驻文件与 3 项刷入期文件，安装成功后清理旧的完整性与启动保护残留标记。
+- 本安装包含 ARM64 主程序及 ARM32/ARM64 库；不包含 x86_64 主程序。
+- 构建回执报告 498 项单测、629 项打包断言和 42 项安装器测试通过；真机回归待完成。
+
+## vega101 生态兼容、副 Zygote 黑名单与 WebUI 合流 (versionCode=1004)
+
+- **原地返修 R1（Zygisk 安装兼容壳 + 0.6.0 功能补全）**：新增 `/data/adb/modules/zygisksu` 哨兵保护兼容壳（`.zloader_compat_shim` + 空 `bin/` + 最小 `module.prop`），安装/启动兜底创建、卸载仅凭哨兵清理，绝不覆盖真实 ZygiskNext；冲突检测与 Rust 三处模块扫描同步跳过哨兵目录。补齐 `use_uprobe` 状态回传、`no_self_unload` 开关、日志轮转、修复早启动/解除熔断、`--diag` 1800 字符预览复制、作用域页全局卸载 (U) 白名单编辑（`umount_scope.list`）与条件化“套用推荐预设”按钮；新增对应单测与 xbuild 门禁。
+- 确定性版本命名升级为 `vega101-<sha256前10位>[-debug]`，`versionCode=1004`。
+- W1：`common::memfd` 固化只读共享策略页（空名 sealed memfd），monitor 启动/配置热更新原子换 fd，backend 直接 mmap 读取，零 IPC。
+- W2：postAppSpecialize 返回前清除内部环境变量并关闭泄漏空名 memfd；保留 stdin/stdout/stderr 与 `exempt_fds`。
+- W3：companion accept 后 peercred + 1.5s 收发超时 guard；isolatedProcess 在守护不可达时直接跳过加载。
+- W4：私有 ELF 卸载先注销 PT_GNU_EH_FRAME/dladdr 快照并清理 atexit 记录，再 `mprotect(PROT_NONE)` + `munmap`，不调用 `dlclose`。
+- W5：新增 `$VARDIR/zygote_blacklist.list` 与工具页开关（zygote_ocomp/usap64/usap32），状态透出 `zygoteBlacklist`。
+- 合流最新独立成品 WebUI；诊断摘要与 `action.sh` 输出 `provider=ZLoader code`、`compat_abi=zygisk_v1_to_v5`、`zn_api=v4`；`zl_scope_sync` 自动发现并归类新刷入的常规 Zygisk 模块。
+
+## vega100 兼容层加固、独立 WebUI 与属性测试 (versionCode=1003)
+
+- 模块名 `z-loader`，确定性版本命名 `vega100-<sha256前10位>[-debug]`，`versionCode=1003`。
+- 全 Rust 兼容层与 ZN 多作用域/五类分类、`PT_GNU_EH_FRAME` 与 `dladdr` 审计、多 Zygote 识别。
+- 独立单文件 WebUI（零 WASM/零外链）：总览/作用域/工具/设置四页、四语言、三主题、400+ 应用虚拟滚动、全局 umount 三态。
+- 新增 SplitMix64 属性测试：版本哈希、畸形 ELF、dladdr、作用域合并、umount 往返、应用名 JSON 转义。
+
+## ZLD-100 公共 Rust Zygisk 兼容层剥离与 v0.2 合同落地 (versionCode=1000)
+
+- 新增 `zld-zygisk-core`（`rlib`，零 aya/eBPF/tokio、零 `/dev/zloader-lsposed` 硬编码），XLoader M4-A 可零修改引入。
+- 落地 v0.2 冻结合同：`RuntimeBackend` 七方法 + 常量/枚举/结构体、`xipc` 16B 帧头与 5 条 opcode。
+- `lsposed-loader` 瘦身为纯用户态 eBPF 宿主外壳，`VegaEbpfBackend` 承接模块发现 / companion / 状态上报 / 封口。
+- W2 四项语义：`exemptFd` 真豁免、`getModuleDir` `F_DUPFD_CLOEXEC` 所有权、`setOption(0)` 联动强制卸载（新增 companion 0x04 命令）、严格 5 步 `AfterSpecialize`。
+- W3：companion worker 支持 `ZLD_NO_PDEATHSIG=1` 分离式短命派发。
+- W4：版本号切换为 `ZLD-100` / `1000`，打包与 WebUI 同步。
+
 ## v0.6.0 Zygisk 生态适配、原生诊断重载与三分区收口 (versionCode=600)
 
 - **R2 六个真机 Bug 修复（RMX5060 诊断包）**：`process_hit_tag` 改为优先使用 `handlers.rs` 已解析的真实 `(pkg, is_server)`，只有拿不到包名时才回退 `/proc/<pid>/cmdline` 并显式过滤 `zygote/zygote64/usap32/usap64` 占位名，历史 `app:zygote64` 脏命中在合并时清洗；共享 `uid=1000` 的非 `system_server` 进程必须被包名作用域显式点名才置 `want=1`，否则走 `empty_dispatch`（新增 `uid1000_skip=` 计数），`com.oplus.healthservice` 这类系统服务不再空注；注入热路径把 `spec_range` / `rw_stack_range` / `is_exec_addr` 三处 `/proc/<pid>/maps` 读取合并为一次快照，并新增 `inject_seg_us=stop/spec/elf/boot/trace/umount` 微秒分段遥测；`umount` 增加白名单必要条件预筛与 0 目标短路（不再为空转跑 namespace 基线比对），`NothingToUmount` 回到亚毫秒量级；`stage.rs` 接受 `--moddir`（等同 `--modroot`），开机不再 `STAGE_FAIL|未知参数 --moddir`；`early_boot_check.sh` 同时识别 `# auto-classified: media_provider` 注释头与正文里的 MediaProvider 包名（无注释头纯包名清单不再漏判）；`quarantine.state` 加载时按内存口径回写，消除磁盘有条目、`quarantined_count=0` 的分裂。

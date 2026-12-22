@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # build_linux.sh — 把 build_native.sh 的 Windows 宿主流程移植到本机 Linux 离线编译
 #   bash scripts/build_linux.sh [ebpf|userspace|all] [release|debug]
-# 产物：src/zloader/target/aarch64-linux-android/<profile>/{zloader,liblsposed_loader.so,zl_scope_sync,libzygisk_compat.so,zygiskd}
+# 产物：src/zloader/target/aarch64-linux-android/<profile>/{zloader,liblsposed_loader.so,zl_scope_sync}
 set -o pipefail
 
 STEP="${1:-all}"
@@ -68,17 +68,28 @@ build_userspace() {
     # v0.3.7：显式取单个存在文件，避免多版本 clang 的 glob 展开成多个路径。
     BUILTINS="$(ls "$PREBUILT"/../lib/clang/*/lib/linux/libclang_rt.builtins-aarch64-android.a 2>/dev/null | head -n 1)"
     [ -f "$BUILTINS" ] || { echo "!! compiler-rt builtins not found"; return 1; }
-    export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-Z branch-protection=bti -C link-arg=--target=aarch64-linux-android26 -C link-arg=-Wl,--rosegment -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=$BUILTINS -C link-arg=-Wl,-z,bti-report=error"
+    export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-Z branch-protection=bti -C link-arg=--target=aarch64-linux-android26 -C link-arg=-Wl,--rosegment -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=$BUILTINS -C link-arg=-Wl,-z,bti-report=error"
     export CC_aarch64_linux_android="$CLANG"
     export CFLAGS_aarch64_linux_android='--target=aarch64-linux-android26 -mbranch-protection=bti'
     export AR_aarch64_linux_android="$AR"
     export LIBSQLITE3_FLAGS="-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_STAT2 -USQLITE_ENABLE_STAT4 -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_MEMORY_MANAGEMENT"
-    PKGS="-p loader -p lsposed-loader -p zygisk-compat"
-    ( cd "$SRC" && cargo build $EXTRA -Z build-std=std,panic_abort --target aarch64-linux-android $PKGS ) || { echo "!! userspace compile failed"; return 1; }
+    PKGS="-p loader -p lsposed-loader"
+    FEAT_ARGS=()
+    if [ "${ZL_ZLDEBUG:-0}" = "1" ]; then
+        FEAT_ARGS=(--features loader/zld-debug)
+        echo "[*] Cargo feature: loader/zld-debug"
+    fi
+    ( cd "$SRC" && cargo build $EXTRA -Z build-std=std,panic_abort --target aarch64-linux-android $PKGS "${FEAT_ARGS[@]}" ) || { echo "!! userspace compile failed"; return 1; }
     echo "[*] === artifacts ==="
     OUT="$SRC/target/aarch64-linux-android/$PROFILE_ARG"
-    for f in zloader liblsposed_loader.so libzygisk_compat.so zygiskd; do
+    OBJCOPY="$PREBUILT/llvm-objcopy"
+    for f in zloader liblsposed_loader.so; do
         if [ -f "$OUT/$f" ]; then
+            # `.comment` 为编译器非加载注释段；剥除后仍保留全部动态段/BTI/16K 对齐，
+            # 可回收约 387 B，避免 ZN 兼容层引入 lzma-rs 后刚好越过 550 KB 红线。
+            if [ -x "$OBJCOPY" ]; then
+                "$OBJCOPY" --remove-section=.comment "$OUT/$f" || return 1
+            fi
             printf '    %-26s %10d B  %s\n' "$f" "$(stat -c %s "$OUT/$f")" "$(sha256sum "$OUT/$f" | cut -c1-16)"
         else
             echo "    (skip/missing) $f"

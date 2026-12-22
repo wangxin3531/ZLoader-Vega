@@ -579,10 +579,53 @@ fn staged_zn_entries() -> Vec<RuntimeZnEntry> {
 
 /// v0.4.9：NativeExec 热路径只需找到命中的单条；按引用遍历，未命中时
 /// 不再克隆整个 ZN 清单。
-fn find_staged_zn_entry(exe: &str) -> Option<RuntimeZnEntry> {
+fn find_staged_zn_entry(
+    exe: &str, comm: &str, cmdline0: &str, extra_name: Option<&str>,
+) -> Option<RuntimeZnEntry> {
     let lock = ZN_STAGED.get()?;
     let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    guard.iter().find(|e| e.selector.matches_exe(exe)).cloned()
+    guard
+        .iter()
+        .find(|e| e.selector.matches_process(exe, comm, cmdline0, extra_name))
+        .cloned()
+}
+
+/// 给 ZN 公共文件打 SELinux 标签与权限：tmpfs rename 后的新 inode 不带原标签，
+/// 目标进程无法读取未标记成 system_file 的文件。失败不致命（宿主单测/无 SELinux）。
+#[cfg(target_os = "linux")]
+fn publish_zn_path_attrs(path: &std::path::Path, mode: u32) {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    if let Ok(cpath) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
+        let name = b"security.selinux\0";
+        let value = b"u:object_r:system_file:s0";
+        unsafe {
+            libc::lsetxattr(
+                cpath.as_ptr(),
+                name.as_ptr() as *const libc::c_char,
+                value.as_ptr() as *const libc::c_void,
+                value.len(),
+                0,
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn publish_zn_path_attrs(_path: &std::path::Path, _mode: u32) {}
+
+fn publish_zn_tree_attrs(root: &std::path::Path) {
+    publish_zn_path_attrs(root, 0o755);
+    let Ok(rd) = std::fs::read_dir(root) else { return };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        publish_zn_path_attrs(&path, if is_dir { 0o755 } else { 0o644 });
+        if is_dir {
+            publish_zn_tree_attrs(&path);
+        }
+    }
 }
 
 fn with_staged_zn_entries<R>(f: impl FnOnce(&[RuntimeZnEntry]) -> R) -> R {
@@ -644,6 +687,8 @@ pub(crate) fn refresh_zn_manifest() -> usize {
     let list = zn_list_path();
     let text = zn_manifest::runtime_text_runtime(&staged);
     write_atomic(&list, &text);
+    publish_zn_tree_attrs(std::path::Path::new(&dir));
+    publish_zn_path_attrs(std::path::Path::new(&list), 0o644);
     let n = staged.len();
     ZN_COUNT.store(n, Ordering::Relaxed);
     *ZN_STAGED.get_or_init(|| std::sync::Mutex::new(Vec::new()))
@@ -802,7 +847,7 @@ pub(crate) fn note_inject_avg_us(elapsed_us: u64) {
 }
 
 /// v0.5.5：从 20 槽环形缓冲取样本数、p50、p95；零锁读取，槽位可能被并发覆盖。
-pub(crate) fn inject_percentiles_us() -> (usize, u64, u64) {
+pub(crate) fn inject_percentiles3_us() -> (usize, u64, u64, u64) {
     let mut buf = [0u64; INJECT_RING_CAP];
     let mut n = 0usize;
     for slot in &INJECT_RING {
@@ -813,11 +858,19 @@ pub(crate) fn inject_percentiles_us() -> (usize, u64, u64) {
         }
     }
     if n == 0 {
-        return (0, 0, 0);
+        return (0, 0, 0, 0);
     }
     buf[..n].sort_unstable();
-    let p50 = buf[(n - 1) * 50 / 100];
-    let p95 = buf[(n - 1) * 95 / 100];
+    // nearest-rank: ceil(p*n) 取第 k 小（1-based），至少为第 1 个
+    let rank = |p: usize| ((p * n).div_ceil(100).saturating_sub(1)).min(n - 1);
+    let p50 = buf[rank(50)];
+    let p95 = buf[rank(95)];
+    let p99 = buf[rank(99)];
+    (n, p50, p95, p99)
+}
+
+pub(crate) fn inject_percentiles_us() -> (usize, u64, u64) {
+    let (n, p50, p95, _) = inject_percentiles3_us();
     (n, p50, p95)
 }
 

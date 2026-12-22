@@ -198,6 +198,7 @@ pub fn run_diag(o: &DiagOptions) -> Result<DiagOutcome> {
         format!("DIAG_SUM|机型: {model} (Android {}/API {})", env.and_rel, env.and_sdk),
         format!("DIAG_SUM|内核: {} · Page={} · BTF={} · SELinux={}", env.kern_rel, env.page_sz, env.btf, env.sel),
         format!("DIAG_SUM|Root: {}", env.root_mgr),
+        "DIAG_SUM|契约: provider=ZLoader code · compat_abi=zygisk_v1_to_v5 · zn_api=v4".to_string(),
         format!("DIAG_SUM|ZLoader: {zl_ver} · origin={origin} · lifecycle={life} · mode={mode} · alive={alive}"),
         format!("DIAG_SUM|状态: crash={crash} · circuit={circuit} · quarantine={quar} · native_skip={nskip}"),
         format!("DIAG_SUM|分区: {}", partition_brief(&o.vardir)),
@@ -280,6 +281,7 @@ impl Env {
     }
 
     fn write_basic(&self, d: &mut String) {
+        d.push_str("provider=ZLoader code\ncompat_abi=zygisk_v1_to_v5\nzn_api=v4\n");
         let mut b = String::new();
         b.push_str(&format!("date={}\n", stamp_human()));
         b.push_str(&format!("market_name={}\n", self.market));
@@ -677,6 +679,22 @@ fn write_perf_telemetry(d: &mut String, o: &DiagOptions, started: Instant) {
         d.push_str(line);
         d.push('\n');
     }
+    #[cfg(feature = "zld-debug")]
+    {
+        let p99 = read_state(&o.vardir, "inject_p99_us").unwrap_or_default();
+        let last_err = read_state(&o.vardir, "last_error").unwrap_or_default();
+        d.push_str("--- debug enhanced snapshot ---\n");
+        d.push_str("debug_snapshot=1\n");
+        d.push_str("debug_version=v0.6.1-100-debug\n");
+        d.push_str(&format!("inject_p99_us={}\n", if p99.is_empty() { "n/a" } else { &p99 }));
+        d.push_str(&format!("last_error={}\n", if last_err.is_empty() { "none" } else { &last_err }));
+        if let Ok(st) = std::fs::read_to_string(o.vardir.join("runtime_state")) {
+            if let Some(line) = st.lines().find(|l| l.starts_with("inject_seg_us=")) {
+                d.push_str(line);
+                d.push('\n');
+            }
+        }
+    }
     d.push_str(&format!("diag_elapsed_ms={}\n", started.elapsed().as_millis()));
 }
 
@@ -967,7 +985,6 @@ impl Policy {
         d.push_str(&format!("use_system_linker={}\n", flag(o.vardir.join("use_system_linker.flag"))));
         d.push_str(&format!("force_uprobe={}\n", flag(o.vardir.join("force_uprobe.flag"))));
         d.push_str(&format!("expand_external_scope={}\n", if self.expand { 1 } else { 0 }));
-        d.push_str(&format!("zygiskd_compat={}\n", flag(o.moddir.join("config/zygiskd.compat"))));
         d.push_str(&format!("log_max_kb={}\n", self.max_kb));
         d.push_str(&format!("log_keep_backup={}\n", self.keep_backup));
         d.push_str(&format!("log_clean_on_boot={}\n", self.clean_on_boot));
@@ -1210,7 +1227,9 @@ mod tests {
         }
         assert!(text.contains("id=alpha|name=Alpha/Mod|ver=1.2|disabled=1|zygisk=1"), "module_inventory 行不符");
         assert!(text.contains("id=beta|name=Beta|ver=2.0|disabled=0|zygisk=0"));
-        assert_eq!(out.summary.len(), 7, "摘要行数变了要同步这里：状态/分区各一行");
+        assert_eq!(out.summary.len(), 8, "摘要行数变了要同步这里：契约/状态/分区各一行");
+        assert!(out.summary.iter().any(|l| l.contains("provider=ZLoader code")
+            && l.contains("compat_abi=zygisk_v1_to_v5") && l.contains("zn_api=v4")));
         assert!(out.summary.iter().all(|l| l.starts_with("DIAG_SUM|")));
         assert!(out.ok_line.starts_with("DIAG_OK|"));
         assert!(out.ok_line.ends_with(&out.model));

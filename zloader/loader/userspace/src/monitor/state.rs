@@ -4,7 +4,7 @@ const BOOTLOOP_DETECT_THRESHOLD: usize = 3;
 // 非主动软重启的同批成对退出另用 3 秒防抖，避免一次重启被算成两次崩溃。
 const SOFT_REBOOT_GRACE_SECS: u64 = 20;
 const ZYGOTE_CRASH_PAIR_DEBOUNCE: Duration = Duration::from_secs(3);
-const RUNTIME_VERSION: &str = "v0.6.0";
+const RUNTIME_VERSION: &str = crate::ZL_VERSION;
 
 /// v0.5.3 R2：启动时读一次 sysconf(_SC_PAGESIZE)，之后只读缓存。
 static RUNTIME_PAGE_SIZE: OnceLock<u32> = OnceLock::new();
@@ -165,6 +165,9 @@ pub(crate) enum UmountMode {
 }
 
 static UMOUNT_MODE: AtomicU8 = AtomicU8::new(UmountMode::Off as u8);
+/// vega101 W1：只读共享策略页 fd（-1 表示尚未初始化）。配置变更时替换新 fd 并关旧 fd。
+static GLOBAL_POLICY_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+static GLOBAL_POLICY_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static UMOUNT_STATE_LAST_MS: AtomicU64 = AtomicU64::new(0);
 static MONO_START: OnceLock<Instant> = OnceLock::new();
 
@@ -174,8 +177,8 @@ fn monotonic_millis() -> u64 {
 
 fn parse_umount_mode(text: &str) -> UmountMode {
     match text.trim().to_ascii_lowercase().as_str() {
-        "custom" => UmountMode::Custom,
-        "global" => UmountMode::Global,
+        "custom" | "whitelist" => UmountMode::Custom,
+        "global" | "default" => UmountMode::Global,
         _ => UmountMode::Off,
     }
 }
@@ -200,6 +203,70 @@ fn umount_mode_label(mode: UmountMode) -> &'static str {
     }
 }
 
+/// 共享策略页当前 umount 编码：0=off, 1=default, 2=whitelist。
+fn policy_umount_code(mode: UmountMode) -> u8 {
+    match mode {
+        UmountMode::Off => 0,
+        UmountMode::Global => 1,
+        UmountMode::Custom => 2,
+    }
+}
+
+/// 当前内存策略快照（无 fd 或页损坏时返回安全默认值）。
+pub(crate) fn current_global_policy() -> common::memfd::SharedProcFlags {
+    let fd = GLOBAL_POLICY_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        if let Ok(flags) = common::memfd::map_shared_flags(fd) {
+            return flags;
+        }
+    }
+    common::memfd::SharedProcFlags::new(policy_umount_code(current_umount_mode()), false, cfg!(feature = "zld-debug"))
+}
+
+/// 当前共享策略页 fd（-1 表示不可用）。
+pub(crate) fn global_policy_fd() -> RawFd {
+    GLOBAL_POLICY_FD.load(Ordering::Acquire)
+}
+
+/// vega101 W1：创建新的空名 memfd 并封存，原子替换旧 fd（仅在启动/配置变更调用）。
+pub(crate) fn refresh_global_policy() {
+    let vardir = state_dir();
+    let use_uprobe = std::path::Path::new(&format!("{vardir}/force_uprobe.flag")).exists()
+        || std::path::Path::new(&format!("{vardir}/use_uprobe.flag")).exists();
+    let debug_enabled = cfg!(feature = "zld-debug")
+        || std::path::Path::new(&format!("{vardir}/debug.visible.flag")).exists();
+    let prev = GLOBAL_POLICY_SEQ.load(Ordering::Relaxed);
+    let seq = prev.wrapping_add(2) & !1;
+    let flags = common::memfd::SharedProcFlags {
+        magic: common::memfd::PROC_FLAGS_MAGIC,
+        seq: seq.max(2),
+        umount_mode: policy_umount_code(current_umount_mode()),
+        use_uprobe: u8::from(use_uprobe),
+        debug_enabled: u8::from(debug_enabled),
+        _pad: 0,
+    };
+    match common::memfd::create_sealed_flags(flags) {
+        Ok(owned) => {
+            use std::os::fd::IntoRawFd;
+            let new_fd = owned.into_raw_fd();
+            let old = GLOBAL_POLICY_FD.swap(new_fd, Ordering::AcqRel);
+            if old >= 0 && old != new_fd {
+                unsafe { libc::close(old) };
+            }
+            GLOBAL_POLICY_SEQ.store(flags.seq, Ordering::Relaxed);
+            common::memfd::set_policy_fd_env(new_fd);
+        }
+        Err(err) => {
+            warn!("global policy memfd create failed: {err}");
+        }
+    }
+}
+
+/// 启动时初始化共享策略页；无文件、零 IPC，后续变更仅原子换 fd。
+pub(crate) fn init_global_policy() {
+    refresh_global_policy();
+}
+
 /// 每次热重载/启动读取一次；只做 trim + lowercase，非法值绝不猜。
 fn refresh_umount_mode() -> UmountMode {
     let text = std::fs::read_to_string(umount_mode_path()).unwrap_or_default();
@@ -209,6 +276,7 @@ fn refresh_umount_mode() -> UmountMode {
     if mode == UmountMode::Off {
         crate::umount::shutdown_worker();
     }
+    refresh_global_policy();
     mode
 }
 
@@ -371,6 +439,29 @@ pub(crate) fn note_inject_latency(delta_ms: u64) {
 }
 
 /// 原子更新 runtime_state：临时文件写入 + rename，不做破坏性清理。
+fn runtime_version_label() -> String {
+    let mut cands = Vec::new();
+    if let Ok(m) = std::env::var("ZLOADER_MODDIR") {
+        if !m.trim().is_empty() {
+            cands.push(std::path::PathBuf::from(m).join("module.prop"));
+        }
+    }
+    cands.push(std::path::PathBuf::from("/data/adb/modules/zloader_core/module.prop"));
+    cands.push(std::path::PathBuf::from("/data/adb/modules_update/zloader_core/module.prop"));
+    cands.push(std::path::PathBuf::from("/data/adb/modules/zloader/module.prop"));
+    for p in cands {
+        if let Ok(t) = std::fs::read_to_string(p) {
+            for line in t.lines() {
+                if let Some(v) = line.trim().strip_prefix("version=") {
+                    let v = v.trim();
+                    if !v.is_empty() { return v.to_string(); }
+                }
+            }
+        }
+    }
+    RUNTIME_VERSION.to_string()
+}
+
 fn runtime_state_body(
     mode: &str, loader_mode: &str, circuit: bool, crash_count: usize,
     scope_count: usize, lifecycle: &str, nested_zygote_skipped: usize,
@@ -378,13 +469,20 @@ fn runtime_state_body(
     umount_mode: &str, umount_scope: usize, umount_exclude_scope: usize,
     umount_checked: usize, umount_ok: usize,
     umount_worker: &str, umount_avg_us: u64, inject_avg_us: u64,
-    inject_samples: usize, inject_p50_us: u64, inject_p95_us: u64, quarantined: usize,
+    inject_samples: usize, inject_p50_us: u64, inject_p95_us: u64,
+    inject_p99_us: u64, quarantined: usize,
     origin: &str, native_skip: u64,
 ) -> String {
+    let runtime_ver = runtime_version_label();
+    // Debug 版保留微秒级六段分段计时；普通版不输出逐段遥测行，避免冗余。
+    #[cfg(feature = "zld-debug")]
+    let seg_line = format!("{}\n", crate::monitor::inject_seg_line());
+    #[cfg(not(feature = "zld-debug"))]
+    let seg_line = String::new();
     format!(
-        "version={RUNTIME_VERSION}\nmode={mode}\nloader_mode={loader_mode}\nbtf={}\npage_size={}\ncircuit_open={}\nscope_count={scope_count}\nzn_modules={zn_modules}\n{}crash_count={crash_count}\nlifecycle={lifecycle}\nnested_zygote_skipped={nested_zygote_skipped}\nreload_count={reload_count}\numount_mode={umount_mode}\numount_scope={umount_scope}\numount_exclude_scope={umount_exclude_scope}\numount_checked={umount_checked}\numount_ok={umount_ok}\numount_worker={umount_worker}\numount_avg_us={umount_avg_us}\ninject_avg_us={inject_avg_us}\ninject_samples={inject_samples}\ninject_p50_us={inject_p50_us}\ninject_p95_us={inject_p95_us}\nquarantined_count={quarantined}\n{}\nuid1000_skip={}\norigin={origin}\nnative_skip={native_skip}\ndaemon_pid={}\npid_hide={}\nupdated_at={}\n",
+        "version={runtime_ver}\nmode={mode}\nloader_mode={loader_mode}\nbtf={}\npage_size={}\ncircuit_open={}\nscope_count={scope_count}\nzn_modules={zn_modules}\n{}crash_count={crash_count}\nlifecycle={lifecycle}\nnested_zygote_skipped={nested_zygote_skipped}\nreload_count={reload_count}\numount_mode={umount_mode}\numount_scope={umount_scope}\numount_exclude_scope={umount_exclude_scope}\numount_checked={umount_checked}\numount_ok={umount_ok}\numount_worker={umount_worker}\numount_avg_us={umount_avg_us}\ninject_avg_us={inject_avg_us}\ninject_samples={inject_samples}\ninject_p50_us={inject_p50_us}\ninject_p95_us={inject_p95_us}\ninject_p99_us={inject_p99_us}\nquarantined_count={quarantined}\n{}uid1000_skip={}\norigin={origin}\nnative_skip={native_skip}\ndaemon_pid={}\npid_hide={}\nupdated_at={}\n",
         if btf { 1 } else { 0 }, runtime_page_size(), if circuit { 1 } else { 0 }, telem_line(),
-        crate::monitor::inject_seg_line(), crate::monitor::uid1000_skip_count(),
+        seg_line, crate::monitor::uid1000_skip_count(),
         std::process::id(), crate::pid_hide::status_label(), unix_epoch()
     )
 }
@@ -395,7 +493,7 @@ pub(crate) fn publish_runtime_state() {
     let loader_mode = if loader::use_elf_loader_enabled() { "elf_loader" } else { "default" };
     let circuit = CIRCUIT_OPEN.load(Ordering::Relaxed);
     let crash_count = CRASH_COUNT.load(Ordering::Relaxed);
-    let (inject_samples, inject_p50_us, inject_p95_us) = inject_percentiles_us();
+    let (inject_samples, inject_p50_us, inject_p95_us, inject_p99_us) = inject_percentiles3_us();
     let body = runtime_state_body(
         mode, loader_mode, circuit, crash_count, current_scope_count(),
         &lifecycle_value(), NESTED_ZYGOTE_SKIPPED.load(Ordering::Relaxed),
@@ -411,6 +509,7 @@ pub(crate) fn publish_runtime_state() {
         inject_samples,
         inject_p50_us,
         inject_p95_us,
+        inject_p99_us,
         crate::quarantine::count(),
         runtime_origin(),
         native_skip_count(),

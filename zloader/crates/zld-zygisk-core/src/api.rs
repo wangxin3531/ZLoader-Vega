@@ -1,0 +1,185 @@
+use std::fmt::{Debug, Formatter};
+use std::mem;
+use std::os::fd::{AsFd, OwnedFd};
+use std::pin::Pin;
+
+use anyhow::Result;
+use fragile::Fragile;
+use jni_sys::JNIEnv;
+use common::zygote::SpecializeArgs;
+
+use crate::abi::{ApiAbi, AppSpecializeArgs, ModuleAbi, ModuleContext, ServerSpecializeArgs};
+use crate::backend::{ModuleDescriptor, ProcessContext};
+use crate::dlfcn::{dlopen_fd, dlsym, LibraryHandle};
+
+pub struct ZygiskModule {
+    id: String,
+    entry: fn(*const ApiAbi, JNIEnv),
+    api: Fragile<Pin<Box<ApiAbi>>>,
+    /// v1.0.4：dlopen 句柄。模块喊 `DLCLOSE_MODULE_LIBRARY` 时用它真正卸载，
+    /// 让 .so 从 `/proc/self/maps` 里消失（否则一开模块就全网裸奔）。
+    handle: LibraryHandle,
+}
+
+impl Debug for ZygiskModule {
+    fn fmt(&self, fmt: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(fmt, "ZygiskModule {{ id = {} }}", self.id)
+    }
+}
+
+macro_rules! impl_callback {
+    ($name: ident, $args_type: ty) => {
+        pub fn $name(&self, args: $args_type) -> bool {
+            let Some(module) = self.module() else {
+                return false;
+            };
+            (module.$name)(module.imp, args);
+            true
+        }
+    };
+}
+
+impl ZygiskModule {
+    pub fn new(
+        descriptor: ModuleDescriptor,
+        process: ProcessContext,
+        fd: OwnedFd,
+    ) -> Result<Pin<Box<Self>>> {
+        let handle = dlopen_fd(fd.as_fd(), libc::RTLD_NOW)?;
+        let entry_fn: fn(*const ApiAbi, JNIEnv) = unsafe {
+            mem::transmute(dlsym(&handle, "zygisk_module_entry")?)
+        };
+        let id = descriptor.module_id.clone();
+
+        Ok(Box::pin(Self {
+            id,
+            entry: entry_fn,
+            api: Fragile::new(Box::pin(ApiAbi::new(descriptor, process))),
+            handle,
+        }))
+    }
+
+    /// 本模块的 `ModuleContext` 指针（供回调窗口绑定 / exemptFd 归属）。
+    pub fn ctx_ptr(&self) -> *mut ModuleContext {
+        self.api().impl_ptr
+    }
+
+    /// 关闭本模块的 `getModuleDir` 模板 fd（`AfterSpecialize` 第 ④ 步，幂等）。
+    /// 只关模板，模块通过 `F_DUPFD_CLOEXEC` 拿到的副本不受影响。
+    pub fn close_cached_dir_fd(&self) {
+        let ctx = self.api().impl_ptr;
+        if ctx.is_null() {
+            return;
+        }
+        unsafe {
+            let fd = (*ctx).cached_dir_fd;
+            if fd >= 0 {
+                libc::close(fd);
+                (*ctx).cached_dir_fd = -1;
+            }
+        }
+    }
+
+    /// 本模块登记过的豁免 fd 快照（去重后）。
+    pub fn exempted_fds(&self) -> Vec<i32> {
+        let ctx = self.api().impl_ptr;
+        if ctx.is_null() {
+            return Vec::new();
+        }
+        unsafe { (*ctx).exempted_fds.clone() }
+    }
+    
+    #[allow(dead_code)]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    
+    fn api(&self) -> &ApiAbi {
+        self.api.get()
+    }
+    
+    /// v1.4.4：`+0x00` 现在是 ModuleContext 指针，module_abi 挂在上下文里。
+    /// 模块若从未注册（entry 里没调 registerModule），这里返回 None ——
+    /// 调用方跳过回调即可，绝不解引用空指针（本 crate 是 panic=abort，
+    /// 一次空指针解引用就是 system_server 软重启）。
+    fn module(&self) -> Option<&ModuleAbi> {
+        unsafe {
+            let impl_ptr = self.api().impl_ptr;
+            if impl_ptr.is_null() {
+                return None;
+            }
+            let abi = (*impl_ptr).module_abi;
+            if abi.is_null() {
+                None
+            } else {
+                Some(&*abi)
+            }
+        }
+    }
+    
+    pub fn entry(&self, env: JNIEnv) {
+        (self.entry)(self.api(), env);
+    }
+
+    // ========================================================================
+    // v1.0.4：DLCLOSE_MODULE_LIBRARY
+    // ========================================================================
+
+    /// 模块是否调过 `setOption(DLCLOSE_MODULE_LIBRARY)`。
+    /// 模块句柄是否仍处于已加载状态（未被 dlclose 回收）。
+    pub fn is_loaded(&self) -> bool {
+        !self.handle.is_null()
+    }
+
+    pub fn dlclose_requested(&self) -> bool {
+        unsafe {
+            let ctx = self.api().impl_ptr;
+            !ctx.is_null() && (*ctx).dlclose_requested
+        }
+    }
+
+    /// 真正卸载本模块的 `.so`；返回 `true` 表示本次执行了 dlclose。
+    ///
+    /// 顺序有讲究：**先把 `ModuleContext.module_abi` 置空再 dlclose**。
+    /// 置空后 `module()` 一律返回 `None`，任何迟到的回调都会走"未注册"分支
+    /// 直接返回 false，绝不会跳进已卸载的代码页；反过来做就是 UAF。
+    /// 模块自己的 `entry` 指针同样悬垂，但 `entry` 只在 zygote 阶段调用过，
+    /// 那时还没到 dlclose。
+    pub fn dlclose_if_requested(&mut self) -> bool {
+        if !self.dlclose_requested() {
+            return false;
+        }
+        unsafe {
+            let ctx = self.api().impl_ptr;
+            if !ctx.is_null() {
+                (*ctx).module_abi = std::ptr::null();
+            }
+        }
+        // v0.1-beta9：自研加载器与系统 linker 两条卸载路径在这里统一收口。
+        // 必须先把字段换走再 close：beta9 原版 `self.handle.clone().close()` 让 Arc 计数
+        // 永远 ≥ 2，`Arc::try_unwrap` 必然失败，Custom 句柄从不真正 unload。
+        let handle = std::mem::replace(&mut self.handle, LibraryHandle::null());
+        handle.close();
+        true
+    }
+
+    pub fn args_app(&self, args: &SpecializeArgs) -> Option<AppSpecializeArgs> {
+        let m = self.module()?;
+        let ctx = self.api().impl_ptr;
+        let slot = if ctx.is_null() {
+            std::ptr::null_mut()
+        } else {
+            unsafe { std::ptr::addr_of_mut!((*ctx).empty_fds_to_ignore) }
+        };
+        Some(AppSpecializeArgs::new_with_empty_fds_slot(args, m.version, slot))
+    }
+
+    pub fn args_server(&self, args: &SpecializeArgs) -> Option<ServerSpecializeArgs> {
+        self.module().map(|m| ServerSpecializeArgs::new(args, m.version))
+    }
+    
+    impl_callback!(pras, &AppSpecializeArgs);
+    impl_callback!(poas, &AppSpecializeArgs);
+    impl_callback!(prss, &ServerSpecializeArgs);
+    impl_callback!(poss, &ServerSpecializeArgs);
+}

@@ -219,6 +219,32 @@ pub fn boot_cfg_ready() -> bool {
     unsafe { ZLB_BOOT_CFG.magic == ZLB_BOOT_CFG_MAGIC && ZLB_BOOT_CFG.version <= ZLB_BOOT_CFG_VERSION }
 }
 
+/// R15：SELinux 当前域是否仍为 zygote（与 ksud `xloader_launch` /
+/// `xloader_bridge` 同口径：trim 末尾 NUL 与 ASCII 空白后看前缀）。
+fn selinux_ctx_is_zygote(raw: &str) -> bool {
+    raw.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace())
+        .starts_with("u:r:zygote:")
+}
+
+/// R15：只有「系统/共享 UID + 当前仍在 zygote 域」才延迟到 setcontext hook。
+///
+/// - ZLoader-Vega eBPF tracepoint 轨：停在 setresuid 刚完成、进程仍在
+///   `u:r:zygote:s0`，必须延迟到 selinux_android_setcontext 取真实包名；
+/// - XLoader post-SetArgV0 Ready 轨：进程已脱离 zygote 域（shell/system_app/
+///   radio 等），setcontext 早已执行完，若再 arm 死钩子会直接 return 0 让
+///   `zlb_tp_after` 提前封口，导致 OP_FETCH_MODULES 永不触发；此时返回 false，
+///   直接走同步 specialize/preAppSpecialize 路径；
+/// - attr 读取失败（None）时保守返回 false，绝不挂死钩子。
+fn should_defer_to_setcontext_hook(
+    is_server: i32,
+    uid: i32,
+    attr_current: Option<&str>,
+) -> bool {
+    is_server == 0
+        && (uid < 10000 || uid == 2000)
+        && attr_current.map_or(false, selinux_ctx_is_zygote)
+}
+
 /// v0.2.0 tracepoint 档专用：合成一份 SpecializeArgs 并立即执行 pre。
 ///
 /// 为什么需要合成：tracepoint 停在 setresuid 的 libc wrapper 返回点，
@@ -246,7 +272,13 @@ pub extern "C" fn zlb_tp_specialize(
         // com.mediatek.ims 而不是 com.android.phone。统一延迟到
         // selinux_android_setcontext，用真实 pkgname 跑 preAppSpecialize。
         // 普通 App（u0_a*，uid >= 10000）仍走下面的同步 pre，零额外开销。
-        if is_server == 0 && (uid < 10000 || uid == 2000) {
+        //
+        // R15：必须同时确认当前 SELinux 域仍是 u:r:zygote:。XLoader 的
+        // post-SetArgV0 Ready 轨已脱离 zygote 域，setcontext 早跑完，此时再
+        // arm 一次性 hook 只会挂死并提前封口 XIPC，导致 OP_FETCH_MODULES 不
+        // 触发；已脱离/读不到 attr 时直接走下方同步 specialize 路径。
+        let current_attr = std::fs::read_to_string("/proc/self/attr/current").ok();
+        if should_defer_to_setcontext_hook(is_server, uid, current_attr.as_deref()) {
             if setcontext_hook::arm(uid, gid, datadir) {
                 log::info!("[{}] tp: setcontext hook armed uid={uid} gid={gid}", *PID);
                 return 0;
@@ -343,6 +375,36 @@ pub extern "C" fn zlb_tp_specialize(
         G_BRIDGE.on_specialize(args);
     }
     0
+}
+
+/// R12：为 uid>0 的 Zygote 子进程（cmdline 仍为 zygote64/zygote/<pre-initialized>，
+/// SetArgV0 尚未执行）挂一次性 `selinux_android_setcontext` GOT 钩子。
+/// `call_after != 0` 时钩子在调用原 setcontext 后通过 `G_BRIDGE.after_specialize()`
+/// 完成 post 并封口控制通道。`datadir` 允许为 null（延迟到真实 pkgname 解析）。
+/// 返回 1 成功，0 失败。
+#[no_mangle]
+pub extern "C" fn zlb_tp_arm_setcontext(
+    uid: i32,
+    gid: i32,
+    datadir: *const std::ffi::c_char,
+    call_after: i32,
+) -> i32 {
+    unsafe {
+        let call_after = call_after != 0;
+        if setcontext_hook::arm_with_after(uid, gid, datadir, call_after) {
+            log::info!(
+                "[{}] tp: setcontext hook armed uid={uid} gid={gid} call_after={call_after}",
+                *PID
+            );
+            1
+        } else {
+            log::error!(
+                "[{}] tp: setcontext hook 安装失败 uid={uid} gid={gid} call_after={call_after}",
+                *PID
+            );
+            0
+        }
+    }
 }
 
 /// v0.2.0 tracepoint 档：注入后立即执行 post。
@@ -1059,6 +1121,96 @@ mod setcontext_hook {
         std::str::from_utf8(&bytes[..nul]).ok()
     }
 
+    /// R18（P0-3）：延迟到 `ProcessState::startThreadPool()` 的一次性后置阶段
+    /// 所钩的导出符号（RMX5060 `/system/bin/app_process64` 实测导出，返回 void、
+    /// 单参数 `this`，零 AArch64 `x8`/sret 风险）。
+    pub(crate) const POST_SPECIALIZE_SYMBOL: &str =
+        "_ZN7android12ProcessState15startThreadPoolEv";
+
+    /// R18：`dl_iterate_phdr` 回调与宿主单测共用的目标镜像判定纯函数。
+    ///
+    /// 主可执行镜像 `app_process64` 的 `dlpi_name` 可能为空串，因此按
+    /// `app_process64` 查找时允许空串或包含 `app_process`；其它共享库
+    /// （如 `libandroid_runtime.so`）必须非空且包含 `lib_substr`。
+    pub(crate) fn matches_got_target(dlpi_name: &str, lib_substr: &str) -> bool {
+        if lib_substr == "app_process64" {
+            dlpi_name.is_empty() || dlpi_name.contains("app_process")
+        } else {
+            !dlpi_name.is_empty() && dlpi_name.contains(lib_substr)
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    extern "C" {
+        fn __android_log_write(
+            prio: libc::c_int,
+            tag: *const c_char,
+            text: *const c_char,
+        ) -> libc::c_int;
+    }
+
+    #[cfg(target_os = "android")]
+    const ANDROID_LOG_INFO: libc::c_int = 4;
+
+    /// R20（P0-2）：把日志正文中的 NUL 替换为空格并保证永不返回空串，
+    /// 防止 `CString::new` 失败丢日志，也保证传给 liblog 的文本安全。
+    pub(super) fn sanitize_log_text(msg: &str) -> String {
+        let mut out = String::with_capacity(msg.len().max(1));
+        for ch in msg.chars() {
+            if ch == '\0' {
+                out.push(' ');
+            } else {
+                out.push(ch);
+            }
+        }
+        if out.is_empty() {
+            out.push(' ');
+        }
+        out
+    }
+
+    /// R20（P0-3）：读取当前线程 SELinux 域（`/proc/self/attr/current`），
+    /// 去掉尾部 NUL 与空白；失败返回 `"<err>"`。全程保存/恢复 errno。
+    fn read_self_attr_current() -> String {
+        unsafe {
+            let saved = *errno_ptr();
+            let ctx = match std::fs::read("/proc/self/attr/current") {
+                Ok(bytes) => {
+                    let s = String::from_utf8_lossy(&bytes);
+                    s.trim_end_matches(|c: char| c == '\0' || c.is_whitespace())
+                        .to_string()
+                }
+                Err(_) => "<err>".to_string(),
+            };
+            *errno_ptr() = saved;
+            ctx
+        }
+    }
+
+    /// R19（P0-2）/ R20（P0-2）：把早捕关键节点写入
+    /// `/data/system/zloader_api.log`（回退 `/data/local/tmp/zloader_api.log`），
+    /// 同时经 Android liblog 以 tag `KernelSU`（prio=4）输出到 logcat，供
+    /// `u:r:zygote:s0` / `u:r:system_server_startup:s0` 等无法写文件的过渡域
+    /// 仍可观测；写入前后保存/恢复 errno，绝不让失败或 libc 调用污染调用方 errno。
+    unsafe fn trace_api(msg: &str) {
+        let saved = *errno_ptr();
+        let clean = sanitize_log_text(msg);
+        super::trace_zygote(&clean);
+        #[cfg(target_os = "android")]
+        {
+            let line = format!("[xloader-tp] [pid={}] {clean}", *PID);
+            if let Ok(c_line) = CString::new(line) {
+                let tag = b"KernelSU\0";
+                let _ = __android_log_write(
+                    ANDROID_LOG_INFO,
+                    tag.as_ptr() as *const c_char,
+                    c_line.as_ptr(),
+                );
+            }
+        }
+        *errno_ptr() = saved;
+    }
+
     /// 已定位的 GOT 槽与原始函数地址。
     static mut GOT_SLOT: usize = 0;
     static mut ORIG_FN: usize = 0;
@@ -1068,6 +1220,17 @@ mod setcontext_hook {
     static mut CTX_DATADIR: *const c_char = std::ptr::null();
     /// 目标进程的 uid（arm 时传入）。uid==2000 才需要把 pkgname 回落成 shell。
     static mut TARGET_UID: i32 = 0;
+    /// R12：setcontext 返回后是否调用 `G_BRIDGE.after_specialize()` 收尾并封口控制通道。
+    static mut CALL_AFTER: bool = false;
+    /// R18（P0-3）：延迟到 `ProcessState::startThreadPool` 的一次性 GOT 槽/原函数。
+    static mut POST_GOT_SLOT: usize = 0;
+    static mut POST_ORIG_FN: usize = 0;
+    static mut POST_ARMED: bool = false;
+    /// R18（P0-4）：提升为 GlobalRef 的 5 个 JNI 对象（nice/se/data/gids/iset），
+    /// 跨 `SpecializeCommon` 的 JNI 帧保活到 post 阶段执行完毕再逐个释放。
+    const DEFERRED_GLOBAL_REF_COUNT: usize = 5;
+    static mut DEFERRED_GLOBAL_REFS: [jni_sys::jobject; DEFERRED_GLOBAL_REF_COUNT] =
+        [std::ptr::null_mut(); DEFERRED_GLOBAL_REF_COUNT];
 
     struct FindGot {
         lib_substr: &'static str,
@@ -1098,7 +1261,7 @@ mod setcontext_hook {
         };
         let lib = st.lib_substr;
         let want = st.symbol;
-        if name.is_empty() || !name.contains(lib) {
+        if !matches_got_target(&name, lib) {
             return 0;
         }
 
@@ -1240,7 +1403,13 @@ mod setcontext_hook {
     unsafe fn write_ptr(slot: usize, value: usize) -> bool {
         let text = match std::fs::read_to_string("/proc/self/maps") {
             Ok(t) => t,
-            Err(_) => return false,
+            Err(e) => {
+                let err = e.raw_os_error().unwrap_or(0);
+                trace_api(&format!(
+                    "tp: write_ptr fail stage=read_maps errno={err} slot={slot:#x}"
+                ));
+                return false;
+            }
         };
         let mut region: Option<(usize, usize, i32)> = None;
         for line in text.lines() {
@@ -1275,6 +1444,10 @@ mod setcontext_hook {
             break;
         }
         let Some((start, end, orig)) = region else {
+            let err = *errno_ptr();
+            trace_api(&format!(
+                "tp: write_ptr fail stage=region_not_found errno={err} slot={slot:#x}"
+            ));
             return false;
         };
         if orig & libc::PROT_WRITE != 0 {
@@ -1283,11 +1456,205 @@ mod setcontext_hook {
         }
         let len = end - start;
         if libc::mprotect(start as *mut c_void, len, orig | libc::PROT_WRITE) != 0 {
+            let err = *errno_ptr();
+            trace_api(&format!(
+                "tp: write_ptr fail stage=mprotect errno={err} slot={slot:#x} len={len:#x} prot={orig:#x}"
+            ));
             return false;
         }
         *(slot as *mut usize) = value;
         let _ = libc::mprotect(start as *mut c_void, len, orig);
         true
+    }
+
+    /// R18（P0-4）：把 JNI LocalRef 提升为 GlobalRef 并立即释放原 LocalRef。
+    ///
+    /// `after_specialize()` 延迟到 `startThreadPool` 之后执行时，`SpecializeCommon`
+    /// 的 JNI 帧早已弹出，LocalRef 会被 ART 回收；不提升就会触发
+    /// `JNI DETECTED ERROR: use of deleted local reference` → SIGABRT。
+    unsafe fn promote_to_global_ref(
+        env: *mut jni_sys::JNIEnv,
+        local: jni_sys::jobject,
+    ) -> jni_sys::jobject {
+        if env.is_null() || local.is_null() {
+            return std::ptr::null_mut();
+        }
+        let table = *env;
+        if table.is_null() {
+            return local;
+        }
+        let global = ((*table).v1_1.NewGlobalRef)(env, local);
+        if global.is_null() {
+            // 提升失败：保留 local 不丢对象。
+            return local;
+        }
+        let delete_local = (*table).v1_1.DeleteLocalRef;
+        if (delete_local as usize) != 0 {
+            delete_local(env, local);
+        }
+        global
+    }
+
+    /// R18（P0-4）：释放 `DEFERRED_GLOBAL_REFS` 中所有非空 GlobalRef 并清零。
+    unsafe fn release_deferred_global_refs() {
+        let env = attach_env();
+        if env.is_null() {
+            return;
+        }
+        let table = *env;
+        if table.is_null() {
+            return;
+        }
+        let delete_global = (*table).v1_1.DeleteGlobalRef;
+        if (delete_global as usize) == 0 {
+            return;
+        }
+        let refs = std::slice::from_raw_parts_mut(
+            std::ptr::addr_of_mut!(DEFERRED_GLOBAL_REFS) as *mut jni_sys::jobject,
+            DEFERRED_GLOBAL_REF_COUNT,
+        );
+        for slot in refs.iter_mut() {
+            if !slot.is_null() {
+                delete_global(env, *slot);
+                *slot = std::ptr::null_mut();
+            }
+        }
+    }
+
+    type OrigStartThreadPool = unsafe extern "C" fn(this: *mut c_void);
+
+    /// R18（P0-3）：在 `app_process64` 的 GOT 上挂一次性
+    /// `ProcessState::startThreadPool()` 钩子，把 after_specialize 推迟到
+    /// `Runtime::DidForkFromZygote` 之后（Zygote 态退出、Binder 就绪）。
+    unsafe fn arm_post_specialize_hook() -> bool {
+        if POST_ARMED {
+            return true;
+        }
+        let mut st = FindGot {
+            lib_substr: "app_process64",
+            symbol: POST_SPECIALIZE_SYMBOL,
+            slot: 0,
+            orig: 0,
+        };
+        libc::dl_iterate_phdr(Some(find_got_cb), &mut st as *mut FindGot as *mut c_void);
+        if st.slot == 0 {
+            log::error!(
+                "[{}] tp: 找不到 {} 的 GOT 槽",
+                *PID,
+                POST_SPECIALIZE_SYMBOL
+            );
+            trace_api(&format!(
+                "tp: arm_post_specialize_hook fail reason=slot_not_found symbol={POST_SPECIALIZE_SYMBOL}"
+            ));
+            return false;
+        }
+        let mut orig = st.orig;
+        if orig == 0 {
+            let p = libc::dlsym(
+                libc::RTLD_DEFAULT,
+                c"_ZN7android12ProcessState15startThreadPoolEv".as_ptr(),
+            );
+            if p.is_null() {
+                log::error!(
+                    "[{}] tp: dlsym({}) 为空",
+                    *PID,
+                    POST_SPECIALIZE_SYMBOL
+                );
+                trace_api(&format!(
+                    "tp: arm_post_specialize_hook fail reason=dlsym_null symbol={POST_SPECIALIZE_SYMBOL}"
+                ));
+                return false;
+            }
+            orig = p as usize;
+        }
+        POST_GOT_SLOT = st.slot;
+        POST_ORIG_FN = orig;
+        if !write_ptr(st.slot, hook_start_thread_pool as usize) {
+            log::error!(
+                "[{}] tp: 写 {} GOT 失败 slot={:#x}",
+                *PID,
+                POST_SPECIALIZE_SYMBOL,
+                st.slot
+            );
+            trace_api(&format!(
+                "tp: arm_post_specialize_hook fail reason=write_got_failed slot={:#x} symbol={POST_SPECIALIZE_SYMBOL}",
+                st.slot
+            ));
+            POST_GOT_SLOT = 0;
+            return false;
+        }
+        POST_ARMED = true;
+        log::info!(
+            "[{}] tp: startThreadPool GOT armed slot={:#x} orig={:#x}",
+            *PID,
+            st.slot,
+            orig
+        );
+        trace_api(&format!(
+            "tp: arm_post_specialize_hook ok slot={:#x} orig={:#x}",
+            st.slot, orig
+        ));
+        true
+    }
+
+    /// R18（P0-3）/ R19（P0-2）：一次性生效——进入即还原 GOT 槽；先原样调用
+    /// `ProcessState::startThreadPool()` 启动 Binder 线程池，再跑 after_specialize
+    /// 与延迟 GlobalRef 释放，最后恢复 entry_errno。
+    unsafe extern "C" fn hook_start_thread_pool(this: *mut c_void) {
+        let entry_errno = *errno_ptr();
+        let ctx = read_self_attr_current();
+        trace_api(&format!(
+            "tp: startThreadPool enter this={this:p} ctx={ctx:?}"
+        ));
+        let orig = POST_ORIG_FN;
+        if orig == 0 {
+            trace_api("tp: startThreadPool skip reason=orig_null");
+            *errno_ptr() = entry_errno;
+            return;
+        }
+        let f: OrigStartThreadPool = std::mem::transmute(orig);
+        if !POST_ARMED {
+            *errno_ptr() = entry_errno;
+            f(this);
+            return;
+        }
+        let slot = POST_GOT_SLOT;
+        let _ = write_ptr(slot, orig);
+        POST_ARMED = false;
+        // R19（P0-2）：先把原 startThreadPool 跑完（Binder 线程池就绪），再执行
+        // after_specialize 与 GlobalRef 释放。此刻 AppRuntime::onZygoteInit 仍在
+        // ZygoteInit.handleSystemServerProcess 内，早于 SystemServer.main /
+        // startBootstrapServices，仍满足 DidForkFromZygote 之后、主入口之前。
+        *errno_ptr() = entry_errno;
+        f(this);
+        trace_api(&format!(
+            "tp: startThreadPool f(this) returned errno={}",
+            *errno_ptr()
+        ));
+        let _ = G_BRIDGE.after_specialize();
+        trace_api("tp: startThreadPool after_specialize done");
+        release_deferred_global_refs();
+        trace_api("tp: startThreadPool release_deferred_global_refs done");
+        *errno_ptr() = entry_errno;
+    }
+
+    /// R18（P0-3）：setcontext 返回后优先把 after_specialize 延迟到
+    /// `startThreadPool`；挂不上钩子才回退为原地立即执行并释放 GlobalRef。
+    /// 无论哪条路径都恢复进入时的 errno，保证 setcontext 语义原样透传。
+    unsafe fn dispatch_or_defer_after_specialize() {
+        let post_errno = *errno_ptr();
+        if !arm_post_specialize_hook() {
+            log::warn!(
+                "[{}] tp: arm_post_specialize_hook 失败，回退为 setcontext 内立即执行 after_specialize",
+                *PID
+            );
+            trace_api("tp: fallback immediate after_specialize enter");
+            let _ = G_BRIDGE.after_specialize();
+            trace_api("tp: fallback immediate after_specialize done");
+            release_deferred_global_refs();
+            trace_api("tp: fallback release_deferred_global_refs done");
+        }
+        *errno_ptr() = post_errno;
     }
 
     /// 按包名查 `/data/system/packages.list` 第 4 列 dataDir；`@null`/空回退默认目录。
@@ -1355,6 +1722,71 @@ mod setcontext_hook {
         f(uid, is_server, seinfo, pkgname)
     }
 
+    /// R13：`SpecializeArgs.is_system_server` 槽（vals[12]）必须透传真实
+    /// `is_server`，否则 system_server 的 `preServerSpecialize` 会被误走成
+    /// `preAppSpecialize`，HMA-OSS 直接跳过系统服务初始化并自卸载。
+    pub(super) fn is_server_slot_value(is_server: u8) -> u64 {
+        (is_server != 0) as u64
+    }
+
+    /// R13：`is_server != 0` 且原始 `pkgname` 为 null 或空串时，`nice_name`
+    /// 兜底为 `"system_server"`，供模块在 preServerSpecialize 读到正常名称。
+    pub(super) fn should_use_default_server_nice(
+        is_server: u8,
+        pkgname_is_null: bool,
+        real_pkg: Option<&str>,
+    ) -> bool {
+        is_server != 0 && (pkgname_is_null || real_pkg == Some(""))
+    }
+
+    /// R13：选择传给 `NewStringUTF` 的 nice_name 源串；仅改写给模块看的
+    /// SpecializeArgs，绝不改动 `selinux_android_setcontext` 的入参。
+    pub(super) unsafe fn select_nice_name(
+        is_server: u8,
+        pkgname: *const c_char,
+        real_pkg: Option<&str>,
+    ) -> *const c_char {
+        if should_use_default_server_nice(is_server, pkgname.is_null(), real_pkg) {
+            b"system_server\0".as_ptr() as *const c_char
+        } else {
+            pkgname
+        }
+    }
+
+    /// R13：uid==2000 时把非 shell 包名回落成 `com.android.shell` 的旧规则
+    /// 仅适用于普通 App 路径；`is_server != 0` 时绝不触发。
+    pub(super) fn should_force_shell_pkg(
+        is_server: u8,
+        target_uid: i32,
+        real_pkg: Option<&str>,
+    ) -> bool {
+        is_server == 0
+            && target_uid == 2000
+            && real_pkg.map_or(false, |p| !p.is_empty() && p != "com.android.shell")
+    }
+
+    /// R13：选择最终传给原 `selinux_android_setcontext` 的 pkgname。
+    /// * 模块主动改写 vals[11] 且非空 → 用模块字符串（保持旧能力）；
+    /// * `is_server != 0` 且模块未改写 → **原样透传原始 `pkgname`**，绝不篡改；
+    /// * 普通 uid==2000 非 shell 包名 → 回落 `com.android.shell`；
+    /// * 其余 → 原样透传。
+    pub(super) unsafe fn select_final_pkg(
+        is_server: u8,
+        target_uid: i32,
+        real_pkg: Option<&str>,
+        pkgname: *const c_char,
+        modified: Option<&CString>,
+    ) -> *const c_char {
+        match modified {
+            Some(c) => c.as_ptr(),
+            None if is_server != 0 => pkgname,
+            None if should_force_shell_pkg(is_server, target_uid, real_pkg) => {
+                b"com.android.shell\0".as_ptr() as *const c_char
+            }
+            None => pkgname,
+        }
+    }
+
     /// SpecializeCommon → selinux_android_setcontext 的替身。
     unsafe extern "C" fn hook_setcontext(
         uid: u32,
@@ -1368,6 +1800,14 @@ mod setcontext_hook {
         // log 都可能改 errno，原函数必须看到调用方进入时的值，返回值也必须
         // 原样透传，绝不能因为 hook 自己失败就伪造 -1。
         let entry_errno = *errno_ptr();
+        let entry_real = if pkgname.is_null() {
+            None
+        } else {
+            CStr::from_ptr(pkgname).to_str().ok()
+        };
+        trace_api(&format!(
+            "tp: setcontext enter uid={uid} is_server={is_server} real={entry_real:?}"
+        ));
         debug_assert!(orig != 0, "setcontext arm 必须拒绝 orig==0");
         let f_early: OrigSetcontext = std::mem::transmute(orig);
         if !ARMED {
@@ -1383,7 +1823,27 @@ mod setcontext_hook {
         let env = attach_env();
         if env.is_null() {
             log::error!("[{}] tp: uid2000 hook 里 JNIEnv 为空，透传原 setcontext", *PID);
-            return call_orig(f, uid, is_server, seinfo, pkgname, entry_errno);
+            // R20（P0-1）：退化路径同样在 call_orig 之前（仍处 zygote 域）预挂
+            // startThreadPool 钩子；之后仅当预挂失败时才走原地 fallback。
+            let ctx_before = read_self_attr_current();
+            let post_armed = if CALL_AFTER {
+                arm_post_specialize_hook()
+            } else {
+                false
+            };
+            trace_api(&format!(
+                "tp: setcontext pre_orig uid={uid} is_server={is_server} ctx_before={ctx_before:?} final_pkg={entry_real:?} post_armed={post_armed}"
+            ));
+            let ret = call_orig(f, uid, is_server, seinfo, pkgname, entry_errno);
+            let orig_errno = *errno_ptr();
+            let ctx_after = read_self_attr_current();
+            trace_api(&format!(
+                "tp: setcontext orig ret={ret} errno={orig_errno} ctx_after={ctx_after:?}"
+            ));
+            if CALL_AFTER && !post_armed {
+                dispatch_or_defer_after_specialize();
+            }
+            return ret;
         }
 
         let real_pkg = if pkgname.is_null() {
@@ -1405,55 +1865,84 @@ mod setcontext_hook {
                 } else {
                     CString::new(CStr::from_ptr(CTX_DATADIR).to_bytes()).ok()
                 }
+            })
+            // R12：多用户/ColorOS 应用分身兜底（uid/100_000 = userId，主用户 0、分身/工作资料 999…）。
+            .or_else(|| {
+                real_pkg
+                    .filter(|p| !p.is_empty())
+                    .and_then(|p| {
+                        CString::new(format!("/data/user/{}/{p}", target_uid / 100_000)).ok()
+                    })
             });
 
-        let nice = new_jstring(env, pkgname);
-        let se = new_jstring(env, seinfo);
-        let data = match &data_c {
+        // R13：system_server 在 SpecializeCommon 命中时 pkgname 可能为 null/空串，
+        // 给模块看的 nice_name 必须兜底为 "system_server"。
+        let nice_src = select_nice_name(is_server, pkgname, real_pkg);
+        let mut nice = new_jstring(env, nice_src);
+        let mut se = new_jstring(env, seinfo);
+        let mut data = match &data_c {
             Some(c) => new_jstring(env, c.as_ptr()),
             None => std::ptr::null_mut(),
         };
+        let mut gids = new_int_array_from(env, &current_process_groups());
+        let mut iset = new_jstring(env, b"arm64\0".as_ptr() as *const c_char);
+
+        // R18（P0-4）：CALL_AFTER 时 after_specialize 会被推迟到离开本 JNI 帧
+        // 之后（startThreadPool），5 个 LocalRef 必须先提升为 GlobalRef 并记入
+        // DEFERRED_GLOBAL_REFS 保活，待 post 结束后由 release_deferred_global_refs 释放。
+        if CALL_AFTER {
+            nice = promote_to_global_ref(env, nice);
+            se = promote_to_global_ref(env, se);
+            data = promote_to_global_ref(env, data);
+            gids = promote_to_global_ref(env, gids);
+            iset = promote_to_global_ref(env, iset);
+            let refs = std::slice::from_raw_parts_mut(
+                std::ptr::addr_of_mut!(DEFERRED_GLOBAL_REFS) as *mut jni_sys::jobject,
+                DEFERRED_GLOBAL_REF_COUNT,
+            );
+            refs[0] = nice;
+            refs[1] = se;
+            refs[2] = data;
+            refs[3] = gids;
+            refs[4] = iset;
+        }
 
         let mut vals: [u64; 22] = [0; 22];
         vals[0] = env as u64;
         vals[1] = uid as u64;
         vals[2] = CTX_GID as u64;
-        vals[3] = new_int_array_from(env, &current_process_groups()) as u64;
+        vals[3] = gids as u64;
         vals[10] = se as u64;
         vals[11] = nice as u64;
-        vals[12] = 0;
-        vals[14] = new_jstring(env, b"arm64\0".as_ptr() as *const c_char) as u64;
+        vals[12] = is_server_slot_value(is_server);
+        vals[14] = iset as u64;
         vals[15] = data as u64;
 
         let args = SpecializeArgs::from(vals.as_mut_ptr());
         G_BRIDGE.on_specialize(args);
+        trace_api("tp: setcontext on_specialize done");
 
         // 2) 模块若改写了 managed_nice_name（比如自己换包名），用改后的字符串；
-        //    否则真实包名不是 com.android.shell 时换回 shell —— seinfo 是按 shell
-        //    查出来的，pkgname 必须与它一致，setcon 才不会 EINVAL。
+        //    否则普通 uid==2000 且真实包名不是 com.android.shell 时换回 shell ——
+        //    seinfo 是按 shell 查出来的，pkgname 必须与它一致，setcon 才不会 EINVAL。
         let modified = if vals[11] != nice as u64 && vals[11] != 0 {
             jstring_to_cstring(env, vals[11] as jni_sys::jstring)
         } else {
             None
         };
-        // uid==2000：seinfo 是按 com.android.shell 查出来的，pkgname 必须回落成
-        // shell，setcon 才不会 EINVAL；其余系统 uid（1000/1001/1027...）真实
-        // pkgname 与 seinfo 本来就是配套的，原样透传，绝不能改成 shell。
-        let final_pkg: *const c_char = match &modified {
-            Some(c) => c.as_ptr(),
-            None => {
-                if target_uid == 2000
-                    && real_pkg.map_or(false, |p| !p.is_empty() && p != "com.android.shell")
-                {
-                    b"com.android.shell\0".as_ptr() as *const c_char
-                } else {
-                    pkgname
-                }
-            }
-        };
+        // R13：is_server != 0 且模块未主动改写 vals[11] 时必须原样透传原始
+        // pkgname（绝不篡改 selinux_android_setcontext 入参）；uid==2000 回落
+        // shell 仅适用于非 server 的普通 App 路径。
+        let final_pkg = select_final_pkg(
+            is_server,
+            target_uid,
+            real_pkg,
+            pkgname,
+            modified.as_ref(),
+        );
 
         log::info!(
-            "[{}] tp: setcontext uid={target_uid} real={:?} final={:?}",
+            "[{}] tp: setcontext uid={target_uid} is_server={is_server} real={:?} final={:?}",
             *PID,
             real_pkg,
             if final_pkg.is_null() {
@@ -1463,23 +1952,73 @@ mod setcontext_hook {
             }
         );
 
+        // R20（P0-1）：在 call_orig 之前、仍在 u:r:zygote:s0 域内预挂
+        // startThreadPool GOT 钩子。此刻 write_ptr 读 maps/mprotect 可用；
+        // selinux_android_setcontext 内部不会调用 startThreadPool，零竞态。
+        // 预挂成功时 after_specialize 只由 hook_start_thread_pool 在正式域
+        // u:r:system_server:s0 且 Binder 线程池就绪后执行；预挂失败才在
+        // call_orig 返回后走现有 fallback。
+        let ctx_before = read_self_attr_current();
+        let post_armed = if CALL_AFTER {
+            arm_post_specialize_hook()
+        } else {
+            false
+        };
+        trace_api(&format!(
+            "tp: setcontext pre_orig uid={uid} is_server={is_server} ctx_before={ctx_before:?} final_pkg={:?} post_armed={post_armed}",
+            if final_pkg.is_null() {
+                None
+            } else {
+                CStr::from_ptr(final_pkg).to_str().ok()
+            }
+        ));
         // 恢复调用方进入 hook 时的 errno，再调用原函数。原函数的返回值与
-        // 它自己设置的 errno 必须原样透传，这里不再读写 errno。
-        call_orig(f, uid, is_server, seinfo, final_pkg, entry_errno)
+        // 它自己设置的 errno 必须原样透传。
+        let ret = call_orig(f, uid, is_server, seinfo, final_pkg, entry_errno);
+        let orig_errno = *errno_ptr();
+        let ctx_after = read_self_attr_current();
+        trace_api(&format!(
+            "tp: setcontext orig ret={ret} errno={orig_errno} ctx_after={ctx_after:?}"
+        ));
+        if CALL_AFTER && !post_armed {
+            // R12/R18/R20：预挂成功时什么都不做（after_specialize 交给
+            // hook_start_thread_pool）；仅预挂失败时重试挂载并回退原地执行。
+            // 两条路径都在函数内保存/恢复 errno，保证 setcontext 返回值与
+            // errno 语义原样透传。
+            dispatch_or_defer_after_specialize();
+        }
+        ret
     }
 
-    /// 安装一次性 GOT 拦截。返回 false 表示找不到槽/写不进去，调用方应回退原路径。
+    /// 安装一次性 GOT 拦截（兼容旧调用：datadir 必须非空、不自动 after）。
     pub unsafe fn arm(uid: i32, gid: i32, datadir: *const c_char) -> bool {
-        if ARMED {
-            return true;
-        }
         if datadir.is_null() {
             return false;
         }
+        arm_with_after(uid, gid, datadir, false)
+    }
 
-        // 保存 datadir：CString 泄漏一次，进程生命周期内有效。
-        let data = CString::new(CStr::from_ptr(datadir).to_bytes());
-        let Ok(data) = data else { return false };
+    /// 安装一次性 GOT 拦截。返回 false 表示找不到槽/写不进去，调用方应回退原路径。
+    /// R12：`datadir` 允许为 null（延迟到 hook 内用真实 pkgname / 多用户兜底解析）；
+    /// `call_after=true` 时在 hook 内原 setcontext 返回后调用 `after_specialize()`。
+    pub unsafe fn arm_with_after(
+        uid: i32,
+        gid: i32,
+        datadir: *const c_char,
+        call_after: bool,
+    ) -> bool {
+        if ARMED {
+            return true;
+        }
+        let data: Option<CString> = if datadir.is_null() {
+            // 严禁对 null 调 CStr::from_ptr。
+            None
+        } else {
+            match CString::new(CStr::from_ptr(datadir).to_bytes()) {
+                Ok(data) => Some(data),
+                Err(_) => return false,
+            }
+        };
 
         let mut st = FindGot {
             lib_substr: "libandroid_runtime.so",
@@ -1509,7 +2048,12 @@ mod setcontext_hook {
 
         TARGET_UID = uid;
         CTX_GID = gid;
-        CTX_DATADIR = data.into_raw();
+        CTX_DATADIR = match data {
+            // 保存 datadir：CString 泄漏一次，进程生命周期内有效。
+            Some(data) => data.into_raw(),
+            None => std::ptr::null(),
+        };
+        CALL_AFTER = call_after;
         GOT_SLOT = st.slot;
         ORIG_FN = orig;
         if !write_ptr(st.slot, hook_setcontext as usize) {
@@ -1533,6 +2077,14 @@ mod setcontext_hook {
     use std::ffi::c_char;
     /// AArch32 的 GOT 项是 4 字节、重定位表是 DT_REL，本轮不做 32 位拦截。
     pub unsafe fn arm(_uid: i32, _gid: i32, _datadir: *const c_char) -> bool {
+        false
+    }
+    pub unsafe fn arm_with_after(
+        _uid: i32,
+        _gid: i32,
+        _datadir: *const c_char,
+        _call_after: bool,
+    ) -> bool {
         false
     }
 }
@@ -1563,11 +2115,142 @@ mod setcontext_hook_tests {
                        "原函数设置的 errno 必须原样保留");
         }
     }
+
+    #[test]
+    fn r13_server_flag_nice_fallback_and_original_pkg_passthrough() {
+        use std::ffi::{CStr, CString};
+
+        unsafe {
+            // vals[12] 透传真实 is_server：1 -> 1，0 -> 0。
+            let mut vals = [0u64; 22];
+            vals[12] = is_server_slot_value(1);
+            assert_eq!(vals[12], 1, "is_server=1 时 vals[12] 必须为 1");
+            vals[12] = is_server_slot_value(0);
+            assert_eq!(vals[12], 0, "is_server=0 时 vals[12] 必须为 0");
+            assert_eq!(is_server_slot_value(2), 1, "任意非 0 is_server 都按 true 透传");
+
+            // is_server=1 且 pkgname 为 null / 空串：nice 兜底 "system_server"。
+            let from_null = select_nice_name(1, std::ptr::null(), Some(""));
+            assert!(!from_null.is_null());
+            assert_eq!(
+                CStr::from_ptr(from_null).to_str().unwrap(),
+                "system_server",
+                "pkgname=null 时 nice 必须兜底 system_server"
+            );
+            let empty_pkg = CString::new("").unwrap();
+            let from_empty = select_nice_name(1, empty_pkg.as_ptr(), Some(""));
+            assert_eq!(
+                CStr::from_ptr(from_empty).to_str().unwrap(),
+                "system_server",
+                "pkgname 为空串时 nice 必须兜底 system_server"
+            );
+            // 正常 system_server 名称 / 普通 App 路径保持原指针。
+            let server_pkg = CString::new("system_server").unwrap();
+            assert_eq!(
+                select_nice_name(1, server_pkg.as_ptr(), Some("system_server")),
+                server_pkg.as_ptr()
+            );
+            let app_pkg = CString::new("com.android.shell").unwrap();
+            assert!(select_nice_name(0, std::ptr::null(), Some("")).is_null());
+            assert_eq!(
+                select_nice_name(0, app_pkg.as_ptr(), Some("com.android.shell")),
+                app_pkg.as_ptr()
+            );
+
+            // is_server=1 且模块未改写 vals[11]：原函数仍收到原始 pkgname，
+            // 即使 uid=2000 且包名不是 com.android.shell 也不得篡改。
+            let original = CString::new("com.example.not_shell").unwrap();
+            assert_eq!(
+                select_final_pkg(
+                    1,
+                    2000,
+                    Some("com.example.not_shell"),
+                    original.as_ptr(),
+                    None
+                ),
+                original.as_ptr(),
+                "is_server=1 必须原样透传 pkgname"
+            );
+            assert!(select_final_pkg(1, 1000, Some(""), std::ptr::null(), None).is_null());
+
+            // 普通 App 路径 uid==2000 非 shell 包名仍回落 com.android.shell。
+            let shell = select_final_pkg(
+                0,
+                2000,
+                Some("com.example.not_shell"),
+                original.as_ptr(),
+                None,
+            );
+            assert_eq!(CStr::from_ptr(shell).to_str().unwrap(), "com.android.shell");
+
+            // 模块主动改写 vals[11] 时，server / app 两条路径都采用改写后的字符串。
+            let renamed = CString::new("com.module.renamed").unwrap();
+            assert_eq!(
+                select_final_pkg(
+                    1,
+                    1000,
+                    Some("system_server"),
+                    server_pkg.as_ptr(),
+                    Some(&renamed)
+                ),
+                renamed.as_ptr()
+            );
+            assert_eq!(
+                select_final_pkg(
+                    0,
+                    2000,
+                    Some("com.example.not_shell"),
+                    original.as_ptr(),
+                    Some(&renamed)
+                ),
+                renamed.as_ptr()
+            );
+        }
+    }
+
+    #[test]
+    fn r18_matches_got_target_handles_empty_and_app_process_names() {
+        // app_process64 主可执行镜像：允许 dlpi_name 为空串或包含 app_process。
+        assert!(matches_got_target("", "app_process64"), "空 dlpi_name 视为主镜像");
+        assert!(matches_got_target("/system/bin/app_process64", "app_process64"));
+        assert!(matches_got_target("app_process64", "app_process64"));
+        assert!(matches_got_target("/system/bin/app_process32", "app_process64"));
+        assert!(!matches_got_target("/system/lib64/libandroid_runtime.so", "app_process64"));
+        assert!(!matches_got_target("/system/lib64/libfoo.so", "app_process64"));
+
+        // 普通共享库：必须非空且包含目标子串。
+        assert!(matches_got_target(
+            "/system/lib64/libandroid_runtime.so",
+            "libandroid_runtime.so"
+        ));
+        assert!(!matches_got_target("", "libandroid_runtime.so"));
+        assert!(!matches_got_target("/system/bin/app_process64", "libandroid_runtime.so"));
+    }
+
+    #[test]
+    fn r18_post_specialize_symbol_is_pinned() {
+        assert_eq!(
+            POST_SPECIALIZE_SYMBOL,
+            "_ZN7android12ProcessState15startThreadPoolEv"
+        );
+    }
+
+    #[test]
+    fn r20_sanitize_log_text_replaces_nul_and_never_empty() {
+        let with_nul = sanitize_log_text("tp: a\0b\0c");
+        assert_eq!(with_nul, "tp: a b c", "内部 NUL 必须替换为空格且不 panic");
+        assert!(!with_nul.is_empty());
+        let only_nul = sanitize_log_text("\0\0");
+        assert_eq!(only_nul, "  ");
+        assert!(!only_nul.is_empty());
+        let empty = sanitize_log_text("");
+        assert!(!empty.is_empty(), "空输入也不能返回空串");
+    }
 }
 
 #[cfg(test)]
 mod bridge_tests {
-    use super::parse_groups_line;
+    use super::{parse_groups_line, selinux_ctx_is_zygote, should_defer_to_setcontext_hook};
 
     // bridge 的 init 会引用 lsposed-loader 提供的 bridge_main；单测二进制没有它。
     #[no_mangle]
@@ -1583,5 +2266,30 @@ mod bridge_tests {
         assert!(parse_groups_line("Groups:\t\n").is_empty());
         assert!(parse_groups_line("Name:\tapp\n").is_empty());
         assert_eq!(parse_groups_line("Groups:\tabc 10 -5\n"), vec![10]);
+    }
+
+    #[test]
+    fn r15_should_defer_to_setcontext_hook_matrix() {
+        // 同口径 SELinux 域判定（含末尾 NUL / 换行 / 空白）。
+        assert!(selinux_ctx_is_zygote("u:r:zygote:s0"));
+        assert!(selinux_ctx_is_zygote("u:r:zygote:s0\0"));
+        assert!(selinux_ctx_is_zygote("  u:r:zygote:s0 \n"));
+        assert!(!selinux_ctx_is_zygote("u:r:shell:s0\0"));
+        assert!(!selinux_ctx_is_zygote("u:r:system_app:s0"));
+        assert!(!selinux_ctx_is_zygote(""));
+
+        // eBPF tracepoint 轨：仍在 zygote 域的系统/共享 UID 才延迟。
+        assert!(should_defer_to_setcontext_hook(0, 2000, Some("u:r:zygote:s0\0")));
+        assert!(should_defer_to_setcontext_hook(0, 1000, Some("u:r:zygote:s0\0")));
+        assert!(should_defer_to_setcontext_hook(0, 1001, Some("u:r:zygote:s0\0")));
+        // XLoader post-SetArgV0 Ready 轨：已脱离 zygote 域，不挂死钩子。
+        assert!(!should_defer_to_setcontext_hook(0, 2000, Some("u:r:shell:s0\0")));
+        assert!(!should_defer_to_setcontext_hook(0, 1000, Some("u:r:system_app:s0")));
+        assert!(!should_defer_to_setcontext_hook(0, 1001, Some("u:r:radio:s0")));
+        // 读不到 attr 时保守走同步路径，绝不挂死钩子。
+        assert!(!should_defer_to_setcontext_hook(0, 2000, None));
+        // system_server 与普通 App（uid >= 10000）在任何域都不延迟。
+        assert!(!should_defer_to_setcontext_hook(1, 1000, Some("u:r:zygote:s0")));
+        assert!(!should_defer_to_setcontext_hook(0, 10353, Some("u:r:zygote:s0")));
     }
 }

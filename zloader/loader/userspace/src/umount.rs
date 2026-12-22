@@ -694,14 +694,14 @@ fn scan_zygote_mountinfo(exclude_pid: i32) -> Option<String> {
             continue;
         };
         let comm = comm.trim();
-        if comm != "zygote" && comm != "zygote64" && comm != "main" {
+        if comm != "zygote" && comm != "zygote64" && comm != "zygote_ocomp" && comm != "main" {
             continue;
         }
         let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
             continue;
         };
         let argv0 = cmdline.split(|b| *b == 0).next().unwrap_or(&[]);
-        if comm == "main" && argv0 != b"zygote" && argv0 != b"zygote64" {
+        if comm == "main" && argv0 != b"zygote" && argv0 != b"zygote64" && argv0 != b"zygote_ocomp" {
             continue;
         }
         if let Ok(mountinfo) = std::fs::read_to_string(format!("/proc/{pid}/mountinfo")) {

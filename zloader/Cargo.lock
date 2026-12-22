@@ -226,25 +226,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9d297deb1925b89f2ccc13d7635fa0714f12c87adce1c75356b39ca9b7178567"
 
 [[package]]
-name = "bincode"
-version = "2.0.0-rc.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f11ea1a0346b94ef188834a65c068a03aec181c94896d481d7a0a40d85b0ce95"
-dependencies = [
- "bincode_derive",
- "serde",
-]
-
-[[package]]
-name = "bincode_derive"
-version = "2.0.0-rc.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e30759b3b99a1b802a7a3aa21c85c3ded5c28e1c83170d82d70f08bbf7f3e4c"
-dependencies = [
- "virtue",
-]
-
-[[package]]
 name = "bitflags"
 version = "1.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1337,6 +1318,7 @@ dependencies = [
  "procfs",
  "rusqlite",
  "rustix",
+ "sha2",
  "tokio",
 ]
 
@@ -1360,16 +1342,11 @@ checksum = "90ed8c1e510134f979dbc4f070f87d4313098b704861a105fe34231c70a3901c"
 name = "lsposed-loader"
 version = "0.1.3"
 dependencies = [
- "android_logger",
- "anyhow",
  "bridge",
- "common",
- "fragile",
  "glob",
- "jni-sys",
  "libc",
  "log",
- "memfd",
+ "zld-zygisk-core",
 ]
 
 [[package]]
@@ -1874,15 +1851,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sendfd"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "604b71b8fc267e13bb3023a2c901126c8f349393666a6d98ac1ae5729b701798"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "serde"
 version = "1.0.197"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2302,12 +2270,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "49874b5167b65d7193b8aba1567f5c7d93d001cafc34600cee003eda787e483f"
 
 [[package]]
-name = "virtue"
-version = "0.0.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9dcc60c0624df774c82a0ef104151231d37da4962957d691c011c852b2473314"
-
-[[package]]
 name = "vte"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2634,15 +2596,21 @@ name = "xbuild"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "base64",
  "cargo-make",
  "clap",
+ "crc32fast",
  "env_logger 0.11.3",
+ "flate2",
  "glob",
  "log",
  "mozdevice",
+ "regex",
+ "sha2",
  "shell-quote",
  "strum",
  "strum_macros",
+ "zip",
 ]
 
 [[package]]
@@ -2680,22 +2648,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "zygisk-compat"
-version = "0.1.0"
+name = "zld-zygisk-core"
+version = "0.2.0"
 dependencies = [
- "android_logger",
  "anyhow",
- "bincode",
  "bridge",
- "byteorder",
- "clap",
  "common",
  "fragile",
  "jni-sys",
  "libc",
  "log",
+ "lzma-rs",
  "memfd",
- "nix",
- "sendfd",
- "tokio",
 ]
