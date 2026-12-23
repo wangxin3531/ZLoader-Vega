@@ -33,6 +33,8 @@ const SELF_ID: &str = "zloader_core";
 /// 上候选表全落空、第三方模块也永远暂存不到。现在把"名字"和"选哪套名字"分开：
 /// 运行时只看 `host_abi()`，单测可以在宿主上把四条分支都跑一遍。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+// 跨 ABI 枚举完整覆盖四种载荷；单架构构建仅构造当前 host 对应的变体。
+#[allow(dead_code)]
 pub(crate) enum PayloadAbi {
     Arm64,
     Arm32,
@@ -134,13 +136,6 @@ pub(crate) fn host_abi() -> PayloadAbi {
 }
 
 /// 32 位兼容 loader 用的 ABI。
-pub(crate) fn host_abi32() -> PayloadAbi {
-    #[cfg(target_arch = "x86_64")]
-    { PayloadAbi::X86 }
-    #[cfg(not(target_arch = "x86_64"))]
-    { PayloadAbi::Arm32 }
-}
-
 /// 已知注入器/主框架：不当第三方模块暂存，也不写进播种白名单。
 const RESERVED_IDS: &[&str] = &[
     "vector_zd", "zloader_core", "zygisk_vector", "zygisk_lsposed",
@@ -694,8 +689,10 @@ fn sync_scopes(o: &StageOptions, lspdir: &Path) -> Result<usize> {
     Ok(n)
 }
 
-/// `allow.list` 默认初始化：模板只在缺失时拷贝；已存在则补齐 `uid:1001`/`uid:2000`
-/// 并反向回写模块 `config/allow.list`（WebUI 展示那份）。
+/// `allow.list` 默认初始化：模板只在缺失时拷贝；已存在则补齐 `uid:2000`
+/// 与 LSPosed 管理器包名（v0.6.2-r4：包含独立管理器 `org.lsposed.manager`；
+/// v0.6.2-r6：不再默认注入 `uid:1001`），并反向回写模块 `config/allow.list`
+/// （WebUI 展示那份）。
 fn init_allow_list(o: &StageOptions) -> Result<()> {
     let runtime = o.vardir.join("allow.list");
     let module_copy = o.modroot.join(SELF_ID).join("config/allow.list");
@@ -710,7 +707,11 @@ fn init_allow_list(o: &StageOptions) -> Result<()> {
     }
     let mut text = fs::read_to_string(&runtime).unwrap_or_default();
     let mut changed = false;
-    for must in ["uid:1001", "uid:2000"] {
+    for must in [
+        "uid:2000",
+        "org.matrix.vector.manager",
+        "org.lsposed.manager",
+    ] {
         let has = text.lines().any(|l| l.trim() == must);
         if !has {
             if !text.is_empty() && !text.ends_with('\n') {
@@ -797,17 +798,21 @@ fn read_packages(path: &Path) -> Vec<(String, i64)> {
 }
 
 fn sync_anon_flag(o: &StageOptions, lspdir: &Path) -> Result<()> {
-    let src = o.vardir.join("anon_thirdparty.flag");
-    let dst = lspdir.join("anon_thirdparty.flag");
-    if src.exists() {
-        write_atomic(&dst, b"", 0o644)?;
-        if let Some(m) = debug_ramdisk_mirror(lspdir) {
-            let _ = write_atomic(&m.join("anon_thirdparty.flag"), b"", 0o644);
-        }
-    } else {
-        let _ = fs::remove_file(&dst);
-        if let Some(m) = debug_ramdisk_mirror(lspdir) {
-            let _ = fs::remove_file(m.join("anon_thirdparty.flag"));
+    // T3：anon_mem 与历史 anon_thirdparty.flag 任一存在即开启，空名 memfd 映射匿名化默认开启。
+    let enabled = o.vardir.join("anon_thirdparty.flag").exists()
+        || o.vardir.join("anon_mem.flag").exists();
+    for name in ["anon_thirdparty.flag", "anon_mem.flag"] {
+        let dst = lspdir.join(name);
+        if enabled {
+            write_atomic(&dst, b"", 0o644)?;
+            if let Some(m) = debug_ramdisk_mirror(lspdir) {
+                let _ = write_atomic(&m.join(name), b"", 0o644);
+            }
+        } else {
+            let _ = fs::remove_file(&dst);
+            if let Some(m) = debug_ramdisk_mirror(lspdir) {
+                let _ = fs::remove_file(m.join(name));
+            }
         }
     }
     Ok(())

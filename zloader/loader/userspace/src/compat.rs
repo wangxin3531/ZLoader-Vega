@@ -21,6 +21,7 @@ use common::properties::getprop;
 use common::zygote::{self, ArgCheck};
 
 /// ARM64 BTI 能力位：Linux `HWCAP2_BTI` 是第 17 位（`1 << 17`）。
+#[cfg(any(target_arch = "aarch64", test))]
 pub const HWCAP2_BTI: u64 = 1 << 17;
 
 /// 读取整型 Android 属性；缺失或非数字返回 None。
@@ -29,6 +30,7 @@ fn prop_u32(key: &str) -> Option<u32> {
 }
 
 /// 纯判定函数，单测可注入任意 HWCAP2 值。
+#[cfg(any(target_arch = "aarch64", test))]
 pub fn bti_from_hwcap2(hwcap2: u64) -> bool {
     hwcap2 & HWCAP2_BTI != 0
 }
@@ -288,9 +290,9 @@ pub fn begin() {
     };
 
     #[cfg(feature = "zld-debug")]
-    const PREFLIGHT_HEADER: &str = "=== z-loader v0.6.1-100 · Pre-flight 体检 ===";
+    const PREFLIGHT_HEADER: &str = "=== z-loader v0.6.2-114 · Pre-flight 体检 ===";
     #[cfg(not(feature = "zld-debug"))]
-    const PREFLIGHT_HEADER: &str = "=== z-loader v0.6.1-100 · Pre-flight 体检 ===";
+    const PREFLIGHT_HEADER: &str = "=== z-loader v0.6.2-114 · Pre-flight 体检 ===";
     let text = format!(
         "{PREFLIGHT_HEADER}\n\
          time          : {}\n\

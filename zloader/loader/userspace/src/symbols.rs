@@ -182,11 +182,8 @@ pub fn resolve_for_uprobe<P : AsRef<Path>>(library: P, prefix: &str) -> Result<(
         }
 
         if let Some(section) = object.section_by_name(".gnu_debugdata") {
-            let mut buffer: &[u8] = section.data()?;
-            let mut inner = Vec::new();
-
-            lzma_rs::xz_decompress(&mut buffer, &mut inner)?;
-
+            let raw = section.data()?;
+            let inner = decompress_debugdata(raw)?;
             return internal(&inner, prefix, Some(&object));
         }
 
@@ -197,11 +194,42 @@ pub fn resolve_for_uprobe<P : AsRef<Path>>(library: P, prefix: &str) -> Result<(
 }
 
 /// 解析符号的 `(ELF 虚拟地址, 大小)`，查找顺序与 `resolve_for_uprobe` 一致：
-/// `.dynsym` → `.symtab` → 解压 `.gnu_debugdata`（XZ）后再查。
+
+/// v0.6.2 F6：兼容 `.gnu_debugdata` 的 XZ 与 legacy LZMA-alone 两种封装。
+fn decompress_debugdata(raw: &[u8]) -> Result<Vec<u8>> {
+    use std::io::Write;
+    struct Capped { buf: Vec<u8>, cap: usize }
+    impl Write for Capped {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            if self.buf.len().saturating_add(data.len()) > self.cap {
+                return Err(std::io::Error::new(std::io::ErrorKind::Other, "debugdata cap exceeded"));
+            }
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    const CAP: usize = 64 * 1024 * 1024;
+    let mut out = Capped { buf: Vec::new(), cap: CAP };
+    const XZ_MAGIC: &[u8] = &[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00];
+    if raw.starts_with(XZ_MAGIC) {
+        let mut cur = std::io::Cursor::new(raw);
+        lzma_rs::xz_decompress(&mut cur, &mut out)?;
+    } else {
+        if raw.len() < 13 { bail!("lzma debugdata header too short"); }
+        let mut cur = std::io::BufReader::new(std::io::Cursor::new(raw));
+        let opts = lzma_rs::decompress::Options { memlimit: Some(CAP), ..Default::default() };
+        lzma_rs::lzma_decompress_with_options(&mut cur, &mut out, &opts)?;
+    }
+    Ok(out.buf)
+}
+
+/// `.dynsym` → `.symtab` → 解压 `.gnu_debugdata`（XZ / legacy LZMA-alone）后再查。
 ///
 /// 返回 `st_value`（虚拟地址），**不是**文件偏移，可直接叠加 `/proc/<pid>/maps`
 /// 的加载基址；Android 15 量产 ROM 的系统库是 stripped ELF，`SpecializeCommon`
 /// 这类匿名命名空间局部符号只存在于 `.gnu_debugdata` 里。
+#[cfg(any(target_arch = "aarch64", test))]
 pub fn resolve_vaddr_and_size<P: AsRef<Path>>(library: P, prefix: &str) -> Result<(usize, usize)> {
     let data = fs::read(library)?;
 
@@ -222,11 +250,8 @@ pub fn resolve_vaddr_and_size<P: AsRef<Path>>(library: P, prefix: &str) -> Resul
         }
 
         if let Some(section) = object.section_by_name(".gnu_debugdata") {
-            let mut buffer: &[u8] = section.data()?;
-            let mut inner = Vec::new();
-
-            lzma_rs::xz_decompress(&mut buffer, &mut inner)?;
-
+            let raw = section.data()?;
+            let inner = decompress_debugdata(raw)?;
             return internal(&inner, prefix);
         }
 

@@ -33,6 +33,7 @@ const REPL_FAIL: u8 = 0xFF;
 const MAX_ID_LEN: usize = 63;
 
 const LOG_INFO: c_int = 4;
+const LOG_DEBUG: c_int = 5;
 const LOG_ERROR: c_int = 6;
 
 /// socket 对象的创建上下文（写在 /proc/self/attr/sockcreate）。

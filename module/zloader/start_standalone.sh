@@ -18,7 +18,6 @@ if [ -z "$_ZD_VV_EXPLICIT" ] && [ "$RUNTIME_MODE" = temp_root ]; then
     case "$VARDIR" in /data/adb/*) ;; *) VECTOR_VARDIR="$VARDIR/vector_zd" ;; esac
     [ -w /data/adb ] 2>/dev/null || VECTOR_VARDIR="$VARDIR/vector_zd"
 fi
-LOG="$VARDIR/standalone.log"
 mkdir -p "$VARDIR" 2>/dev/null
 log() { zl_log "$@"; }
 

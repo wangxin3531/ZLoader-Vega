@@ -203,6 +203,7 @@ fn trace_status_is_success(status: &str) -> bool {
 }
 
 impl ModuleQuarantine {
+    #[cfg(test)]
     pub(crate) fn is_quarantined(&self, module: &str, uid: u32) -> bool {
         if !module_id_is_safe(module) || is_core_framework_id(module) {
             return false;
@@ -306,6 +307,7 @@ impl ModuleQuarantine {
         guard.entries.values().filter(|e| e.quarantined).count()
     }
 
+    #[cfg(test)]
     pub(crate) fn reason(&self, module: &str, uid: u32) -> Option<String> {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard
@@ -314,12 +316,13 @@ impl ModuleQuarantine {
             .map(|e| e.reason.clone())
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn module_streak(&self, module: &str) -> u32 {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.module_streak.get(module).copied().unwrap_or(0)
     }
 
+    #[cfg(test)]
     pub(crate) fn core_streak(&self, module: &str) -> u32 {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.core_streak.get(module).copied().unwrap_or(0)

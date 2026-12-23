@@ -38,6 +38,25 @@ fn log_err(msg: &str) {
     log_prio(LOG_ERROR, msg);
 }
 
+/// v0.6.2-114 P1-1：高频可忽略事件只进 logcat debug，不污染 companion.log 主文件。
+fn log_debug(msg: &str) {
+    #[cfg(not(test))]
+    {
+        extern "C" {
+            fn __android_log_write(prio: c_int, tag: *const c_char, text: *const c_char) -> c_int;
+        }
+        unsafe {
+            if let (Ok(tag), Ok(text)) = (CString::new("ZLCOMP"), CString::new(msg)) {
+                __android_log_write(LOG_DEBUG, tag.as_ptr(), text.as_ptr());
+            }
+        }
+    }
+    #[cfg(test)]
+    {
+        let _ = msg;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // dlopen / dlsym
 // ---------------------------------------------------------------------------
@@ -175,7 +194,7 @@ fn close_client(fd: c_int, inode: Option<u64>) {
             if fd_socket_inode(fd) == Some(ino) {
                 unsafe { libc::close(fd) };
             } else {
-                log(&format!("fd={fd} 已被载荷关闭或编号已被复用，跳过 close"));
+                log_debug(&format!("fd={fd} 已被载荷关闭或编号已被复用，跳过 close"));
             }
         }
         None => {
@@ -186,6 +205,8 @@ fn close_client(fd: c_int, inode: Option<u64>) {
 
 /// vega101 W3：1.5s 收发超时常量。
 pub(crate) const SOCKET_GUARD_TIMEOUT_MS: i64 = 1_500;
+/// v0.6.2-114 P0-2：主伴随通道 pair_fd 硬超时，避免 lspd 重启间隙把应用拖到 AMS 10s 超时。
+pub(crate) const PRIMARY_COMPANION_TIMEOUT_MS: i64 = 3_000;
 
 /// vega101 W3：socket 号指向的 peercred UID 是否在基础 guard 白名单（root/系统）。
 /// 作用域内的普通 App UID 由 allow.list 的 peer_allowed 另行放行。

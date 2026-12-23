@@ -107,6 +107,34 @@ find_primary_framework() {
     done
     return 1
 }
+# v0.6.2-r5 P0-2：主探测为空时的框架目录兜底；r6 收紧为仅已知 Xposed/LSPosed 目录
+# 或含 lspd/vectord/framework.dex 特征文件的已启用模块，避免普通 Zygisk 模块被误判为主框架。
+find_primary_framework_fallback() {
+    for _fb_dir in \
+        "${MODULES_DIR:-/data/adb/modules}/zygisk_lsposed" /data/adb/modules/zygisk_lsposed \
+        "${MODULES_DIR:-/data/adb/modules}/vector_zd" /data/adb/modules/vector_zd \
+        "${MODULES_DIR:-/data/adb/modules}/lsposed" /data/adb/modules/lsposed \
+        "${MODULES_DIR:-/data/adb/modules}/jingmatrix_lsposed" /data/adb/modules/jingmatrix_lsposed \
+        "${MODULES_DIR:-/data/adb/modules}/zygisk_vector" /data/adb/modules/zygisk_vector; do
+        [ -n "$_fb_dir" ] || continue
+        [ -d "$_fb_dir" ] && [ ! -e "$_fb_dir/disable" ] && [ ! -e "$_fb_dir/remove" ] || continue
+        [ -f "$_fb_dir/service.sh" ] || continue
+        for _fb_so in "$_fb_dir/zygisk/arm64-v8a.so" "$_fb_dir/lib/arm64-v8a/libzygisk.so" "$_fb_dir/extras/lsposed/liblspd.so"; do
+            [ -f "$_fb_so" ] && { printf '%s|%s|%s\n' "${_fb_dir##*/}" "$_fb_dir" "$_fb_so"; return 0; }
+        done
+    done
+    for _fb_root in "${MODULES_DIR:-/data/adb/modules}" /data/adb/modules; do
+        [ -d "$_fb_root" ] || continue
+        for _fb_dir in "$_fb_root"/*; do
+            [ -d "$_fb_dir" ] && [ ! -e "$_fb_dir/disable" ] && [ ! -e "$_fb_dir/remove" ] || continue
+            [ -f "$_fb_dir/service.sh" ] || continue
+            if [ -f "$_fb_dir/lspd" ] || [ -f "$_fb_dir/vectord" ] || [ -f "$_fb_dir/framework.dex" ]; then
+                printf '%s|%s|%s\n' "${_fb_dir##*/}" "$_fb_dir" "$_fb_dir/service.sh"; return 0
+            fi
+        done
+    done
+    return 1
+}
 find_framework_32_payload() {
     for _f32 in "$1/zygisk/armeabi-v7a.so" "$1/lib/armeabi-v7a/libzygisk.so" "$1/extras/lsposed/liblspd32.so"; do
         [ -f "$_f32" ] && { echo "$_f32"; return 0; }
@@ -144,8 +172,11 @@ detect_primary_framework() {
     _dpf=$(find_primary_framework) || _dpf=""
     PRIMARY_ID=""; PRIMARY_DIR=""; PRIMARY_PAYLOAD=""; PRIMARY_PAYLOAD32=""
     [ -n "$_dpf" ] || return 1
-    PRIMARY_ID=${_dpf%%|*}; _dpf_rest=${_dpf#*|}; PRIMARY_DIR=${_dpf_rest%%|*}
-    PRIMARY_PAYLOAD=${_dpf_rest#*|}
+    _zl_old_ifs=$IFS
+    IFS='|' read -r PRIMARY_ID PRIMARY_DIR PRIMARY_PAYLOAD <<EOF
+$_dpf
+EOF
+    IFS=$_zl_old_ifs
     PRIMARY_PAYLOAD32=$(find_framework_32_payload "$PRIMARY_DIR") || true
     case "$PRIMARY_ID" in
         vector_zd|zygisk_vector)

@@ -37,6 +37,7 @@ include!("types_tls.rs");
 include!("registry.rs");
 include!("parse.rs");
 include!("symlookup.rs");
+include!("elf_ext.rs");
 include!("handle.rs");
 include!("load.rs");
 include!("map.rs");

@@ -34,11 +34,41 @@ fi
 #    让 service.sh 在 boot_completed 后必定再热重载一次
 rm -rf "$VARDIR/supervisor.lock" "$VARDIR/reload.lock" "$VARDIR/scope_watch.lock"
 rm "$VARDIR/boot_reloaded" 2>/dev/null || :
+# v0.6.2-114 R0-2：冷开机采样标记与只读快照每轮重置，服务阶段独立采集一次。
+rm -f "$VARDIR/cold_zygote.pid" "$VARDIR/cold_zygote.done" 2>/dev/null || :
 # beta9: 上一轮遗留的初始化完成标记必须先清掉，避免热拉起档位误判
 rm "$VARDIR/boot_stage_ok" 2>/dev/null || :
 # v0.2.8：late-load 标记/退避只属于上一次运行，开机必须清掉，避免误判本次档位。
 rm "$VARDIR/late_load.flag" "$VARDIR/late_stage_last" "$VARDIR/late_stage_ok" 2>/dev/null || :
 mkdir -p "$VARDIR"
+
+# v0.6.2-r4 P0-1：守护默认配置兜底。只在缺失时补默认值，升级保留存量自定义。
+if [ ! -f "$VARDIR/skip.list" ]; then
+    cat > "$VARDIR/skip.list" <<'EOF'
+# ZLoader-Vega 默认跳过注入名单（仅 WebView/Chrome 隔离沙箱子进程；可按需自定义）
+com.android.webview:sandboxed_process
+com.google.android.webview:sandboxed_process
+com.android.chrome:sandboxed_process
+EOF
+    chmod 0644 "$VARDIR/skip.list" 2>/dev/null
+fi
+if [ ! -f "$VARDIR/zygote_blacklist.list" ]; then
+    printf 'zygote_ocomp\nusap64\nusap32\n' > "$VARDIR/zygote_blacklist.list"
+    chmod 0644 "$VARDIR/zygote_blacklist.list" 2>/dev/null
+fi
+if [ ! -f "$VARDIR/umount.backend" ]; then
+    printf 'auto\n' > "$VARDIR/umount.backend"
+    chmod 0644 "$VARDIR/umount.backend" 2>/dev/null
+fi
+# 默认开启匿名内存隐蔽（空名 memfd + VMA 中性命名），已有 flag 原样保留。
+if [ ! -f "$VARDIR/anon_mem.flag" ]; then
+    : > "$VARDIR/anon_mem.flag"
+    chmod 0644 "$VARDIR/anon_mem.flag" 2>/dev/null
+fi
+if [ ! -f "$VARDIR/anon_thirdparty.flag" ]; then
+    : > "$VARDIR/anon_thirdparty.flag"
+    chmod 0644 "$VARDIR/anon_thirdparty.flag" 2>/dev/null
+fi
 
 # 0.5 读取日志策略：clean_on_boot=1 时启动守护前原地清空上一轮旧运行日志
 #     （保留当次 zloader-vector.log 启动记录）；max_kb 用于开机体积兜底检查。
@@ -503,10 +533,23 @@ chcon -R u:object_r:system_file:s0 "$MODDIRS" 2>/dev/null
 echo "module dir mirror total: $MIRROR_TOTAL bytes"
 
 # 6. 同步白名单（仅当运行时白名单不存在时用默认模板初始化，保留 WebUI 修改）
+# v0.6.2-r6：不再自动追加 uid:1001；首次启动一次性剔除旧版自动注入的存量行，
+# 之后用户显式手写/勾选的条目保持不动。
 if [ ! -f "$VARDIR/allow.list" ] && [ -f "$MODDIR/config/allow.list" ]; then
     cp -f "$MODDIR/config/allow.list" "$VARDIR/allow.list"
+    : > "$VARDIR/.r6_allow_seen" 2>/dev/null
+    chmod 0644 "$VARDIR/.r6_allow_seen" 2>/dev/null
 elif [ -f "$VARDIR/allow.list" ]; then
-    grep -qx 'uid:1001' "$VARDIR/allow.list" 2>/dev/null || echo 'uid:1001' >> "$VARDIR/allow.list"
+    if [ ! -f "$VARDIR/.r6_allow_seen" ]; then
+        if grep -qx 'uid:1001' "$VARDIR/allow.list" 2>/dev/null; then
+            grep -vx 'uid:1001' "$VARDIR/allow.list" > "$VARDIR/allow.list.r6tmp" 2>/dev/null && {
+                chmod 0644 "$VARDIR/allow.list.r6tmp" 2>/dev/null
+                mv -f "$VARDIR/allow.list.r6tmp" "$VARDIR/allow.list" 2>/dev/null || rm -f "$VARDIR/allow.list.r6tmp"
+            }
+        fi
+        : > "$VARDIR/.r6_allow_seen" 2>/dev/null
+        chmod 0644 "$VARDIR/.r6_allow_seen" 2>/dev/null
+    fi
     grep -qx 'uid:2000' "$VARDIR/allow.list" 2>/dev/null || echo 'uid:2000' >> "$VARDIR/allow.list"
     cp -f "$VARDIR/allow.list" "$MODDIR/config/allow.list" 2>/dev/null
 fi
@@ -564,14 +607,16 @@ if [ -d "$LSPDIR" ]; then
     fi
     # 可选开关：第三方模块 .so 的路径映射匿名化（默认关）。
     # /dev 是 tmpfs，重启就没了，所以以 /data 里的同名文件为准重建。
-    if [ -f "$VARDIR/anon_thirdparty.flag" ]; then
+    if [ -f "$VARDIR/anon_thirdparty.flag" ] || [ -f "$VARDIR/anon_mem.flag" ]; then
         : > "$LSPDIR/anon_thirdparty.flag" 2>/dev/null
-        chmod 0644 "$LSPDIR/anon_thirdparty.flag" 2>/dev/null
+        : > "$LSPDIR/anon_mem.flag" 2>/dev/null
+        chmod 0644 "$LSPDIR/anon_thirdparty.flag" "$LSPDIR/anon_mem.flag" 2>/dev/null
         chcon u:object_r:system_file:s0 "$LSPDIR/anon_thirdparty.flag" 2>/dev/null
-        echo "anon_thirdparty: on（第三方 .so 映射匿名化）"
+        chcon u:object_r:system_file:s0 "$LSPDIR/anon_mem.flag" 2>/dev/null
+        echo "anon_mem: on（空名 memfd + VMA 中性命名，默认开启）"
     else
-        rm "$LSPDIR/anon_thirdparty.flag" 2>/dev/null || :
-        echo "anon_thirdparty: off"
+        rm "$LSPDIR/anon_thirdparty.flag" "$LSPDIR/anon_mem.flag" 2>/dev/null || :
+        echo "anon_mem: off"
     fi
 fi
 

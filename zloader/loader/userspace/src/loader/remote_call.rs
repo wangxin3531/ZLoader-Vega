@@ -60,13 +60,35 @@ impl<'a> TraceeWrapper<'a> {
         self.call_ex(func, args, return_addr).map(|(ret, _)| ret)
     }
 
+    /// v0.6.2-114 P0-2：给远程调用加墙钟硬超时，超时后由上层恢复寄存器并 detach。
+    #[cfg(target_arch = "aarch64")]
+    fn call_timeout(
+        &self,
+        func: usize,
+        args: &[Arg],
+        return_addr: Option<usize>,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<u64> {
+        self.call_ex_timeout(func, args, return_addr, timeout).map(|(ret, _)| ret)
+    }
+
     /// 与 `call` 相同，但把第一个 `Arg::Slice` 在**目标进程里**的远程地址一并返回。
     ///
     /// 调用返回后那块内存仍然有效：`alloc` 把它放在当前 sp 之下，而目标处于 ptrace
     /// 停止态不会自己动栈；直到下一次远程调用才会被新栈帧覆盖 —— 所以要读回
     /// 必须紧接着做，中间不能插任何别的远程调用。
     fn call_ex(&self, func: usize, args: &[Arg], return_addr: Option<usize>) -> Result<(u64, Option<usize>)> {
-        debug!("[{}] remote call: func=0x{:x} args={:?} return_addr={:?}", self.pid(), func, args, return_addr);
+        self.call_ex_timeout(func, args, return_addr, None)
+    }
+
+    fn call_ex_timeout(
+        &self,
+        func: usize,
+        args: &[Arg],
+        return_addr: Option<usize>,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<(u64, Option<usize>)> {
+        debug!("[{}] remote call: func=0x{:x} args={:?} return_addr={:?} timeout={:?}", self.pid(), func, args, return_addr, timeout);
 
         let tracee = self.tracee;
         let backup = tracee.regs()?;
@@ -88,7 +110,7 @@ impl<'a> TraceeWrapper<'a> {
             }
 
             let return_addr = return_addr.unwrap_or(self.find_module("libc.so")?.1);
-            let ret = tracee.call(&regs, func, &real_args, return_addr)?;
+            let ret = tracee.call_timeout(&regs, func, &real_args, return_addr, timeout)?;
             (ret, slice_addr)
         };
 

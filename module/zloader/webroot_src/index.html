@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" id="zv-theme-color" content="#0d1016">
 <title>z-loader</title>
 <style>
 :root{
@@ -24,8 +25,10 @@
   --glass-active:rgba(255,255,255,.14);--glass-shadow:0 14px 36px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.16);
   --card-shadow:0 2px 10px rgba(0,0,0,.18);
   --r-lg:22px;--r-md:14px;--r-sm:11px;--tab-h:68px;
+  color-scheme:dark;
 }
 html[data-theme="light"]{
+  color-scheme:light;
   --bg:#f2f3f7;--surface:#ffffff;--surface2:#f4f5f9;--surface3:#e6e9f0;
   --text:#161b26;--text2:#5d687b;--text3:#8c96a8;--line:rgba(15,23,42,.06);
   --accent:#2563eb;--accent-soft:rgba(37,99,235,.10);
@@ -46,13 +49,13 @@ button{cursor:pointer;border:0;background:none;padding:0;transition:transform .1
 button:active{transform:scale(.965)}
 svg{display:block;flex-shrink:0}
 
-.zv-shell{min-height:100vh;display:flex;flex-direction:column;padding-bottom:calc(var(--tab-h) + 38px + env(safe-area-inset-bottom))}
+.zv-shell{min-height:100vh;display:flex;flex-direction:column;padding-bottom:calc(var(--tab-h) + 86px + env(safe-area-inset-bottom))}
 .zv-topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:calc(20px + env(safe-area-inset-top)) 22px 8px;max-width:720px;width:100%;margin:0 auto}
 .zv-page-title{font-size:28px;font-weight:600;letter-spacing:-.45px;line-height:1.2;margin:0}
 .zv-icon-btn{width:40px;height:40px;border-radius:50%;background:transparent;display:grid;place-items:center;flex-shrink:0;color:var(--text);opacity:.85}
 .zv-icon-btn:active{background:var(--surface2);opacity:1}
 
-.zv-main{width:100%;max-width:720px;margin:0 auto;padding:10px 16px 26px;display:flex;flex-direction:column;gap:14px;flex:1}
+.zv-main{width:100%;max-width:720px;margin:0 auto;padding:10px 16px calc(32px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:14px;flex:1}
 .zv-card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-lg);padding:16px 18px;display:flex;flex-direction:column;gap:12px;box-shadow:var(--card-shadow)}
 .zv-card.group{padding:6px 18px;gap:0}
 .zv-card-hd{display:flex;align-items:center;justify-content:space-between;gap:10px}
@@ -101,8 +104,6 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
 .zv-badge.core{background:var(--accent-soft);color:var(--accent)}
 .zv-badge.app{background:var(--surface3);color:var(--text2)}
 .zv-badge.cnt{background:var(--surface2);color:var(--text2);border:1px solid var(--line);font-family:var(--mono)}
-.zv-preview-chips{display:flex;flex-wrap:wrap;gap:6px;padding-top:10px;border-top:1px solid var(--line)}
-.zv-preview-chip{font-family:var(--mono);font-size:11.5px;color:var(--text2);background:var(--surface2);border:1px solid var(--line);border-radius:999px;padding:3px 10px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
 .zv-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:9px 15px;border-radius:999px;font-size:13px;font-weight:600;background:var(--surface2);border:1px solid var(--line);color:var(--text);white-space:nowrap;flex-shrink:0}
 .zv-btn.pri{background:var(--accent);border-color:transparent;color:#fff;box-shadow:0 3px 12px rgba(59,130,246,.28)}
@@ -116,11 +117,11 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
 .zv-editor-title small{display:block;font-size:11.5px;color:var(--text2);font-family:var(--mono)}
 .zv-editor-body{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:14px 16px 106px;display:flex;flex-direction:column;gap:12px;max-width:720px;width:100%;margin:0 auto}
 .zv-editor-foot{position:fixed;left:0;right:0;bottom:0;z-index:55;display:flex;gap:10px;padding:12px 16px calc(12px + env(safe-area-inset-bottom));background:var(--glass-bg);backdrop-filter:blur(20px) saturate(1.9);-webkit-backdrop-filter:blur(20px) saturate(1.9);border-top:1px solid var(--glass-line)}
-
-.zv-scope-tags{display:flex;flex-wrap:wrap;gap:7px}
-.zv-scope-tag{display:inline-flex;align-items:center;gap:6px;padding:6px 11px;border-radius:999px;background:var(--accent-soft);color:var(--accent);font-family:var(--mono);font-size:12px;font-weight:600;max-width:100%}
-.zv-scope-tag span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:210px}
-.zv-scope-tag b{font-style:normal;opacity:.85;font-size:14px;line-height:1}
+.zv-confirm-mask{position:fixed;inset:0;z-index:80;background:rgba(0,0,0,.48);display:flex;align-items:center;justify-content:center;padding:22px}
+.zv-confirm-card{width:100%;max-width:380px;background:var(--surface);border:1px solid var(--line);border-radius:24px;padding:20px;display:flex;flex-direction:column;gap:12px;box-shadow:0 18px 48px rgba(0,0,0,.32)}
+.zv-confirm-title{font-size:17px;font-weight:700}
+.zv-confirm-desc{font-size:13px;line-height:1.55;color:var(--text2)}
+.zv-confirm-foot{display:flex;justify-content:flex-end;gap:10px;margin-top:4px}
 
 .zv-search-wrap{position:relative;display:flex;align-items:center}
 .zv-search{width:100%;padding:12px 38px 12px 14px;border-radius:var(--r-md);border:1px solid var(--line);background:var(--surface2);color:var(--text);font-size:14px;outline:none;transition:border-color .16s ease,box-shadow .16s ease}
@@ -134,6 +135,10 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
 .zv-app-row{width:100%;display:flex;align-items:center;gap:12px;padding:12px 14px;border-bottom:1px solid var(--line);text-align:left;background:transparent}
 .zv-app-row:last-child{border-bottom:0}
 .zv-app-row.on{background:var(--accent-soft)}
+.zv-app-row.disabled{opacity:.45}
+.zv-toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.zv-chip{padding:8px 12px;border-radius:999px;font-size:12.5px;font-weight:600;background:var(--surface2);border:1px solid var(--line);color:var(--text2)}
+.zv-chip.on{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
 .zv-app-ico{width:40px;height:40px;border-radius:11px;overflow:hidden;flex-shrink:0;position:relative;display:grid;place-items:center;font-size:16px;font-weight:700;color:#fff;background:linear-gradient(135deg,#3b82f6,#6366f1)}
 .zv-app-ico img{width:100%;height:100%;object-fit:cover;position:absolute;inset:0}
 .zv-app-meta{min-width:0;flex:1;display:flex;flex-direction:column;gap:2px}
@@ -172,11 +177,66 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
 
 .zv-toast{position:fixed;left:50%;bottom:calc(var(--tab-h) + 36px + env(safe-area-inset-bottom));transform:translateX(-50%) translateY(6px);z-index:90;background:#1e293b;color:#f8fafc;padding:10px 18px;border-radius:999px;font-size:13px;font-weight:600;box-shadow:0 8px 24px rgba(0,0,0,.35);white-space:nowrap;opacity:0;pointer-events:none;transition:opacity .2s ease,transform .2s ease}
 .zv-toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+
+/* Material 3 visual refresh: tonal elevation, 24dp cards, semantic badges, motion */
+:root{--m3-primary:#4a8df8;--m3-on-primary:#fff;--m3-primary-container:rgba(74,141,248,.18);--m3-surface-low:#121821;--m3-surface-high:#202a3a;--m3-outline:rgba(255,255,255,.09);--m3-ok:#34d399;--m3-warn:#fbbf24;--m3-bad:#f87171;--m3-motion:cubic-bezier(.2,0,0,1)}
+html[data-theme="light"]{--m3-primary:#2563eb;--m3-primary-container:rgba(37,99,235,.12);--m3-surface-low:#f7f9ff;--m3-surface-high:#e9eef8;--m3-outline:rgba(15,23,42,.08);--m3-ok:#16a34a;--m3-warn:#d97706;--m3-bad:#dc2626}
+html,body{transition:background-color .28s var(--m3-motion),color .28s var(--m3-motion)}
+.zv-card,.zv-mod-card,.zv-app-list,.zv-hero-card{border-radius:24px;transition:background-color .24s var(--m3-motion),border-color .24s var(--m3-motion),box-shadow .24s var(--m3-motion),transform .18s var(--m3-motion)}
+.zv-card,.zv-mod-card{background:linear-gradient(180deg,var(--surface) 0%,var(--surface2) 140%);box-shadow:0 6px 22px rgba(0,0,0,.18),0 1px 0 var(--m3-outline) inset}
+html[data-theme="light"] .zv-card,html[data-theme="light"] .zv-mod-card{box-shadow:0 4px 18px rgba(15,23,42,.07),0 1px 0 rgba(255,255,255,.85) inset}
+.zv-card-title,.zv-mod-name{font-weight:650;letter-spacing:-.2px}
+.zv-btn{border-radius:16px;transition:transform .16s var(--m3-motion),background-color .2s,border-color .2s,box-shadow .2s}
+.zv-btn.pri{background:linear-gradient(135deg,var(--m3-primary),color-mix(in srgb,var(--m3-primary) 72%,#8b5cf6));box-shadow:0 4px 16px rgba(74,141,248,.28)}
+.zv-badge{border-radius:8px;padding:4px 9px;font-weight:650;letter-spacing:.1px}
+.zv-badge.ok{background:var(--ok-soft);color:var(--ok)}
+.zv-badge.bad{background:var(--bad-soft);color:var(--bad)}
+.zv-badge.warn{background:var(--warn-soft);color:var(--warn)}
+.zv-badge.muted{background:var(--surface3);color:var(--text2)}
+.zv-m3-status-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.zv-m3-status-card{background:var(--surface);border:1px solid var(--line);border-radius:20px;padding:14px 15px;display:flex;flex-direction:column;gap:10px;min-height:96px;box-shadow:var(--card-shadow)}
+.zv-m3-status-card:first-child{grid-column:1 / -1;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:10px;min-height:76px}
+.zv-m3-status-card:first-child .zv-m3-v{text-align:center}
+.zv-m3-status-card:first-child .zv-card-sub{justify-self:end}
+.zv-m3-k{font-size:12px;color:var(--text2);font-weight:600;letter-spacing:.2px}
+.zv-m3-v{font-size:19px;font-weight:700;letter-spacing:-.3px;font-family:var(--mono);line-height:1.2;word-break:break-word}
+.zv-m3-status-card.ksu-card .zv-m3-v{white-space:nowrap}
+.zv-m3-status-card.ksu-card .zv-card-sub{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11.5px;line-height:1.3}
+.zv-m3-card-foot{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.zv-status-dot{width:9px;height:9px;border-radius:50%;display:inline-block;margin-right:6px;background:var(--text3);box-shadow:0 0 0 4px var(--surface2)}
+.zv-status-dot.ok{background:var(--m3-ok);box-shadow:0 0 0 4px var(--ok-soft)}
+.zv-status-dot.bad{background:var(--m3-bad);box-shadow:0 0 0 4px var(--bad-soft)}
+.zv-status-dot.warn{background:var(--m3-warn);box-shadow:0 0 0 4px var(--warn-soft)}
+.zv-alert-bar{margin:0 0 2px;background:linear-gradient(135deg,rgba(248,113,113,.18),rgba(251,191,36,.10));border:1px solid rgba(248,113,113,.35);border-radius:20px;padding:14px 16px;display:flex;flex-direction:column;gap:8px;box-shadow:0 6px 24px rgba(248,113,113,.12)}
+.zv-alert-head{display:flex;align-items:center;justify-content:space-between;gap:10px;font-weight:700;color:var(--bad)}
+.zv-alert-item{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;font-size:12.5px;color:var(--text2)}
+.zv-alert-item b{color:var(--text);font-size:13px}
+.zv-app-row{transition:background-color .18s var(--m3-motion),transform .12s var(--m3-motion)}
+.zv-app-row:active{transform:scale(.992)}
+.zv-app-row.on{background:var(--accent-soft);box-shadow:inset 3px 0 0 var(--accent)}
+.zv-check{border-radius:50%;transition:background-color .18s,border-color .18s,transform .18s var(--m3-motion);opacity:.75}
+.zv-app-row.on .zv-check{transform:scale(1.04)}
+.zv-tab{transition:background-color .24s var(--m3-motion),color .2s,transform .16s var(--m3-motion)}
+.zv-tab.on{background:var(--glass-active);box-shadow:0 2px 10px rgba(0,0,0,.12)}
+.zv-topbar{padding-bottom:4px;background:var(--bg);transition:background-color .28s var(--m3-motion),color .28s var(--m3-motion)}
+html[data-theme="light"] .zv-topbar{background:linear-gradient(180deg,#e9edf5 0%,var(--bg) 100%)}
+.zv-page-title{font-weight:700;letter-spacing:-.7px}
+@media (min-width:560px){.zv-m3-status-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.zv-m3-status-card:first-child{grid-column:1 / -1}}
+
+/* v0.6.2-114 R0-1: press feedback, busy spinner, toast status dot, ellipsis and safe-area nav */
+.zv-btn,.zv-seg-btn,.zv-icon-btn,.zv-tab,.zv-switch,.zv-chip,.zv-link-btn{touch-action:manipulation;transition:transform 0.12s ease, opacity 0.12s ease, background-color .16s ease}.zv-btn:active,.zv-seg-btn:active,.zv-icon-btn:active,.zv-tab:active,.zv-switch:active,.zv-chip:active,.zv-link-btn:active,.zv-app-row:active{transform:scale(0.97);opacity:.86;background-color:var(--glass-active)}.zv-btn[disabled],.zv-seg-btn[disabled],.zv-icon-btn[disabled],.zv-tab[disabled],.zv-switch[disabled],.zv-chip[disabled]{opacity:.62;pointer-events:none}
+.zv-icon-btn.busy{width:auto;height:40px;padding:0 13px;border-radius:999px;display:inline-flex;align-items:center;gap:6px;background:var(--surface2);font-size:12px;font-weight:600}.zv-spinner{width:13px;height:13px;border:2px solid currentColor;border-top-color:transparent;border-radius:50%;display:inline-block;flex-shrink:0;animation:zv-spin .75s linear infinite;vertical-align:-2px;margin-right:5px}@keyframes zv-spin{to{transform:rotate(360deg)}}
+.zv-switch.busy{width:auto;min-width:48px;padding:0 9px;display:inline-flex;align-items:center;justify-content:center;height:28px;border-radius:999px}.zv-switch.busy i{display:none}.zv-switch.busy .zv-spinner{width:10px;height:10px;margin-right:4px;border-width:1.5px}
+.zv-m3-v,.zv-card-sub,.zv-row-txt b,.zv-row-txt small,.zv-info-txt b,.zv-kv-info b,.zv-hero-card .ver{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.zv-row-txt b,.zv-row-txt small,.zv-info-txt b{max-width:100%}.zv-confirm-engine{font-size:12px;font-family:var(--mono);color:var(--accent);background:var(--accent-soft);border:1px solid var(--line);border-radius:12px;padding:8px 10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.zv-toast{display:flex;align-items:center;gap:8px;max-width:calc(100vw - 32px);white-space:normal;line-height:1.35;bottom:calc(var(--tab-h) + 28px + max(12px, env(safe-area-inset-bottom)))}.zv-toast-dot{width:8px;height:8px;border-radius:50%;background:var(--ok);flex-shrink:0;box-shadow:0 0 0 3px var(--ok-soft)}.zv-toast.warn .zv-toast-dot{background:var(--warn);box-shadow:0 0 0 3px var(--warn-soft)}
+.zv-toast.bad .zv-toast-dot{background:var(--bad);box-shadow:0 0 0 3px var(--bad-soft)}.zv-toast-msg{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:70vw}.zv-tabs-wrap{bottom:calc(10px + env(safe-area-inset-bottom));padding:0 14px}
+.zv-tabs{min-height:62px;padding:4px}.zv-tab{height:54px;min-height:54px;padding:4px 6px;border-radius:20px;transition:transform 0.12s ease, opacity 0.12s ease, background-color .24s var(--m3-motion), color .2s ease}.zv-tab .ico{transition:transform .18s var(--m3-motion)}
+.zv-tab.on .ico{transform:translateY(-1px) scale(1.06)}@media (max-width:380px){.zv-main{padding-left:12px;padding-right:12px}.zv-card,.zv-mod-card{padding-left:14px;padding-right:14px}.zv-info-row{gap:10px}.zv-row-item{gap:9px}.zv-row-txt b{font-size:13.5px}.zv-row-txt small{font-size:11.5px}.zv-btn{padding:8px 12px;font-size:12.5px}.zv-seg.cols4 .zv-seg-btn{font-size:12px;padding:8px 4px}.zv-tabs-wrap{padding:0 10px}.zv-tab{font-size:10.5px}.zv-card-sub{font-size:11.5px}}
 </style>
 </head>
 <body>
 <div id="root"></div>
-<div id="toast" class="zv-toast"></div>
+<div id="toast" class="zv-toast" role="status" aria-live="polite"><span id="toast-dot" class="zv-toast-dot"></span><span id="toast-msg" class="zv-toast-msg"></span></div>
 <script>
 (function () {
   'use strict';
@@ -187,6 +247,7 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
   var QQ_GROUP = '1136233660';
   var AUTHOR = 'wangxin3531 / Mufanc';
   var cbSeq = 0;
+  var PROTECTED_PKGS = ['android', 'com.android.systemui', 'com.android.phone', 'com.android.settings', 'org.lsposed.manager', 'org.matrix.vector.manager'];
 
   var SVG = {
     refresh: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>',
@@ -203,11 +264,11 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
   };
 
   var MOCK_DATA = {
-    meta: { moduleName: 'z-loader', version: 'v0.6.1-100-00000-release', versionCode: 601, author: AUTHOR, qqGroup: QQ_GROUP },
+    meta: { moduleName: 'z-loader', version: window.ZLOADER_MOCK_VERSION || 'v0.6.2-114-00000-release', versionCode: 602, author: AUTHOR, qqGroup: QQ_GROUP },
     runtime: {
-      running: true, daemonPid: 1089, daemonProcName: 'ZLoader code', lifecycle: 'active',
+      running: true, daemonPid: 1089, daemonProcName: 'ZLoader code', lifecycle: 'active', ksuProtocol: 'unavailable', umountBackend: 'auto',
       counts: { core: 1, media: 2, app: 26, modules: 3 },
-      debug: { rssKb: 18432, p50Us: 112, p95Us: 340, crashCount: 0, quarantinedCount: 0, skipCount: 14, umountOk: 28 }
+      debug: { rssKb: 18432, p50Us: 112, p95Us: 340, crashCount: 0, quarantinedCount: 1, skipCount: 14, umountOk: 28 }
     },
     globalUmount: { mode: 'whitelist' },
     umountScope: ['com.example.keep'],
@@ -215,21 +276,21 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
     zygoteBlacklist: [],
     flags: { use_uprobe: false, use_system_linker: false, no_self_unload: false, anon: true },
     modules: [
-      { id: 'hma_oss_zygisk', name: 'HMA-OSS Zygisk', category: 'hma', source: 'auto', scopeEntries: ['uid:1000'], preset: ['uid:1000'], presetCount: 1 },
+      { id: 'hma_oss_zygisk', name: 'HMA-OSS Zygisk', category: 'hma', source: 'auto', scopeEntries: ['uid:1000'], preset: ['uid:1000'], presetCount: 1, enabled: true, loadState: 'loaded' },
       { id: 'oh_my_keymint', name: 'CustomMyKeymint', category: 'tee', source: 'manual', scopeEntries: ['com.oplus.engineermode'] },
-      { id: 'zaldsu_fusehide', name: 'ZALDSu FuseHide (Managed Bridge)', category: 'fusehide', source: 'manual', scopeEntries: ['com.android.providers.media.module', 'com.google.android.providers.media.module'] }
+      { id: 'zaldsu_fusehide', name: 'ZALDSu FuseHide Bridge', category: 'fusehide', source: 'manual', scopeEntries: ['com.android.providers.media.module', 'com.google.android.providers.media.module'], loadState: 'failed', reason: 'entry PANIC signal=SIGSEGV', signal: 'SIGSEGV', reasonKind: 'entry', hits: ['core_system:system_server'] }
     ],
     apps: [
-      { pkg: 'com.android.providers.media.module', uid: 10275, label: '媒体存储', isSystem: true },
-      { pkg: 'com.google.android.providers.media.module', uid: 10276, label: 'Google 媒体存储', isSystem: true },
-      { pkg: 'com.oplus.engineermode', uid: 1000, label: '工程模式', isSystem: true },
+      { pkg: 'com.android.providers.media.module', uid: 10275, label: 'Media Storage', isSystem: true },
+      { pkg: 'com.google.android.providers.media.module', uid: 10276, label: 'Google Media Storage', isSystem: true },
+      { pkg: 'com.oplus.engineermode', uid: 1000, label: 'Engineering Mode', isSystem: true },
       { pkg: 'ai.x.grok', uid: 10393, label: 'Grok', isSystem: false },
       { pkg: 'ai.x.grok.bot', uid: 10330, label: 'Grok Bot', isSystem: false },
-      { pkg: 'bin.mt.plus.canary', uid: 10319, label: 'MT 管理器', isSystem: false },
-      { pkg: 'com.tencent.mm', uid: 10288, label: '微信', isSystem: false },
-      { pkg: 'com.coolapk.market', uid: 10312, label: '酷安', isSystem: false },
+      { pkg: 'bin.mt.plus.canary', uid: 10319, label: 'MT Manager', isSystem: false },
+      { pkg: 'com.tencent.mm', uid: 10288, label: 'WeChat', isSystem: false },
+      { pkg: 'com.coolapk.market', uid: 10312, label: 'CoolApk', isSystem: false },
       { pkg: 'com.termux', uid: 10341, label: 'Termux', isSystem: false },
-      { pkg: 'android.ext.services', uid: 10190, label: 'Android 扩展服务', isSystem: true }
+      { pkg: 'android.ext.services', uid: 10190, label: 'Android Extension Services', isSystem: true }
     ]
   };
 
@@ -241,82 +302,293 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
     data: JSON.parse(JSON.stringify(MOCK_DATA)),
     editingModId: null,
     editingUmount: false,
+    confirmAction: null,
+    rebootEngine: '',
     diagPreview: '',
     draftEntries: [],
     appFilter: 'all',
     appQuery: '',
+    appOnlySelected: false,
+    hideOverlay: true,
     isMock: !(window.ksu && typeof window.ksu.exec === 'function')
   };
 
   var I18N = {
     'zh-CN': {
       tab_ov: '概览', tab_sc: '作用域', tab_tl: '工具', tab_st: '设置',
-      running: '运行中', stopped: '未运行', ov_title: '运行概览', ov_sub: '守护状态与当前作用域统计',
-      pid_lbl: '守护 PID', mod_on: '已启用模块', core: '核心系统', media: '媒体融合', app: '应用', app_total: '应用总数',
+      running: '运行中', stopped: '未运行', pid_lbl: '守护 PID', mod_on: '已启用模块', core: '核心系统', media: '媒体融合', app: '应用', app_total: '应用总数', ksu_proto_lbl: '内核协议', ksu_unavailable: '不可用',
+      app_system_server: '系统服务', custom_entry_badge: '非应用条目', app_systemui: '系统界面', app_settings: '设置', app_media_storage: '媒体存储', app_phone: '电话', app_bluetooth: '蓝牙', app_nfc: 'NFC', app_shell: 'Shell',
+      count_active_modules: '{0} 个活跃模块',
+      status_engine: '引擎运行态', status_ksu: '内核协议', status_umount: '卸载后端', status_anon: '匿名内存', status_modules: '已加载模块', status_on: '已开启', status_off: '已关闭',
+      uback_title: '全局卸载后端策略', uback_sub: 'auto 自动判定 / force_ns_cache 强制用户态 / susfs_only 仅内核路径', uback_auto: '自动', uback_force_ns: '强制用户态', uback_susfs_only: '仅内核',
+      abnormal_modules: '异常模块归因', abnormal_jump: '查看作用域', mod_summary: '{0} 个作用域条目', toast_uback_switched: '卸载后端已切换：{0}',
+      count_scanned_apps: '{0} 个已扫描应用',
       um_title: '全局卸载 (U)', um_sub: '切换后立即写入 umount 模式并热更新', um_off: '关闭', um_def: '默认', um_wl: '白名单',
       dbg_title: '调试遥测', dbg_sub: '已在工具页开启详情显示',
-      mod_title: '模块作用域', mod_sub: '点击「作用域」进入独立编辑页面', btn_scope: '作用域', empty_scope: '暂未配置作用域',
-      tl_disp: '显示与维护', tl_ops: '作用域与热更新',
+      mod_title: '模块作用域', mod_sub: '点击「作用域」进入独立编辑页面', btn_scope: '作用域', tl_disp: '显示与维护', tl_ops: '作用域与热更新',
+      flag_debug_visible: '显示调试详情', desc_debug_visible: '开启后在总览页展示 RSS、注入耗时与遥测数据',
+      flag_use_uprobe: '换挡（强制 Uprobe）', desc_use_uprobe: '异常内核环境下切换为 Uprobe 挂钩档位',
+      flag_use_system_linker: '换加载器（系统 Linker）', desc_use_system_linker: '遇特殊兼容问题时回退到系统动态链接器',
+      flag_no_self_unload: '禁止自卸载（no_self_unload）', desc_no_self_unload: '保持模块常驻，禁止卸载后自动解除注入',
+      flag_anon: '匿名内存映射', desc_anon: '降低模块映射在内存中的可见特征',
+      zblack_title: '副 Zygote 黑名单', zblack_desc: '按需跳过 {0}，避免部分机型副 Zygote 误注',
+      sync_scope_title: '识别并同步其他模块作用域', sync_scope_desc: '调用 zl_scope_sync 扫描模块并写入白名单', btn_sync: '同步',
+      soft_reload_title: '零中断热更新（软重载）', soft_reload_desc: '向守护发送 SIGUSR1 刷新配置，不重启服务', btn_reload: '重载',
+      restart_daemon_title: '重启守护进程', restart_daemon_desc: '执行 reload_zloader.sh 重启 ZLoader 守护进程', btn_restart_daemon: '重启',
+      reboot_zygote_title: '软重启系统', reboot_zygote_desc: '执行 action.sh reboot 准备并软重启系统', btn_reboot_zygote: '软重启',
+      confirm_restart_daemon_title: '确认重启守护进程？', confirm_restart_daemon_desc: '将中断当前守护并在后台重新拉起，期间新启动应用可能暂时不注入。',
+      confirm_reboot_zygote_title: '确认软重启系统？', confirm_reboot_zygote_desc: '将执行准备流程并重启系统，所有应用会短暂重启并重新加载模块。',
+      btn_confirm: '确认执行', btn_cancel: '取消',
+      toast_restart_daemon: '已触发守护进程重启', toast_reboot_zygote: '已触发系统软重启',
+      rotate_logs_title: '日志轮转', rotate_logs_desc: '调用 zloader --rotate-logs 立即轮转运行日志', btn_rotate: '轮转',
+      repair_title: '修复早启动漏注 / 解除熔断', repair_desc: '清理早启动漏注与隔离残留标记，并解除熔断状态', btn_repair: '修复',
+      diag_title: '生成诊断摘要', diag_desc: '调用 zloader --diag 导出当前状态快照并回显', btn_diag: '导出',
+      diag_preview_title: '诊断摘要回显（最近 1800 字符）', btn_copy_diag: '一键复制',
       st_theme: '主题模式', th_sys: '跟随系统', th_light: '浅色', th_dark: '深色',
       st_lang: '语言', st_about: '关于与交流', author: '作者', qq: 'QQ 讨论群', copy: '复制',
       open_repo: '打开项目仓库', open_qq: '打开 QQ 群',
-      ed_covered: '已覆盖作用域', ed_clear: '清空', ed_empty: '当前未勾选任何作用域条目',
+      lang_zh_cn: '中文（简体）', lang_zh_tw: '中文（繁體）', lang_en: 'English', lang_ja: '日本語',
+      ed_clear: '清空', selected_count: '已选 {0} 项',
       ed_search: '搜索应用名 / 包名 / UID...', ed_cancel: '取消', ed_save: '保存并热更新',
       f_all: '全部', f_sel: '已选', f_sys: '系统', f_usr: '用户',
-      sel_filtered: '全选当前', no_match: '无匹配应用'
+      sel_filtered: '全选当前', no_match: '无匹配应用', showing_limit: '已显示前 {0} / {1} 项，输入关键词可精确定位',
+      selected_only: '仅看已选', hide_overlay: '隐藏 Overlay/RRO', preset_btn: '套用推荐预设',
+      cat_core: '核心', cat_app: '应用', cat_tee: 'TEE', cat_hma: 'HMA', cat_fusehide: 'FuseHide',
+      mod_failed: '加载失败', mod_disabled: '已禁用（配置保留）', mod_loaded: '正常',
+      reason_label: '原因', signal_label: '信号', hits_label: '命中',
+      reason_load: '加载失败', reason_pre: 'preAppSpecialize 失败', reason_entry: 'entry 失败', reason_signal: '信号崩溃', reason_timeout: '超时', reason_panic: '异常', reason_other: '其他',
+      protected_badge: '受保护', conflict_badge: '冲突：{0}',
+      toast_demo_refresh: '演示模式：已刷新', toast_synced: '已同步最新状态', toast_lang_switched: '语言已切换',
+      toast_repo_open: '已触发打开项目仓库', toast_umount_switched: '全局卸载已切换：{0}',
+      toast_preset_applied: '已套用推荐预设，保存后生效', toast_added_filtered: '已添加 {0} 个当前匹配应用',
+      toast_scope_saved: '作用域已保存并热更新', toast_umount_saved: '全局卸载白名单已保存并热更新',
+      toast_copied: '已复制：{0}', toast_copy_failed: '复制失败',
+      toast_debug_on: '已开启总览调试详情', toast_debug_off: '已隐藏总览调试详情',
+      toast_flag: '{0} 已{1}', toast_enabled: '开启', toast_disabled: '关闭',
+      toast_zblack: '{0} 副 Zygote 跳过已{1}',
+      toast_scope_sync: '已完成作用域扫描与同步', toast_soft_reload: '已触发零中断软重载',
+      toast_logs_rotated: '日志轮转完成', toast_repair_ok: '已修复早启动漏注并解除熔断（清理 {0} 项）',
+      toast_repair_fail: '修复失败', toast_diag_ok: '诊断摘要已生成',
+      toast_umount_protected: '{0} 为受保护核心进程，禁止加入全局卸载', toast_umount_conflict: '{0} 被活跃模块绑定：{1}',
+      toast_no_preset: '当前模块没有推荐预设',
+      busy_running: '执行中…',
+      toast_reason_ok: '操作成功', toast_reason_failed: '操作失败', toast_reason_timeout: '请求超时',
+      reboot_engine_label: '引擎：{0}', reboot_engine_ksud: 'FinaSU ksud soft-reboot',
+      reboot_engine_zygote: 'Zygote 兜底重启', reboot_engine_detecting: '检测中…',
+      err_invalid_request: '请求无效：{0}', err_operation_failed: '操作失败：{0}',
+      err_umount_prohibited: '以下进程受保护，禁止加入全局卸载：{0}', err_umount_conflict: '以下包名与活跃模块冲突：{0}'
     },
     'zh-TW': {
       tab_ov: '總覽', tab_sc: '作用域', tab_tl: '工具', tab_st: '設定',
-      running: '執行中', stopped: '未執行', ov_title: '執行總覽', ov_sub: '守護狀態與目前作用域統計',
-      pid_lbl: '守護 PID', mod_on: '已啟用模組', core: '核心系統', media: '媒體融合', app: '應用', app_total: '應用總數',
+      running: '執行中', stopped: '未執行', pid_lbl: '守護 PID', mod_on: '已啟用模組', core: '核心系統', media: '媒體融合', app: '應用', app_total: '應用總數', ksu_proto_lbl: '核心協定', ksu_unavailable: '不可用',
+      app_system_server: '系統服務', custom_entry_badge: '非應用條目', app_systemui: '系統介面', app_settings: '設定', app_media_storage: '媒體儲存', app_phone: '電話', app_bluetooth: '藍牙', app_nfc: 'NFC', app_shell: 'Shell',
+      count_active_modules: '{0} 個活躍模組',
+      status_engine: '引擎執行狀態', status_ksu: '核心協定', status_umount: '卸載後端', status_anon: '匿名記憶體', status_modules: '已載入模組', status_on: '已開啟', status_off: '已關閉',
+      uback_title: '全域卸載後端策略', uback_sub: 'auto 自動判定 / force_ns_cache 強制使用者態 / susfs_only 僅核心路徑', uback_auto: '自動', uback_force_ns: '強制使用者態', uback_susfs_only: '僅核心',
+      abnormal_modules: '異常模組歸因', abnormal_jump: '查看作用域', mod_summary: '{0} 個作用域項目', toast_uback_switched: '卸載後端已切換：{0}',
+      count_scanned_apps: '{0} 個已掃描應用',
       um_title: '全域卸載 (U)', um_sub: '切換後立即寫入 umount 模式並熱更新', um_off: '關閉', um_def: '預設', um_wl: '白名單',
       dbg_title: '除錯遙測', dbg_sub: '已在工具頁開啟詳情顯示',
-      mod_title: '模組作用域', mod_sub: '點擊「作用域」進入獨立編輯頁面', btn_scope: '作用域', empty_scope: '暫未設定作用域',
-      tl_disp: '顯示與維護', tl_ops: '作用域與熱更新',
+      mod_title: '模組作用域', mod_sub: '點擊「作用域」進入獨立編輯頁面', btn_scope: '作用域', tl_disp: '顯示與維護', tl_ops: '作用域與熱更新',
+      flag_debug_visible: '顯示除錯詳情', desc_debug_visible: '開啟後在總覽頁顯示 RSS、注入耗時與遙測資料',
+      flag_use_uprobe: '換擋（強制 Uprobe）', desc_use_uprobe: '異常核心環境下切換為 Uprobe 掛鉤檔位',
+      flag_use_system_linker: '換載入器（系統 Linker）', desc_use_system_linker: '遇特殊相容問題時回退到系統動態連結器',
+      flag_no_self_unload: '禁止自卸載（no_self_unload）', desc_no_self_unload: '保持模組常駐，禁止卸載後自動解除注入',
+      flag_anon: '匿名記憶體映射', desc_anon: '降低模組映射在記憶體中的可見特徵',
+      zblack_title: '副 Zygote 黑名單', zblack_desc: '按需跳過 {0}，避免部分機型副 Zygote 誤注',
+      sync_scope_title: '識別並同步其他模組作用域', sync_scope_desc: '呼叫 zl_scope_sync 掃描模組並寫入白名單', btn_sync: '同步',
+      soft_reload_title: '零中斷熱更新（軟重載）', soft_reload_desc: '向守護發送 SIGUSR1 刷新設定，不重啟服務', btn_reload: '重載',
+      restart_daemon_title: '重啟守護程序', restart_daemon_desc: '執行 reload_zloader.sh 重啟 ZLoader 守護程序', btn_restart_daemon: '重啟',
+      reboot_zygote_title: '軟重啟系統', reboot_zygote_desc: '執行 action.sh reboot 準備並軟重啟系統', btn_reboot_zygote: '軟重啟',
+      confirm_restart_daemon_title: '確認重啟守護程序？', confirm_restart_daemon_desc: '將中斷目前守護並在背景重新拉起，期間新啟動應用可能暫時不注入。',
+      confirm_reboot_zygote_title: '確認軟重啟系統？', confirm_reboot_zygote_desc: '將執行準備流程並重啟系統，所有應用會短暫重啟並重新載入模組。',
+      btn_confirm: '確認執行', btn_cancel: '取消',
+      toast_restart_daemon: '已觸發守護程序重啟', toast_reboot_zygote: '已觸發系統軟重啟',
+      rotate_logs_title: '日誌輪轉', rotate_logs_desc: '呼叫 zloader --rotate-logs 立即輪轉執行日誌', btn_rotate: '輪轉',
+      repair_title: '修復早啟動漏注 / 解除熔斷', repair_desc: '清理早啟動漏注與隔離殘留標記，並解除熔斷狀態', btn_repair: '修復',
+      diag_title: '產生診斷摘要', diag_desc: '呼叫 zloader --diag 匯出目前狀態快照並回顯', btn_diag: '匯出',
+      diag_preview_title: '診斷摘要回顯（最近 1800 字元）', btn_copy_diag: '一鍵複製',
       st_theme: '主題模式', th_sys: '跟隨系統', th_light: '淺色', th_dark: '深色',
       st_lang: '語言', st_about: '關於與交流', author: '作者', qq: 'QQ 討論群', copy: '複製',
       open_repo: '開啟專案倉庫', open_qq: '開啟 QQ 群',
-      ed_covered: '已覆蓋作用域', ed_clear: '清空', ed_empty: '目前未勾選任何作用域項目',
+      lang_zh_cn: '中文（簡體）', lang_zh_tw: '中文（繁體）', lang_en: 'English', lang_ja: '日本語',
+      ed_clear: '清空', selected_count: '已選 {0} 項',
       ed_search: '搜尋應用名 / 套件名 / UID...', ed_cancel: '取消', ed_save: '儲存並熱更新',
       f_all: '全部', f_sel: '已選', f_sys: '系統', f_usr: '使用者',
-      sel_filtered: '全選目前', no_match: '無符合應用'
+      sel_filtered: '全選目前', no_match: '無符合應用', showing_limit: '已顯示前 {0} / {1} 項，輸入關鍵字可精確定位',
+      selected_only: '僅看已選', hide_overlay: '隱藏 Overlay/RRO', preset_btn: '套用推薦預設',
+      cat_core: '核心', cat_app: '應用', cat_tee: 'TEE', cat_hma: 'HMA', cat_fusehide: 'FuseHide',
+      mod_failed: '載入失敗', mod_disabled: '已停用（設定保留）', mod_loaded: '正常',
+      reason_label: '原因', signal_label: '訊號', hits_label: '命中',
+      reason_load: '載入失敗', reason_pre: 'preAppSpecialize 失敗', reason_entry: 'entry 失敗', reason_signal: '訊號崩潰', reason_timeout: '逾時', reason_panic: '異常', reason_other: '其他',
+      protected_badge: '受保護', conflict_badge: '衝突：{0}',
+      toast_demo_refresh: '示範模式：已重新整理', toast_synced: '已同步最新狀態', toast_lang_switched: '語言已切換',
+      toast_repo_open: '已觸發開啟專案倉庫', toast_umount_switched: '全域卸載已切換：{0}',
+      toast_preset_applied: '已套用推薦預設，儲存後生效', toast_added_filtered: '已新增 {0} 個目前符合應用',
+      toast_scope_saved: '作用域已儲存並熱更新', toast_umount_saved: '全域卸載白名單已儲存並熱更新',
+      toast_copied: '已複製：{0}', toast_copy_failed: '複製失敗',
+      toast_debug_on: '已開啟總覽除錯詳情', toast_debug_off: '已隱藏總覽除錯詳情',
+      toast_flag: '{0} 已{1}', toast_enabled: '開啟', toast_disabled: '關閉',
+      toast_zblack: '{0} 副 Zygote 跳過已{1}',
+      toast_scope_sync: '已完成作用域掃描與同步', toast_soft_reload: '已觸發零中斷軟重載',
+      toast_logs_rotated: '日誌輪轉完成', toast_repair_ok: '已修復早啟動漏注並解除熔斷（清理 {0} 項）',
+      toast_repair_fail: '修復失敗', toast_diag_ok: '診斷摘要已產生',
+      toast_umount_protected: '{0} 為受保護核心程序，禁止加入全域卸載', toast_umount_conflict: '{0} 被活躍模組綁定：{1}',
+      toast_no_preset: '目前模組沒有推薦預設',
+      busy_running: '執行中…',
+      toast_reason_ok: '操作成功', toast_reason_failed: '操作失敗', toast_reason_timeout: '請求逾時',
+      reboot_engine_label: '引擎：{0}', reboot_engine_ksud: 'FinaSU ksud soft-reboot',
+      reboot_engine_zygote: 'Zygote 備援重啟', reboot_engine_detecting: '偵測中…',
+      err_invalid_request: '請求無效：{0}', err_operation_failed: '操作失敗：{0}',
+      err_umount_prohibited: '以下程序受保護，禁止加入全域卸載：{0}', err_umount_conflict: '以下套件名與活躍模組衝突：{0}'
     },
     'en': {
       tab_ov: 'Overview', tab_sc: 'Scopes', tab_tl: 'Tools', tab_st: 'Settings',
-      running: 'Active', stopped: 'Stopped', ov_title: 'Runtime Overview', ov_sub: 'Daemon state and active scope summary',
-      pid_lbl: 'Daemon PID', mod_on: 'Modules', core: 'Core', media: 'MediaFuse', app: 'Apps', app_total: 'Total Apps',
+      running: 'Active', stopped: 'Stopped', pid_lbl: 'Daemon PID', mod_on: 'Modules', core: 'Core', media: 'MediaFuse', app: 'Apps', app_total: 'Total Apps', ksu_proto_lbl: 'Kernel Protocol', ksu_unavailable: 'Unavailable',
+      app_system_server: 'System Server', custom_entry_badge: 'Custom entry', app_systemui: 'System UI', app_settings: 'Settings', app_media_storage: 'Media Storage', app_phone: 'Phone', app_bluetooth: 'Bluetooth', app_nfc: 'NFC', app_shell: 'Shell',
+      count_active_modules: '{0} active modules',
+      status_engine: 'Engine', status_ksu: 'Kernel Protocol', status_umount: 'Umount Backend', status_anon: 'Anon Memory', status_modules: 'Loaded Modules', status_on: 'On', status_off: 'Off',
+      uback_title: 'Global Umount Backend Policy', uback_sub: 'auto / force_ns_cache user fallback / susfs_only kernel path', uback_auto: 'Auto', uback_force_ns: 'Force User', uback_susfs_only: 'Kernel Only',
+      abnormal_modules: 'Abnormal Modules', abnormal_jump: 'Open Scopes', mod_summary: '{0} scope entries', toast_uback_switched: 'Umount backend switched: {0}',
+      count_scanned_apps: '{0} scanned apps',
       um_title: 'Global Umount (U)', um_sub: 'Applies umount mode immediately with hot reload', um_off: 'Off', um_def: 'Default', um_wl: 'Whitelist',
       dbg_title: 'Debug Telemetry', dbg_sub: 'Enabled from Tools page',
-      mod_title: 'Module Scopes', mod_sub: 'Tap Scope to open the dedicated editor', btn_scope: 'Scope', empty_scope: 'No scope configured',
-      tl_disp: 'Display & Engine', tl_ops: 'Scopes & Hot Reload',
+      mod_title: 'Module Scopes', mod_sub: 'Tap Scope to open the dedicated editor', btn_scope: 'Scope', tl_disp: 'Display & Engine', tl_ops: 'Scopes & Hot Reload',
+      flag_debug_visible: 'Show Debug Details', desc_debug_visible: 'Show RSS, injection latency and telemetry on Overview',
+      flag_use_uprobe: 'Force Uprobe', desc_use_uprobe: 'Switch hook backend to Uprobe on unusual kernels',
+      flag_use_system_linker: 'Use System Linker', desc_use_system_linker: 'Fall back to the platform dynamic linker for compatibility',
+      flag_no_self_unload: 'Disable Self Unload (no_self_unload)', desc_no_self_unload: 'Keep modules resident and prevent auto unload',
+      flag_anon: 'Anonymous Memory Mapping', desc_anon: 'Reduce visibility of module mappings in memory',
+      zblack_title: 'Secondary Zygote Blacklist', zblack_desc: 'Skip {0} on demand to avoid mis-injection on affected ROMs',
+      sync_scope_title: 'Discover & Sync Module Scopes', sync_scope_desc: 'Run zl_scope_sync to scan modules and write allowlist', btn_sync: 'Sync',
+      soft_reload_title: 'Zero-Downtime Hot Reload', soft_reload_desc: 'Send SIGUSR1 to the daemon to reload config without restart', btn_reload: 'Reload',
+      restart_daemon_title: 'Restart Daemon', restart_daemon_desc: 'Run reload_zloader.sh to restart the ZLoader daemon', btn_restart_daemon: 'Restart',
+      reboot_zygote_title: 'Soft Reboot System', reboot_zygote_desc: 'Run action.sh reboot to prepare and soft reboot the system', btn_reboot_zygote: 'Reboot',
+      confirm_restart_daemon_title: 'Restart daemon?', confirm_restart_daemon_desc: 'The current daemon will be stopped and relaunched in the background; new apps may not be injected briefly.',
+      confirm_reboot_zygote_title: 'Soft reboot system?', confirm_reboot_zygote_desc: 'Preparation runs and the system restarts; all apps briefly restart and reload modules.',
+      btn_confirm: 'Confirm', btn_cancel: 'Cancel',
+      toast_restart_daemon: 'Daemon restart triggered', toast_reboot_zygote: 'System soft reboot triggered',
+      rotate_logs_title: 'Log Rotation', rotate_logs_desc: 'Run zloader --rotate-logs to rotate runtime logs immediately', btn_rotate: 'Rotate',
+      repair_title: 'Repair Early-Boot Miss / Clear Circuit Breaker', repair_desc: 'Clear early-boot miss and quarantine markers and reset circuit state', btn_repair: 'Repair',
+      diag_title: 'Generate Diagnostics', diag_desc: 'Run zloader --diag to export and preview a state snapshot', btn_diag: 'Export',
+      diag_preview_title: 'Diagnostics Preview (last 1800 chars)', btn_copy_diag: 'Copy All',
       st_theme: 'Theme', th_sys: 'System', th_light: 'Light', th_dark: 'Dark',
       st_lang: 'Language', st_about: 'About & Community', author: 'Author', qq: 'QQ Group', copy: 'Copy',
       open_repo: 'Open Repository', open_qq: 'Open QQ Group',
-      ed_covered: 'Covered Scopes', ed_clear: 'Clear', ed_empty: 'No scope entries selected',
+      lang_zh_cn: '中文（簡體）', lang_zh_tw: '中文（繁體）', lang_en: 'English', lang_ja: '日本語',
+      ed_clear: 'Clear', selected_count: '{0} selected',
       ed_search: 'Search label / package / UID...', ed_cancel: 'Cancel', ed_save: 'Save & Reload',
       f_all: 'All', f_sel: 'Selected', f_sys: 'System', f_usr: 'User',
-      sel_filtered: 'Select all', no_match: 'No matching apps'
+      sel_filtered: 'Select all', no_match: 'No matching apps', showing_limit: 'Showing first {0} / {1}, type a keyword to narrow down',
+      selected_only: 'Selected only', hide_overlay: 'Hide Overlay/RRO', preset_btn: 'Apply Preset',
+      cat_core: 'Core', cat_app: 'App', cat_tee: 'TEE', cat_hma: 'HMA', cat_fusehide: 'FuseHide',
+      mod_failed: 'Load failed', mod_disabled: 'Disabled (config kept)', mod_loaded: 'OK',
+      reason_label: 'Reason', signal_label: 'Signal', hits_label: 'Hits',
+      reason_load: 'Load failure', reason_pre: 'preAppSpecialize failure', reason_entry: 'entry failure', reason_signal: 'Signal crash', reason_timeout: 'Timeout', reason_panic: 'Panic', reason_other: 'Other',
+      protected_badge: 'Protected', conflict_badge: 'Conflict: {0}',
+      toast_demo_refresh: 'Demo mode: refreshed', toast_synced: 'Synced latest state', toast_lang_switched: 'Language switched',
+      toast_repo_open: 'Opening project repository', toast_umount_switched: 'Global umount mode: {0}',
+      toast_preset_applied: 'Preset applied; save to take effect', toast_added_filtered: 'Added {0} matching apps',
+      toast_scope_saved: 'Scope saved and hot-reloaded', toast_umount_saved: 'Global umount whitelist saved and hot-reloaded',
+      toast_copied: 'Copied: {0}', toast_copy_failed: 'Copy failed',
+      toast_debug_on: 'Overview debug details enabled', toast_debug_off: 'Overview debug details hidden',
+      toast_flag: '{0}: {1}', toast_enabled: 'enabled', toast_disabled: 'disabled',
+      toast_zblack: '{0} secondary Zygote skip {1}',
+      toast_scope_sync: 'Scope scan and sync complete', toast_soft_reload: 'Zero-downtime soft reload triggered',
+      toast_logs_rotated: 'Log rotation complete', toast_repair_ok: 'Early-boot repair and circuit reset complete ({0} cleaned)',
+      toast_repair_fail: 'Repair failed', toast_diag_ok: 'Diagnostics summary generated',
+      toast_umount_protected: '{0} is a protected core process and cannot be added to global umount', toast_umount_conflict: '{0} is bound by active module: {1}',
+      toast_no_preset: 'No preset for this module',
+      busy_running: 'Running…',
+      toast_reason_ok: 'Done', toast_reason_failed: 'Failed', toast_reason_timeout: 'Timed out',
+      reboot_engine_label: 'Engine: {0}', reboot_engine_ksud: 'FinaSU ksud soft-reboot',
+      reboot_engine_zygote: 'Zygote fallback reboot', reboot_engine_detecting: 'Detecting…',
+      err_invalid_request: 'Invalid request: {0}', err_operation_failed: 'Operation failed: {0}',
+      err_umount_prohibited: 'Protected processes cannot be added: {0}', err_umount_conflict: 'Packages conflicting with active modules: {0}'
     },
     'ja': {
       tab_ov: '概要', tab_sc: 'スコープ', tab_tl: 'ツール', tab_st: '設定',
-      running: '稼働中', stopped: '停止中', ov_title: '稼働概要', ov_sub: 'デーモン状態とスコープ集計',
-      pid_lbl: 'PID', mod_on: '有効モジュール', core: 'コア', media: 'メディア', app: 'アプリ', app_total: '総アプリ数',
+      running: '稼働中', stopped: '停止中', pid_lbl: 'PID', mod_on: '有効モジュール', core: 'コア', media: 'メディア', app: 'アプリ', app_total: '総アプリ数', ksu_proto_lbl: 'カーネルプロトコル', ksu_unavailable: '利用不可',
+      app_system_server: 'システムサービス', custom_entry_badge: 'カスタム項目', app_systemui: 'システム UI', app_settings: '設定', app_media_storage: 'メディアストレージ', app_phone: '電話', app_bluetooth: 'Bluetooth', app_nfc: 'NFC', app_shell: 'Shell',
+      count_active_modules: '有効モジュール {0} 件',
+      status_engine: 'エンジン状態', status_ksu: 'カーネルプロトコル', status_umount: 'アンマウント後端', status_anon: '匿名メモリ', status_modules: '読み込みモジュール', status_on: '有効', status_off: '無効',
+      uback_title: '全体アンマウント後端ポリシー', uback_sub: 'auto 自動判定 / force_ns_cache ユーザー強制 / susfs_only カーネル専用', uback_auto: '自動', uback_force_ns: 'ユーザー強制', uback_susfs_only: 'カーネル専用',
+      abnormal_modules: '異常モジュールの原因', abnormal_jump: 'スコープを開く', mod_summary: 'スコープ {0} 件', toast_uback_switched: 'アンマウント後端を切替：{0}',
+      count_scanned_apps: 'スキャン済みアプリ {0} 件',
       um_title: '全体アンマウント (U)', um_sub: '切替後すぐに反映しホットリロードします', um_off: 'オフ', um_def: '標準', um_wl: 'ホワイトリスト',
       dbg_title: 'デバッグテレメトリ', dbg_sub: 'ツール画面で詳細表示が有効です',
-      mod_title: 'モジュールスコープ', mod_sub: '「スコープ」で専用編集画面を開きます', btn_scope: 'スコープ', empty_scope: '未設定',
-      tl_disp: '表示とメンテナンス', tl_ops: 'スコープとリロード',
+      mod_title: 'モジュールスコープ', mod_sub: '「スコープ」で専用編集画面を開きます', btn_scope: 'スコープ', tl_disp: '表示とメンテナンス', tl_ops: 'スコープとリロード',
+      flag_debug_visible: 'デバッグ詳細を表示', desc_debug_visible: '概要画面に RSS・注入時間・テレメトリを表示します',
+      flag_use_uprobe: 'Uprobe を強制', desc_use_uprobe: '特殊なカーネル環境で Uprobe フックへ切替えます',
+      flag_use_system_linker: 'システムリンカを使用', desc_use_system_linker: '互換性問題時にシステム動的リンカへフォールバックします',
+      flag_no_self_unload: '自動アンロード禁止 (no_self_unload)', desc_no_self_unload: 'モジュールを常駐させ自動解除を防ぎます',
+      flag_anon: '匿名メモリマッピング', desc_anon: 'モジュールマッピングの可視特徴を減らします',
+      zblack_title: '副 Zygote ブラックリスト', zblack_desc: '必要に応じて {0} をスキップします',
+      sync_scope_title: '他モジュールのスコープを検出・同期', sync_scope_desc: 'zl_scope_sync を実行しホワイトリストへ書き込みます', btn_sync: '同期',
+      soft_reload_title: '無停止ホットリロード', soft_reload_desc: 'SIGUSR1 で設定を再読込しサービスを再起動しません', btn_reload: '再読込',
+      restart_daemon_title: 'デーモンを再起動', restart_daemon_desc: 'reload_zloader.sh を実行して ZLoader デーモンを再起動します', btn_restart_daemon: '再起動',
+      reboot_zygote_title: 'システムをソフト再起動', reboot_zygote_desc: 'action.sh reboot を実行してシステムを準備・ソフト再起動します', btn_reboot_zygote: '再起動',
+      confirm_restart_daemon_title: 'デーモンを再起動しますか？', confirm_restart_daemon_desc: '現在のデーモンを停止しバックグラウンドで再起動します。その間、新規アプリは一時的に注入されない場合があります。',
+      confirm_reboot_zygote_title: 'システムをソフト再起動しますか？', confirm_reboot_zygote_desc: '準備処理の後にシステムを再起動します。すべてのアプリが一時的に再起動しモジュールを再読み込みします。',
+      btn_confirm: '実行', btn_cancel: 'キャンセル',
+      toast_restart_daemon: 'デーモンの再起動を実行しました', toast_reboot_zygote: 'システムのソフト再起動を実行しました',
+      rotate_logs_title: 'ログローテーション', rotate_logs_desc: 'zloader --rotate-logs で実行ログを即時ローテーションします', btn_rotate: 'ローテート',
+      repair_title: '起動漏れ修復 / サーキット解除', repair_desc: '起動漏れ・隔離マーカーを整理しサーキット状態を解除します', btn_repair: '修復',
+      diag_title: '診断サマリー生成', diag_desc: 'zloader --diag で現状スナップショットを出力・表示します', btn_diag: '出力',
+      diag_preview_title: '診断サマリー表示（直近 1800 文字）', btn_copy_diag: '一括コピー',
       st_theme: 'テーマ', th_sys: 'システム', th_light: 'ライト', th_dark: 'ダーク',
       st_lang: '言語', st_about: '情報とコミュニティ', author: '作者', qq: 'QQ グループ', copy: 'コピー',
       open_repo: 'リポジトリを開く', open_qq: 'QQ グループを開く',
-      ed_covered: '適用済みスコープ', ed_clear: 'クリア', ed_empty: '選択されたスコープはありません',
+      lang_zh_cn: '中文（簡體）', lang_zh_tw: '中文（繁體）', lang_en: 'English', lang_ja: '日本語',
+      ed_clear: 'クリア', selected_count: '{0} 件選択',
       ed_search: 'アプリ名 / パッケージ / UID...', ed_cancel: 'キャンセル', ed_save: '保存して反映',
       f_all: 'すべて', f_sel: '選択済', f_sys: 'システム', f_usr: 'ユーザー',
-      sel_filtered: '表示中を全選択', no_match: '一致するアプリなし'
+      sel_filtered: '表示中を全選択', no_match: '一致するアプリなし', showing_limit: '上位 {0} / {1} 件を表示、キーワードで絞り込み可能',
+      selected_only: '選択済のみ', hide_overlay: 'Overlay/RRO を非表示', preset_btn: '推奨プリセットを適用',
+      cat_core: 'コア', cat_app: 'アプリ', cat_tee: 'TEE', cat_hma: 'HMA', cat_fusehide: 'FuseHide',
+      mod_failed: '読み込み失敗', mod_disabled: '無効（設定保持）', mod_loaded: '正常',
+      reason_label: '原因', signal_label: 'シグナル', hits_label: 'ヒット',
+      reason_load: '読み込み失敗', reason_pre: 'preAppSpecialize 失敗', reason_entry: 'entry 失敗', reason_signal: 'シグナルクラッシュ', reason_timeout: 'タイムアウト', reason_panic: '異常', reason_other: 'その他',
+      protected_badge: '保護対象', conflict_badge: '競合：{0}',
+      toast_demo_refresh: 'デモモード：更新しました', toast_synced: '最新状態を同期しました', toast_lang_switched: '言語を切り替えました',
+      toast_repo_open: 'リポジトリを開きます', toast_umount_switched: '全体アンマウント切替：{0}',
+      toast_preset_applied: '推奨プリセットを適用しました。保存後に反映されます', toast_added_filtered: '一致するアプリを {0} 件追加しました',
+      toast_scope_saved: 'スコープを保存しホットリロードしました', toast_umount_saved: 'ホワイトリストを保存しホットリロードしました',
+      toast_copied: 'コピーしました：{0}', toast_copy_failed: 'コピーに失敗しました',
+      toast_debug_on: '概要のデバッグ詳細を表示しました', toast_debug_off: '概要のデバッグ詳細を隠しました',
+      toast_flag: '{0} を{1}', toast_enabled: '有効にしました', toast_disabled: '無効にしました',
+      toast_zblack: '{0} の副 Zygote スキップを{1}',
+      toast_scope_sync: 'スコープのスキャンと同期が完了しました', toast_soft_reload: '無停止ソフト再読込を実行しました',
+      toast_logs_rotated: 'ログローテーション完了', toast_repair_ok: '起動漏れ修復とサーキット解除が完了しました（{0} 件整理）',
+      toast_repair_fail: '修復に失敗しました', toast_diag_ok: '診断サマリーを生成しました',
+      toast_umount_protected: '{0} は保護されたコアプロセスのため追加できません', toast_umount_conflict: '{0} は有効モジュールがバインド中：{1}',
+      toast_no_preset: 'このモジュールにはプリセットがありません',
+      busy_running: '実行中…',
+      toast_reason_ok: '完了', toast_reason_failed: '失敗しました', toast_reason_timeout: 'タイムアウト',
+      reboot_engine_label: 'エンジン：{0}', reboot_engine_ksud: 'FinaSU ksud soft-reboot',
+      reboot_engine_zygote: 'Zygote フォールバック再起動', reboot_engine_detecting: '検出中…',
+      err_invalid_request: '無効なリクエスト：{0}', err_operation_failed: '操作に失敗しました：{0}',
+      err_umount_prohibited: '保護対象のため追加できません：{0}', err_umount_conflict: '有効モジュールと競合するパッケージ：{0}'
     }
   };
+
   function tr(k) {
-    var d = I18N[state.lang] || I18N['zh-CN'];
-    return d[k] || I18N['zh-CN'][k] || k;
+    var d = I18N[state.lang] || I18N['en'];
+    return d[k] !== undefined ? d[k] : (I18N['en'][k] !== undefined ? I18N['en'][k] : k);
+  }
+  function fmt(k, args) {
+    var s = tr(k);
+    if (!args) return s;
+    (args || []).forEach(function (v, i) { s = s.split('{' + i + '}').join(String(v)); });
+    return s;
+  }
+  function applyI18n() {
+    document.documentElement.lang = state.lang;
+    var nodes = document.querySelectorAll('[data-i18n]');
+    for (var i = 0; i < nodes.length; i++) nodes[i].textContent = tr(nodes[i].getAttribute('data-i18n'));
+    var phs = document.querySelectorAll('[data-i18n-placeholder]');
+    for (var j = 0; j < phs.length; j++) phs[j].placeholder = tr(phs[j].getAttribute('data-i18n-placeholder'));
+    refreshToastLang();
   }
 
   function loadPref(k, d) { try { var v = localStorage.getItem(k); return v !== null ? v : d; } catch (_) { return d; } }
@@ -324,12 +596,58 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
   function esc(s) { return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 
   var toastTimer = null;
-  function toast(msg) {
-    var el = document.getElementById('toast');
-    el.textContent = msg;
-    el.classList.add('show');
-    clearTimeout(toastTimer);
+  var toastState = null;
+  function tryHaptic(ms) { try { if (navigator && typeof navigator.vibrate === 'function') navigator.vibrate(ms); } catch (_) {} }
+  function toastReason(kind, reasonKey) {
+    var k = kind === 'bad' ? 'bad' : kind === 'warn' ? 'warn' : 'ok';
+    var rk = reasonKey || (k === 'bad' ? 'toast_reason_failed' : k === 'warn' ? 'toast_reason_timeout' : 'toast_reason_ok');
+    return { kind: k, reasonKey: rk };
+  }
+  function paintToast(msg, kind, reason) {
+    var el = document.getElementById('toast'), dot = document.getElementById('toast-dot'), txt = document.getElementById('toast-msg');
+    if (!el) return;
+    el.classList.remove('ok', 'warn', 'bad'); el.classList.add(kind);
+    if (dot) dot.className = 'zv-toast-dot ' + kind;
+    var line = reason ? (msg + ' · ' + reason) : msg;
+    if (txt) txt.textContent = line; else el.textContent = line;
+    el.classList.add('show'); clearTimeout(toastTimer);
     toastTimer = setTimeout(function () { el.classList.remove('show'); }, 2200);
+  }
+  function toast(msg, kind, reason) { toastState = null; var kr = toastReason(kind, null); paintToast(msg, kr.kind, reason || tr(kr.reasonKey)); }
+  function toastKey(k, args, kind, reasonKey) {
+    var kr = toastReason(kind, reasonKey);
+    toastState = { k: k, args: args || [] }; toastState.kind = kr.kind; toastState.reasonKey = kr.reasonKey;
+    paintToast(fmt(k, args), kr.kind, tr(kr.reasonKey));
+  }
+  function refreshToastLang() {
+    var el = document.getElementById('toast');
+    if (!el) return;
+    if (toastState) {
+      if (el.classList.contains('show')) { var txt = document.getElementById('toast-msg'); var line = fmt(toastState.k, toastState.args) + ' · ' + tr(toastState.reasonKey); if (txt) txt.textContent = line; else el.textContent = line; }
+      return;
+    }
+    if (el.classList.contains('show')) { el.classList.remove('show'); var m = document.getElementById('toast-msg'); if (m) m.textContent = ''; }
+  }
+  function setBusy(el, busy) {
+    if (!el) return;
+    if (busy) {
+      if (el.dataset.busy === '1') return;
+      el.dataset.busy = '1'; el.dataset.origHtml = el.innerHTML; el.disabled = true; el.classList.add('busy');
+      el.innerHTML = '<span class="zv-spinner"></span>' + esc(tr('busy_running'));
+    } else {
+      if (el.dataset.busy !== '1') return;
+      delete el.dataset.busy; el.disabled = false; el.classList.remove('busy');
+      if (el.dataset.origHtml !== undefined) el.innerHTML = el.dataset.origHtml;
+      delete el.dataset.origHtml;
+    }
+  }
+  var activeActions = {};
+  async function runBusy(key, el, fn) {
+    if (activeActions[key]) return;
+    activeActions[key] = true; setBusy(el, true);
+    try { return await fn(); }
+    catch (err) { var em = String((err && err.message) || err || ''); toast(tr('toast_reason_failed'), 'bad', em.slice(0, 80)); }
+    finally { activeActions[key] = false; setBusy(el, false); }
   }
 
   function applyTheme() {
@@ -339,6 +657,8 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
     }
     document.documentElement.dataset.theme = t;
     document.documentElement.lang = state.lang;
+    var meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', t === 'light' ? '#eef1f7' : '#0d1016');
   }
   if (window.matchMedia) {
     try {
@@ -373,8 +693,44 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
   function callApi(args) {
     return execCmd('ZLOADER_VARDIR=' + VARDIR + ' ' + BIN + ' --webui-json ' + args);
   }
-
   function safeParse(s, fallback) { try { return JSON.parse(s); } catch (_) { return fallback; } }
+
+  function apiErrorText(res) {
+    var j = safeParse((res && res.out) || '', null);
+    if (j && j.error) {
+      var key = j.i18nKey || '';
+      var args = Array.isArray(j.i18nArgs) ? j.i18nArgs : [];
+      if (key === 'umount.prohibited') return fmt('err_umount_prohibited', [args.join(', ')]);
+      if (key === 'umount.conflict') return fmt('err_umount_conflict', [args.join(', ')]);
+      if (key === 'error.invalid_request') return fmt('err_invalid_request', [args.join(', ') || j.error]);
+      if (key === 'error.operation_failed') return fmt('err_operation_failed', [args.join(', ') || j.error]);
+      return fmt('err_operation_failed', [args.join(', ') || j.error]);
+    }
+    var raw = ((res && (res.out || res.err)) || '').trim();
+    if (!raw || raw === 'mock') return tr('toast_repair_fail');
+    return fmt('err_operation_failed', [raw]);
+  }
+  function resOutcome(res) {
+    var code = res ? res.code : -1, err = String((res && res.err) || ''), out = String((res && res.out) || '');
+    if (code === -2 || /\btimeout\b/i.test(err) || /\btimed out\b/i.test(out)) return 'timeout';
+    var body = (out || err).trim();
+    if (/"ok"\s*:\s*false/.test(body) || /(^|\n)\s*(!|FAIL\b|ERROR\b|DIAG_FAIL\b)/i.test(body)) return 'failed';
+    if (code !== 0 && code !== -1) return 'failed';
+    return 'ok';
+  }
+  function outcomeKind(o) { return o === 'timeout' ? 'warn' : o === 'failed' ? 'bad' : 'ok'; }
+  function outcomeReason(o) { return o === 'timeout' ? 'toast_reason_timeout' : o === 'failed' ? 'toast_reason_failed' : 'toast_reason_ok'; }
+  function toastResult(res, okKey) { var o = resOutcome(res); toast(echoResult(res, okKey), outcomeKind(o), tr(outcomeReason(o))); }
+  function toastApiError(res) { var o = resOutcome(res); if (o === 'ok') o = 'failed'; toast(apiErrorText(res), outcomeKind(o), tr(outcomeReason(o))); }
+
+  function appDisplayLabel(a) {
+    if (!a) return '';
+    if (a.i18nKey) {
+      var k = tr(a.i18nKey);
+      if (k && k !== a.i18nKey) return k;
+    }
+    return (a.label || '') || a.pkg || '';
+  }
 
   function enrichAppLabels(apps) {
     if (!window.ksu || typeof window.ksu.getPackagesInfo !== 'function' || !apps.length) return apps;
@@ -387,14 +743,14 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
         info.forEach(function (it) { if (it && it.packageName && it.appLabel) map[it.packageName] = it.appLabel; });
       }
       return apps.map(function (a) {
-        var lbl = (a.label && a.label !== a.pkg) ? a.label : (map[a.pkg] || a.label || a.pkg);
+        var lbl = a.i18nKey ? appDisplayLabel(a) : ((a.label && a.label !== a.pkg) ? a.label : (map[a.pkg] || a.label || a.pkg));
         return Object.assign({}, a, { label: lbl });
       });
     } catch (_) { return apps; }
   }
 
   async function refreshData() {
-    if (state.isMock) { toast('演示模式：已刷新'); render(); return; }
+    if (state.isMock) { toastKey('toast_demo_refresh', [], 'ok', 'toast_reason_ok'); render(); return; }
     var res = await Promise.all([callApi('status'), callApi('modules'), callApi('apps'), callApi('umount-scope')]);
     var st = safeParse(res[0].out, {});
     var md = safeParse(res[1].out, {});
@@ -408,6 +764,7 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
         daemonPid: st.pid || 0,
         daemonProcName: (st.runtime && st.runtime.daemonProcName) || 'ZLoader code',
         lifecycle: st.lifecycle || 'active',
+        ksuProtocol: (st.runtime && st.runtime.ksuProtocol) || (st.meta && st.meta.ksuProtocol) || st.ksuProtocol || 'unknown',
         counts: {
           core: (st.zones && st.zones.core) || 0,
           media: (st.zones && st.zones.media) || 0,
@@ -423,6 +780,7 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
       if (st.flags) state.data.flags = Object.assign({}, state.data.flags, st.flags);
       state.data.zygoteBlacklist = Array.isArray(st.zygoteBlacklist) ? st.zygoteBlacklist : [];
       if (st.globalUmount && st.globalUmount.mode) state.data.globalUmount.mode = st.globalUmount.mode;
+      state.data.runtime.umountBackend = st.umountBackend || st.umount_backend || state.data.runtime.umountBackend || 'auto';
       if (Array.isArray(st.umountScopeEntries)) state.data.umountScope = st.umountScopeEntries.slice();
     }
     if (um && Array.isArray(um.entries)) state.data.umountScope = um.entries.slice();
@@ -435,16 +793,25 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
           source: m.source || 'manual',
           scopeEntries: Array.isArray(m.entries) ? m.entries : (Array.isArray(m.scopeEntries) ? m.scopeEntries : []),
           preset: preset,
-          presetCount: preset.length || m.presetCount || 0
+          presetCount: preset.length || m.presetCount || 0,
+          enabled: m.enabled !== false,
+          disabled: !!m.disabled || m.enabled === false,
+          loadState: m.loadState || 'unknown',
+          reason: m.reason || '',
+          reasonKind: m.reasonKind || '',
+          signal: m.signal || '',
+          hits: Array.isArray(m.hits) ? m.hits : []
         };
       });
     }
     if (Array.isArray(ap.apps)) {
       state.data.apps = enrichAppLabels(ap.apps.map(function (a) {
-        return { pkg: a.pkg, uid: a.uid || 0, label: a.label || a.pkg, isSystem: !!(a.system || a.isSystem) };
+        return { pkg: a.pkg, uid: a.uid || 0, label: a.label || a.pkg, i18nKey: a.i18nKey || '', isSystem: !!(a.system || a.isSystem) };
       }));
     }
-    toast('已同步最新状态');
+    var ro = 'ok';
+    res.forEach(function (r) { var o = resOutcome(r); if (o === 'timeout') ro = 'timeout'; else if (o === 'failed' && ro === 'ok') ro = 'failed'; });
+    toastKey('toast_synced', [], outcomeKind(ro), outcomeReason(ro));
     render();
   }
 
@@ -456,23 +823,24 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
     if (entries.indexOf('uid:1000') >= 0) return 'core';
     return 'app';
   }
-  function catLabel(c) { return { tee: 'TEE', hma: 'HMA', fusehide: 'FuseHide', core: '核心', app: '应用' }[c] || '应用'; }
+  function catLabel(c) { return tr('cat_' + (c === 'tee' || c === 'hma' || c === 'fusehide' ? c : c === 'core' ? 'core' : 'app')); }
+  function reasonKindLabel(k) { return tr('reason_' + (['load','pre','entry','signal','timeout','panic'].indexOf(k) >= 0 ? k : 'other')); }
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function copyText(txt, label) {
-    var done = '已复制' + (label ? '：' + label : '：' + txt);
+    var done = fmt('toast_copied', [label || txt]);
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(txt).then(function () { toast(done); }, function () { fallbackCopy(txt, done); });
+      navigator.clipboard.writeText(txt).then(function () { toast(done, 'ok', tr('toast_reason_ok')); }, function () { fallbackCopy(txt, done); });
     } else fallbackCopy(txt, done);
   }
   function fallbackCopy(txt, done) {
     var ta = document.createElement('textarea'); ta.value = txt; ta.style.position = 'fixed'; ta.style.opacity = '0';
     document.body.appendChild(ta); ta.select();
-    try { document.execCommand('copy'); toast(done || ('已复制：' + txt)); } catch (_) { toast('复制失败'); }
+    try { document.execCommand('copy'); toast(done || fmt('toast_copied', [txt]), 'ok', tr('toast_reason_ok')); } catch (_) { toastKey('toast_copy_failed', [], 'bad', 'toast_reason_failed'); }
     document.body.removeChild(ta);
   }
-  function echoResult(res, okMsg) {
+  function echoResult(res, okKey) {
     var t = state.isMock ? '' : (((res && (res.out || res.err)) || '').trim());
-    if (!t) t = okMsg;
+    if (!t) t = tr(okKey);
     return t.length > 180 ? t.slice(-180) : t;
   }
 
@@ -484,32 +852,71 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
     '</header>';
   }
 
+  function formatKsuProtocol(raw) {
+    var s = String(raw || '').trim();
+    if (!s || s === 'unavailable' || s === 'unknown') return tr('ksu_unavailable');
+    if (s.indexOf('ioctl:') === 0) return 'IOCTL';
+    if (s.indexOf('prctl:') === 0) return 'PRCTL';
+    return s.toUpperCase();
+  }
+  function formatKsuVersion(raw) {
+    var s = String(raw || '').trim();
+    if (s.indexOf('ioctl:') === 0 || s.indexOf('prctl:') === 0) {
+      var v = s.slice(6).trim();
+      return v ? 'v' + v : '';
+    }
+    return '';
+  }
+
   function renderOverview() {
     var rt = state.data.runtime, c = rt.counts, um = state.data.globalUmount.mode;
-    var checkSvg = rt.running
-      ? '<svg class="zv-hero-wm" viewBox="0 0 100 100" fill="none"><circle cx="50" cy="50" r="42" stroke="currentColor" stroke-width="7"/><path d="M31 51l13 13 26-28" stroke="currentColor" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/></svg>'
-      : '<svg class="zv-hero-wm" viewBox="0 0 100 100" fill="none"><circle cx="50" cy="50" r="42" stroke="currentColor" stroke-width="7"/><path d="M35 35l30 30M65 35L35 65" stroke="currentColor" stroke-width="8" stroke-linecap="round"/></svg>';
-
-    var h = '<section class="zv-hero-card' + (rt.running ? '' : ' bad') + '">' +
+    var ub = rt.umountBackend || 'auto';
+    var ubKey = ub === 'force_ns_cache' ? 'uback_force_ns' : ub === 'susfs_only' ? 'uback_susfs_only' : 'uback_auto';
+    var failed = (state.data.modules || []).filter(function (m) { return m.loadState === 'failed'; });
+    var ksuRaw = rt.ksuProtocol || 'unknown';
+    var ksuKnown = ksuRaw !== 'unavailable' && ksuRaw !== 'unknown';
+    var ksuDisplay = formatKsuProtocol(ksuRaw);
+    var ksuVersion = formatKsuVersion(ksuRaw);
+    var ksuSub = (ksuVersion ? ksuVersion + ' · ' : '') + tr('pid_lbl') + ' ' + rt.daemonPid;
+    var h = '';
+    if (failed.length) {
+      h += '<section class="zv-alert-bar"><div class="zv-alert-head"><span>' + tr('abnormal_modules') + ' · ' + failed.length + '</span>' +
+        '<button class="zv-link-btn" data-act="tab" data-tab="scope">' + tr('abnormal_jump') + '</button></div>' +
+        failed.map(function (m) {
+          var rk = m.reasonKind ? reasonKindLabel(m.reasonKind) : tr('reason_other');
+          return '<div class="zv-alert-item"><b>' + esc(m.name) + '</b><span class="zv-badge bad">' + esc(rk) + '</span>' +
+            (m.signal ? '<span class="zv-badge warn">' + tr('signal_label') + ': ' + esc(m.signal) + '</span>' : '') +
+            '<span>' + esc(m.reason || '-') + '</span>' +
+            '<span>' + tr('hits_label') + ': ' + esc((m.hits || []).join(', ') || '-') + '</span></div>';
+        }).join('') + '</section>';
+    }
+    function stCard(k, v, dot, sub, cls) {
+      return '<div class="zv-m3-status-card' + (cls ? ' ' + cls : '') + '"><div class="zv-m3-card-foot"><span class="zv-m3-k">' + tr(k) + '</span><span class="zv-status-dot ' + dot + '"></span></div>' +
+        '<div class="zv-m3-v">' + esc(v) + '</div>' + (sub ? '<div class="zv-card-sub">' + sub + '</div>' : '') + '</div>';
+    }
+    h += '<section class="zv-hero-card m3-hero">' +
       '<div><h2>' + tr(rt.running ? 'running' : 'stopped') + '</h2><div class="ver">' + esc(state.data.meta.version) + '</div></div>' +
-      '<div class="api">v' + esc(state.data.meta.versionCode) + '</div>' + checkSvg +
+      '<div class="api">Zygisk v1–v5 · ZN v4</div>' +
+      (rt.running ? '<svg class="zv-hero-wm" viewBox="0 0 100 100" fill="none"><circle cx="50" cy="50" r="42" stroke="currentColor" stroke-width="7"/><path d="M31 51l13 13 26-28" stroke="currentColor" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/></svg>' : '') +
     '</section>';
-
+    h += '<section class="zv-m3-status-grid">' +
+      stCard('status_engine', tr(rt.running ? 'running' : 'stopped'), rt.running ? 'ok' : 'bad', '<span class="zv-status-dot ' + (rt.running ? 'ok' : 'bad') + '"></span>' + tr(rt.running ? 'running' : 'stopped')) +
+      stCard('status_ksu', ksuDisplay, ksuKnown ? 'ok' : 'warn', esc(ksuSub), 'ksu-card') +
+      stCard('status_umount', tr(ubKey), ub === 'auto' ? 'ok' : 'warn', esc(String(ub).toUpperCase())) +
+      stCard('status_anon', tr(state.data.flags.anon ? 'status_on' : 'status_off'), state.data.flags.anon ? 'ok' : 'warn', esc(tr('flag_anon'))) +
+      stCard('status_modules', String(c.modules), c.modules > 0 ? 'ok' : 'warn', fmt('count_active_modules', [c.modules])) +
+    '</section>';
     function infoRow(ico, title, sub) {
       return '<div class="zv-info-row"><div class="zv-info-ico">' + ico + '</div><div class="zv-info-txt"><b>' + title + '</b><small>' + esc(sub) + '</small></div></div>';
     }
-
     h += '<section class="zv-card group">' +
-      infoRow(SVG.cpu, tr('pid_lbl') + ' · ' + rt.daemonProcName, String(rt.daemonPid)) +
-      infoRow(SVG.layers, tr('mod_on'), c.modules + ' 个活跃模块') +
+      infoRow(SVG.layers, tr('mod_on'), fmt('count_active_modules', [c.modules])) +
       infoRow(SVG.shield, tr('core') + ' / ' + tr('media') + ' / ' + tr('app'), c.core + ' / ' + c.media + ' / ' + c.app) +
     '</section>';
-
     h += '<section class="zv-card group">' +
-      infoRow(SVG.apps, tr('app_total'), state.data.apps.length + ' 个已扫描应用') +
+      infoRow(SVG.apps, tr('app_total'), fmt('count_scanned_apps', [state.data.apps.length])) +
       infoRow(SVG.unmount, tr('um_title'), tr(um === 'off' ? 'um_off' : um === 'default' ? 'um_def' : 'um_wl')) +
     '</section>';
-
     h += '<section class="zv-card">' +
       '<div><div class="zv-card-title">' + tr('um_title') + '</div><div class="zv-card-sub">' + tr('um_sub') + '</div></div>' +
       '<div class="zv-seg">' +
@@ -517,7 +924,6 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
           return '<button class="zv-seg-btn' + (um === p[0] ? ' on' : '') + '" data-act="umount" data-mode="' + p[0] + '">' + tr(p[1]) + '</button>';
         }).join('') +
       '</div></section>';
-
     if (state.debugVisible) {
       var d = rt.debug;
       h += '<section class="zv-card">' +
@@ -533,32 +939,34 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
   }
 
   function renderModules() {
-    var mods = state.data.modules;
+    var mods = state.data.modules || [];
     var ums = state.data.umountScope || [];
-    var umChips = ums.length
-      ? ums.slice(0, 3).map(function (e) { return '<span class="zv-preview-chip">' + esc(e) + '</span>'; }).join('') +
-        (ums.length > 3 ? '<span class="zv-preview-chip">+' + (ums.length - 3) + '</span>' : '')
-      : '<span class="zv-preview-chip">' + tr('empty_scope') + '</span>';
     var h = '<section class="zv-card"><div class="zv-card-hd"><div><div class="zv-card-title">' + tr('mod_title') + '</div><div class="zv-card-sub">' + tr('mod_sub') + '</div></div></div></section>';
     h += '<div class="zv-mod-list">' +
       '<div class="zv-mod-card"><div class="zv-mod-top"><div class="zv-mod-info">' +
         '<div class="zv-mod-name">' + tr('um_title') + '</div>' +
-        '<div class="zv-mod-id">umount_scope.list · ' + ums.length + '</div>' +
+        '<div class="zv-mod-id">umount_scope.list · ' + fmt('mod_summary', [ums.length]) + '</div>' +
         '<div class="zv-badges"><span class="zv-badge core">' + tr('um_wl') + '</span><span class="zv-badge cnt">' + ums.length + '</span></div></div>' +
-        '<button class="zv-btn pri" data-act="open-umount">' + tr('btn_scope') + '</button></div>' +
-        '<div class="zv-preview-chips">' + umChips + '</div></div>';
+        '<button class="zv-btn pri" data-act="open-umount">' + tr('btn_scope') + '</button></div></div>';
     mods.forEach(function (m) {
-      var chips = m.scopeEntries.length
-        ? m.scopeEntries.slice(0, 3).map(function (e) { return '<span class="zv-preview-chip">' + esc(e) + '</span>'; }).join('') +
-          (m.scopeEntries.length > 3 ? '<span class="zv-preview-chip">+' + (m.scopeEntries.length - 3) + '</span>' : '')
-        : '<span class="zv-preview-chip">' + tr('empty_scope') + '</span>';
-      h += '<div class="zv-mod-card">' +
+      var stateBadge = '';
+      if (m.enabled === false) stateBadge = '<span class="zv-badge muted">' + tr('mod_disabled') + '</span>';
+      else if (m.loadState === 'failed') stateBadge = '<span class="zv-badge bad">' + tr('mod_failed') + '</span>';
+      else if (m.loadState === 'loaded') stateBadge = '<span class="zv-badge ok">' + tr('mod_loaded') + '</span>';
+      var failLine = '';
+      if (m.loadState === 'failed') {
+        var rk = m.reasonKind ? reasonKindLabel(m.reasonKind) : tr('reason_other');
+        failLine = '<div class="zv-card-sub">' + tr('reason_label') + ': ' + esc(rk) + ' · ' + esc(m.reason || '-') +
+          ' · ' + tr('signal_label') + ': ' + esc(m.signal || '-') +
+          ' · ' + tr('hits_label') + ': ' + esc((m.hits || []).join(', ') || '-') + '</div>';
+      }
+      h += '<div class="zv-mod-card' + (m.enabled === false ? ' disabled' : '') + '">' +
         '<div class="zv-mod-top">' +
           '<div class="zv-mod-info"><div class="zv-mod-name">' + esc(m.name) + '</div><div class="zv-mod-id">' + esc(m.id) + ' · ' + esc(m.source) + '</div>' +
-          '<div class="zv-badges"><span class="zv-badge ' + esc(m.category) + '">' + catLabel(m.category) + '</span><span class="zv-badge cnt">' + m.scopeEntries.length + '</span></div></div>' +
+          '<div class="zv-badges"><span class="zv-badge ' + esc(m.category) + '">' + esc(catLabel(m.category)) + '</span>' +
+          '<span class="zv-badge cnt">' + fmt('mod_summary', [m.scopeEntries.length]) + '</span>' + stateBadge + '</div></div>' +
           '<button class="zv-btn pri" data-act="open-scope" data-id="' + esc(m.id) + '">' + tr('btn_scope') + '</button>' +
-        '</div>' +
-        '<div class="zv-preview-chips">' + chips + '</div></div>';
+        '</div>' + failLine + '</div>';
     });
     h += '</div>';
     return h;
@@ -566,39 +974,47 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
 
   function renderTools() {
     var f = state.data.flags;
-    function sw(key, title, desc, val) {
-      return '<div class="zv-row-item"><div class="zv-row-txt"><b>' + title + '</b><small>' + desc + '</small></div>' +
+    function sw(key, titleKey, descKey, val) {
+      return '<div class="zv-row-item"><div class="zv-row-txt"><b>' + tr(titleKey) + '</b><small>' + tr(descKey) + '</small></div>' +
         '<button class="zv-switch' + (val ? ' on' : '') + '" data-act="toggle-flag" data-key="' + key + '"><i></i></button></div>';
     }
-    return '<section class="zv-card"><div class="zv-card-title">' + tr('tl_disp') + '</div>' +
-      sw('debugVisible', '显示调试详情', '开启后在总览页展示 RSS、注入耗时与遥测数据', state.debugVisible) +
-      sw('use_uprobe', '换挡（强制 Uprobe）', '异常内核环境下切换为 Uprobe 挂钩档位', f.use_uprobe) +
-      sw('use_system_linker', '换加载器（系统 Linker）', '遇特殊兼容问题时回退到系统动态链接器', f.use_system_linker) +
-      sw('no_self_unload', '禁止自卸载（no_self_unload）', '保持模块常驻，禁止卸载后自动解除注入', f.no_self_unload) +
-      sw('anon', '匿名内存映射', '降低模块映射在内存中的可见特征', f.anon) +
+    var ub = state.data.runtime.umountBackend || 'auto';
+    return '<section class="zv-card"><div class="zv-card-title">' + tr('uback_title') + '</div><div class="zv-card-sub">' + tr('uback_sub') + '</div>' +
+      '<div class="zv-seg">' + [['auto', 'uback_auto'], ['force_ns_cache', 'uback_force_ns'], ['susfs_only', 'uback_susfs_only']].map(function (p) {
+        return '<button class="zv-seg-btn' + (ub === p[0] ? ' on' : '') + '" data-act="set-umount-backend" data-val="' + p[0] + '">' + tr(p[1]) + '</button>';
+      }).join('') + '</div></section>' +
+    '<section class="zv-card"><div class="zv-card-title">' + tr('tl_disp') + '</div>' +
+      sw('debugVisible', 'flag_debug_visible', 'desc_debug_visible', state.debugVisible) +
+      sw('use_uprobe', 'flag_use_uprobe', 'desc_use_uprobe', f.use_uprobe) +
+      sw('use_system_linker', 'flag_use_system_linker', 'desc_use_system_linker', f.use_system_linker) +
+      sw('no_self_unload', 'flag_no_self_unload', 'desc_no_self_unload', f.no_self_unload) +
+      sw('anon', 'flag_anon', 'desc_anon', f.anon) +
     '</section>' +
-    '<section class="zv-card"><div class="zv-card-title">副 Zygote 黑名单</div>' +
+    '<section class="zv-card"><div class="zv-card-title">' + tr('zblack_title') + '</div>' +
       ['zygote_ocomp', 'usap64', 'usap32'].map(function (nm) {
         var on = (state.data.zygoteBlacklist || []).indexOf(nm) >= 0;
-        return '<div class="zv-row-item"><div class="zv-row-txt"><b>' + nm + '</b><small>按需跳过该副 Zygote，避免 RMX5060 等 ColorOS/RealmeUI 机型误注</small></div>' +
+        return '<div class="zv-row-item"><div class="zv-row-txt"><b>' + nm + '</b><small>' + fmt('zblack_desc', [nm]) + '</small></div>' +
           '<button class="zv-switch' + (on ? ' on' : '') + '" data-act="toggle-zblack" data-name="' + nm + '"><i></i></button></div>';
       }).join('') +
     '</section>' +
     '<section class="zv-card"><div class="zv-card-title">' + tr('tl_ops') + '</div>' +
-      '<div class="zv-row-item"><div class="zv-row-txt"><b>识别并同步其他模块作用域</b><small>调用 zl_scope_sync 扫描模块并写入白名单</small></div><button class="zv-btn pri" data-act="sync-scope">同步</button></div>' +
-      '<div class="zv-row-item"><div class="zv-row-txt"><b>零中断热更新（软重载）</b><small>向守护发送 SIGUSR1 刷新配置，不重启服务</small></div><button class="zv-btn" data-act="soft-reload">重载</button></div>' +
-      '<div class="zv-row-item"><div class="zv-row-txt"><b>日志轮转</b><small>调用 zloader --rotate-logs 立即轮转运行日志</small></div><button class="zv-btn" data-act="rotate-logs">轮转</button></div>' +
-      '<div class="zv-row-item"><div class="zv-row-txt"><b>修复早启动漏注 / 解除熔断</b><small>清理早启动漏注与隔离残留标记，并解除熔断状态</small></div><button class="zv-btn" data-act="repair-early-boot">修复</button></div>' +
-      '<div class="zv-row-item"><div class="zv-row-txt"><b>生成诊断摘要</b><small>调用 zloader --diag 导出当前状态快照并回显</small></div><button class="zv-btn" data-act="diag">导出</button></div>' +
+      '<div class="zv-row-item"><div class="zv-row-txt"><b>' + tr('sync_scope_title') + '</b><small>' + tr('sync_scope_desc') + '</small></div><button class="zv-btn pri" data-act="sync-scope">' + tr('btn_sync') + '</button></div>' +
+      '<div class="zv-row-item"><div class="zv-row-txt"><b>' + tr('soft_reload_title') + '</b><small>' + tr('soft_reload_desc') + '</small></div><button class="zv-btn" data-act="soft-reload">' + tr('btn_reload') + '</button></div>' +
+      '<div class="zv-row-item"><div class="zv-row-txt"><b>' + tr('restart_daemon_title') + '</b><small>' + tr('restart_daemon_desc') + '</small></div><button class="zv-btn" data-act="restart-daemon">' + tr('btn_restart_daemon') + '</button></div>' +
+      '<div class="zv-row-item"><div class="zv-row-txt"><b>' + tr('reboot_zygote_title') + '</b><small>' + tr('reboot_zygote_desc') + '</small></div><button class="zv-btn" data-act="reboot-zygote">' + tr('btn_reboot_zygote') + '</button></div>' +
+      '<div class="zv-row-item"><div class="zv-row-txt"><b>' + tr('rotate_logs_title') + '</b><small>' + tr('rotate_logs_desc') + '</small></div><button class="zv-btn" data-act="rotate-logs">' + tr('btn_rotate') + '</button></div>' +
+      '<div class="zv-row-item"><div class="zv-row-txt"><b>' + tr('repair_title') + '</b><small>' + tr('repair_desc') + '</small></div><button class="zv-btn" data-act="repair-early-boot">' + tr('btn_repair') + '</button></div>' +
+      '<div class="zv-row-item"><div class="zv-row-txt"><b>' + tr('diag_title') + '</b><small>' + tr('diag_desc') + '</small></div><button class="zv-btn" data-act="diag">' + tr('btn_diag') + '</button></div>' +
     '</section>' +
     (state.diagPreview
-      ? '<section class="zv-card"><div class="zv-card-hd"><div class="zv-card-title">诊断摘要回显（最近 1800 字符）</div>' +
-        '<button class="zv-btn pri" data-act="copy-diag">一键复制</button></div>' +
+      ? '<section class="zv-card"><div class="zv-card-hd"><div class="zv-card-title">' + tr('diag_preview_title') + '</div>' +
+        '<button class="zv-btn pri" data-act="copy-diag">' + tr('btn_copy_diag') + '</button></div>' +
         '<pre class="zv-diag-pre">' + esc(state.diagPreview) + '</pre></section>'
       : '');
   }
 
   function renderSettings() {
+    var langDefs = [['zh-CN', 'lang_zh_cn'], ['zh-TW', 'lang_zh_tw'], ['en', 'lang_en'], ['ja', 'lang_ja']];
     return '<section class="zv-card"><div class="zv-card-title">' + tr('st_theme') + '</div>' +
       '<div class="zv-seg">' +
         [['system', 'th_sys'], ['light', 'th_light'], ['dark', 'th_dark']].map(function (p) {
@@ -607,8 +1023,8 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
       '</div></section>' +
     '<section class="zv-card"><div class="zv-card-title">' + tr('st_lang') + '</div>' +
       '<div class="zv-lang-grid">' +
-        ['zh-CN|中文（简体）', 'zh-TW|中文（繁體）', 'en|English', 'ja|日本語'].map(function (p) {
-          var s = p.split('|'); return '<button class="zv-btn' + (state.lang === s[0] ? ' pri' : '') + '" data-act="lang" data-val="' + s[0] + '">' + s[1] + '</button>';
+        langDefs.map(function (p) {
+          return '<button class="zv-btn' + (state.lang === p[0] ? ' pri' : '') + '" data-act="lang" data-val="' + p[0] + '" data-i18n="' + p[1] + '">' + tr(p[1]) + '</button>';
         }).join('') +
       '</div></section>' +
     '<section class="zv-card"><div class="zv-card-title">' + tr('st_about') + '</div>' +
@@ -619,36 +1035,124 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
     '</section>';
   }
 
+  function isProtectedPkg(pkg) { return PROTECTED_PKGS.indexOf(pkg) >= 0 || pkg === 'system_server'; }
+  var CORE_UID_EQUIV = ['uid:1000', 'system_server', 'android'];
+  function entryEquivalent(a, b) {
+    if (a === b) return true;
+    return CORE_UID_EQUIV.indexOf(a) >= 0 && CORE_UID_EQUIV.indexOf(b) >= 0;
+  }
+  function entryMatchesApp(entry, app) { return !!(app && entryEquivalent(entry, app.pkg)); }
+  function isAppSelected(a) {
+    return (state.draftEntries || []).some(function (e) { return entryMatchesApp(e, a); });
+  }
+  function selectedEntryForApp(pkg) {
+    var list = state.draftEntries || [];
+    for (var i = 0; i < list.length; i++) if (entryEquivalent(list[i], pkg)) return list[i];
+    return null;
+  }
+  function getCustomDraftEntries() {
+    var apps = state.data.apps || [];
+    var seen = {};
+    var out = [];
+    (state.draftEntries || []).forEach(function (e) {
+      if (!e || seen[e]) return;
+      seen[e] = true;
+      if (!apps.some(function (a) { return a.pkg === e; })) out.push(e);
+    });
+    return out;
+  }
+  function customEntryLabel(e) {
+    if (e === 'uid:1000' || e === 'system_server' || e === 'android') return tr('app_system_server');
+    return String(e || '');
+  }
+  function getFilteredCustomEntries() {
+    if (state.appFilter === 'user') return [];
+    var q = state.appQuery.trim().toLowerCase();
+    return getCustomDraftEntries().filter(function (e) {
+      if (state.appFilter === 'system' && CORE_UID_EQUIV.indexOf(e) < 0) return false;
+      if (!q) return true;
+      return String(e).toLowerCase().indexOf(q) >= 0 || customEntryLabel(e).toLowerCase().indexOf(q) >= 0;
+    });
+  }
+  function scopeTotalCount() { return (state.data.apps || []).length + getCustomDraftEntries().length; }
+  function isOverlayApp(a) {
+    var p = String(a.pkg || '').toLowerCase();
+    return p.indexOf('.overlay') >= 0 || p.indexOf('.rro') >= 0 || (a.isSystem && p.indexOf('overlay') >= 0);
+  }
+  function activeBindings() {
+    var map = {};
+    (state.data.modules || []).forEach(function (m) {
+      if (m.enabled === false || m.disabled) return;
+      (m.scopeEntries || []).forEach(function (e) {
+        if (e.indexOf('uid:') === 0 || e === '*') return;
+        (map[e] || (map[e] = [])).push(m.id);
+      });
+    });
+    return map;
+  }
   function getFilteredApps() {
     var q = state.appQuery.trim().toLowerCase();
+    var bindings = state.editingUmount ? activeBindings() : {};
     return state.data.apps.filter(function (a) {
-      var sel = state.draftEntries.indexOf(a.pkg) >= 0;
+      if (state.editingUmount && state.hideOverlay && isOverlayApp(a)) return false;
+      var sel = isAppSelected(a);
+      if (state.appOnlySelected && !sel) return false;
       if (state.appFilter === 'selected' && !sel) return false;
       if (state.appFilter === 'system' && !a.isSystem) return false;
       if (state.appFilter === 'user' && a.isSystem) return false;
       if (!q) return true;
-      return (a.label || '').toLowerCase().indexOf(q) >= 0 || a.pkg.toLowerCase().indexOf(q) >= 0 || String(a.uid).indexOf(q) >= 0;
+      if (bindings[a.pkg] && false) return true;
+      return appDisplayLabel(a).toLowerCase().indexOf(q) >= 0 || a.pkg.toLowerCase().indexOf(q) >= 0 || String(a.uid).indexOf(q) >= 0;
     });
   }
 
+  function buildCustomRowsHtml(customEntries) {
+    return customEntries.map(function (entry) {
+      var label = customEntryLabel(entry);
+      var ch = label.charAt(0).toUpperCase() || '#';
+      var hue = hueFor(entry);
+      return '<button class="zv-app-row on" data-act="toggle-entry" data-entry="' + esc(entry) + '">' +
+        '<div class="zv-app-ico" style="background:hsl(' + hue + ',62%,46%)">' + esc(ch) + '</div>' +
+        '<div class="zv-app-meta"><div class="zv-app-name">' + esc(label) + '</div><div class="zv-app-pkg">' + esc(entry) + ' · ' + tr('custom_entry_badge') + '</div></div>' +
+        '<span class="zv-badge app">' + tr('custom_entry_badge') + '</span><div class="zv-check">✓</div></button>';
+    }).join('');
+  }
+
   function buildAppRowsHtml(filtered) {
-    if (!filtered.length) return '<div style="padding:28px;text-align:center;color:var(--text2)">' + tr('no_match') + '</div>';
+    var customEntries = getFilteredCustomEntries();
+    if (!filtered.length && !customEntries.length) return '<div style="padding:28px;text-align:center;color:var(--text2)">' + tr('no_match') + '</div>';
     var MAX_ROWS = 200;
+    var bindings = state.editingUmount ? activeBindings() : {};
+    filtered = filtered.slice().sort(function (a, b) {
+      var sa = state.draftEntries.indexOf(a.pkg) >= 0 ? 0 : 1;
+      if (isAppSelected(a)) sa = 0;
+      var sb = state.draftEntries.indexOf(b.pkg) >= 0 ? 0 : 1;
+      if (isAppSelected(b)) sb = 0;
+      if (sa !== sb) return sa - sb;
+      return String(appDisplayLabel(a)).localeCompare(String(appDisplayLabel(b)));
+    });
     var slice = filtered.length > MAX_ROWS ? filtered.slice(0, MAX_ROWS) : filtered;
-    var html = slice.map(function (a) {
-      var on = state.draftEntries.indexOf(a.pkg) >= 0;
-      var ch = (a.label || a.pkg).charAt(0).toUpperCase();
+    var html = buildCustomRowsHtml(customEntries) + slice.map(function (a) {
+      var selEntry = selectedEntryForApp(a.pkg);
+      var on = !!selEntry;
+      var rowEntry = selEntry || a.pkg;
+      var ch = appDisplayLabel(a).charAt(0).toUpperCase();
       var hue = hueFor(a.pkg);
       var iconUrl = 'ksu://icon/' + a.pkg;
-      return '<button class="zv-app-row' + (on ? ' on' : '') + '" data-act="toggle-entry" data-entry="' + esc(a.pkg) + '">' +
+      var isBlocked = state.editingUmount && isProtectedPkg(a.pkg);
+      var owners = state.editingUmount ? (bindings[a.pkg] || []) : [];
+      var extra = '';
+      if (isBlocked) extra = '<span class="zv-badge app">' + tr('protected_badge') + '</span>';
+      else if (owners.length) extra = '<span class="zv-badge tee">' + fmt('conflict_badge', [owners.join(',')]) + '</span>';
+      return '<button class="zv-app-row' + (on ? ' on' : '') + ((isBlocked || owners.length) ? ' disabled' : '') + '" data-act="toggle-entry" data-entry="' + esc(rowEntry) + '">' +
         '<div class="zv-app-ico" style="background:hsl(' + hue + ',62%,46%)">' + esc(ch) +
           '<img src="' + esc(iconUrl) + '" loading="lazy" alt="" onerror="this.style.display=\'none\'">' +
         '</div>' +
-        '<div class="zv-app-meta"><div class="zv-app-name">' + esc(a.label || a.pkg) + '</div><div class="zv-app-pkg">' + esc(a.pkg) + ' · UID ' + a.uid + '</div></div>' +
-        '<div class="zv-check">' + (on ? '✓' : '') + '</div></button>';
+        '<div class="zv-app-meta"><div class="zv-app-name">' + esc(appDisplayLabel(a)) + '</div><div class="zv-app-pkg">' + esc(a.pkg) + ' · UID ' + a.uid + '</div></div>' +
+        extra + '<div class="zv-check">' + (on ? '✓' : '') + '</div></button>';
     }).join('');
     if (filtered.length > MAX_ROWS) {
-      html += '<div style="padding:14px;text-align:center;font-size:12px;color:var(--text2)">已显示前 ' + MAX_ROWS + ' / ' + filtered.length + ' 项，输入关键词可精确定位</div>';
+      html += '<div style="padding:14px;text-align:center;font-size:12px;color:var(--text2)">' + fmt('showing_limit', [MAX_ROWS, filtered.length]) + '</div>';
     }
     return html;
   }
@@ -659,7 +1163,7 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
     var metaEl = document.getElementById('zv-match-count');
     var clrEl = document.getElementById('zv-search-clear');
     if (listEl) listEl.innerHTML = buildAppRowsHtml(filtered);
-    if (metaEl) metaEl.textContent = filtered.length + ' / ' + state.data.apps.length;
+    if (metaEl) metaEl.textContent = (filtered.length + getFilteredCustomEntries().length) + ' / ' + scopeTotalCount() + ' · ' + fmt('selected_count', [state.draftEntries.length]);
     if (clrEl) clrEl.classList.toggle('show', state.appQuery.length > 0);
   }
 
@@ -670,28 +1174,23 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
     if (!mod) return '';
     var filtered = getFilteredApps();
     var presetBtn = (!isUm && mod.preset && mod.preset.length > 0)
-      ? '<button class="zv-btn" data-act="apply-preset">套用推荐预设</button>' : '';
-
-    var tags = state.draftEntries.length
-      ? state.draftEntries.map(function (e) {
-          return '<button class="zv-scope-tag" data-act="toggle-entry" data-entry="' + esc(e) + '"><span>' + esc(e) + '</span><b>×</b></button>';
-        }).join('')
-      : '<div class="zv-card-sub">' + tr('ed_empty') + '</div>';
-
-    return '<div class="zv-editor">' +
+      ? '<button class="zv-btn" data-act="apply-preset">' + tr('preset_btn') + '</button>' : '';
+    return '<div class="zv-editor" id="scope-editor">' +
       '<div class="zv-editor-hd">' +
         '<button class="zv-icon-btn" data-act="close-scope" aria-label="back">' + SVG.back + '</button>' +
-        '<div class="zv-editor-title"><b>' + esc(mod.name) + '</b><small>' + esc(mod.id) + ' · ' + state.draftEntries.length + '</small></div>' +
+        '<div class="zv-editor-title"><b>' + esc(mod.name) + '</b><small>' + esc(mod.id) + ' · ' + fmt('selected_count', [state.draftEntries.length]) + '</small></div>' +
         '<span class="zv-badge ' + esc(mod.category) + '">' + catLabel(mod.category) + '</span>' +
       '</div>' +
       '<div class="zv-editor-body">' +
-        '<section class="zv-card"><div class="zv-card-hd"><div class="zv-card-title">' + tr('ed_covered') + '</div>' +
-          '<div style="display:flex;gap:6px">' + presetBtn +
-          (state.draftEntries.length ? '<button class="zv-btn danger" data-act="clear-scope">' + tr('ed_clear') + '</button>' : '') +
-          '</div></div><div class="zv-scope-tags">' + tags + '</div></section>' +
         '<div class="zv-search-wrap">' +
-          '<input id="zv-search" class="zv-search" type="search" placeholder="' + tr('ed_search') + '" value="' + esc(state.appQuery) + '">' +
+          '<input id="zv-search" class="zv-search" type="search" data-i18n-placeholder="ed_search" placeholder="' + tr('ed_search') + '" value="' + esc(state.appQuery) + '">' +
           '<button id="zv-search-clear" class="zv-search-clear' + (state.appQuery ? ' show' : '') + '" data-act="clear-search" aria-label="clear">×</button>' +
+        '</div>' +
+        '<div class="zv-toolbar">' +
+          '<button class="zv-chip' + (state.appOnlySelected ? ' on' : '') + '" data-act="toggle-selected-only" data-i18n="selected_only">' + tr('selected_only') + '</button>' +
+          '<button class="zv-chip' + (state.hideOverlay ? ' on' : '') + '" data-act="toggle-hide-overlay" data-i18n="hide_overlay">' + tr('hide_overlay') + '</button>' +
+          '<button class="zv-btn danger" data-act="clear-scope">' + tr('ed_clear') + '</button>' +
+          presetBtn +
         '</div>' +
         '<div class="zv-seg cols4">' +
           [['all', 'f_all'], ['selected', 'f_sel'], ['system', 'f_sys'], ['user', 'f_usr']].map(function (p) {
@@ -699,7 +1198,7 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
           }).join('') +
         '</div>' +
         '<div class="zv-list-meta">' +
-          '<span id="zv-match-count" class="zv-card-sub">' + filtered.length + ' / ' + state.data.apps.length + '</span>' +
+          '<span id="zv-match-count" class="zv-card-sub">' + (filtered.length + getFilteredCustomEntries().length) + ' / ' + scopeTotalCount() + ' · ' + fmt('selected_count', [state.draftEntries.length]) + '</span>' +
           '<button class="zv-link-btn" data-act="select-filtered">' + tr('sel_filtered') + '</button>' +
         '</div>' +
         '<div id="zv-app-list" class="zv-app-list">' + buildAppRowsHtml(filtered) + '</div>' +
@@ -710,50 +1209,96 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
       '</div></div>';
   }
 
+  async function detectRebootEngine() {
+    if (state.isMock) { state.rebootEngine = 'zygote'; return; }
+    try {
+      var r = await execCmd('[ -x /data/adb/ksud ] && /data/adb/ksud soft-reboot --help >/dev/null 2>&1 && echo ksud || echo zygote');
+      var out = String((r && r.out) || '').trim();
+      state.rebootEngine = out.indexOf('ksud') >= 0 ? 'ksud' : 'zygote';
+    } catch (_) { state.rebootEngine = 'zygote'; }
+  }
+
+  function renderConfirm() {
+    if (!state.confirmAction) return '';
+    var isReboot = state.confirmAction === 'reboot-zygote';
+    var titleKey = isReboot ? 'confirm_reboot_zygote_title' : 'confirm_restart_daemon_title';
+    var descKey = isReboot ? 'confirm_reboot_zygote_desc' : 'confirm_restart_daemon_desc';
+    var okAct = isReboot ? 'confirm-reboot-zygote' : 'confirm-restart-daemon';
+    var engineKey = state.rebootEngine === 'ksud' ? 'reboot_engine_ksud' : state.rebootEngine === 'zygote' ? 'reboot_engine_zygote' : 'reboot_engine_detecting';
+    var engineHtml = isReboot ? '<div class="zv-confirm-engine" id="zv-reboot-engine">' + fmt('reboot_engine_label', [tr(engineKey)]) + '</div>' : '';
+    return '<div class="zv-confirm-mask" data-act="close-confirm"><div class="zv-confirm-card">' +
+      '<div class="zv-confirm-title">' + tr(titleKey) + '</div>' +
+      '<div class="zv-confirm-desc">' + tr(descKey) + '</div>' + engineHtml +
+      '<div class="zv-confirm-foot"><button class="zv-btn" data-act="close-confirm">' + tr('btn_cancel') + '</button>' +
+      '<button class="zv-btn pri" data-act="' + okAct + '">' + tr('btn_confirm') + '</button></div>' +
+      '</div></div>';
+  }
+
   function render() {
     applyTheme();
     var body = state.tab === 'overview' ? renderOverview()
       : state.tab === 'scope' ? renderModules()
       : state.tab === 'tools' ? renderTools()
       : renderSettings();
-
     var modCount = (state.data.modules && state.data.modules.length) || 0;
     var tabs = [['overview', SVG.home, 'tab_ov'], ['scope', SVG.scope, 'tab_sc'], ['tools', SVG.tools, 'tab_tl'], ['settings', SVG.settings, 'tab_st']].map(function (t) {
       var badge = (t[0] === 'scope' && modCount > 0) ? '<i class="num">' + modCount + '</i>' : '';
       return '<button class="zv-tab' + (state.tab === t[0] ? ' on' : '') + '" data-act="tab" data-tab="' + t[0] + '"><span class="ico">' + t[1] + badge + '</span>' + tr(t[2]) + '</button>';
     }).join('');
-
     document.getElementById('root').innerHTML =
       '<div class="zv-shell">' + renderTopBar() +
         '<main class="zv-main">' + body + '<div class="zv-footer">z-loader · ZLoader-Vega</div></main>' +
         '<div class="zv-tabs-wrap"><nav class="zv-tabs">' + tabs + '</nav></div>' +
-      '</div>' + ((state.editingModId || state.editingUmount) ? renderScopeEditor() : '');
+      '</div>' + ((state.editingModId || state.editingUmount) ? renderScopeEditor() : '') + (state.confirmAction ? renderConfirm() : '');
   }
 
   document.addEventListener('click', async function (ev) {
     var el = ev.target.closest ? ev.target.closest('[data-act]') : null;
     if (!el) return;
     var act = el.dataset.act;
+    tryHaptic(10);
 
     if (act === 'tab') { state.tab = el.dataset.tab; render(); }
-    else if (act === 'refresh') { await refreshData(); }
+    else if (act === 'refresh') { await runBusy('refresh', el, async function () { await refreshData(); }); }
     else if (act === 'theme') { state.theme = el.dataset.val; savePref('zl.theme', state.theme); render(); }
-    else if (act === 'lang') { state.lang = el.dataset.val; savePref('zl.lang', state.lang); toast('语言已切换'); render(); }
+    else if (act === 'lang') { state.lang = el.dataset.val; savePref('zl.lang', state.lang); toastKey('toast_lang_switched', [], 'ok', 'toast_reason_ok'); applyI18n(); render(); }
     else if (act === 'copy') { copyText(el.dataset.val); }
     else if (act === 'open-qq') {
-      var uri = 'mqqapi://card/show_pslcard?src_type=internal&version=1&uin=' + QQ_GROUP + '&card_type=group&source=qrcode';
-      if (!state.isMock) await execCmd("am start -a android.intent.action.VIEW -d '" + uri + "'");
-      copyText(QQ_GROUP);
+      await runBusy('open-qq', el, async function () {
+        var uri = 'mqqapi://card/show_pslcard?src_type=internal&version=1&uin=' + QQ_GROUP + '&card_type=group&source=qrcode';
+        if (!state.isMock) await execCmd("am start -a android.intent.action.VIEW -d '" + uri + "'");
+        copyText(QQ_GROUP);
+      });
     }
     else if (act === 'open-repo') {
-      var u = 'ht' + 'tps://github.com/wangxin3531/ZLoader-Vega';
-      if (!state.isMock) await execCmd("am start -a android.intent.action.VIEW -d '" + u + "'");
-      else toast('已触发打开项目仓库');
+      await runBusy('open-repo', el, async function () {
+        var u = 'ht' + 'tps://github.com/wangxin3531/ZLoader-Vega';
+        if (!state.isMock) {
+          var ores = await execCmd("am start -a android.intent.action.VIEW -d '" + u + "'");
+          toastResult(ores, 'toast_repo_open');
+        } else toastKey('toast_repo_open', [], 'ok', 'toast_reason_ok');
+      });
+    }
+    else if (act === 'set-umount-backend') {
+      await runBusy('set-umount-backend', el, async function () {
+        var nv = el.dataset.val;
+        state.data.runtime.umountBackend = nv;
+        var bres = state.isMock ? null : await callApi('set-umount-backend ' + nv);
+        var bo = bres ? resOutcome(bres) : 'ok';
+        var nk = nv === 'force_ns_cache' ? 'uback_force_ns' : nv === 'susfs_only' ? 'uback_susfs_only' : 'uback_auto';
+        toastKey('toast_uback_switched', [tr(nk)], outcomeKind(bo), outcomeReason(bo));
+        render();
+      });
     }
     else if (act === 'umount') {
-      state.data.globalUmount.mode = el.dataset.mode;
-      if (!state.isMock) await callApi('set-global-umount ' + el.dataset.mode);
-      toast('全局卸载已切换：' + el.dataset.mode); render();
+      await runBusy('umount', el, async function () {
+        state.data.globalUmount.mode = el.dataset.mode;
+        var mres = state.isMock ? null : await callApi('set-global-umount ' + el.dataset.mode);
+        var mo = mres ? resOutcome(mres) : 'ok';
+        var modeKey = el.dataset.mode === 'off' ? 'um_off' : el.dataset.mode === 'default' ? 'um_def' : 'um_wl';
+        toastKey('toast_umount_switched', [tr(modeKey)], outcomeKind(mo), outcomeReason(mo));
+        render();
+      });
     }
     else if (act === 'open-scope') {
       var m = state.data.modules.find(function (x) { return x.id === el.dataset.id; });
@@ -761,22 +1306,22 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
       state.editingUmount = false;
       state.editingModId = m.id;
       state.draftEntries = m.scopeEntries.slice();
-      state.appFilter = 'all'; state.appQuery = '';
+      state.appFilter = 'all'; state.appQuery = ''; state.appOnlySelected = false;
       render();
     }
     else if (act === 'open-umount') {
       state.editingModId = null;
       state.editingUmount = true;
       state.draftEntries = (state.data.umountScope || []).slice();
-      state.appFilter = 'all'; state.appQuery = '';
+      state.appFilter = 'all'; state.appQuery = ''; state.appOnlySelected = false;
       render();
     }
     else if (act === 'close-scope') { state.editingModId = null; state.editingUmount = false; render(); }
     else if (act === 'apply-preset') {
       var pm = state.data.modules.find(function (x) { return x.id === state.editingModId; });
-      if (!pm || !pm.preset || !pm.preset.length) return;
+      if (!pm || !pm.preset || !pm.preset.length) { toastKey('toast_no_preset', [], 'warn', 'toast_reason_failed'); return; }
       state.draftEntries = pm.preset.slice();
-      toast('已套用推荐预设，保存后生效'); render();
+      toastKey('toast_preset_applied', [], 'ok', 'toast_reason_ok'); render();
     }
     else if (act === 'clear-scope') { state.draftEntries = []; render(); }
     else if (act === 'clear-search') {
@@ -785,90 +1330,163 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
       if (si) { si.value = ''; si.focus(); }
       updateScopeList();
     }
+    else if (act === 'toggle-selected-only') { state.appOnlySelected = !state.appOnlySelected; render(); }
+    else if (act === 'toggle-hide-overlay') { state.hideOverlay = !state.hideOverlay; render(); }
     else if (act === 'select-filtered') {
+      var added = 0, bindings = state.editingUmount ? activeBindings() : {};
       getFilteredApps().forEach(function (a) {
-        if (state.draftEntries.indexOf(a.pkg) < 0) state.draftEntries.push(a.pkg);
+        if (state.editingUmount && (isProtectedPkg(a.pkg) || (bindings[a.pkg] || []).length)) return;
+        if (!isAppSelected(a)) { state.draftEntries.push(a.pkg); added++; }
       });
-      toast('已添加当前匹配应用');
+      toastKey('toast_added_filtered', [added], 'ok', 'toast_reason_ok');
       render();
     }
     else if (act === 'filter') { state.appFilter = el.dataset.val; render(); }
     else if (act === 'toggle-entry') {
       var entry = el.dataset.entry, idx = state.draftEntries.indexOf(entry);
+      if (state.editingUmount) {
+        if (isProtectedPkg(entry)) { toastKey('toast_umount_protected', [entry], 'warn', 'toast_reason_failed'); return; }
+        var b = activeBindings()[entry] || [];
+        if (b.length) { toastKey('toast_umount_conflict', [entry, b.join(', ')], 'warn', 'toast_reason_failed'); return; }
+      }
       if (idx >= 0) state.draftEntries.splice(idx, 1); else state.draftEntries.push(entry);
       render();
     }
     else if (act === 'save-scope') {
-      if (state.editingUmount) {
-        state.data.umountScope = state.draftEntries.slice();
-        if (!state.isMock) {
-          var upayload = JSON.stringify({ entries: state.data.umountScope }).replace(/'/g, '');
-          await callApi("set-umount-scope '" + upayload + "'");
+      await runBusy('save-scope', el, async function () {
+        if (state.editingUmount) {
+          if (!state.isMock) {
+            var upayload = JSON.stringify({ entries: state.draftEntries }).replace(/'/g, '');
+            var ur = await callApi("set-umount-scope '" + upayload + "'");
+            var uj = safeParse((ur && ur.out) || '', null);
+            if (ur && ur.code !== 0 && ur.code !== -1) { toastApiError(ur); return; }
+            if (uj && uj.ok === false) { toastApiError(ur); return; }
+          }
+          state.data.umountScope = state.draftEntries.slice();
+          state.editingUmount = false;
+          toastKey('toast_umount_saved', [], 'ok', 'toast_reason_ok'); render();
+          return;
         }
-        state.editingUmount = false;
-        toast('全局卸载白名单已保存并热更新'); render();
-        return;
-      }
-      var mod = state.data.modules.find(function (x) { return x.id === state.editingModId; });
-      if (!mod) return;
-      mod.scopeEntries = state.draftEntries.slice();
-      if (!state.isMock) {
-        var payload = JSON.stringify({ entries: mod.scopeEntries }).replace(/'/g, '');
-        await callApi('set-scope ' + mod.id + " '" + payload + "'");
-      }
-      state.editingModId = null;
-      toast('作用域已保存并热更新'); render();
+        var mod = state.data.modules.find(function (x) { return x.id === state.editingModId; });
+        if (!mod) return;
+        if (!state.isMock) {
+          var payload = JSON.stringify({ entries: state.draftEntries }).replace(/'/g, '');
+          var sr = await callApi('set-scope ' + mod.id + " '" + payload + "'");
+          var sj = safeParse((sr && sr.out) || '', null);
+          if (sj && sj.ok === false) { toastApiError(sr); return; }
+        }
+        mod.scopeEntries = state.draftEntries.slice();
+        state.editingModId = null;
+        toastKey('toast_scope_saved', [], 'ok', 'toast_reason_ok'); render();
+      });
     }
     else if (act === 'toggle-flag') {
-      var k = el.dataset.key;
-      if (k === 'debugVisible') {
-        state.debugVisible = !state.debugVisible; savePref('zl.debug', state.debugVisible ? '1' : '0');
-        toast(state.debugVisible ? '已开启总览调试详情' : '已隐藏总览调试详情');
-      } else {
-        state.data.flags[k] = !state.data.flags[k];
-        if (!state.isMock) await callApi('set-flag ' + k + ' ' + (state.data.flags[k] ? 'on' : 'off'));
-        toast(k + ' 已' + (state.data.flags[k] ? '开启' : '关闭'));
-      }
-      render();
+      await runBusy('toggle-flag-' + el.dataset.key, el, async function () {
+        var k = el.dataset.key;
+        if (k === 'debugVisible') {
+          state.debugVisible = !state.debugVisible; savePref('zl.debug', state.debugVisible ? '1' : '0');
+          toastKey(state.debugVisible ? 'toast_debug_on' : 'toast_debug_off', [], 'ok', 'toast_reason_ok');
+        } else {
+          state.data.flags[k] = !state.data.flags[k];
+          var fres = state.isMock ? null : await callApi('set-flag ' + k + ' ' + (state.data.flags[k] ? 'on' : 'off'));
+          var fo = fres ? resOutcome(fres) : 'ok';
+          toastKey('toast_flag', [tr('flag_' + k), tr(state.data.flags[k] ? 'toast_enabled' : 'toast_disabled')], outcomeKind(fo), outcomeReason(fo));
+        }
+        render();
+      });
     }
     else if (act === 'toggle-zblack') {
-      var zn = el.dataset.name;
-      var zl = state.data.zygoteBlacklist || (state.data.zygoteBlacklist = []);
-      var zi = zl.indexOf(zn);
-      if (zi >= 0) zl.splice(zi, 1); else zl.push(zn);
-      if (!state.isMock) await callApi('set-zygote-blacklist ' + zn + ' ' + (zi < 0 ? 'on' : 'off'));
-      toast(zn + ' 副 Zygote 跳过已' + (zi < 0 ? '开启' : '关闭'));
-      render();
+      await runBusy('toggle-zblack-' + el.dataset.name, el, async function () {
+        var zn = el.dataset.name;
+        var zl = state.data.zygoteBlacklist || (state.data.zygoteBlacklist = []);
+        var zi = zl.indexOf(zn);
+        if (zi >= 0) zl.splice(zi, 1); else zl.push(zn);
+        var zres = state.isMock ? null : await callApi('set-zygote-blacklist ' + zn + ' ' + (zi < 0 ? 'on' : 'off'));
+        var zo = zres ? resOutcome(zres) : 'ok';
+        toastKey('toast_zblack', [zn, tr(zi < 0 ? 'toast_enabled' : 'toast_disabled')], outcomeKind(zo), outcomeReason(zo));
+        render();
+      });
     }
     else if (act === 'sync-scope') {
-      if (!state.isMock) await execCmd(MODDIR + '/bin/zl_scope_sync');
-      toast('已完成作用域扫描与同步'); if (!state.isMock) await refreshData();
+      await runBusy('sync-scope', el, async function () {
+        var sres = state.isMock ? { code: 0, out: '' } : await execCmd(MODDIR + '/bin/zl_scope_sync');
+        var so = resOutcome(sres);
+        if (so === 'ok') {
+          toastKey('toast_scope_sync', [], 'ok', 'toast_reason_ok');
+          if (!state.isMock) await refreshData();
+        } else toastResult(sres, 'toast_scope_sync');
+      });
     }
     else if (act === 'soft-reload') {
-      var sr = state.isMock ? { code: 0, out: '' } : await execCmd(MODDIR + '/bin/reload_zloader.sh --soft');
-      toast(echoResult(sr, '已触发零中断软重载'));
+      await runBusy('soft-reload', el, async function () {
+        var sres = state.isMock ? { code: 0, out: '' } : await execCmd(MODDIR + '/bin/reload_zloader.sh --soft');
+        toastResult(sres, 'toast_soft_reload');
+      });
+    }
+    else if (act === 'restart-daemon') {
+      state.confirmAction = 'restart-daemon'; render();
+    }
+    else if (act === 'reboot-zygote') {
+      await runBusy('reboot-zygote', el, async function () {
+        state.confirmAction = 'reboot-zygote';
+        state.rebootEngine = '';
+        render();
+        await detectRebootEngine();
+        if (state.confirmAction === 'reboot-zygote') render();
+      });
+    }
+    else if (act === 'close-confirm') {
+      state.confirmAction = null; render();
+    }
+    else if (act === 'confirm-restart-daemon') {
+      await runBusy('confirm-restart-daemon', el, async function () {
+        var dres2 = state.isMock ? { code: 0, out: '' } : await execCmd('sh /data/adb/modules/zloader_core/bin/reload_zloader.sh');
+        var dropped = resOutcome(dres2);
+        state.confirmAction = null;
+        toastResult(dres2, 'toast_restart_daemon');
+        render();
+        if (!state.isMock && dropped === 'ok' && dres2 && dres2.code === 0) await refreshData();
+      });
+    }
+    else if (act === 'confirm-reboot-zygote') {
+      await runBusy('confirm-reboot-zygote', el, async function () {
+        var zres2 = state.isMock ? { code: 0, out: '' } : await execCmd('sh /data/adb/modules/zloader_core/action.sh reboot');
+        state.confirmAction = null;
+        toastResult(zres2, 'toast_reboot_zygote');
+        render();
+      });
     }
     else if (act === 'rotate-logs') {
-      var rr = state.isMock ? { code: 0, out: '' } : await execCmd('ZLOADER_VARDIR=' + VARDIR + ' ' + BIN + ' --rotate-logs');
-      toast(echoResult(rr, '日志轮转完成'));
+      await runBusy('rotate-logs', el, async function () {
+        var rres = state.isMock ? { code: 0, out: '' } : await execCmd('ZLOADER_VARDIR=' + VARDIR + ' ' + BIN + ' --rotate-logs');
+        toastResult(rres, 'toast_logs_rotated');
+      });
     }
     else if (act === 'repair-early-boot') {
-      if (state.isMock) { toast('已修复早启动漏注并解除熔断'); }
-      else {
-        var rp = await callApi('repair-early-boot');
-        var rj = safeParse(rp.out, {});
-        toast((rj && rj.ok) ? ('已修复早启动漏注并解除熔断（清理 ' + (rj.repaired || 0) + ' 项）') : echoResult(rp, '修复失败'));
-      }
+      await runBusy('repair-early-boot', el, async function () {
+        if (state.isMock) { toastKey('toast_repair_ok', [0], 'ok', 'toast_reason_ok'); }
+        else {
+          var rp = await callApi('repair-early-boot');
+          var rj = safeParse(rp.out, {});
+          if (rj && rj.ok) toastKey('toast_repair_ok', [rj.repaired || 0], 'ok', 'toast_reason_ok');
+          else toastApiError(rp);
+        }
+      });
     }
     else if (act === 'diag') {
-      var dres = state.isMock ? { code: 0, out: 'DIAG_SUM|mock\nDIAG_OK|/data/adb/zloader-vector/diag/mock.txt' }
-        : await execCmd('ZLOADER_VARDIR=' + VARDIR + ' ' + BIN + ' --diag');
-      var dout = ((dres && (dres.out || dres.err)) || '').trim();
-      state.diagPreview = (dout || 'DIAG_FAIL|no output').slice(-1800);
-      toast('诊断摘要已生成'); render();
+      await runBusy('diag', el, async function () {
+        var dres = state.isMock ? { code: 0, out: 'DIAG_SUM|mock\nDIAG_OK|/data/adb/zloader-vector/diag/mock.txt' }
+          : await execCmd('ZLOADER_VARDIR=' + VARDIR + ' ' + BIN + ' --diag');
+        var dout = ((dres && (dres.out || dres.err)) || '').trim();
+        var do_ = resOutcome(dres);
+        state.diagPreview = (dout || 'DIAG_FAIL|no output').slice(-1800);
+        if (do_ === 'ok') toastKey('toast_diag_ok', [], 'ok', 'toast_reason_ok');
+        else toastResult(dres, 'toast_diag_ok');
+        render();
+      });
     }
     else if (act === 'copy-diag') {
-      if (state.diagPreview) copyText(state.diagPreview, '诊断摘要');
+      if (state.diagPreview) copyText(state.diagPreview, tr('diag_title'));
     }
   });
 
@@ -879,9 +1497,11 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
     }
   });
 
+  applyI18n();
   render();
   if (!state.isMock) refreshData();
 })();
+
 </script>
 </body>
 </html>

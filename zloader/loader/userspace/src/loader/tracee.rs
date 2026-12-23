@@ -394,15 +394,75 @@ impl Tracee {
     ///
     /// 现在的语义：**pc 没回到 return_addr 的致命信号 = 这次远程调用已经失败**，
     /// 立刻退出循环、把诊断写进 inject.log，交给上层恢复寄存器并 detach。
-    fn wait_until_return(&self, return_addr: usize) -> Result<Registers> {
-        let mut pending: Option<Signal> = None;
+    /// v0.6.2-114 P0-2：带墙钟硬超时的远程调用等待。
+    /// 不传超时保持旧语义（最多 512 次信号停点轮转）；传入超时后使用
+    /// WNOHANG + deadline 轮询，deadline 到期立即返回 timeout error，
+    /// 由上层恢复寄存器并 detach，目标不会滞留在 T (stopped)。
+    fn stop_for_timeout(&self) {
+        // v0.6.2-114 P0-2：超时时目标可能仍在运行，先送 SIGSTOP 并做短轮询
+        // 让其落到 ptrace-stop，上层才能安全 PTRACE_SETREGS + PTRACE_DETACH；
+        // 上层 detach 后会补发 SIGCONT，确保不残留 T (stopped)。
+        let _ = kill(self.pid, Signal::SIGSTOP);
+        let deadline = Instant::now() + std::time::Duration::from_millis(250);
+        loop {
+            match waitpid(self.pid, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
+                Ok(WaitStatus::StillAlive) if Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(Errno::EINTR) => continue,
+                _ => break,
+            }
+        }
+    }
 
-        for _ in 0..512 {
+    fn wait_until_return_timeout(
+        &self,
+        return_addr: usize,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Registers> {
+        let mut pending: Option<Signal> = None;
+        let deadline = timeout.map(|d| Instant::now() + d);
+        let mut spins = 0usize;
+
+        loop {
+            if let Some(dl) = deadline {
+                if Instant::now() >= dl {
+                    self.stop_for_timeout();
+                    bail!(
+                        "[{}] remote call timeout after {:?} waiting for return {return_addr:#x}",
+                        self.pid, timeout
+                    );
+                }
+            } else if spins >= 512 {
+                break;
+            }
+            spins += 1;
+
             ptrace::cont(self.pid, pending.take())
                 .map_err(|e| anyhow!("[{}] cont failed: {e}", self.pid))?;
 
-            let status = waitpid(self.pid, Some(WaitPidFlag::__WALL))
-                .map_err(|e| anyhow!("[{}] waitpid failed: {e}", self.pid))?;
+            let status = if let Some(dl) = deadline {
+                loop {
+                    match waitpid(self.pid, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
+                        Ok(WaitStatus::StillAlive) => {
+                            if Instant::now() >= dl {
+                                self.stop_for_timeout();
+                                bail!(
+                                    "[{}] remote call timeout after {:?} waiting for return {return_addr:#x}",
+                                    self.pid, timeout
+                                );
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Ok(status) => break status,
+                        Err(Errno::EINTR) => continue,
+                        Err(e) => bail!("[{}] waitpid failed: {e}", self.pid),
+                    }
+                }
+            } else {
+                waitpid(self.pid, Some(WaitPidFlag::__WALL))
+                    .map_err(|e| anyhow!("[{}] waitpid failed: {e}", self.pid))?
+            };
 
             let regs = self.regs()?;
             // AArch32 的返回地址可能带 Thumb 位（bit0），比较时统一抹掉
@@ -533,6 +593,17 @@ impl Tracee {
     }
 
     fn call(&self, regs: &Registers, func: usize, args: &[u64], return_addr: usize) -> Result<u64> {
+        self.call_timeout(regs, func, args, return_addr, None)
+    }
+
+    fn call_timeout(
+        &self,
+        regs: &Registers,
+        func: usize,
+        args: &[u64],
+        return_addr: usize,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<u64> {
         // ⚠ 这里原本插了 `sync_to_syscall_stop()`，用于把卡在 epoll_wait 里的目标
         // 拽到 syscall 停点再改 pc。**实测它会卡死开机**（PTRACE_SYSCALL 拽 zygote
         // 会把整个启动流程挂住，system_server 起不来）。
@@ -578,7 +649,7 @@ impl Tracee {
 
             // 循环等待"真的回到 return_addr"——被 SIGCHLD 之类的信号打断也要继续等；
             // 崩在别的指令上（v1.0.3）会立刻 Err 返回，不再空转。
-            regs = self.wait_until_return(return_addr)?;
+            regs = self.wait_until_return_timeout(return_addr, timeout)?;
 
             regs.return_value()
         };

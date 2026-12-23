@@ -4,8 +4,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 
-use zip::write::FileOptions;
-use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
+use zip::ZipArchive;
 
 #[derive(Default)]
 pub struct ZipContents {
@@ -32,9 +31,6 @@ pub fn read_zip(path: &str) -> Result<ZipContents, String> {
     Ok(out)
 }
 
-pub fn fixed_time() -> DateTime {
-    DateTime::from_date_and_time(2026, 12, 4, 0, 0, 0).expect("fixed zip timestamp")
-}
 
 /// 并行 deflate 压缩单条目（原始 deflate 流，ZIP 格式要求 level 9）。
 fn deflate_entry(data: &[u8], level: u32) -> Result<(Vec<u8>, u32), String> {

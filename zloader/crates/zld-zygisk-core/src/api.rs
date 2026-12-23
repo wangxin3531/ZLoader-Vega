@@ -102,6 +102,11 @@ impl ZygiskModule {
     /// 模块若从未注册（entry 里没调 registerModule），这里返回 None ——
     /// 调用方跳过回调即可，绝不解引用空指针（本 crate 是 panic=abort，
     /// 一次空指针解引用就是 system_server 软重启）。
+    /// 是否已在 entry 中调用 `registerModule` 注册有效 ABI。
+    pub fn is_registered(&self) -> bool {
+        self.module().is_some()
+    }
+
     fn module(&self) -> Option<&ModuleAbi> {
         unsafe {
             let impl_ptr = self.api().impl_ptr;

@@ -295,13 +295,10 @@ pub(crate) fn entry_patch(hook: usize) -> [u8; 16] {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HookError {
-    Null,
     BadTarget,
-    DuplicateOtherHook,
     Reloc(RelocError),
     MapFailed,
     ProtectFailed,
-    Missing,
 }
 
 struct Chain {

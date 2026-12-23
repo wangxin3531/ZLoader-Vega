@@ -158,6 +158,7 @@ impl ModuleScopesCache {
     /// 只认 `ScopeRule::Match.packages`；`uid:1000` / `*` / `system_server`
     /// 这类宽泛条目一律不算 —— 共享 uid=1000 的系统服务不能靠宽泛 uid 条目
     /// 把自己拉进注入重路径。
+    #[cfg(any(target_arch = "aarch64", test))]
     fn explicit_pkg(&self, pkg: &str) -> bool {
         if pkg.is_empty() {
             return false;
@@ -242,6 +243,7 @@ pub(crate) fn filter_modules_for_process_cached(pkg: &str, uid: u32, is_server: 
 }
 
 /// v0.6.0-R2（Bug 2）：包名是否被显式点名（不看 uid 通配）。
+#[cfg(any(target_arch = "aarch64", test))]
 pub(crate) fn pkg_explicitly_scoped(pkg: &str) -> bool {
     cached(|cache| cache.explicit_pkg(pkg))
 }

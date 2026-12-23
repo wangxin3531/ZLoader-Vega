@@ -257,6 +257,26 @@ pub trait RuntimeBackend: Send + Sync {
         }
         common::memfd::SharedProcFlags::default()
     }
+
+    /// T4：直接 mmap v2 共享策略页（活跃作用域/卸载作用域/跳过名单）。
+    fn global_policy_v2(&self) -> common::memfd::SharedPolicy {
+        let fd = self.global_policy_fd();
+        if fd >= 0 {
+            if let Ok(p) = common::memfd::map_shared_policy(fd) {
+                return p;
+            }
+        }
+        common::memfd::SharedPolicy::default()
+    }
+
+    /// T4：派生侧直接内存查表判断当前进程是否在共享跳过名单内，零 IPC。
+    fn policy_should_skip(&self, ctx: &ProcessContext) -> bool {
+        let policy = self.global_policy_v2();
+        let pkg = ctx.process_name.as_deref().unwrap_or("");
+        common::memfd::policy_should_skip(
+            &policy, pkg, pkg, ctx.uid, ctx.is_system_server,
+        )
+    }
 }
 
 /// 未安装后端时的空实现：不加载任何模块，所有查询返回安全默认值。

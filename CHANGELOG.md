@@ -1,9 +1,13 @@
-## v0.6.1-100-4d910-release (versionCode=601)
+## v0.6.2-114-fe513-release (versionCode=602)
 
-- 修复部分 Root 管理器在刷入后删除 customize.sh 时，运行期误报受保护文件数量不符并退出的问题。
-- 将校验清单拆分为 20 项运行期常驻文件与 3 项刷入期文件，安装成功后清理旧的完整性与启动保护残留标记。
-- 本安装包含 ARM64 主程序及 ARM32/ARM64 库；不包含 x86_64 主程序。
-- 构建回执报告 498 项单测、629 项打包断言和 42 项安装器测试通过；真机回归待完成。
+- 修复远端注入调用与主伴随通道无超时导致的进程卡死/黑屏死锁：`handlers.rs` 的 `zlb_tp_specialize` 与 `companion/broker.rs` 的 `REQ_PRIMARY_COMPANION` 增加超时；异常路径恢复寄存器、`detach_once` 并补发 `SIGCONT`。
+- 软重启升级：`soft_reboot_prep.sh` 修正 `lspd` 与 `zloader` 的启动时序竞态，优先探测并委派 `/data/adb/ksud soft-reboot`。
+- 作用域监听：`on_scope_change.sh` 忽略 SQLite 临时文件事件（`-shm`/`-journal`），防抖收敛到 1 秒。
+- 覆盖安装保留历史配置：`customize.sh` 升级迁移对齐 12 项旧配置与默认种子。
+- WebUI 大版本重构：单文件 116.1 KB，四语言 183 键，按压/震动反馈、防连点锁、三态 Toast、窄屏适配。
+- 注入引擎 / 私有 ELF 加载 / umount 链路强化；新增 `scope_guard`、`ksu_bridge`、`self_audit`、`ns_cache`、`elf_ext` 模块与 3000 ms 硬超时原语。
+- 新增冷启动 `zygote64` 低位 PID 只读快照与 WebUI 软重启引擎实时探测。
+- 打包审计断言 672 条、Release 单测 416、宿主测试 97、升级保留测试 42 通过；`cargo check --workspace` 零警告。
 
 ## vega101 生态兼容、副 Zygote 黑名单与 WebUI 合流 (versionCode=1004)
 

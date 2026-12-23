@@ -550,6 +550,18 @@ fn process_hit_tag(pid: i32, pkg: Option<&str>, is_server: bool) -> Option<Strin
 ///
 /// 目标 App 侧仍然只写自己的匿名 trace 缓冲，零文件 I/O、零新增 SELinux
 /// 访问；落盘动作全部发生在 root 的 zloader 进程里。
+/// 从 trace 行中提取 `signal=...` / `sig=...` 归一为信号名。
+fn extract_trace_signal(line: &str) -> Option<String> {
+    for key in ["signal=", "sig="] {
+        if let Some(pos) = line.find(key) {
+            let rest = &line[pos + key.len()..];
+            let sig: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+            if !sig.is_empty() { return Some(sig); }
+        }
+    }
+    None
+}
+
 fn merge_module_status(old: &str, text: &str, primary_framework: &str, hit: Option<&str>) -> Option<String> {
     use std::collections::BTreeMap;
 
@@ -641,6 +653,21 @@ fn merge_module_status(old: &str, text: &str, primary_framework: &str, hit: Opti
             entry.ok = false;
             entry.count = 0;
             entry.reason = if short.is_empty() { "dlopen failed".to_string() } else { short };
+        } else if msg.contains("entry PANIC") || msg.contains("pre callback PANIC")
+            || msg.contains("post PANIC") || msg.contains("pras FAILED") || msg.contains("prss FAILED")
+            || msg.contains("TIMEOUT") || msg.contains("SIGNAL")
+        {
+            // F8：记录模块 entry / preAppSpecialize 失败原因与信号，供 WebUI 归因展示。
+            let mut short = sanitize_reason(msg);
+            if short.is_empty() { short = "module callback failed".to_string(); }
+            if let Some(sig) = extract_trace_signal(line) {
+                let with_sig = format!("signal={sig} {short}");
+                short = with_sig.chars().take(60).collect();
+            }
+            let entry = map.entry(id.to_string()).or_insert_with(Entry::default);
+            entry.ok = false;
+            entry.count = 0;
+            entry.reason = short;
         }
         // 其他所有 mod[...]: 跟踪行一律不创建、不修改条目。
     }
@@ -773,6 +800,7 @@ fn dump_bridge_trace(
     } {
         Ok(v) => v.min(8192),
         Err(err) => {
+            let _ = &err;
             tlog_debug!("[{}] trace: skipped (bridge trace buffer unavailable: {err})", tracee.pid);
             return;
         }

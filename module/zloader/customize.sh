@@ -454,7 +454,7 @@ if [ -d "$VAR_DIR" ] || [ -d "$OLD_CONFIG/scopes" ]; then
 fi
 
 # 固定配置文件：VAR_DIR 已有就原样保留；只有缺失时才从旧模块目录补。
-for _base in allow.list deny.list umount.list umount_exclude.list umount.mode enabled_modules.list use_system_linker.flag no_self_unload.flag legacy_sock.flag force_uprobe.flag zn_modules.list; do
+for _base in allow.list deny.list umount.list umount_exclude.list umount.mode enabled_modules.list use_system_linker.flag no_self_unload.flag legacy_sock.flag force_uprobe.flag zn_modules.list anon_thirdparty.flag anon_mem.flag umount.backend skip.list zygote_blacklist.list umount_scope.list; do
     if [ -f "$VAR_DIR/$_base" ]; then
         _zl_preserved=$((_zl_preserved + 1))
     else
@@ -464,6 +464,91 @@ for _base in allow.list deny.list umount.list umount_exclude.list umount.mode en
         esac
     fi
 done
+
+# v0.6.2-r3 T3：开箱即用默认值。仅首次安装或条目缺失时写入；已有用户配置绝不覆盖。
+_zl_seed_default_text() {
+    _dst="$1"
+    if [ -f "$_dst" ]; then
+        return 0
+    fi
+    mkdir -p "${_dst%/*}" 2>/dev/null
+    _tmp="$_dst.tmp.$$"
+    cat > "$_tmp" 2>/dev/null || return 0
+    chmod 0644 "$_tmp" 2>/dev/null
+    mv -f "$_tmp" "$_dst" 2>/dev/null || rm "$_tmp" 2>/dev/null || true
+    _zl_migrated=$((_zl_migrated + 1))
+}
+# v0.6.2-r4 P0-1：升级迁移时剔除存量 skip.list 中 r3 误写入的系统进程；保留用户自定义条目。
+_zl_prune_legacy_skip() {
+    _sf="$VAR_DIR/skip.list"
+    [ -f "$_sf" ] || return 0
+    _tmp="$_sf.tmp.$$"
+    : > "$_tmp" 2>/dev/null || return 0
+    _changed=0
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        case "$_line" in
+            com.android.systemui|com.android.phone|com.android.settings|com.android.bluetooth|com.android.nfc|com.android.se|com.android.shell|com.android.providers.media.module|uid:1053)
+                _changed=1 ;;
+            *) printf '%s\n' "$_line" >> "$_tmp" 2>/dev/null ;;
+        esac
+    done < "$_sf"
+    if [ "$_changed" = 1 ]; then
+        chmod 0644 "$_tmp" 2>/dev/null
+        mv -f "$_tmp" "$_sf" 2>/dev/null || rm "$_tmp" 2>/dev/null || true
+        _zl_migrated=$((_zl_migrated + 1))
+    else
+        rm "$_tmp" 2>/dev/null || true
+    fi
+}
+_zl_prune_legacy_skip
+# v0.6.2-r6 P0-3：升级首次安装时剔除旧版默认注入的 uid:1001（仅一次，后续手写保留）。
+_zl_prune_legacy_allow() {
+    _af="$VAR_DIR/allow.list"
+    _mf="$VAR_DIR/.r6_allow_seen"
+    [ -f "$_af" ] || return 0
+    [ -f "$_mf" ] && return 0
+    if grep -qx 'uid:1001' "$_af" 2>/dev/null; then
+        _tmp="$_af.tmp.$$"
+        if grep -vx 'uid:1001' "$_af" > "$_tmp" 2>/dev/null; then
+            chmod 0644 "$_tmp" 2>/dev/null
+            if mv -f "$_tmp" "$_af" 2>/dev/null; then
+                _zl_migrated=$((_zl_migrated + 1))
+            else
+                rm "$_tmp" 2>/dev/null
+            fi
+        else
+            rm "$_tmp" 2>/dev/null
+        fi
+    fi
+    : > "$_mf" 2>/dev/null
+    chmod 0644 "$_mf" 2>/dev/null
+}
+_zl_prune_legacy_allow
+_zl_seed_default_text "$VAR_DIR/skip.list" <<'EOF'
+# ZLoader-Vega 默认跳过注入名单（仅 WebView/Chrome 隔离沙箱子进程；可按需自定义）
+com.android.webview:sandboxed_process
+com.google.android.webview:sandboxed_process
+com.android.chrome:sandboxed_process
+EOF
+_zl_seed_default_text "$VAR_DIR/zygote_blacklist.list" <<'EOF'
+# 副 Zygote 默认跳过
+zygote_ocomp
+usap64
+usap32
+EOF
+_zl_seed_default_text "$VAR_DIR/umount.backend" <<'EOF'
+auto
+EOF
+if [ ! -f "$VAR_DIR/anon_mem.flag" ]; then
+    : > "$VAR_DIR/anon_mem.flag"
+    chmod 0644 "$VAR_DIR/anon_mem.flag" 2>/dev/null
+    _zl_migrated=$((_zl_migrated + 1))
+fi
+if [ ! -f "$VAR_DIR/anon_thirdparty.flag" ]; then
+    : > "$VAR_DIR/anon_thirdparty.flag"
+    chmod 0644 "$VAR_DIR/anon_thirdparty.flag" 2>/dev/null
+    _zl_migrated=$((_zl_migrated + 1))
+fi
 
 # 独立作用域：逐文件迁移，目标已存在时绝不覆盖。
 if [ -d "$OLD_CONFIG/scopes" ]; then

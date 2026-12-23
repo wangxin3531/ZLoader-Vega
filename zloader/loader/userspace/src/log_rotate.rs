@@ -108,7 +108,8 @@ fn rotate_one(path: &Path, policy: LogPolicy) -> std::io::Result<bool> {
 pub fn rotate_logs(vardir: &Path) -> std::io::Result<usize> {
     let policy = load_policy(vardir);
     let mut targets = vec![primary_log(vardir)];
-    for name in ["zloader.out", "inject.log", "seed.log"] {
+    // v0.6.2-114 P1-1：companion.log 高频日志同样纳入轮转与 max_kb 上限。
+    for name in ["companion.log", "zloader.out", "inject.log", "seed.log"] {
         targets.push(vardir.join(name));
     }
     let mut n = 0;
@@ -214,5 +215,21 @@ mod tests {
         assert_eq!(rotate_logs(&d).unwrap(), 1);
         assert_eq!(fs::metadata(&log).unwrap().len(), 0);
         assert_eq!(fs::metadata(d.join("inject.log.1")).unwrap().len() as usize, body.len());
+    }
+
+    #[test]
+    fn companion_log_is_included_in_rotation_targets() {
+        let d = tmpdir("companion");
+        fs::write(d.join("log_policy.conf"), "max_kb=128\nkeep_backup=0\n").unwrap();
+        let log = d.join("companion.log");
+        let mut body = String::new();
+        for i in 0..300 {
+            body.push_str(&format!("companion-{i:03} {}\n", "x".repeat(500)));
+        }
+        fs::write(&log, &body).unwrap();
+        assert_eq!(rotate_logs(&d).unwrap(), 1);
+        let out = fs::read_to_string(&log).unwrap();
+        assert_eq!(out.lines().count(), 120);
+        assert!(out.starts_with("companion-180"));
     }
 }

@@ -157,6 +157,19 @@ if [ "$1" = "--supervise" ]; then
             continue
         fi
 
+        # v0.6.2-114 R0-2：冷开机 zygote64 低 PID 只读快照独立于 boot_reloaded，
+        # 由 post-fs-data 清空标记；每轮开机只采样一次，已存在快照时不覆盖。
+        if [ ! -e "$VARDIR/cold_zygote.pid" ] && [ ! -e "$VARDIR/cold_zygote.done" ]; then
+            _czp=""
+            for _cz in $(pidof zygote64 2>/dev/null); do _czp=$_cz; break; done
+            case "$_czp" in ''|*[!0-9]*) _czp="" ;; esac
+            if [ -n "$_czp" ] && [ "$_czp" -lt 4000 ]; then
+                echo "$_czp" > "$VARDIR/cold_zygote.pid" 2>/dev/null
+                echo "$(date '+%m-%d %H:%M:%S') cold_zygote.pid=$_czp (zygote64 < 4000)" >> "$LOG"
+            fi
+            touch "$VARDIR/cold_zygote.done" 2>/dev/null || :
+        fi
+
         # 1) 开机完成后一次性热重载（post-fs-data 阶段第三方 App 的 UID 还没解析出来，
         #    那时同步等于白做；boot_reloaded 保证每次开机只做一次）
         if [ ! -e "$VARDIR/boot_reloaded" ]; then

@@ -719,6 +719,8 @@ fn scan_zygote_mountinfo(exclude_pid: i32) -> Option<String> {
 struct UmountWorker {
     sock: i32,
     child: Child,
+    /// P0-2：助手子进程初始化时缓存的隔离 mount namespace FD（由 SCM_RIGHTS 回传）。
+    cached_ns_fd: i32,
 }
 
 static UMOUNT_WORKER_SLOT: OnceLock<Mutex<Option<UmountWorker>>> = OnceLock::new();
@@ -792,6 +794,10 @@ fn create_worker_socketpair() -> Result<(i32, i32)> {
 fn terminate_worker(worker: &mut UmountWorker) {
     close_fd(worker.sock);
     worker.sock = -1;
+    if worker.cached_ns_fd >= 0 {
+        close_fd(worker.cached_ns_fd);
+        worker.cached_ns_fd = -1;
+    }
     // 先关父端 socket，让单线程助手在 recvmsg 上看到 EOF 自行退出；
     // 给 80ms 优雅窗口，超时才 SIGKILL，任何路径都必须 waitpid 收尸。
     let deadline = Instant::now() + UMOUNT_WORKER_SHUTDOWN_GRACE;
@@ -854,8 +860,28 @@ fn spawn_worker() -> Result<UmountWorker> {
     };
     // 子进程已经继承 child_sock；父端这份必须立刻关掉。
     close_fd(child_sock);
+    // P0-2：助手 init 已完成 cache_mount_namespace；仅非 SuSFS 路径通过
+    // SCM_RIGHTS 回传缓存 FD，SuSFS 接管时只收 1B 就绪 ack，不发生 FD 传输。
+    // 父进程自身绝不 unshare，只持有该 FD 供非 SuSFS 回退请求转发回助手。
+    let handshake: Result<i32> = if susfs_kernel_umount_available() {
+        let mut ack = [0u8; 1];
+        let n = unsafe { libc::recv(parent_sock, ack.as_mut_ptr() as *mut libc::c_void, 1, 0) };
+        if n == 1 { Ok(-1) } else { bail!("umount worker susfs-ready ack failed: n={n}") }
+    } else {
+        crate::ns_cache::recv_fd_scm_rights(parent_sock).map_err(anyhow::Error::from)
+    };
+    let cached_ns_fd = match handshake {
+        Ok(fd) => fd,
+        Err(err) => {
+            close_fd(parent_sock);
+            let mut child = child;
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("umount worker namespace handshake failed: {err}");
+        }
+    };
     set_worker_mode(UmountWorkerMode::Persistent);
-    Ok(UmountWorker { sock: parent_sock, child })
+    Ok(UmountWorker { sock: parent_sock, child, cached_ns_fd })
 }
 
 fn ensure_worker(slot: &mut Option<UmountWorker>) -> bool {
@@ -1120,14 +1146,170 @@ fn umount_in_current_namespace(baselines: &[MountBaseline]) -> (u32, usize, usiz
     (3, count, succeeded.min(count))
 }
 
+/// v0.6.2-r3 T1：全局卸载执行后端策略。
+///
+/// * `Auto`：内核存在 SuSFS 且未被强制用户态接管标志否决时走 `susfs`，否则回退
+///   `ns_cache_fallback`；
+/// * `ForceNsCache`：显式强制用户态 ns_cache 回退（内核即使编了 SuSFS 也不用）；
+/// * `SusfsOnly`：显式强制内核 SuSFS 路径（由真机运维确认策略已开启）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UmountBackendPolicy {
+    Auto,
+    ForceNsCache,
+    SusfsOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UmountBackend {
+    Susfs,
+    NsCacheFallback,
+}
+
+impl UmountBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Susfs => "susfs",
+            Self::NsCacheFallback => "ns_cache_fallback",
+        }
+    }
+}
+
+impl UmountBackendPolicy {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Some(Self::Auto),
+            "force_ns_cache" | "ns_cache" | "userns" => Some(Self::ForceNsCache),
+            "susfs_only" | "susfs" | "kernel" => Some(Self::SusfsOnly),
+            _ => None,
+        }
+    }
+
+}
+
+/// 纯策略协同判定：把“内核探测结果 + 用户配置 + 兼容环境变量”收口到唯一后端。
+///
+/// 关键修复：`Auto` 下仅探测到内核 SuSFS **不够**，只要显式强制用户态接管开关
+/// 打开（`force_user_state=true`）或策略是 `ForceNsCache`，就必须走用户态回退，
+/// 避免“内核编了 SuSFS 但未开启卸载策略”导致挂载点泄露。
+pub fn resolve_umount_backend(
+    policy: UmountBackendPolicy,
+    kernel_susfs_present: bool,
+    force_user_state: bool,
+) -> UmountBackend {
+    match policy {
+        UmountBackendPolicy::ForceNsCache => UmountBackend::NsCacheFallback,
+        UmountBackendPolicy::SusfsOnly => UmountBackend::Susfs,
+        UmountBackendPolicy::Auto => {
+            if kernel_susfs_present && !force_user_state {
+                UmountBackend::Susfs
+            } else {
+                UmountBackend::NsCacheFallback
+            }
+        }
+    }
+}
+
+fn read_umount_backend_policy() -> UmountBackendPolicy {
+    if let Ok(v) = std::env::var("ZLOADER_UMOUNT_BACKEND") {
+        if let Some(p) = UmountBackendPolicy::parse(&v) {
+            return p;
+        }
+    }
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(vd) = std::env::var_os("ZLOADER_VARDIR") {
+        candidates.push(std::path::PathBuf::from(vd).join("umount.backend"));
+    }
+    for p in [
+        "/data/adb/zloader-vector/umount.backend",
+        "/data/adb/zloader/umount.backend",
+        "/data/adb/modules/zloader_core/umount.backend",
+    ] {
+        candidates.push(std::path::PathBuf::from(p));
+    }
+    for p in candidates {
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            if let Some(policy) = UmountBackendPolicy::parse(&text) {
+                return policy;
+            }
+        }
+    }
+    // 兼容 r2 的旧环境变量：1/true/yes 视为 susfs_only，0/false/no 视为 force_ns_cache。
+    if let Ok(v) = std::env::var("ZLOADER_SUSFS_KERNEL_UMOUNT") {
+        let t = v.trim().to_ascii_lowercase();
+        if matches!(t.as_str(), "1" | "true" | "yes") {
+            return UmountBackendPolicy::SusfsOnly;
+        }
+        if matches!(t.as_str(), "0" | "false" | "no") {
+            return UmountBackendPolicy::ForceNsCache;
+        }
+    }
+    UmountBackendPolicy::Auto
+}
+
+/// 内核侧是否“声称”具备 SuSFS 能力（只做存在性探测，不替代策略判定）。
+fn susfs_kernel_present() -> bool {
+    if let Ok(ver) = std::fs::read_to_string("/proc/version") {
+        if ver.to_ascii_lowercase().contains("susfs") {
+            return true;
+        }
+    }
+    ["/sys/kernel/susfs", "/sys/module/susfs", "/proc/susfs"]
+        .iter()
+        .any(|p| std::path::Path::new(p).exists())
+}
+
+/// 检测是否配置了强制用户态接管策略（协同判定的一部分）。
+fn force_user_umount_backend() -> bool {
+    matches!(read_umount_backend_policy(), UmountBackendPolicy::ForceNsCache)
+}
+
+/// 当前生效卸载后端（策略协同判定后的唯一结果）。
+pub fn current_umount_backend() -> UmountBackend {
+    let policy = read_umount_backend_policy();
+    resolve_umount_backend(policy, susfs_kernel_present(), force_user_umount_backend())
+}
+
+/// 给 `--self-audit` 等只读诊断用的稳定标签：`susfs` / `ns_cache_fallback`。
+pub fn current_umount_backend_label() -> &'static str {
+    current_umount_backend().as_str()
+}
+
+/// P0-2 + T1：检测内核 SuSFS 卸载接管能力。必须经过策略协同判定：
+/// 内核存在 SuSFS 仅作为 `auto` 的前提，不再直接短路用户态回退。
+pub fn susfs_kernel_umount_available() -> bool {
+    current_umount_backend() == UmountBackend::Susfs
+}
+
 fn serve_umount_worker(ctrl_fd: i32, orig_mnt_ns: i32) -> i32 {
     loop {
+        // 仅非 SuSFS 回退时父进程才先发一条 SCM_RIGHTS（缓存的隔离 ns FD），
+        // 随后才是 72B 请求（含 pidfd）；SuSFS 接管时直接收请求，保持内核优先。
+        let use_user_ns_fallback = !susfs_kernel_umount_available();
+        let ns_fd = if use_user_ns_fallback {
+            match crate::ns_cache::recv_fd_scm_rights(ctrl_fd) {
+                Ok(fd) => Some(fd),
+                Err(_) => return 2,
+            }
+        } else {
+            None
+        };
         let (baselines, pidfd) = match recv_worker_request(ctrl_fd) {
             Ok(Some(value)) => value,
-            Ok(None) => return 0,
-            Err(_) => return 2,
+            Ok(None) => { if let Some(fd) = ns_fd { close_fd(fd); } return 0; }
+            Err(_) => { if let Some(fd) = ns_fd { close_fd(fd); } return 2; }
         };
         let started = Instant::now();
+        if let Some(fd) = ns_fd {
+            // 非 SuSFS 回退：setns 到助手 init 缓存的隔离 namespace 后再进目标 ns；
+            // 用后立即 close(ns_fd)，绝不泄漏到下一轮。
+            if unsafe { libc::setns(fd, libc::CLONE_NEWNS) } != 0 {
+                close_fd(fd);
+                close_fd(pidfd);
+                let _ = send_worker_reply(ctrl_fd, 2, 0, 0, started.elapsed().as_micros() as u64);
+                continue;
+            }
+            close_fd(fd);
+        }
         let entered = unsafe { libc::setns(pidfd, libc::CLONE_NEWNS) } == 0;
         close_fd(pidfd);
         let (outcome, attempted, succeeded) = if entered {
@@ -1162,6 +1344,29 @@ pub fn maybe_run_umount_worker() -> Option<i32> {
     }
     let orig_mnt_ns = open_orig_mount_namespace();
     if orig_mnt_ns < 0 {
+        close_fd(ctrl_fd);
+        return Some(UMOUNT_WORKER_ORIG_NS_FAILED);
+    }
+    // P0-2：只有本专用卸载 helper 子进程初始化时才 unshare + 缓存隔离 namespace；
+    // 主守护进程线程绝不调用 unshare(CLONE_NEWNS)。
+    let cached_ns_fd = match crate::ns_cache::cache_mount_namespace() {
+        Ok(fd) => fd,
+        Err(_) => {
+            close_fd(orig_mnt_ns);
+            close_fd(ctrl_fd);
+            return Some(UMOUNT_WORKER_ORIG_NS_FAILED);
+        }
+    };
+    let ready_sent = if susfs_kernel_umount_available() {
+        // SuSFS 内核接管优先：只回 1B ack，不传输/消费缓存 namespace FD。
+        let ack = [1u8];
+        let n = unsafe { libc::send(ctrl_fd, ack.as_ptr() as *const libc::c_void, 1, libc::MSG_NOSIGNAL) };
+        n == 1
+    } else {
+        crate::ns_cache::send_fd_scm_rights(ctrl_fd, cached_ns_fd).is_ok()
+    };
+    if !ready_sent {
+        close_fd(orig_mnt_ns);
         close_fd(ctrl_fd);
         return Some(UMOUNT_WORKER_ORIG_NS_FAILED);
     }
@@ -1235,6 +1440,17 @@ fn try_persistent_umount(pid: i32, baselines: &[MountBaseline]) -> Option<(Umoun
     }
     let worker = guard.as_mut()?;
     let started = Instant::now();
+    // P0-2：仅当目标未被 SuSFS 接管且需要用户态 namespace 隔离时，才经
+    // SCM_RIGHTS 把缓存 ns FD 转发给助手执行 setns；SuSFS 内核路径不传 FD。
+    // 发送失败按传输故障回退 fork。
+    if !susfs_kernel_umount_available()
+        && (worker.cached_ns_fd < 0
+            || crate::ns_cache::send_fd_scm_rights(worker.sock, worker.cached_ns_fd).is_err())
+    {
+        close_fd(pidfd);
+        fallback_to_fork(guard);
+        return None;
+    }
     let sent = send_worker_request(worker.sock, pidfd, baselines);
     close_fd(pidfd);
     if sent.is_err() {
@@ -2056,7 +2272,7 @@ mod property_tests {
         let (parent_sock, child_sock) = create_worker_socketpair().expect("socketpair");
         close_fd(child_sock); // 模拟助手异常退出：父端 socket 已断连。
         let child = Command::new("sleep").arg("2").spawn().expect("spawn fake worker");
-        let slot = Mutex::new(Some(UmountWorker { sock: parent_sock, child }));
+        let slot = Mutex::new(Some(UmountWorker { sock: parent_sock, child, cached_ns_fd: -1 }));
         {
             let guard = slot.lock().expect("slot");
             fallback_to_fork(guard);
@@ -2208,4 +2424,25 @@ mod prefilter_equivalence_tests {
             }
         }
     }
+
+    #[test]
+    fn t1_umount_backend_policy_matrix_never_misclassifies_susfs() {
+        use super::{resolve_umount_backend, UmountBackend, UmountBackendPolicy};
+        // auto：内核有 SuSFS 且无强制用户态标志 -> susfs
+        assert_eq!(resolve_umount_backend(UmountBackendPolicy::Auto, true, false), UmountBackend::Susfs);
+        // auto：内核无 SuSFS -> 用户态回退
+        assert_eq!(resolve_umount_backend(UmountBackendPolicy::Auto, false, false), UmountBackend::NsCacheFallback);
+        // auto：内核有 SuSFS 但强制用户态接管 -> 用户态回退（修复 r2 误判）
+        assert_eq!(resolve_umount_backend(UmountBackendPolicy::Auto, true, true), UmountBackend::NsCacheFallback);
+        // 显式开关优先
+        assert_eq!(resolve_umount_backend(UmountBackendPolicy::ForceNsCache, true, false), UmountBackend::NsCacheFallback);
+        assert_eq!(resolve_umount_backend(UmountBackendPolicy::SusfsOnly, false, false), UmountBackend::Susfs);
+        assert_eq!(UmountBackend::Susfs.as_str(), "susfs");
+        assert_eq!(UmountBackend::NsCacheFallback.as_str(), "ns_cache_fallback");
+        assert_eq!(UmountBackendPolicy::parse("AUTO"), Some(UmountBackendPolicy::Auto));
+        assert_eq!(UmountBackendPolicy::parse("force_ns_cache"), Some(UmountBackendPolicy::ForceNsCache));
+        assert_eq!(UmountBackendPolicy::parse("susfs_only"), Some(UmountBackendPolicy::SusfsOnly));
+        assert_eq!(UmountBackendPolicy::parse("bogus"), None);
+    }
+
 }

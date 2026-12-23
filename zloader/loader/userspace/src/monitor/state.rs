@@ -115,6 +115,34 @@ fn umount_permits() -> Arc<tokio::sync::Semaphore> {
 
 // v0.2.2 三端统一状态源（runtime_state，key=value）。
 static RUNTIME_MODE: OnceLock<String> = OnceLock::new();
+static KSU_PROTOCOL: OnceLock<String> = OnceLock::new();
+
+/// v0.6.2-r4 P0-3：在探测 / 记录协议前确保唯一状态目录已就绪。
+pub(crate) fn ensure_state_dir() -> &'static str {
+    let dir = state_dir();
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        log::warn!("[state] create_dir_all({dir}) failed: {e}");
+    }
+    dir
+}
+
+/// P0-1：记录启动期 KSU 协议探测结果与诊断行，落独立状态文件并进入 runtime_state。
+pub(crate) fn record_ksu_protocol(label: &str, diag: &str) {
+    let label = label.trim();
+    let label = if label.is_empty() { "unavailable" } else { label };
+    let diag = diag.trim().replace('\n', " ");
+    let diag = if diag.is_empty() { "unknown".to_string() } else { diag };
+    let _ = std::fs::create_dir_all(state_dir());
+    let _ = KSU_PROTOCOL.set(label.to_string());
+    write_atomic(
+        &format!("{}/ksu_protocol.state", state_dir()),
+        &format!("protocol={label}\ndiag={diag}\n"),
+    );
+}
+
+fn ksu_protocol_label() -> &'static str {
+    KSU_PROTOCOL.get().map(String::as_str).unwrap_or("unknown")
+}
 /// v0.3.5：本次启动探测到的内核 BTF 状态（1=ready，0=无 BTF/空文件/不可读）。
 static BTF_READY: AtomicBool = AtomicBool::new(false);
 static CIRCUIT_OPEN: AtomicBool = AtomicBool::new(false);
@@ -148,6 +176,7 @@ static INJECT_RING_POS: AtomicUsize = AtomicUsize::new(0);
 /// v0.5.6：零 ptrace 预检跳过的 Native Exec 进程数。
 static NATIVE_SKIP_COUNT: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(any(target_arch = "aarch64", test))]
 pub(crate) fn note_native_skip() {
     NATIVE_SKIP_COUNT.fetch_add(1, Ordering::Relaxed);
 }
@@ -212,40 +241,122 @@ fn policy_umount_code(mode: UmountMode) -> u8 {
     }
 }
 
-/// 当前内存策略快照（无 fd 或页损坏时返回安全默认值）。
-pub(crate) fn current_global_policy() -> common::memfd::SharedProcFlags {
+/// T4：当前完整共享策略快照（含作用域/卸载/跳过名单）；无 fd 时回退空策略。
+pub(crate) fn current_shared_policy() -> common::memfd::SharedPolicy {
     let fd = GLOBAL_POLICY_FD.load(Ordering::Acquire);
     if fd >= 0 {
-        if let Ok(flags) = common::memfd::map_shared_flags(fd) {
-            return flags;
+        if let Ok(p) = common::memfd::map_shared_policy(fd) {
+            return p;
         }
     }
-    common::memfd::SharedProcFlags::new(policy_umount_code(current_umount_mode()), false, cfg!(feature = "zld-debug"))
+    common::memfd::SharedPolicy {
+        flags: common::memfd::SharedProcFlags::new(
+            policy_umount_code(current_umount_mode()), false, cfg!(feature = "zld-debug"),
+        ),
+        ..Default::default()
+    }
 }
 
-/// 当前共享策略页 fd（-1 表示不可用）。
-pub(crate) fn global_policy_fd() -> RawFd {
-    GLOBAL_POLICY_FD.load(Ordering::Acquire)
+fn read_list_entries(path: &std::path::Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+            continue;
+        }
+        out.push(line.to_string());
+    }
+    out
+}
+
+/// T4：把活跃作用域（allow.list + 各模块 scopes/*.list）、umount_scope.list 与
+/// 跳过名单编译进只读共享策略页。目录扫描固定排序，保证同输入生成同页。
+pub(crate) fn collect_shared_policy(vardir: &str) -> common::memfd::SharedPolicy {
+    let root = std::path::Path::new(vardir);
+    let mut active: Vec<String> = read_list_entries(&root.join("allow.list"));
+    for p in [
+        "/data/adb/zloader/allow.list",
+        "/dev/zloader-lsposed/lsposed_uids.list",
+    ] {
+        if !root.join("allow.list").exists() && std::path::Path::new(p).exists() {
+            active.extend(read_list_entries(std::path::Path::new(p)));
+            break;
+        }
+    }
+    let scopes_dir = root.join("scopes");
+    if let Ok(rd) = std::fs::read_dir(&scopes_dir) {
+        let mut files: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+        files.sort();
+        for f in files {
+            if f.extension().and_then(|s| s.to_str()) == Some("list") {
+                active.extend(read_list_entries(&f));
+            }
+        }
+    }
+    // 过滤 deny.list 中的条目与重复项（保持确定性顺序）。
+    let denied: HashSet<String> = read_list_entries(&root.join(common::scope::DENY_LIST_NAME))
+        .into_iter().collect();
+    let mut active_dedup: Vec<String> = Vec::new();
+    for e in active {
+        if denied.contains(&e) { continue; }
+        if !active_dedup.contains(&e) { active_dedup.push(e); }
+    }
+
+    let mut umount = read_list_entries(&root.join("umount_scope.list"));
+    if umount.is_empty() {
+        umount = read_list_entries(std::path::Path::new("/data/adb/zloader/umount_scope.list"));
+    }
+    if umount.is_empty() {
+        // 兼容旧镜像名：umount_exclude.list 在主清单缺失时提供同等语义。
+        umount = read_list_entries(&root.join("umount_exclude.list"));
+    }
+    umount.sort();
+    umount.dedup();
+
+    let mut skip = read_list_entries(&root.join("skip.list"));
+    if skip.is_empty() {
+        skip = common::memfd::builtin_default_skip_entries();
+    }
+    // 副 Zygote 黑名单也并入共享跳过名单，派生侧一次查表即可。
+    for e in read_list_entries(&root.join("zygote_blacklist.list")) {
+        if !skip.contains(&e) { skip.push(e); }
+    }
+    skip.sort();
+    skip.dedup();
+
+    let use_uprobe = root.join("force_uprobe.flag").exists() || root.join("use_uprobe.flag").exists();
+    let debug_enabled = cfg!(feature = "zld-debug") || root.join("debug.visible.flag").exists();
+    let prev = GLOBAL_POLICY_SEQ.load(Ordering::Relaxed);
+    let seq = prev.wrapping_add(2) & !1;
+    let backend = crate::webui_json::umount_backend_from_dir(root);
+    let backend_code = match backend {
+        "force_ns_cache" => common::memfd::UMOUNT_BACKEND_FORCE_NS_CACHE,
+        "susfs_only" => common::memfd::UMOUNT_BACKEND_SUSFS_ONLY,
+        _ => common::memfd::UMOUNT_BACKEND_AUTO,
+    };
+    let anon_mem = root.join("anon_mem.flag").exists() || root.join("anon_thirdparty.flag").exists();
+    common::memfd::SharedPolicy {
+        flags: common::memfd::SharedProcFlags {
+            magic: common::memfd::PROC_FLAGS_MAGIC,
+            seq: seq.max(2),
+            umount_mode: policy_umount_code(current_umount_mode()),
+            use_uprobe: u8::from(use_uprobe),
+            debug_enabled: u8::from(debug_enabled),
+            _pad: 0,
+        },
+        umount_backend: backend_code,
+        anon_mem,
+        active_scopes: active_dedup,
+        umount_scopes: umount,
+        skip_entries: skip,
+    }
 }
 
 /// vega101 W1：创建新的空名 memfd 并封存，原子替换旧 fd（仅在启动/配置变更调用）。
 pub(crate) fn refresh_global_policy() {
-    let vardir = state_dir();
-    let use_uprobe = std::path::Path::new(&format!("{vardir}/force_uprobe.flag")).exists()
-        || std::path::Path::new(&format!("{vardir}/use_uprobe.flag")).exists();
-    let debug_enabled = cfg!(feature = "zld-debug")
-        || std::path::Path::new(&format!("{vardir}/debug.visible.flag")).exists();
-    let prev = GLOBAL_POLICY_SEQ.load(Ordering::Relaxed);
-    let seq = prev.wrapping_add(2) & !1;
-    let flags = common::memfd::SharedProcFlags {
-        magic: common::memfd::PROC_FLAGS_MAGIC,
-        seq: seq.max(2),
-        umount_mode: policy_umount_code(current_umount_mode()),
-        use_uprobe: u8::from(use_uprobe),
-        debug_enabled: u8::from(debug_enabled),
-        _pad: 0,
-    };
-    match common::memfd::create_sealed_flags(flags) {
+    let policy = collect_shared_policy(state_dir());
+    match common::memfd::create_sealed_policy(&policy) {
         Ok(owned) => {
             use std::os::fd::IntoRawFd;
             let new_fd = owned.into_raw_fd();
@@ -253,13 +364,19 @@ pub(crate) fn refresh_global_policy() {
             if old >= 0 && old != new_fd {
                 unsafe { libc::close(old) };
             }
-            GLOBAL_POLICY_SEQ.store(flags.seq, Ordering::Relaxed);
+            GLOBAL_POLICY_SEQ.store(policy.flags.seq, Ordering::Relaxed);
             common::memfd::set_policy_fd_env(new_fd);
         }
         Err(err) => {
             warn!("global policy memfd create failed: {err}");
         }
     }
+}
+
+/// T4：派生注入决策面直接查当前 sealed 页，命中 skip.list 则不注入。
+pub(crate) fn should_skip_process_by_policy(pkg: &str, process_name: &str, uid: i32, is_server: bool) -> bool {
+    let p = current_shared_policy();
+    common::memfd::policy_should_skip(&p, pkg, process_name, uid, is_server)
 }
 
 /// 启动时初始化共享策略页；无文件、零 IPC，后续变更仅原子换 fd。
@@ -474,13 +591,14 @@ fn runtime_state_body(
     origin: &str, native_skip: u64,
 ) -> String {
     let runtime_ver = runtime_version_label();
+    let ksu_protocol = ksu_protocol_label();
     // Debug 版保留微秒级六段分段计时；普通版不输出逐段遥测行，避免冗余。
     #[cfg(feature = "zld-debug")]
     let seg_line = format!("{}\n", crate::monitor::inject_seg_line());
     #[cfg(not(feature = "zld-debug"))]
     let seg_line = String::new();
     format!(
-        "version={runtime_ver}\nmode={mode}\nloader_mode={loader_mode}\nbtf={}\npage_size={}\ncircuit_open={}\nscope_count={scope_count}\nzn_modules={zn_modules}\n{}crash_count={crash_count}\nlifecycle={lifecycle}\nnested_zygote_skipped={nested_zygote_skipped}\nreload_count={reload_count}\numount_mode={umount_mode}\numount_scope={umount_scope}\numount_exclude_scope={umount_exclude_scope}\numount_checked={umount_checked}\numount_ok={umount_ok}\numount_worker={umount_worker}\numount_avg_us={umount_avg_us}\ninject_avg_us={inject_avg_us}\ninject_samples={inject_samples}\ninject_p50_us={inject_p50_us}\ninject_p95_us={inject_p95_us}\ninject_p99_us={inject_p99_us}\nquarantined_count={quarantined}\n{}uid1000_skip={}\norigin={origin}\nnative_skip={native_skip}\ndaemon_pid={}\npid_hide={}\nupdated_at={}\n",
+        "version={runtime_ver}\nmode={mode}\nksu_protocol={ksu_protocol}\nloader_mode={loader_mode}\nbtf={}\npage_size={}\ncircuit_open={}\nscope_count={scope_count}\nzn_modules={zn_modules}\n{}crash_count={crash_count}\nlifecycle={lifecycle}\nnested_zygote_skipped={nested_zygote_skipped}\nreload_count={reload_count}\numount_mode={umount_mode}\numount_scope={umount_scope}\numount_exclude_scope={umount_exclude_scope}\numount_checked={umount_checked}\numount_ok={umount_ok}\numount_worker={umount_worker}\numount_avg_us={umount_avg_us}\ninject_avg_us={inject_avg_us}\ninject_samples={inject_samples}\ninject_p50_us={inject_p50_us}\ninject_p95_us={inject_p95_us}\ninject_p99_us={inject_p99_us}\nquarantined_count={quarantined}\n{}uid1000_skip={}\norigin={origin}\nnative_skip={native_skip}\ndaemon_pid={}\npid_hide={}\nupdated_at={}\n",
         if btf { 1 } else { 0 }, runtime_page_size(), if circuit { 1 } else { 0 }, telem_line(),
         seg_line, crate::monitor::uid1000_skip_count(),
         std::process::id(), crate::pid_hide::status_label(), unix_epoch()

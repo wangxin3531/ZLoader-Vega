@@ -49,6 +49,41 @@ pub(crate) fn open_payload(path: &str) -> Result<OwnedFd> {
 struct LoadedModule {
     desc: ModuleDescriptor,
     module: Pin<Box<ZygiskModule>>,
+    /// T5：加载后 entry/pre 失败即标记，post 回调与成功上报立即跳过，不阻断其他模块。
+    failed: bool,
+    fail_reason: Option<String>,
+}
+
+/// T5：确定性模块优先级——核心隐蔽/HMA → TEE → FuseHide → 通用模块。
+pub(crate) fn module_priority(desc: &ModuleDescriptor) -> u8 {
+    if desc.is_primary() {
+        return 0;
+    }
+    let key = format!("{} {}", desc.module_id, desc.nice_name).to_ascii_lowercase();
+    if key.contains("hma") || key.contains("hide") && (key.contains("app") || key.contains("my"))
+        || key.contains("lsposed") || key.contains("vector")
+    {
+        return 0;
+    }
+    if key.contains("tee") || key.contains("trust") || key.contains("keymint")
+        || key.contains("keystore") || key.contains("omk")
+    {
+        return 1;
+    }
+    if key.contains("fusehide") || key.contains("fuse") {
+        return 2;
+    }
+    3
+}
+
+/// T5：确定性加载排序（优先级相同时按 module_id 字典序，稳定可复现）。
+pub(crate) fn order_module_descriptors(mut descs: Vec<ModuleDescriptor>) -> Vec<ModuleDescriptor> {
+    descs.sort_by(|a, b| {
+        module_priority(a)
+            .cmp(&module_priority(b))
+            .then_with(|| a.module_id.cmp(&b.module_id))
+    });
+    descs
 }
 
 /// `AfterSpecialize` 五步的固定顺序（W2.4：严禁颠倒）。
@@ -105,10 +140,9 @@ impl ZygiskContext {
         let mut ok = 0usize;
         let mut failed = 0usize;
 
-        // 主载荷恒在 index 0：Zygisk 语义里它必须第一个拿到 entry，先注册 serial 服务。
-        let mut ordered: Vec<ModuleDescriptor> = Vec::with_capacity(descs.len());
-        ordered.extend(descs.iter().filter(|d| d.is_primary()).cloned());
-        ordered.extend(descs.iter().filter(|d| !d.is_primary()).cloned());
+        // T5：确定性优先级排序（核心隐蔽/HMA → TEE → FuseHide → 通用模块），
+        // 主载荷仍恒为 index 0。
+        let ordered = order_module_descriptors(descs);
 
         for desc in ordered {
             let res: Result<Pin<Box<ZygiskModule>>> = (|| {
@@ -118,12 +152,12 @@ impl ZygiskContext {
             match res {
                 Ok(module) => {
                     if desc.is_primary() {
-                        self.modules.insert(0, LoadedModule { desc: desc.clone(), module });
+                        self.modules.insert(0, LoadedModule { desc: desc.clone(), module, failed: false, fail_reason: None });
                         self.primary_loaded = true;
                         trace_api(&format!("mod[{}]: dlopen ok (primary, index=0)", desc.module_id));
                     } else {
                         trace_api(&format!("mod[{}]: dlopen ok (index={ok})", desc.module_id));
-                        self.modules.push(LoadedModule { desc: desc.clone(), module });
+                        self.modules.push(LoadedModule { desc: desc.clone(), module, failed: false, fail_reason: None });
                     }
                     ok += 1;
                 }
@@ -276,10 +310,13 @@ impl ApiBridge for ZygiskCompat {
             }));
             if entry_res.is_err() {
                 trace_api(&format!("mod[{mid}]: entry PANIC (isolated)"));
+                lock.modules[i].failed = true;
+                lock.modules[i].fail_reason = Some("entry panic (isolated)".to_string());
                 continue;
             }
             trace_api(&format!("mod[{mid}]: entry ok"));
 
+            let has_module = lock.modules[i].module.is_registered();
             let cb_res = catch_unwind(AssertUnwindSafe(|| {
                 abi::with_current_ctx(ctx_ptr, || {
                     if is_server {
@@ -296,8 +333,22 @@ impl ApiBridge for ZygiskCompat {
                 })
             }));
             match cb_res {
-                Err(_) => trace_api(&format!("mod[{mid}]: pre callback PANIC (isolated)")),
-                Ok(false) => trace_api(&format!("mod[{mid}]: 未 registerModule，跳过回调")),
+                Err(_) => {
+                    trace_api(&format!("mod[{mid}]: pre callback PANIC (isolated)"));
+                    lock.modules[i].failed = true;
+                    lock.modules[i].fail_reason = Some("preAppSpecialize panic (isolated)".to_string());
+                }
+                Ok(false) if !has_module => trace_api(&format!("mod[{mid}]: 未 registerModule，跳过回调")),
+                Ok(false) if is_server => {
+                    trace_api(&format!("mod[{mid}]: prss FAILED reason=returned_false"));
+                    lock.modules[i].failed = true;
+                    lock.modules[i].fail_reason = Some("prss failed: returned_false".to_string());
+                }
+                Ok(false) => {
+                    trace_api(&format!("mod[{mid}]: pras FAILED reason=returned_false"));
+                    lock.modules[i].failed = true;
+                    lock.modules[i].fail_reason = Some("pras failed: returned_false".to_string());
+                }
                 Ok(true) if is_server => trace_api(&format!("mod[{mid}]: prss ok")),
                 Ok(true) => trace_api(&format!("mod[{mid}]: pras ok")),
             }
@@ -368,9 +419,13 @@ impl ApiBridge for ZygiskCompat {
         let is_server = args_ref.is_system_server();
         let n = lock.modules.len();
 
-        // ① 所有 post*Specialize（单模块 catch_unwind 隔离）。
+        // ① 所有 post*Specialize（单模块 catch_unwind 隔离；pre 已失败模块立即跳过）。
         for i in 0..n {
             let mid = lock.modules[i].desc.module_id.clone();
+            if lock.modules[i].failed {
+                trace_api(&format!("after_specialize: skip post for failed mod[{mid}]"));
+                continue;
+            }
             let ctx_ptr = lock.modules[i].module.ctx_ptr();
             let res = catch_unwind(AssertUnwindSafe(|| {
                 abi::with_current_ctx(ctx_ptr, || {
@@ -389,6 +444,8 @@ impl ApiBridge for ZygiskCompat {
             }));
             if res.is_err() {
                 trace_api(&format!("after_specialize: mod[{mid}] post PANIC (isolated)"));
+                lock.modules[i].failed = true;
+                lock.modules[i].fail_reason = Some("postAppSpecialize panic (isolated)".to_string());
             }
         }
         trace_api(&format!("after_specialize: ① dispatched {n} post callback(s)"));
@@ -421,31 +478,43 @@ impl ApiBridge for ZygiskCompat {
             crate::anon::anonymize_third_party();
         }
 
-        // ③ 逐模块上报最终状态。
+        // ③ 逐模块上报最终状态（失败模块归因 reasonKind/signal/hits 由 WebUI 解析）。
+        let mut failed_statuses: Vec<ModuleRuntimeStatus> = Vec::new();
         for m in lock.modules.iter() {
-            let state = if m.module.is_loaded() {
-                ModuleRuntimeState::LoadedResident
+            let (state, reason) = if m.failed {
+                (ModuleRuntimeState::LoadFailed, m.fail_reason.clone().or_else(|| Some("module callback failed".to_string())))
+            } else if m.module.is_loaded() {
+                (ModuleRuntimeState::LoadedResident, None)
             } else {
-                ModuleRuntimeState::LoadedAndSelfUnloaded
+                (ModuleRuntimeState::LoadedAndSelfUnloaded, None)
             };
-            backend::backend().report_module_status(&ModuleRuntimeStatus {
+            let status = ModuleRuntimeStatus {
                 module_id: m.desc.module_id.clone(),
                 nice_name: m.desc.nice_name.clone(),
                 state,
-                reason: None,
-            });
+                reason,
+            };
+            if m.failed {
+                failed_statuses.push(status);
+            } else {
+                backend::backend().report_module_status(&status);
+            }
+        }
+        // 避免在不可变借用期间再次借用 lock 的字段：失败状态在循环后统一上报。
+        for status in failed_statuses {
+            backend::backend().report_module_status(&status);
         }
 
-        // ④ 封口 + 关闭模板 fd（system_server 与普通 App 都必须执行）。
-        seal_and_cleanup(lock);
-
-        // ④.5 vega101 W2：postAppSpecialize 返回前净化内部环境变量并关闭泄漏的 memfd。
+        // ④ T4 有序清场：先清除全部内部注入环境变量，再精确关闭非豁免
+        // 临时控制 fd 与空名 memfd，最后封口控制通道并关闭模板 fd。
         sanitize_process_env_core();
         let exempt_now = collect_exempted_fds(lock);
-        let closed = close_leaked_internal_fds(&exempt_now);
+        let control_now = backend::backend().control_fd();
+        let closed = close_leaked_internal_fds_with_control(&exempt_now, &[control_now]);
         if closed > 0 {
             trace_api(&format!("after_specialize: sanitized {closed} leaked internal fd(s)"));
         }
+        seal_and_cleanup(lock);
 
         // ⑤ 桥接库自卸载决策（纯计划已在 ② 前算好，这里只消费）。
         let can_unload = plan.self_unload;
@@ -466,13 +535,38 @@ fn seal_and_cleanup(lock: &mut ZygiskContext) {
     trace_api("after_specialize: ④ sealed + templates closed");
 }
 
-/// vega101 W2：纯判定——std fd 与模块 exempt_fds 永不被清理。
+/// vega101 W2 + T4：纯判定——std fd(0/1/2) 与模块 exempt_fds 永不被清理；
+/// 未豁免的空名 memfd（含映射后关闭路径 `/memfd: (deleted)` 与裸 `/memfd: `）必须关闭。
 pub fn is_internal_fd_cleanup_candidate(fd: i32, exempt: &[i32], link_target: &str) -> bool {
-    fd > 2 && !exempt.contains(&fd) && link_target == "/memfd: (deleted)"
+    fd > 2
+        && !exempt.contains(&fd)
+        && (link_target == "/memfd: (deleted)" || link_target.starts_with("/memfd: "))
 }
 
-/// vega101 W2：清除内部环境变量（与宿主 lib.rs 的 sanitize_process_env 同口径）。
+/// T4：临时控制 fd 候选判定（非 0/1/2、非豁免、确实在内部控制 fd 表内）。
+pub fn is_temp_control_fd_candidate(fd: i32, exempt: &[i32], control_fds: &[i32]) -> bool {
+    fd > 2 && !exempt.contains(&fd) && control_fds.contains(&fd)
+}
+
+/// T4：内部注入环境变量判定——全部 ZLOADER_* / ZLB_* 前缀与 TMP_PATH。
+pub fn is_internal_env_key(key: &str) -> bool {
+    key == "TMP_PATH"
+        || key.starts_with("ZLOADER_")
+        || key.starts_with("ZLB_")
+}
+
+/// v0.6.2-r3 T4：清除全部内部注入环境变量（替代固定四项列表）。
 pub fn sanitize_process_env_core() {
+    let keys: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .filter(|k| is_internal_env_key(k))
+        .collect();
+    for k in keys {
+        if let Ok(c) = std::ffi::CString::new(k) {
+            unsafe { libc::unsetenv(c.as_ptr()) };
+        }
+    }
+    // 显式兜底四项，确保即便枚举异常也被清除。
     for k in ["ZLOADER_VARDIR", "ZLOADER_MODDIR", "ZLOADER_LSPDIR", "TMP_PATH"] {
         if let Ok(c) = std::ffi::CString::new(k) {
             unsafe { libc::unsetenv(c.as_ptr()) };
@@ -480,8 +574,8 @@ pub fn sanitize_process_env_core() {
     }
 }
 
-/// 关闭 /proc/self/fd 中未豁免的空名 memfd（映射已建立，关闭 fd 不影响已映射页）。
-pub fn close_leaked_internal_fds(exempt: &[i32]) -> usize {
+/// 关闭 /proc/self/fd 中未豁免的空名 memfd 与残留临时控制 fd。
+pub fn close_leaked_internal_fds_with_control(exempt: &[i32], control_fds: &[i32]) -> usize {
     let mut closed = 0;
     let Ok(rd) = std::fs::read_dir("/proc/self/fd") else { return 0 };
     for ent in rd.flatten() {
@@ -490,7 +584,9 @@ pub fn close_leaked_internal_fds(exempt: &[i32]) -> usize {
             .ok()
             .and_then(|p| p.to_str().map(str::to_string))
             .unwrap_or_default();
-        if is_internal_fd_cleanup_candidate(fd, exempt, &link) {
+        let close_it = is_internal_fd_cleanup_candidate(fd, exempt, &link)
+            || is_temp_control_fd_candidate(fd, exempt, control_fds);
+        if close_it {
             if unsafe { libc::close(fd) } == 0 {
                 closed += 1;
             }
@@ -499,22 +595,34 @@ pub fn close_leaked_internal_fds(exempt: &[i32]) -> usize {
     closed
 }
 
-/// 收集所有模块登记的豁免 fd（去重、保序）。
-pub(crate) fn collect_exempted_fds(lock: &ZygiskContext) -> Vec<i32> {
+pub fn close_leaked_internal_fds(exempt: &[i32]) -> usize {
+    close_leaked_internal_fds_with_control(exempt, &[])
+}
+
+/// T5：多模块 exemptFd 集合并集（去重、保插入序），后加载模块绝不覆盖前序模块。
+pub fn merge_exempted_fds_sets(sets: &[Vec<i32>]) -> Vec<i32> {
     let mut out: Vec<i32> = Vec::new();
-    for m in lock.modules.iter() {
-        for fd in m.module.exempted_fds() {
-            if !out.contains(&fd) {
-                out.push(fd);
+    for set in sets {
+        for fd in set {
+            if !out.contains(fd) {
+                out.push(*fd);
             }
         }
     }
     out
 }
 
+/// 收集所有模块登记的豁免 fd（集合并集，去重、保序）。
+pub(crate) fn collect_exempted_fds(lock: &ZygiskContext) -> Vec<i32> {
+    let sets: Vec<Vec<i32>> = lock.modules.iter().map(|m| m.module.exempted_fds()).collect();
+    merge_exempted_fds_sets(&sets)
+}
+
 /// 真实 pre-fork 链路的合并入口（XLoader M4 调用）。
 ///
 /// Vega 的合成参数模式传 `(null, null)`：只记录不改写。返回 `true` 表示槽位已改写。
+// FFI 入口由 XLoader 的真实 pre-fork 链路调用，空指针在函数体内已检查。
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn before_specialize(env: *mut jni_sys::JNIEnv, slot: *mut jintArray) -> bool {
     if env.is_null() || slot.is_null() {
         return false;
@@ -668,6 +776,80 @@ mod tests {
         super::sanitize_process_env_core();
         assert!(std::env::var_os("ZLOADER_MODDIR").is_none());
         if let Some(v) = old { unsafe { std::env::set_var("ZLOADER_MODDIR", v) }; }
+    }
+
+
+    #[test]
+    fn r4_lsposed_manager_exempt_fd_and_companion_socket_survive_cleanup() {
+        // LSPosed 独立管理器（org.lsposed.manager）在 postAppSpecialize 清场时：
+        // 1) 模块登记的 exemptFd（非控制通道）永不被空名 memfd 清理误关；
+        // 2) Companion socketpair（/socket:[...]）既非空名 memfd 也非内部控制 fd，绝不被清场关闭；
+        // 3) 内部控制通道即使没登记 exemptFd 也只会按 control_fds 精确关闭，不波及 socketpair。
+        assert!(!is_internal_fd_cleanup_candidate(7, &[], "/socket:[12345]"));
+        assert!(!is_internal_fd_cleanup_candidate(8, &[8], "/memfd: (deleted)"));
+        assert!(is_internal_fd_cleanup_candidate(8, &[], "/memfd: (deleted)"));
+        assert!(is_internal_fd_cleanup_candidate(8, &[], "/memfd: "));
+        assert!(!is_temp_control_fd_candidate(9, &[9], &[9]));
+        assert!(is_temp_control_fd_candidate(9, &[], &[9]));
+        let src = include_str!("abi.rs");
+        assert!(src.contains("if ctrl_fd >= 0 && fd == ctrl_fd") && src.contains("硬拒绝"));
+    }
+
+    #[test]
+    fn t4_ordered_cleanup_env_and_fd_guards() {
+        assert!(is_internal_env_key("ZLOADER_POLICY_FD"));
+        assert!(is_internal_env_key("ZLOADER_VARDIR"));
+        assert!(is_internal_env_key("ZLB_BOOT_CFG"));
+        assert!(is_internal_env_key("TMP_PATH"));
+        assert!(!is_internal_env_key("PATH"));
+        assert!(is_internal_fd_cleanup_candidate(7, &[], "/memfd: (deleted)"));
+        assert!(is_internal_fd_cleanup_candidate(7, &[], "/memfd: "));
+        assert!(!is_internal_fd_cleanup_candidate(7, &[7], "/memfd: (deleted)"));
+        assert!(!is_internal_fd_cleanup_candidate(0, &[], "/memfd: (deleted)"));
+        assert!(!is_internal_fd_cleanup_candidate(2, &[], "/memfd: (deleted)"));
+        assert!(!is_internal_fd_cleanup_candidate(7, &[], "/memfd:jit-cache (deleted)"));
+        assert!(is_temp_control_fd_candidate(9, &[], &[9]));
+        assert!(!is_temp_control_fd_candidate(9, &[9], &[9]));
+        let src = include_str!("elf_loader/handle.rs");
+        let p1 = src.find("cleanup_module_atexit(dso)").expect("atexit");
+        let p2 = src.find("deregister_private_eh_frame(base)").expect("deregister");
+        let p3 = src.find("libc::PROT_NONE").expect("prot_none");
+        let p4 = src.find("libc::munmap").expect("munmap");
+        assert!(p1 < p2 && p2 < p3 && p3 < p4, "unload 顺序必须是 atexit→注销→PROT_NONE→munmap");
+    }
+
+
+    #[test]
+    fn t5_deterministic_module_order_and_exempt_fd_union() {
+        let mk = |id: &str, nice: &str, flags: u32| ModuleDescriptor {
+            module_id: id.to_string(),
+            nice_name: nice.to_string(),
+            so_path: String::new(),
+            flags,
+            arch: crate::backend::TargetArch::current(),
+            abi: crate::backend::ModuleAbiKind::StandardV1ToV5,
+            elf_memfd: -1,
+            module_dir_fd: -1,
+        };
+        let descs = vec![
+            mk("zygisk_generic", "Generic", 0),
+            mk("zygisk_fusehide", "FuseHide", 0),
+            mk("oh_my_keymint", "Oh My Keymint TEE", 0),
+            mk("HMA-OSS", "HMA OSS", 0),
+            mk("LSPosed", "LSPosed", crate::backend::MOD_FLAG_PRIMARY),
+        ];
+        let ordered = order_module_descriptors(descs);
+        let ids: Vec<&str> = ordered.iter().map(|d| d.module_id.as_str()).collect();
+        assert_eq!(ids[0], "HMA-OSS");
+        assert_eq!(ids[1], "LSPosed");
+        assert_eq!(ids[2], "oh_my_keymint");
+        assert_eq!(ids[3], "zygisk_fusehide");
+        assert_eq!(ids[4], "zygisk_generic");
+        // 稳定：重复排序结果完全一致。
+        let again = order_module_descriptors(ordered.clone());
+        assert_eq!(ordered.iter().map(|d| &d.module_id).collect::<Vec<_>>(),
+                   again.iter().map(|d| &d.module_id).collect::<Vec<_>>());
+        assert_eq!(merge_exempted_fds_sets(&[vec![7, 9], vec![9, 11], vec![3]]), vec![7, 9, 11, 3]);
     }
 
 }

@@ -13,11 +13,10 @@
 ///
 /// 判断用 cmdline 而不是 comm：Android 12+ 的 zygote 主线程名字会被 ART 改成 "main"，
 /// /proc/<pid>/comm 读出来是 main（2026-11-09 RMX5060 实测），cmdline 才是 zygote64。
-/// 状态目录：阶段 1 模块用 zloader-probe，阶段 2 用 zloader-vector。
-/// 之前把 allow.list / seed.log 路径写死成 zloader-probe，
-/// 导致阶段 2 的白名单根本没被读到（uid 集合空 → 一个进程都不注入）。
+/// v0.6.2-r4 P0-3：状态目录唯一来源与 `--self-audit` / `webui_json` 对齐：
+/// 优先 `ZLOADER_VARDIR`，未设置时固定 `/data/adb/zloader-vector`；
+/// 不再因目录存在性在 vector/probe 之间漂移导致 ksu_protocol.state 写偏。
 pub(crate) fn state_dir() -> &'static str {
-    // v0.2.1：优先 ZLOADER_VARDIR（临时 Root / 独立目录），未设置时再按老路径探测。
     static DIR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
         if let Ok(v) = env::var("ZLOADER_VARDIR") {
@@ -26,13 +25,7 @@ pub(crate) fn state_dir() -> &'static str {
                 return t.to_string();
             }
         }
-        const CANDIDATES: [&str; 2] = ["/data/adb/zloader-vector", "/data/adb/zloader-probe"];
-        for d in CANDIDATES {
-            if std::path::Path::new(d).exists() {
-                return d.to_string();
-            }
-        }
-        CANDIDATES[1].to_string()
+        "/data/adb/zloader-vector".to_string()
     })
     .as_str()
 }
@@ -260,7 +253,7 @@ fn packages_from_fuckgetpriority() -> Vec<String> {
 /// 于是 `hmah_backup`、`oh_my_keymint_test`、`fake_fusehide` 这类完全无关的模块名
 /// 也会命中，把 uid:1000 或第三方目标拉进作用域 —— 一个只为测试留下的模块名就能
 /// 悄悄扩大注入面。现在只认下面这几张别名表里的**完整 ID**，新增别名只能往表里加全名。
-const FUSEHIDE_IDS: [&str; 2] = ["fusehide", "zygisk_fusehide"];
+const FUSEHIDE_IDS: [&str; 3] = ["fusehide", "zygisk_fusehide", "zaldsu_fusehide"];
 const KEYMINT_IDS: [&str; 3] = ["oh_my_keymint", "oh-my-keymint", "keymint"];
 const HMA_IDS: [&str; 4] = ["hmah", "hmah_oss", "hma_oss", "hma_oss_zygisk"];
 const FUCKGETPRIORITY_IDS: [&str; 3] = ["fuckgetpriority", "fuckgetpriority_zygisk", "fuck_get_priority"];
@@ -764,19 +757,29 @@ pub(crate) fn umount_exclude_scope_count() -> usize {
 }
 
 /// v0.6.0-R2：注入窗口分段计时槽位（微秒）。
+#[cfg(any(target_arch = "aarch64", feature = "zld-debug", test))]
 pub(crate) const SEG_STOP: usize = 0;
+#[cfg(any(target_arch = "aarch64", feature = "zld-debug", test))]
 pub(crate) const SEG_SPEC: usize = 1;
+#[cfg(any(target_arch = "aarch64", feature = "zld-debug", test))]
 pub(crate) const SEG_ELF: usize = 2;
+#[cfg(any(target_arch = "aarch64", feature = "zld-debug", test))]
 pub(crate) const SEG_BOOT: usize = 3;
+#[cfg(any(target_arch = "aarch64", feature = "zld-debug", test))]
 pub(crate) const SEG_TRACE: usize = 4;
+#[cfg(any(target_arch = "aarch64", feature = "zld-debug", test))]
 pub(crate) const SEG_UMOUNT: usize = 5;
+#[cfg(any(target_arch = "aarch64", feature = "zld-debug", test))]
 const SEG_COUNT: usize = 6;
+#[cfg(any(feature = "zld-debug", test))]
 const SEG_LABELS: [&str; SEG_COUNT] = ["stop", "spec", "elf", "boot", "trace", "umount"];
 
+#[cfg(any(target_arch = "aarch64", feature = "zld-debug", test))]
 static SEG_TOTAL_US: [AtomicU64; SEG_COUNT] = [
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
 ];
+#[cfg(any(target_arch = "aarch64", feature = "zld-debug", test))]
 static SEG_SAMPLES: [AtomicU64; SEG_COUNT] = [
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
@@ -785,6 +788,7 @@ static SEG_SAMPLES: [AtomicU64; SEG_COUNT] = [
 static UID1000_SKIP: AtomicU64 = AtomicU64::new(0);
 
 /// 记一段注入子阶段耗时。`seg` 越界直接忽略，绝不 panic。
+#[cfg(any(target_arch = "aarch64", test))]
 pub(crate) fn note_inject_seg(seg: usize, elapsed_us: u64) {
     if seg >= SEG_COUNT {
         return;
@@ -794,6 +798,7 @@ pub(crate) fn note_inject_seg(seg: usize, elapsed_us: u64) {
 }
 
 /// `inject_seg_us=stop=..,spec=..,elf=..,boot=..,trace=..,umount=..`（各自均值）。
+#[cfg(any(feature = "zld-debug", test))]
 pub(crate) fn inject_seg_line() -> String {
     let mut out = String::from("inject_seg_us=");
     for i in 0..SEG_COUNT {
@@ -809,6 +814,7 @@ pub(crate) fn inject_seg_line() -> String {
     out
 }
 
+#[cfg(any(target_arch = "aarch64", test))]
 pub(crate) fn note_uid1000_skip() {
     UID1000_SKIP.fetch_add(1, Ordering::Relaxed);
 }
@@ -867,11 +873,6 @@ pub(crate) fn inject_percentiles3_us() -> (usize, u64, u64, u64) {
     let p95 = buf[rank(95)];
     let p99 = buf[rank(99)];
     (n, p50, p95, p99)
-}
-
-pub(crate) fn inject_percentiles_us() -> (usize, u64, u64) {
-    let (n, p50, p95, _) = inject_percentiles3_us();
-    (n, p50, p95)
 }
 
 pub(crate) fn inject_avg_us() -> u64 {
@@ -939,5 +940,7 @@ pub(crate) fn refresh_umount_manifest() -> usize {
     } else {
         debug!("umount_exclude.list: excluded=0");
     }
+    // T4：卸载作用域变化后重新编译共享策略页并原子换 fd。
+    refresh_global_policy();
     n
 }

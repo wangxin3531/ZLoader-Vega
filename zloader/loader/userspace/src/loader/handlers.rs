@@ -1,16 +1,4 @@
 
-/// vega101 W2：进入目标 App 前的 FD 清理计划（纯函数）。
-/// stdin/stdout/stderr 与模块显式列入 `exempt_fds` 的 FD 必须保留；
-/// 其余内部临时 FD（例如未及时 close 的 memfd）一律列入关闭列表。
-/// 生产路径中 companion 控制通道由 after_specialize 封口关闭，memfd 在映射后立即 close。
-pub fn planned_internal_fds_to_close(open_internal: &[i32], exempt_fds: &[i32]) -> Vec<i32> {
-    open_internal
-        .iter()
-        .copied()
-        .filter(|fd| *fd > 2 && !exempt_fds.contains(fd))
-        .collect()
-}
-
 // 禁止在注入窗口读取目标进程 /proc/<pid>/ns/*：首次 lookup 会触发
 // proc_ns_instantiate()/proc_pid_make_inode() 提前实例化并写入 i_ctime。
 
@@ -21,6 +9,7 @@ pub fn planned_internal_fds_to_close(open_internal: &[i32], exempt_fds: &[i32]) 
 /// * **共享 `uid=1000` 的非 server 进程**必须被包名显式点名，否则一律不要 ——
 ///   否则 `com.oplus.healthservice` 这类服务每次启动都会走完整 ptrace +
 ///   私有 ELF 加载，下发的却是空载荷（RMX5060 实测一半以上注入都是这种）。
+#[cfg(any(target_arch = "aarch64", test))]
 fn wants_payload(uid: u32, is_server: bool, lsposed_uid: bool, pkg_explicitly_scoped: bool) -> bool {
     if is_server {
         return true;
@@ -80,6 +69,14 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
     }
 
     let (pkg, datadir, seinfo, is_server) = resolve_tp_target(pid, uid);
+
+    // T3/T4：默认/自定义跳过名单（共享策略页零 IPC 查表）命中时不注入。
+    if crate::monitor::should_skip_process_by_policy(&pkg, &pkg, uid as i32, is_server) {
+        maybe_umount_for_uid(pid, uid, is_server, "policy_skip");
+        let _ = kill(Pid::from_raw(pid), Signal::SIGCONT);
+        tlog(format!("[{pid}] skip policy_skip: uid={uid} pkg={pkg}"));
+        return Ok(());
+    }
 
     // v0.3.0：attach 之前先算清楚本进程值不值得注入。
     // want=0 表示不是 system_server / LSPosed uid；再把模块清单按本进程作用域过滤，
@@ -214,7 +211,10 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
         ));
 
         let spec_fn = wrapper.find_symbol_addr(&library, "zlb_tp_specialize")?;
-        let rc = wrapper.call(
+        // v0.6.2-114 P0-2：spec_fn 同步远程调用硬超时 3s，避免模块阻塞拖死 system_server。
+        use std::time::Duration;
+        const TP_SPECIALIZE_TIMEOUT: Option<Duration> = Some(Duration::from_millis(3000));
+        let rc = match wrapper.call_timeout(
             spec_fn,
             args!(
                 uid as u64,
@@ -225,7 +225,23 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
                 seinfo_addr as u64
             ),
             None,
-        )?;
+            TP_SPECIALIZE_TIMEOUT,
+        ) {
+            Ok(rc) => rc,
+            Err(err) => {
+                let timed_out = err.to_string().contains("timeout");
+                tlog(format!(
+                    "[{pid}] WARN tp specialize {}: pkg={pkg} server={is_server} timeout_ms={} err={err}; restoring regs and detaching target",
+                    if timed_out { "timeout" } else { "failed" },
+                    TP_SPECIALIZE_TIMEOUT.map(|d| d.as_millis()).unwrap_or(0)
+                ));
+                return Err(err).with_context(|| format!(
+                    "[{pid}] zlb_tp_specialize {} pkg={pkg} server={is_server} timeout_ms={} (regs restored, detaching)",
+                    if timed_out { "timeout" } else { "failed" },
+                    TP_SPECIALIZE_TIMEOUT.map(|d| d.as_millis()).unwrap_or(0)
+                ));
+            }
+        };
         if rc as i32 != 0 {
             bail!("zlb_tp_specialize 返回 {rc:#x}（JNIEnv 不可用），放弃本次注入");
         }
@@ -259,7 +275,7 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
         if !armed {
             // 兜底：FP 链没找到 LR 槽时退回同步 post（不再有"无回退"）。
             let after = wrapper.find_symbol_addr(&library, "zlb_tp_after")?;
-            let unload = wrapper.call(after, args!(), None)?;
+            let unload = wrapper.call_timeout(after, args!(), None, TP_SPECIALIZE_TIMEOUT)?;
             if unload as i32 == 1
                 && !is_server
                 && !std::path::Path::new("/dev/zloader-lsposed/no_self_unload.flag").exists()
@@ -267,7 +283,7 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
                 let handle = wrapper.dyn_handle as u64;
                 if handle != 0 {
                     if let Ok(dlclose) = wrapper.find_symbol_addr("libdl.so", "dlclose") {
-                        wrapper.call(dlclose, args!(handle), None)?;
+                        wrapper.call_timeout(dlclose, args!(handle), None, TP_SPECIALIZE_TIMEOUT)?;
                         tlog(format!("[{pid}] tp: self-unload done (fallback)"));
                     }
                 } else if wrapper.dyn_private
@@ -275,10 +291,11 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
                     && wrapper.dyn_private_len != 0
                 {
                     if let Ok(munmap) = wrapper.find_symbol_addr("libc.so", "munmap") {
-                        let rc = wrapper.call(
+                        let rc = wrapper.call_timeout(
                             munmap,
                             args!(wrapper.dyn_private_base, wrapper.dyn_private_len),
                             None,
+                            TP_SPECIALIZE_TIMEOUT,
                         )?;
                         tlog(format!(
                             "[{pid}] tp: self-unload done (private munmap fallback) rc={rc}"
@@ -306,6 +323,14 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
 
     let injected_ok = res.is_ok();
     let _ = tracee.set_regs(&backup);
+    if !injected_ok {
+        // v0.6.2-114 P0-2：失败/超时路径显式恢复寄存器后立即 detach 并补 SIGCONT，
+        // 避免目标停留在 T (stopped)；成功路径仍由下方 umount 后 Tracee::drop detach。
+        if let Err(err) = tracee.detach_once(None, false) {
+            tlog(format!("[{pid}] WARN detach after injection failure failed: {err}"));
+        }
+        let _ = kill(Pid::from_raw(pid), Signal::SIGCONT);
+    }
 
     // v0.5.4 R1：严禁在这里先 detach(SIGSTOP) 再卸载。目标此时仍处于
     // TASK_TRACED 暂停态，直接完成 mount namespace 卸载，随后由 Tracee::drop()
@@ -336,6 +361,7 @@ pub fn handle_proc_tp(_pid: i32, _uid: u32, _config: &BridgeConfig, _stop_ms: u3
 
 /// 检查 `/proc/<pid>/maps` 文本中是否存在可读映射的动态 `libc.so` / `libc.so.6`。
 /// 静态链接二进制或刚 exec 尚未映射 libc 的进程返回 false，避免无效 ptrace attach。
+#[cfg(any(target_arch = "aarch64", test))]
 fn maps_has_dynamic_libc(maps: &str) -> bool {
     for line in maps.lines() {
         let mut parts = line.split_whitespace();
@@ -352,6 +378,7 @@ fn maps_has_dynamic_libc(maps: &str) -> bool {
     false
 }
 
+#[cfg(any(target_arch = "aarch64", test))]
 fn native_proc_has_dynamic_libc(pid: i32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/maps"))
         .map(|txt| maps_has_dynamic_libc(&txt))
@@ -401,6 +428,19 @@ pub fn handle_native_exec(pid: i32, library: &str, library32: &str) -> Result<()
 #[cfg(not(target_arch = "aarch64"))]
 pub fn handle_native_exec(_pid: i32, _library: &str, _library32: &str) -> Result<()> {
     bail!("handle_native_exec 仅支持 aarch64")
+}
+
+/// vega101 W2：进入目标 App 前的 FD 清理计划（纯函数）。
+/// stdin/stdout/stderr 与模块显式列入 `exempt_fds` 的 FD 必须保留；
+/// 其余内部临时 FD（例如未及时 close 的 memfd）一律列入关闭列表。
+/// 生产路径中 companion 控制通道由 after_specialize 封口关闭，memfd 在映射后立即 close。
+#[cfg(test)]
+pub fn planned_internal_fds_to_close(open_internal: &[i32], exempt_fds: &[i32]) -> Vec<i32> {
+    open_internal
+        .iter()
+        .copied()
+        .filter(|fd| *fd > 2 && !exempt_fds.contains(fd))
+        .collect()
 }
 
 #[cfg(test)]

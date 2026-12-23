@@ -4,3 +4,5 @@
   window.ZLOADER_MOCK = true;
   window.ZLOADER_MOCK_APPS = 420;
 })();
+
+window.ZLOADER_MOCK_VERSION = 'v0.6.2-114-00000-release';

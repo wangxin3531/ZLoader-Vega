@@ -463,6 +463,7 @@ fn load_bridge(
     let private_state = wrapper.dyn_private;
     let handshake = wrapper.private_syms.contains_key("ZLB_TRAMPOLINE")
         && wrapper.private_syms.contains_key("ZLB_CALLBACK_PRE");
+    let _ = (&leaked, &private_state, &handshake);
     tlog_debug!(
         "[{}] maps: private_loader={private_state} handshake={handshake} leaked={leaked:?}",
         tracee.pid

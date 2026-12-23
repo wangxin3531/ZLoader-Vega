@@ -685,7 +685,7 @@ fn write_perf_telemetry(d: &mut String, o: &DiagOptions, started: Instant) {
         let last_err = read_state(&o.vardir, "last_error").unwrap_or_default();
         d.push_str("--- debug enhanced snapshot ---\n");
         d.push_str("debug_snapshot=1\n");
-        d.push_str("debug_version=v0.6.1-100-debug\n");
+        d.push_str("debug_version=v0.6.2-114-debug\n");
         d.push_str(&format!("inject_p99_us={}\n", if p99.is_empty() { "n/a" } else { &p99 }));
         d.push_str(&format!("last_error={}\n", if last_err.is_empty() { "none" } else { &last_err }));
         if let Ok(st) = std::fs::read_to_string(o.vardir.join("runtime_state")) {

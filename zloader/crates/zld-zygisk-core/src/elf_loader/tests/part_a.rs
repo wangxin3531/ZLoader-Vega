@@ -810,6 +810,7 @@ const ELF_LOADER_PROD_SRC: &str = concat!(
             base: 0,
             path: path.to_string_lossy().into_owned(),
             parsed: std::cell::RefCell::new(None),
+            minidebug_elf: std::cell::RefCell::new(None),
         };
         unsafe {
             // 证明“错误回退”真的会命中一个默认符号：libc 的 malloc 必须可见。
@@ -910,3 +911,120 @@ const ELF_LOADER_PROD_SRC: &str = concat!(
         out
     }
 
+    #[cfg(target_pointer_width = "64")]
+    fn minimal_mini_elf64_with_sym(name: &str, value: u64) -> Vec<u8> {
+        let shoff = 64usize;
+        let shentsize = 64usize;
+        let symtab_off = shoff + shentsize * 4;
+        let strtab_off = symtab_off + 48;
+        let mut strtab = vec![0u8];
+        strtab.extend_from_slice(name.as_bytes());
+        strtab.push(0);
+        let shstr_off = strtab_off + strtab.len();
+        let mut shs = vec![0u8];
+        shs.extend_from_slice(b".symtab\0.strtab\0.shstrtab\0");
+        let total = (shstr_off + shs.len() + 7) & !7usize;
+        let mut b = vec![0u8; total];
+        b[0..4].copy_from_slice(b"\x7fELF");
+        b[4] = 2; b[5] = 1; b[6] = 1;
+        b[16..18].copy_from_slice(&3u16.to_le_bytes());
+        b[18..20].copy_from_slice(&170u16.to_le_bytes());
+        b[20..24].copy_from_slice(&1u32.to_le_bytes());
+        b[0x28..0x30].copy_from_slice(&(shoff as u64).to_le_bytes());
+        b[0x3a..0x3c].copy_from_slice(&(shentsize as u16).to_le_bytes());
+        b[0x3c..0x3e].copy_from_slice(&4u16.to_le_bytes());
+        b[0x3e..0x40].copy_from_slice(&3u16.to_le_bytes());
+        // section 1: .symtab
+        let s1 = shoff + shentsize;
+        b[s1..s1 + 4].copy_from_slice(&1u32.to_le_bytes());
+        b[s1 + 4..s1 + 8].copy_from_slice(&2u32.to_le_bytes());
+        b[s1 + 24..s1 + 32].copy_from_slice(&(symtab_off as u64).to_le_bytes());
+        b[s1 + 32..s1 + 40].copy_from_slice(&48u64.to_le_bytes());
+        b[s1 + 40..s1 + 44].copy_from_slice(&2u32.to_le_bytes());
+        b[s1 + 44..s1 + 48].copy_from_slice(&1u32.to_le_bytes());
+        b[s1 + 56..s1 + 64].copy_from_slice(&24u64.to_le_bytes());
+        // symbol[1]: st_name=1, st_info=GLOBAL|FUNC=0x12, st_shndx=1, st_value=value
+        let sym = symtab_off + 24;
+        b[sym..sym + 4].copy_from_slice(&1u32.to_le_bytes());
+        b[sym + 4] = 0x12;
+        b[sym + 6..sym + 8].copy_from_slice(&1u16.to_le_bytes());
+        b[sym + 8..sym + 16].copy_from_slice(&value.to_le_bytes());
+        // section 2: .strtab
+        let s2 = shoff + shentsize * 2;
+        b[s2..s2 + 4].copy_from_slice(&9u32.to_le_bytes());
+        b[s2 + 4..s2 + 8].copy_from_slice(&3u32.to_le_bytes());
+        b[s2 + 24..s2 + 32].copy_from_slice(&(strtab_off as u64).to_le_bytes());
+        b[s2 + 32..s2 + 40].copy_from_slice(&(strtab.len() as u64).to_le_bytes());
+        // section 3: .shstrtab
+        let s3 = shoff + shentsize * 3;
+        b[s3..s3 + 4].copy_from_slice(&17u32.to_le_bytes());
+        b[s3 + 4..s3 + 8].copy_from_slice(&3u32.to_le_bytes());
+        b[s3 + 24..s3 + 32].copy_from_slice(&(shstr_off as u64).to_le_bytes());
+        b[s3 + 32..s3 + 40].copy_from_slice(&(shs.len() as u64).to_le_bytes());
+        b[strtab_off..strtab_off + strtab.len()].copy_from_slice(&strtab);
+        b[shstr_off..shstr_off + shs.len()].copy_from_slice(&shs);
+        b
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn attach_xz_gnu_debugdata(mut elf: Vec<u8>, mini: &[u8]) -> Vec<u8> {
+        let mut xz = Vec::new();
+        lzma_rs::xz_compress(&mut std::io::Cursor::new(mini), &mut xz).expect("xz compress");
+        let payload_off = elf.len();
+        elf.extend_from_slice(&xz);
+        let mut shstr = vec![0u8];
+        shstr.extend_from_slice(b".gnu_debugdata\0.shstrtab\0");
+        let shstr_off = elf.len();
+        elf.extend_from_slice(&shstr);
+        let align_off = (elf.len() + 7) & !7usize;
+        elf.resize(align_off, 0);
+        let shoff = align_off;
+        elf.extend_from_slice(&vec![0u8; 64 * 3]);
+        elf[0x28..0x30].copy_from_slice(&(shoff as u64).to_le_bytes());
+        elf[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes());
+        elf[0x3c..0x3e].copy_from_slice(&3u16.to_le_bytes());
+        elf[0x3e..0x40].copy_from_slice(&2u16.to_le_bytes());
+        let s1 = shoff + 64;
+        elf[s1..s1 + 4].copy_from_slice(&1u32.to_le_bytes());
+        elf[s1 + 4..s1 + 8].copy_from_slice(&1u32.to_le_bytes());
+        elf[s1 + 24..s1 + 32].copy_from_slice(&(payload_off as u64).to_le_bytes());
+        elf[s1 + 32..s1 + 40].copy_from_slice(&(xz.len() as u64).to_le_bytes());
+        let s2 = shoff + 128;
+        elf[s2..s2 + 4].copy_from_slice(&17u32.to_le_bytes());
+        elf[s2 + 4..s2 + 8].copy_from_slice(&3u32.to_le_bytes());
+        elf[s2 + 24..s2 + 32].copy_from_slice(&(shstr_off as u64).to_le_bytes());
+        elf[s2 + 32..s2 + 40].copy_from_slice(&(shstr.len() as u64).to_le_bytes());
+        elf
+    }
+
+    /// P0-3：裁剪 dynsym 中的目标符号后，scan_library_symbol 必须按需解压
+    /// `.gnu_debugdata` 并在内嵌 mini ELF 的 .symtab 中命中符号；缺失符号静默 None。
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn gnu_debugdata_fallback_resolves_trimmed_symtab_end_to_end() {
+        let mut elf = minimal_elf64_with_gnu_hash();
+        elf[0x301..0x304].copy_from_slice(b"bar"); // 动态导出表已无 foo
+        let mini = minimal_mini_elf64_with_sym("ghost_symbol", 0x2a0);
+        let bytes = attach_xz_gnu_debugdata(elf, &mini);
+        let parsed = parse_elf(&bytes).expect("outer ELF parse");
+        assert_eq!(find_symbol_in_elf_bytes(&bytes, &parsed, "ghost_symbol", None), None);
+        let path = std::env::temp_dir().join(format!(
+            "zl_v062r2_minidebug_{}.so", std::process::id()));
+        std::fs::write(&path, &bytes).expect("write mini-debug ELF");
+        let lib = LoadedLib {
+            soname: "libmini.so".to_string(),
+            base: 0,
+            path: path.to_string_lossy().into_owned(),
+            parsed: std::cell::RefCell::new(None),
+            minidebug_elf: std::cell::RefCell::new(None),
+        };
+        unsafe {
+            assert_eq!(scan_library_symbol(&lib, "ghost_symbol", None), Some((0x2a0, true)));
+            assert_eq!(scan_library_symbol(&lib, "ghost_symbol", None), Some((0x2a0, true)),
+                "第二次查找应复用已缓存 mini ELF");
+            assert!(scan_library_symbol(&lib, "absent_symbol", None).is_none());
+            assert!(scan_library_symbol(&lib, "ghost_symbol", Some("VER_1")).is_none(),
+                "带版本约束不得误用无版本 mini symtab");
+        }
+        let _ = std::fs::remove_file(&path);
+    }

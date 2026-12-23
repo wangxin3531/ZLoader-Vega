@@ -22,8 +22,8 @@ pub struct Section {
     pub addr: u64,
     pub offset: u64,
     pub size: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub link: u32,
-    pub info: u32,
     pub entsize: u64,
 }
 
@@ -39,9 +39,6 @@ fn u64le(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(a)
 }
 
-pub fn is_elf(b: &[u8]) -> bool {
-    b.len() >= 64 && &b[0..4] == b"\x7fELF"
-}
 
 /// 64/32 位小端程序头；返回 (p_type, p_flags, p_offset, p_vaddr, p_filesz, p_memsz)。
 pub fn phdrs(b: &[u8]) -> Result<Vec<Phdr>, String> {
@@ -127,75 +124,6 @@ pub fn dyn_has_textrel(b: &[u8]) -> bool {
     false
 }
 
-/// DT_NEEDED 列表（经 .dynamic/.dynstr 解析）。
-pub fn dt_needed(b: &[u8]) -> Vec<String> {
-    let mut out = Vec::new();
-    let Ok(ph) = phdrs(b) else { return out };
-    let (dyn_seg, str_seg) = {
-        let mut d = None;
-        let mut s = None;
-        for p in &ph {
-            if p.p_type == 2 {
-                d = Some(*p);
-            }
-            if p.p_type == 1 {
-                s = Some(*p);
-            }
-        }
-        (d, s)
-    };
-    let Some(d) = dyn_seg else { return out };
-    let is64 = b[4] == 2;
-    let es: usize = if is64 { 16 } else { 8 };
-    let mut strtab = 0usize;
-    let mut strsz = 0usize;
-    let mut needed = Vec::new();
-    let mut o = d.p_offset as usize;
-    let end = (d.p_offset + d.p_filesz) as usize;
-    while o + es <= end && o + es <= b.len() {
-        let (tag, val) = if is64 {
-            (u64le(b, o), u64le(b, o + 8))
-        } else {
-            (u32le(b, o) as u64, u32le(b, o + 4) as u64)
-        };
-        if tag == 0 {
-            break;
-        }
-        if tag == 1 {
-            needed.push(val as usize);
-        }
-        if tag == 5 {
-            strtab = val as usize;
-        }
-        if tag == 10 {
-            strsz = val as usize;
-        }
-        o += es;
-    }
-    if strtab == 0 {
-        return out;
-    }
-    let file_off = if let Some(s) = str_seg {
-        if strtab >= s.p_vaddr as usize && strtab < (s.p_vaddr + s.p_filesz) as usize {
-            (s.p_offset as usize) + (strtab - s.p_vaddr as usize)
-        } else {
-            strtab
-        }
-    } else {
-        strtab
-    };
-    for n in needed {
-        let mut o = file_off + n;
-        let limit = (file_off + strsz.max(n + 1)).min(b.len());
-        let mut s = String::new();
-        while o < limit && b[o] != 0 {
-            s.push(b[o] as char);
-            o += 1;
-        }
-        out.push(s);
-    }
-    out
-}
 
 fn sections(b: &[u8]) -> Result<Vec<Section>, String> {
     if b.len() < 64 || &b[0..4] != b"\x7fELF" || b[4] != 2 || b[5] != 1 {
@@ -219,7 +147,6 @@ fn sections(b: &[u8]) -> Result<Vec<Section>, String> {
             offset: u64le(b, o + 24),
             size: u64le(b, o + 32),
             link: u32le(b, o + 40),
-            info: u32le(b, o + 44),
             entsize: u64le(b, o + 56),
         });
     }
@@ -260,6 +187,7 @@ fn is_bti_landing_pad(w: Option<u32>) -> bool {
     matches!(w, Some(0xd503245f) | Some(0xd50324df) | Some(0xd503233f))
 }
 
+#[cfg(test)]
 pub fn landing_pad_mnemonic(w: u32) -> &'static str {
     match w {
         0xd503245f => "bti c",
@@ -269,6 +197,7 @@ pub fn landing_pad_mnemonic(w: u32) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn cstr_at(buf: &[u8], off: usize) -> &str {
     if off >= buf.len() {
         return "";
@@ -278,6 +207,7 @@ fn cstr_at(buf: &[u8], off: usize) -> &str {
 }
 
 /// 在 `.dynsym` / `.symtab` 查找符号值（仅接受定义在节内的有效符号）。
+#[cfg(test)]
 pub fn find_symbol_value(blob: &[u8], secs: &[Section], name: &str) -> Option<u64> {
     for sym in secs.iter().filter(|s| s.name == ".dynsym" || s.name == ".symtab") {
         let Some(strsec) = secs.get(sym.link as usize) else { continue };
@@ -317,6 +247,7 @@ pub fn find_symbol_value(blob: &[u8], secs: &[Section], name: &str) -> Option<u6
 }
 
 /// `.init_array[0]` 的落点：优先采用 R_AARCH64_RELATIVE 的 addend，其次原始指针。
+#[cfg(test)]
 pub fn init_array_first_target(blob: &[u8], secs: &[Section]) -> Result<Option<u64>, String> {
     let Some(sec) = secs.iter().find(|s| s.name == ".init_array") else { return Ok(None) };
     if sec.size < 8 {
@@ -362,6 +293,7 @@ pub fn init_array_first_target(blob: &[u8], secs: &[Section]) -> Result<Option<u
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BtiTarget {
     pub name: String,
@@ -373,6 +305,7 @@ pub struct BtiTarget {
 
 /// 任务书硬门禁：`.init_array[0]` / `bridge_main` / `ZLB_ZYGOTE_INIT` 首指令必须是真实落地垫。
 /// 仅校验 note 不算通过；这里直接读 ELF 首 32-bit 指令。
+#[cfg(test)]
 pub fn verify_required_bti_targets(blob: &[u8]) -> Result<Vec<BtiTarget>, String> {
     let secs = sections(blob)?;
     let init = init_array_first_target(blob, &secs)?

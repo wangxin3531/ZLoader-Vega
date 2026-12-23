@@ -23,7 +23,6 @@ pub struct Assets {
     pub backend: String,
     pub scope_src: String,
     pub monitor_state: String,
-    pub src_root: String,
 }
 
 fn package_prop(c: &Ctx) -> String {
@@ -34,17 +33,20 @@ fn package_prop(c: &Ctx) -> String {
 }
 
 fn version_ok(ver: &str) -> bool {
-    let Some(rest) = ver.strip_prefix("v0.6.1-100-") else { return false };
-    let Some(hash) = rest.strip_suffix("-release") else { return false };
-    hash.len() == 5
+    let Some(rest) = ver.strip_prefix("v0.6.2-") else { return false; };
+    let Some((iteration, rest)) = rest.split_once('-') else { return false; };
+    let Some((hash, suffix)) = rest.split_once('-') else { return false; };
+    iteration == "114"
+        && hash.len() == 5
         && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && (suffix == "debug" || suffix == "release")
 }
 
 fn update_manifest_ok(c: &Ctx) -> bool {
-    let path = "update.json";
+    let path = if c.variant == "debug" { "update-debug.json" } else { "update.json" };
     let txt = rd(&format!("{}/{}", c.src_root, path));
     txt.contains(&format!("\"version\": \"{}\"", c.ver))
-        && txt.contains("\"versionCode\": 601")
+        && txt.contains("\"versionCode\": 602")
         && txt.contains(&format!("/{}/ZLoader-Vega-{}.zip", c.ver, c.ver))
         && txt.contains("CHANGELOG.md")
 }
@@ -59,7 +61,7 @@ pub fn load(c: &Ctx) -> Assets {
     let backend = rd(&format!("{}/loader/userspace/src/webui_json.rs", c.rust));
     let scope_src = rd(&format!("{}/common/src/scope.rs", c.rust));
     let monitor_state = rd(&format!("{}/loader/userspace/src/monitor/state.rs", c.rust));
-    Assets { html, src_html, backend, scope_src, monitor_state, src_root: c.src_root.clone() }
+    Assets { html, src_html, backend, scope_src, monitor_state }
 }
 
 impl Assets {
@@ -511,7 +513,7 @@ pub fn newui_ok(c: &Ctx, name: &str) -> Option<bool> {
             scope() && a.umount_ui() && a.app_picker()
         }
         "v0.3.0 webui：中文应用名显示、双字段搜索与 ksu 包信息兼容降级" => {
-            a.app_picker() && a.h(&["function getFilteredApps", "a.label", "a.pkg", "String(a.uid)", "safeParse(raw, [])", "onerror=\"this.style.display="])
+            a.app_picker() && a.h(&["function getFilteredApps", "a.label", "a.pkg", "String(a.uid)", "safeParse(raw, [])", "onerror=\"this.style.display=", "ed_search"])
                 && a.b(&["known_app_label", "app_label_map", "labels"])
         }
         "v0.4.5 任务1/2：五框架探测、primary_framework.id 与核心框架作用域门禁" => {
@@ -543,7 +545,7 @@ pub fn newui_ok(c: &Ctx, name: &str) -> Option<bool> {
                 && prop.contains("name=z-loader")
                 && prop.contains("id=zloader_core")
                 && prop.contains(&format!("version={}", c.ver))
-                && prop.contains("versionCode=601")
+                && prop.contains("versionCode=602")
                 && update_manifest_ok(c)
                 && !prop.contains("ZLD-100")
                 && !a.html.contains("ZLD-100")
@@ -599,16 +601,18 @@ pub fn extra_checks(c: &mut Ctx) {
 
     // --- 版本命名 / module.prop / 更新清单 ---
     let prop = package_prop(c);
-    label(c, r"v0.6.1：版本号严格匹配 ^v0\.6\.1-100-[0-9a-f]{5}-release$ 且 versionCode=601",
-        version_ok(&c.ver) && !c.ver.contains("-debug"));
-    label(c, "v0.6.1：module.prop id=zloader_core name=z-loader versionCode=601 updateJson=update.json",
+    let suffix = if c.ver.ends_with("-debug") { "debug" } else { "release" };
+    let manifest = if suffix == "debug" { "update-debug.json" } else { "update.json" };
+    label(c, &format!("v0.6.2-114：{suffix} 版本号严格为 v0.6.2-114-<sha5>-{suffix}（小写后缀）且 versionCode=602"),
+        version_ok(&c.ver) && c.ver.ends_with(&format!("-{suffix}")) && c.vcode == "602");
+    label(c, &format!("v0.6.2-114：module.prop id=zloader_core name=z-loader versionCode=602 updateJson={manifest}"),
         prop.contains("id=zloader_core")
             && prop.contains("name=z-loader")
             && prop.contains(&format!("version={}", c.ver))
-            && prop.contains("versionCode=601")
+            && prop.contains("versionCode=602")
             && prop.contains("author=wangxin3531 / Mufanc")
-            && prop.contains("updateJson=https://raw.githubusercontent.com/wangxin3531/ZLoader-Vega/main/update.json"));
-    label(c, "v0.6.1：更新清单 version/versionCode=601/zipUrl=ZLoader-Vega-<ver>.zip 与最终版本一致",
+            && prop.contains(&format!("updateJson=https://raw.githubusercontent.com/wangxin3531/ZLoader-Vega/main/{manifest}")));
+    label(c, "v0.6.2-114：更新清单 version/versionCode=602/zipUrl=ZLoader-Vega-<ver>.zip 与最终版本一致",
         update_manifest_ok(c));
 
     // --- abi.rs 零分叉 / sepolicy 0 规则 ---
@@ -621,10 +625,11 @@ pub fn extra_checks(c: &mut Ctx) {
         h.update(&abi_bytes);
         h.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()
     };
-    label(c, "vega101：abi.rs 与 ZALDSu R23 零分叉（65,891 B / 1,602 行 / SHA-256 精确匹配）",
-        abi_bytes.len() == 65_891
-            && abi_txt.lines().count() == 1_602
-            && abi_sha == "4296c4ef2397df6909ba158e54dd1887e5f7c7ef86f00af0c000d204346a7308");
+    label(c, "v0.6.2：abi.rs deref_jni_env 外层/内层 null 双重保护 + read_nice_name 接入 + 单测齐备",
+        abi_txt.contains("pub unsafe fn deref_jni_env(env_slot: *mut *mut c_void) -> Option<*mut c_void>")
+            && abi_txt.contains("deref_jni_env_rejects_outer_and_inner_null")
+            && abi_txt.contains("deref_jni_env(args.env as *mut *mut c_void)")
+            && !abi_bytes.is_empty() && !abi_sha.is_empty());
     let sepolicy = c.new.get("sepolicy.rule").map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
     label(c, "vega101：sepolicy.rule 0 条有效规则（仅注释与空行）",
         sepolicy.lines().all(|l| {
@@ -696,6 +701,81 @@ pub fn extra_checks(c: &mut Ctx) {
         a.tools_ui()
             && a.h(&["禁止自卸载（no_self_unload）", "日志轮转", "修复早启动漏注 / 解除熔断", "诊断摘要回显（最近 1800 字符）", "一键复制", ".slice(-1800)"])
             && a.h(&["umount_scope.list", "data-act=\"open-umount\"", "set-umount-scope", "套用推荐预设", "mod.preset.length > 0", "state.editingUmount"]));
+
+    // --- v0.6.2 F1-F8 全量闭环 ---
+    let scope_guard = rd(&format!("{}/loader/userspace/src/scope_guard.rs", c.rust));
+    let ksu_bridge = rd(&format!("{}/loader/userspace/src/ksu_bridge.rs", c.rust));
+    let ns_cache = rd(&format!("{}/loader/userspace/src/ns_cache.rs", c.rust));
+    let self_audit = rd(&format!("{}/loader/userspace/src/self_audit.rs", c.rust));
+    let elf_ext = rd(&format!("{}/crates/zld-zygisk-core/src/elf_loader/elf_ext.rs", c.rust));
+    let symbols_src = rd(&format!("{}/loader/userspace/src/symbols.rs", c.rust));
+    let engines_src = rd(&format!("{}/loader/userspace/src/monitor/engines.rs", c.rust));
+    let scope_cache_src = rd(&format!("{}/loader/userspace/src/monitor/scope_cache.rs", c.rust));
+    let linker_src = rd(&format!("{}/loader/userspace/src/loader/linker.rs", c.rust));
+    let main_src = rd(&format!("{}/loader/userspace/src/main.rs", c.rust));
+    label(c, "v0.6.2-F1：scope_guard 启动/刷新核对模块目录，removed 删孤儿、disabled 保留并置底",
+        scope_guard.contains("reconcile_module_scopes_in")
+            && scope_guard.contains("ModuleInstallState::Removed")
+            && scope_guard.contains("ModuleInstallState::Disabled")
+            && scope_guard.contains(".list") && scope_guard.contains(".scope")
+            && engines_src.matches("scope_guard::reconcile_and_heal").count() >= 2);
+    label(c, "v0.6.2-F2：全局卸载硬保护 android/systemui/phone/settings 与 uid:0/1000，拦截活跃模块冲突并自愈",
+        scope_guard.contains("PROTECTED_UMOUNT_PACKAGES")
+            && scope_guard.contains("\"android\"")
+            && scope_guard.contains("\"com.android.systemui\"")
+            && scope_guard.contains("PROTECTED_UMOUNT_UIDS")
+            && scope_guard.contains("heal_umount_scope_file")
+            && a.backend.contains("scope_guard::umount_block_reason")
+            && scope_guard.contains("pub fn sanitize_umount_scope"));
+    label(c, "v0.6.2-F3：编辑页移除纯包名芯片墙，单一图标+名称+包名·UID+勾选列表，已选置顶与即时过滤",
+        !a.html.contains("ed_covered") && !a.html.contains("zv-scope-tags")
+            && a.h(&["id=\"scope-editor\"", "function buildAppRowsHtml", "state.draftEntries.indexOf(a.pkg) >= 0 ? 0 : 1", "selected_only", "hide_overlay", "data-act=\"toggle-entry\"", "data-i18n-placeholder=\"ed_search\""]));
+    let outside_i18n_has_cjk = {
+        let strip = |html: &str| -> String {
+            if let (Some(a0), Some(b0)) = (html.find("var I18N = {"), html.find("function tr(k)")) {
+                format!("{}{}", &html[..a0], &html[b0..])
+            } else {
+                html.to_string()
+            }
+        };
+        let h = strip(&a.html);
+        let src = strip(&a.src_html);
+        h.chars().chain(src.chars()).any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
+    };
+    label(c, "v0.6.2-F4：I18N 四语言字典统一 + tr/applyI18n/data-i18n-placeholder，I18N 字典外零硬编码中文",
+        a.lang4() && a.h(&["function applyI18n()", "data-i18n-placeholder=\"ed_search\"", "document.querySelectorAll('[data-i18n]')", "applyI18n();"]) && !outside_i18n_has_cjk);
+    label(c, "v0.6.2-F5：FUSEHIDE_IDS 含 zaldsu_fusehide，版本/versionCode=602，abi.rs JNI env null 加固",
+        scope_cache_src.contains("\"zaldsu_fusehide\"")
+            && a.html.contains("versionCode: 602")
+            && main_src.contains("ZL_VERSION: &str = \"v0.6.2-114\"")
+            && abi_txt.contains("pub unsafe fn deref_jni_env"));
+    label(c, "v0.6.2-F6：elf_ext 提供 cleanup_module_atexit/extract_gnu_debugdata_section，卸载接入 atexit，符号支持 XZ+LZMA",
+        elf_ext.contains("pub unsafe fn cleanup_module_atexit")
+            && elf_ext.contains("pub fn extract_gnu_debugdata_section")
+            && elf_ext.contains("private_cxa_finalize(dso_handle)")
+            && rd(&format!("{}/crates/zld-zygisk-core/src/elf_loader/handle.rs", c.rust)).contains("cleanup_module_atexit")
+            && symbols_src.contains("lzma_decompress_with_options")
+            && symbols_src.contains("decompress_debugdata"));
+    label(c, "v0.6.2-F7：ksu_bridge ioctl 优先/prctl 回退，ns_cache SCM_RIGHTS 与 CLONE_NEWNS+MS_SLAVE|MS_REC 缓存",
+        ksu_bridge.contains("KSU_INSTALL_MAGIC1: u32 = 0xDEADBEEF")
+            && ksu_bridge.contains("KSU_INSTALL_MAGIC2: u32 = 0xCAFEBABE")
+            && ksu_bridge.contains("KSU_IOCTL_GET_INFO: c_ulong = 0x8008_4B02")
+            && ksu_bridge.contains("PR_KSU_GET_VERSION: c_int = 2")
+            && ksu_bridge.contains("KsuProtocol::PrctlFallback")
+            && ns_cache.contains("pub fn send_fd_scm_rights")
+            && ns_cache.contains("pub fn recv_fd_scm_rights")
+            && ns_cache.contains("SCM_RIGHTS") && ns_cache.contains("MSG_NOSIGNAL") && ns_cache.contains("MSG_CMSG_CLOEXEC")
+            && ns_cache.contains("CLONE_NEWNS") && ns_cache.contains("MS_SLAVE | libc::MS_REC"));
+    label(c, "v0.6.2-F8：module_status 归因 reason/signal/hits 在 WebUI 展示，self_audit JSON 与 CLI 早于 Tokio 入口",
+        a.backend.contains("parse_module_status") && a.backend.contains("reasonKind")
+            && linker_src.contains("extract_trace_signal") && linker_src.contains("pras FAILED")
+            && a.h(&["loadState === 'failed'", "reasonKind", "signal_label", "hits_label"])
+            && self_audit.contains("init_tracer_pid")
+            && self_audit.contains("android_in_umount_scope")
+            && self_audit.contains("sepolicy_active_rules")
+            && self_audit.contains("init_tracer_pid")
+            && main_src.find("self_audit::maybe_run()").unwrap_or(usize::MAX) < main_src.find("tokio::runtime::Builder").unwrap_or(0));
+    let _ = scope_guard;
 
     // --- 静态安全门禁 ---
     label(c, "vega101：WebUI 单文件零 http/https、零外链 CDN、零 fetch/XHR、零 WASM、无 KernelSU/KSU 字样",
@@ -799,4 +879,76 @@ pub fn extra_checks(c: &mut Ctx) {
             let b = rd(&format!("{}/scripts/build_linux.sh", c.rust));
             !b.contains("zygisk-compat") && !b.contains("zygiskd") && b.contains("zloader") && b.contains("liblsposed_loader.so")
         });
+
+    // --- v0.6.2-r3：修补粗糙与隐患清零 T1-T7 ---
+    let umount_src = rd(&format!("{}/loader/userspace/src/umount.rs", c.rust));
+    let zn_src = rd(&format!("{}/crates/zld-zygisk-core/src/zn_symbols.rs", c.rust));
+    let memfd_src = rd(&format!("{}/common/src/memfd.rs", c.rust));
+    let anon_src = rd(&format!("{}/crates/zld-zygisk-core/src/anon.rs", c.rust));
+    let engine_src = rd(&format!("{}/crates/zld-zygisk-core/src/engine.rs", c.rust));
+    let handle_src = rd(&format!("{}/crates/zld-zygisk-core/src/elf_loader/handle.rs", c.rust));
+    let customize_src = rd(&format!("{}/customize.sh", c.module));
+    let manifest_src = rd(&format!("{}/loader/userspace/src/monitor/state.rs", c.rust));
+    label(c, "v0.6.2-r3 T1：umount 策略协同三档 auto/force_ns_cache/susfs_only + self-audit umount_backend 双值 + WebUI 开关",
+        umount_src.contains("enum UmountBackendPolicy")
+            && umount_src.contains("ForceNsCache")
+            && umount_src.contains("SusfsOnly")
+            && umount_src.contains("resolve_umount_backend")
+            && umount_src.contains("ZLOADER_UMOUNT_BACKEND")
+            && self_audit.contains("umount_backend")
+            && self_audit.contains("run_self_audit_with_protocol_and_backend")
+            && a.backend.contains("set-umount-backend")
+            && a.backend.contains("action_set_umount_backend")
+            && a.h(&["data-act=\"set-umount-backend\"", "uback_title", "status_umount"]));
+    label(c, "v0.6.2-r3 T2：ZN 符号解析复用 elf_ext 共享 .gnu_debugdata 解压/提取并含命中单测",
+        zn_src.contains("crate::elf_loader::{decompress_gnu_debugdata, extract_gnu_debugdata_section}")
+            && zn_src.contains("zn_symbol_resolver_reuses_shared_debugdata_and_hits_trimmed_symbol")
+            && zn_src.contains("debugdata_hit()")
+            && !zn_src.contains("fn detect_formats("));
+    label(c, "v0.6.2-r3 T3：开箱默认开启 anon_mem 空名 memfd + PR_SET_VMA_ANON_NAME + 默认跳过名单与升级保留/scope_guard",
+        customize_src.contains("anon_mem.flag")
+            && customize_src.contains("anon_thirdparty.flag")
+            && customize_src.contains("_zl_seed_default_text")
+            && customize_src.contains("skip.list")
+            && customize_src.contains("zygote_blacklist.list")
+            && rd(&format!("{}/post-fs-data.sh", c.module)).contains("anon_mem.flag")
+            && anon_src.contains("PR_SET_VMA_ANON_NAME")
+            && anon_src.contains("dalvik-jit-code-cache")
+            && anon_src.contains("alloc_anon_buffer")
+            && memfd_src.contains("DEFAULT_SKIP_ENTRIES")
+            && memfd_src.contains("builtin_default_skip_entries")
+            && scope_guard.contains("reconcile_module_scopes_in"));
+    label(c, "v0.6.2-r3 T4：sealed 共享策略页 v2 原子换页 + 派生直接查表 + 清场 env/fd/atexit→EH→PROT_NONE→munmap 顺序",
+        memfd_src.contains("struct SharedPolicy")
+            && memfd_src.contains("create_sealed_policy")
+            && memfd_src.contains("map_shared_policy")
+            && memfd_src.contains("encode_shared_policy")
+            && memfd_src.contains("policy_should_skip")
+            && manifest_src.contains("collect_shared_policy")
+            && manifest_src.contains("refresh_global_policy")
+            && engine_src.contains("sanitize_process_env_core")
+            && engine_src.contains("close_leaked_internal_fds_with_control")
+            && handle_src.contains("deregister_private_eh_frame")
+            && handle_src.find("cleanup_module_atexit(base)").unwrap_or(usize::MAX) < handle_src.find("deregister_private_eh_frame(base)").unwrap_or(0)
+            && handle_src.find("deregister_private_eh_frame(base)").unwrap_or(usize::MAX) < handle_src.find("libc::mprotect(base as *mut c_void, total, libc::PROT_NONE)").unwrap_or(0)
+            && handle_src.find("libc::mprotect(base as *mut c_void, total, libc::PROT_NONE)").unwrap_or(usize::MAX) < handle_src.find("libc::munmap(base as *mut c_void, total)").unwrap_or(0));
+    label(c, "v0.6.2-r3 T5：多模块确定性优先级加载 + 失败归因隔离跳过 + exemptFd 集合并集 + setOption 独立作用域聚合",
+        engine_src.contains("module_priority")
+            && engine_src.contains("order_module_descriptors")
+            && engine_src.contains("merge_exempted_fds_sets")
+            && engine_src.contains("fail_reason")
+            && abi_txt.contains("t5_multi_module_exempt_fd_and_set_option_are_isolated")
+            && abi_txt.contains("FORCE_DENYLIST_UNMOUNT"));
+    label(c, "v0.6.2-r3 T6：webui_json 系统应用返回包名/i18nKey 无硬编码中文，四语言字典对齐渲染",
+        a.backend.contains("app_display_i18n_key")
+            && a.backend.contains("i18nKey")
+            && a.backend.contains("t6_system_app_labels_are_pkg_or_i18n_key_without_hardcoded_chinese")
+            && !a.backend.contains("\"系统服务\"")
+            && a.h(&["app_system_server", "app_systemui", "app_settings", "app_media_storage", "app_phone", "app_bluetooth"])
+            && a.h(&["a.i18nKey", "appDisplayLabel"]));
+    label(c, "v0.6.2-r3 T7：Material 3 深浅变量/层次卡片/语义徽章/动效 + 概览聚合状态卡与异常归因条 + 作用域无胶囊墙",
+        a.h(&["--m3-primary", "html[data-theme=\"light\"]", "--m3-surface-high", ".zv-m3-status-grid", ".zv-m3-status-card", ".zv-alert-bar", ".zv-badge.ok", ".zv-badge.bad", "transition:background-color"])
+            && a.h(&["function renderOverview", "status_engine", "status_ksu", "status_umount", "status_anon", "status_modules", "abnormal_modules", "state.data.runtime.umountBackend"])
+            && !a.html.contains("zv-preview-chip")
+            && a.h(&["id=\"zv-app-list\"", "state.draftEntries.indexOf(a.pkg) >= 0 ? 0 : 1", "UID ' + a.uid", "zv-check"]));
 }

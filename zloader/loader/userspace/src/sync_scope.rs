@@ -11,10 +11,11 @@
 //! 同步规则：
 //!   * 已启用模块自身（模块需要自 Hook 才能判断激活状态）；
 //!   * 已启用模块的作用域目标（DISTINCT app_pkg_name）；
-//!   * 映射：android / system → uid:1000；com.android.phone → uid:1001；
-//!   * **不做任何包名过滤**：GMS / GSF / vending 也照常写入。是否注入由 Vector
-//!     的作用域决定，用户既然在管理器里勾了，就应该同步进白名单（v1.3.1 之后
-//!     移除了原来的硬黑名单，避免"勾了却不同步"的行为不一致）；
+//!   * 映射：android / system → uid:1000；com.android.shell → uid:2000；
+//!   * v0.6.2-r6：默认跳过 `com.android.phone` / `uid:1001`（仅保留用户在手工区
+//!     显式勾选的条目），避免电话进程随全量注入拖慢冷启动信号激活；
+//!   * 其余包名不做过滤：GMS / GSF / vending 也照常写入。是否注入由 Vector
+//!     的作用域决定，用户既然在管理器里勾了，就应该同步进白名单；
 //!   * 手工维护的条目全部保留；上次自动同步的区块整体替换，所以模块停用后
 //!     它的作用域会自动从白名单消失。
 //!
@@ -70,12 +71,16 @@ fn has_modules_state_table(conn: &Connection) -> bool {
 fn map_entry(pkg: &str) -> String {
     match pkg {
         "android" | "system" => "uid:1000".to_string(),
-        "com.android.phone" => "uid:1001".to_string(),
         // 寄生 Shell（uid:2000）是 ZLoader 启动链的宿主；Vector 作用域里
         // com.android.shell 必须映射成 uid:2000，不能当普通包名写进白名单。
         "com.android.shell" => "uid:2000".to_string(),
         p => p.to_string(),
     }
+}
+
+/// 默认自动同步跳过的电话进程条目；用户手工写入 allow.list 的条目不受影响。
+fn is_default_excluded_auto_entry(entry: &str) -> bool {
+    entry == "uid:1001" || entry == "com.android.phone"
 }
 
 /// 包名字符合法性校验（v0.1-beta6 P3-2）。
@@ -368,9 +373,14 @@ fn add_external_entry(entries: &mut Vec<String>, raw: &str, strict: bool) {
     if token == "system_server" || token == "uid:1000" {
         entries.push(SYSTEM_SCOPE_ENTRY.to_string());
     } else if scope_uid_value(token) {
-        entries.push(token.to_string());
+        if !is_default_excluded_auto_entry(token) {
+            entries.push(token.to_string());
+        }
     } else if (strict && strict_external_pkg(token)) || (!strict && scope_pkg_is_valid(token)) {
-        entries.push(map_entry(token));
+        let entry = map_entry(token);
+        if !is_default_excluded_auto_entry(&entry) {
+            entries.push(entry);
+        }
     }
 }
 
@@ -471,13 +481,18 @@ fn parse_external_entries(text: &str, is_target: bool) -> Vec<String> {
         if token == "system_server" || token == "uid:1000" {
             entries.push(SYSTEM_SCOPE_ENTRY.to_string());
         } else if scope_uid_value(token) {
-            entries.push(token.to_string());
+            if !is_default_excluded_auto_entry(token) {
+                entries.push(token.to_string());
+            }
         } else if is_structured_external_line(token) {
             for value in structured_external_entries(token) {
                 entries.push(value);
             }
         } else if scope_pkg_is_valid(token) {
-            entries.push(map_entry(token));
+            let entry = map_entry(token);
+            if !is_default_excluded_auto_entry(&entry) {
+                entries.push(entry);
+            }
         }
     }
     entries.sort();
@@ -903,8 +918,17 @@ fn collect_module_scope_entries(enabled_modules: &str, scopes_dir: &Path) -> Vec
                 "*" => wildcard = true,
                 "@none" => none = true,
                 "system_server" | "uid:1000" => entries.push("uid:1000".to_string()),
-                _ if valid_pkg(token) => entries.push(map_entry(token)),
-                _ if valid_uid_entry(token) => entries.push(token.to_string()),
+                _ if valid_pkg(token) => {
+                    let entry = map_entry(token);
+                    if !is_default_excluded_auto_entry(&entry) {
+                        entries.push(entry);
+                    }
+                }
+                _ if valid_uid_entry(token) => {
+                    if !is_default_excluded_auto_entry(token) {
+                        entries.push(token.to_string());
+                    }
+                }
                 _ => {}
             }
         }
@@ -973,6 +997,9 @@ fn compose_synced(raw: &[String], deny: &[String]) -> (Vec<String>, usize) {
 
     for pkg in raw {
         let entry = map_entry(pkg);
+        if is_default_excluded_auto_entry(&entry) || is_default_excluded_auto_entry(pkg) {
+            continue;
+        }
         if seen.insert(entry.clone()) {
             out.push(entry);
         }
@@ -1282,6 +1309,20 @@ mod tests {
     #[test]
     fn com_android_shell_maps_to_uid2000() {
         assert_eq!(map_entry("com.android.shell"), "uid:2000");
+    }
+
+    #[test]
+    fn default_sync_excludes_phone_uid1001() {
+        assert_eq!(map_entry("com.android.phone"), "com.android.phone");
+        let raw = vec![
+            "com.android.phone".to_string(),
+            "android".to_string(),
+            "com.example.app".to_string(),
+        ];
+        let (synced, blocked) = compose_synced(&raw, &[]);
+        assert_eq!(synced, vec!["uid:1000".to_string(), "com.example.app".to_string()]);
+        assert!(!synced.iter().any(|e| e == "uid:1001" || e == "com.android.phone"));
+        assert_eq!(blocked, 0);
     }
 
     #[test]

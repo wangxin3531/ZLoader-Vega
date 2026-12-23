@@ -1,12 +1,12 @@
 //! `xbuild pack` / `xbuild audit`：纯 Rust Release 打包器与全量红队门禁。
 //!
-//! `--variant release` 产出 `ZLoader-Vega-v0.6.1-100-<hash5>-release.zip`
-//! （versionCode=601，Cargo 无 zld-debug feature）。
+//! `--variant debug` 产出 `ZLoader-Vega-v0.6.2-114-<sha5>-debug.zip`
+//! （versionCode=602，Cargo 启用 `loader/zld-debug` feature；`<sha5>` 为 20 个常驻静态载荷
+//! 按路径排序拼接后的 SHA-256 前 5 位小写 hex，自动注入 module.prop / update*.json / 包名）。
 
 pub mod checks;
 pub mod dsl;
 pub mod elf_audit;
-pub mod script_audit;
 pub mod sha_manifest;
 pub mod source_pack;
 pub mod webui;
@@ -63,16 +63,39 @@ fn has_flag(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
 }
 
-/// (variant_key, default_version, default_version_code)
+/// (variant_key, placeholder_version, default_version_code)
 fn variant_spec(v: &str) -> Result<(&'static str, &'static str, &'static str), String> {
     match v {
-        "release" => Ok(("release", "v0.6.1-100-00000-release", "601")),
-        _ => Err(format!("unsupported --variant {v} (only release is allowed for v0.6.1)")),
+        "debug" => Ok(("debug", "v0.6.2-114-00000-debug", "602")),
+        "release" => Ok(("release", "v0.6.2-114-00000-release", "602")),
+        _ => Err(format!("unsupported --variant {v} (v0.6.2 supports debug|release)")),
     }
 }
 
-fn infer_variant(_ver: &str) -> &'static str {
-    "release"
+/// v0.6.2-114 R0-4：按 0.6.1 规范生成动态版本串（sha5 取打包载荷真实 SHA-256 前 5 位，后缀保持小写 debug/release）。
+fn dynamic_version(variant: &str, sha5: &str) -> String {
+    format!("v0.6.2-114-{sha5}-{}", variant.to_ascii_lowercase())
+}
+
+/// 同步更新仓库根 update.json / update-debug.json 与 module.prop，保证源码包与审计自洽。
+fn inject_workspace_metadata(src_root: &str, ver: &str, vcode: &str) -> Result<(), String> {
+    let root = Path::new(src_root);
+    let prop_path = root.join("module/zloader/module.prop");
+    let prop = std::fs::read(&prop_path).map_err(|e| format!("read module.prop: {e}"))?;
+    std::fs::write(&prop_path, rewrite_module_prop(&prop, ver, vcode))
+        .map_err(|e| format!("write module.prop: {e}"))?;
+    let manifest = format!(
+        "{{\n  \"version\": \"{ver}\",\n  \"versionCode\": {vcode},\n  \"zipUrl\": \"https://github.com/wangxin3531/ZLoader-Vega/releases/download/{ver}/ZLoader-Vega-{ver}.zip\",\n  \"changelog\": \"https://raw.githubusercontent.com/wangxin3531/ZLoader-Vega/main/CHANGELOG.md\"\n}}\n"
+    );
+    for name in ["update.json", "update-debug.json"] {
+        std::fs::write(root.join(name), manifest.as_bytes())
+            .map_err(|e| format!("write {name}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn infer_variant(ver: &str) -> &'static str {
+    if ver.contains("debug") || ver.contains("DEBUG") { "debug" } else { "release" }
 }
 
 fn detect_src_root(args: &[String]) -> Result<String, String> {
@@ -146,9 +169,12 @@ fn rewrite_module_prop(data: &[u8], ver: &str, vcode: &str) -> Vec<u8> {
     let text = String::from_utf8_lossy(data).into_owned();
     let re_v = regex::Regex::new(r"(?m)^version=.*$").unwrap();
     let re_c = regex::Regex::new(r"(?m)^versionCode=.*$").unwrap();
+    let re_u = regex::Regex::new(r"(?m)^updateJson=.*$").unwrap();
     let text = re_v.replace_all(&text, format!("version={ver}").as_str()).into_owned();
     let text = re_c.replace_all(&text, format!("versionCode={vcode}").as_str()).into_owned();
-    text.into_bytes()
+    let manifest = if infer_variant(ver) == "debug" { "update-debug.json" } else { "update.json" };
+    let update_json = format!("https://raw.githubusercontent.com/wangxin3531/ZLoader-Vega/main/{manifest}");
+    re_u.replace_all(&text, format!("updateJson={update_json}").as_str()).into_owned().into_bytes()
 }
 
 fn is_exec(name: &str) -> bool {
@@ -252,6 +278,7 @@ fn assemble_payload(
     base: &ZipContents,
     vcode: &str,
     a64_dir: &Path,
+    placeholder_ver: &str,
 ) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let root = Path::new(src_root);
     let module = root.join("module/zloader");
@@ -274,7 +301,7 @@ fn assemble_payload(
         let p = module.join(name);
         let mut data = std::fs::read(&p).map_err(|e| format!("read text {name} <- {}: {e}", p.display()))?;
         if *name == "module.prop" {
-            data = rewrite_module_prop(&data, "v0.6.1-100-00000-release", vcode);
+            data = rewrite_module_prop(&data, placeholder_ver, vcode);
         }
         new.insert(name.to_string(), data);
     }
@@ -356,7 +383,7 @@ fn cmd_pack(args: &[String]) -> Result<i32, String> {
         infer_variant(&src_v).to_string()
     });
     if variant_req == "both" {
-        return Err("--variant both was removed in v0.6.1; only release is supported".into());
+        return Err("--variant both is not supported; build debug and release separately".into());
     }
     let (key, _, _) = variant_spec(&variant_req)?;
     let variants: Vec<&'static str> = vec![key];
@@ -382,7 +409,7 @@ fn cmd_pack(args: &[String]) -> Result<i32, String> {
     let mut last_out_dir = String::from(".");
     let mut last_ver = String::new();
     for variant in &variants {
-        let (_k, _def_ver, def_code) = variant_spec(variant)?;
+        let (_k, placeholder_ver, def_code) = variant_spec(variant)?;
         let version_override = if single_variant { flag_val(args, "--version") } else { None };
         let vcode = if single_variant {
             flag_val(args, "--version-code").unwrap_or_else(|| def_code.to_string())
@@ -391,7 +418,7 @@ fn cmd_pack(args: &[String]) -> Result<i32, String> {
         };
 
         if !skip_build {
-            build_arm64(&src_root, false)?;
+            build_arm64(&src_root, *variant == "debug")?;
             stash_arm64_artifacts(&src_root, variant)?;
         }
         let a64_dir = a64_artifact_dir(&src_root, variant);
@@ -401,10 +428,11 @@ fn cmd_pack(args: &[String]) -> Result<i32, String> {
         let web_len = webui::build_webroot(&module_dir.to_string_lossy(), "", legacy_webui)?;
         println!("[*] webroot/index.html = {web_len} B (variant={variant})");
 
-        let mut payload = assemble_payload(&src_root, &base, &vcode, &a64_dir)?;
+        let mut payload = assemble_payload(&src_root, &base, &vcode, &a64_dir, placeholder_ver)?;
         let payload_hash = sha_manifest::version_hash(&payload);
-        let ver = version_override.unwrap_or_else(|| format!("v0.6.1-100-{payload_hash}-release"));
+        let ver = version_override.unwrap_or_else(|| dynamic_version(variant, &payload_hash));
         let (entries, attrs) = finalize_entries(&mut payload, &ver, &vcode);
+        inject_workspace_metadata(&src_root, &ver, &vcode)?;
         let out_zip = if single_variant && flag_val(args, "--out").is_some() {
             flag_val(args, "--out").unwrap()
         } else {

@@ -243,14 +243,24 @@ fn serve_brokered_client(ctrl_fd: c_int, cred: libc::ucred, payload_entry: Optio
                 match payload_entry {
                     Some(addr) => {
                         let inode = fd_socket_inode(pair_fd);
-                        set_recv_timeout_ms(pair_fd, 0);
+                        // v0.6.2-114 P0-2：收发都设有限超时，禁止 pair_fd 无限阻塞；
+                        // 超时后 entry 返回，close_client 做 inode 校验后安全关闭。
+                        set_recv_timeout_ms(pair_fd, PRIMARY_COMPANION_TIMEOUT_MS);
+                        set_send_timeout_ms(pair_fd, PRIMARY_COMPANION_TIMEOUT_MS);
                         let _ = write_all(ctrl_fd, &[REPL_OK]);
                         let spawned = std::thread::Builder::new()
                             .name("io-fd".into())
                             .spawn(move || {
+                                let started = std::time::Instant::now();
                                 let entry: unsafe extern "C" fn(c_int) =
                                     unsafe { std::mem::transmute(addr) };
                                 unsafe { entry(pair_fd) };
+                                let elapsed_ms = started.elapsed().as_millis();
+                                if elapsed_ms >= PRIMARY_COMPANION_TIMEOUT_MS as u128 {
+                                    log_err(&format!(
+                                        "[broker] primary companion timeout after {elapsed_ms}ms fd={pair_fd}; closing pair"
+                                    ));
+                                }
                                 close_client(pair_fd, inode);
                             });
                         if let Err(e) = spawned {

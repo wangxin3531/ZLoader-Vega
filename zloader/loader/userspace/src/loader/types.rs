@@ -62,23 +62,29 @@ pub enum Arch {
 ///
 /// 注意 r15 就是 pc、r14 是 lr、r13 是 sp —— 写回时内核 compat_ptrace_setregs
 /// 会把 uregs[15] 直接塞进 pt_regs->pc，所以这里保持"r15 存 pc"的约定。
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 struct UserRegs32 {
     uregs: [u32; 18],
 }
 
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 pub const CPSR_T: u32 = 0x20;
 
 #[derive(Debug, Clone)]
 struct Registers {
     regs: user_regs_struct,
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     arch: Arch,
 }
 
 impl Registers {
     fn new(regs: user_regs_struct) -> Self {
-        Self { regs, arch: Arch::A64 }
+        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+        { Self { regs, arch: Arch::A64 } }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+        { Self { regs } }
     }
 
     #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
@@ -107,29 +113,15 @@ impl Registers {
         u
     }
 
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
-    fn from_a32(_u: UserRegs32) -> Self {
-        Self { regs: unsafe { mem::zeroed() }, arch: Arch::A32 }
-    }
-
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
-    fn to_a32(&self) -> UserRegs32 { UserRegs32::default() }
-
     #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     fn cpsr(&self) -> u32 {
         self.regs.regs[16] as u32
     }
 
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
-    fn cpsr(&self) -> u32 { 0 }
-
     #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     fn set_cpsr(&mut self, v: u32) {
         self.regs.regs[16] = v as u64;
     }
-
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
-    fn set_cpsr(&mut self, _v: u32) {}
 
     #[cfg(target_arch = "x86_64")]
     fn arg(&self, n: usize) -> u64 {
@@ -326,6 +318,7 @@ fn maps_lookup(pid: i32, addr: usize) -> Option<(String, usize, usize)> {
 }
 
 /// 返回某个已加载模块在 maps 里覆盖的 `[start, end)`；用于崩溃栈的 loader 偏移标注。
+#[cfg(any(target_arch = "aarch64", test))]
 fn module_bounds(pid: i32, name: &str) -> Option<(usize, usize)> {
     let text = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
     let mut lo: Option<usize> = None;

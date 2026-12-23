@@ -46,6 +46,7 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
     const FALLBACK_INTERVAL: Duration = Duration::from_secs(30);
 
     let state = state_dir().to_string();
+    crate::scope_guard::reconcile_and_heal(&state);
     let allow_path = format!("{state}/allow.list");
     let deny_path = format!("{state}/{}", common::scope::DENY_LIST_NAME);
     let sys_flag_path = format!("{state}/use_system_linker.flag");
@@ -207,6 +208,8 @@ async fn spawn_allowlist_hotreload(map: std::sync::Arc<std::sync::Mutex<ScopeMap
             continue; // 内容没变，不写 map、不写日志；本轮全文字符串在此释放
         }
 
+        // F1+F2：每次配置刷新先核对模块安装态并自愈脏全局卸载清单。
+        crate::scope_guard::reconcile_and_heal(&state);
         let plan = scope_plan(&allow_text, expand_external);
         // 分流清单只跟原始 allow.list（已过 deny）走，扩白目标不加载 LSPosed。
         refresh_lsposed_uids(&plan.base_entries, &packages_text, "hotreload");

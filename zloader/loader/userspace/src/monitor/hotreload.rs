@@ -254,6 +254,8 @@ fn refresh_scope_from_disk(reason: &str) -> Result<(usize, usize, usize)> {
         apply_scope_map(&mut guard, &wanted_keys, want_allow_all, &umount_keys,
                         umount_mode == UmountMode::Global)
     };
+    // T4：作用域热更新完成后原子构建新策略页并切换句柄；派生侧只读新页零 IPC。
+    refresh_global_policy();
 
     let log_path = format!("{state}/seed.log");
     use std::io::Write;

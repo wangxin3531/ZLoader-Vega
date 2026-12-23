@@ -42,9 +42,16 @@ impl CustomLibraryHandle {
     pub unsafe fn unload(self) {
         let base = self.base;
         let total = self.total_size;
-        // ① 对称注销：移除 dl_iterate_phdr / EH_FRAME / dladdr 快照并递增 dlpi_subs。
-        let _removed = deregister_private_eh_frame(base);
-        // ② 清理模块私有 atexit 记录（drain 后只剩其他模块条目），再跑 fini。
+        // T4 严格有序清场状态机（顺序不可交换）：
+        // ① cleanup_module_atexit → ② 注销 PT_GNU_EH_FRAME / dladdr 快照
+        // → ③ mprotect(PROT_NONE) → ④ munmap。
+        // 模块私有 atexit 记录必须先清；先按隐藏 `__dso_handle` 显式触发私有
+        // __cxa_finalize，再按地址区间兜底 drain，只作用于本模块，绝不碰宿主队列。
+        if let Some(dso) = self.symbols.get("__dso_handle").copied() {
+            cleanup_module_atexit(dso);
+        } else {
+            cleanup_module_atexit(base);
+        }
         finalize_module_range(base, base.saturating_add(total));
         for &f in self.fini.iter().rev() {
             if f != 0 {
@@ -52,7 +59,9 @@ impl CustomLibraryHandle {
                 call();
             }
         }
-        // ③ 先撤销执行权限，再整段解除映射；不依赖 dlclose。
+        // ② 对称注销：移除 dl_iterate_phdr / PT_GNU_EH_FRAME / dladdr 快照并递增 dlpi_subs。
+        let _removed = deregister_private_eh_frame(base);
+        // ③ 撤销全部访问/执行权限，④ 再整段解除映射；不依赖 dlclose。
         let _ = libc::mprotect(base as *mut c_void, total, libc::PROT_NONE);
         libc::munmap(base as *mut c_void, total);
     }

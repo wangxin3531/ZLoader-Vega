@@ -1,7 +1,7 @@
 // @generated — 由一次性离线转译器从历史 `tools/pack_zl_v020.py` 的 592 项断言区段生成，
 // 之后随 Rust 打包器一同维护（仓库内不再保留任何 Python 脚本）。
 // 断言逻辑与顺序与历史门禁逐条一致；语义由 `super::dsl` 的运行时辅助函数承载。
-#![allow(clippy::all)]
+#![allow(clippy::all, unused_parens, unused_variables, unused_mut, non_snake_case)]
 use super::dsl::*;
 
 pub fn run(c: &mut Ctx) -> Result<(), String> {
@@ -92,10 +92,10 @@ pub fn run(c: &mut Ctx) -> Result<(), String> {
     let __ok = ((c.eq(&c.get(&v_b.clone(), &V::I(4)), &V::I(2)))) && ((c.eq(&c.get(&c.call("struct.unpack_from", &[V::S(String::from("<H")), v_b.clone(), V::I(18)], &[]), &V::I(0)), &V::I(183))));
     c.check(&V::S(String::from("bin/zloader ELF64/AARCH64")), __ok, &V::N);
     let mut v_zl = c.get(&c.g("new"), &V::S(String::from("bin/zloader")));
-    let __ok = (c.contains(&V::S(String::from("z-loader v0.6.1-100 · Pre-flight")), &v_zl.clone()));
-    c.check(&V::S(String::from("Pre-flight 标头 v0.6.1-100")), __ok, &V::N);
-    let __ok = (c.contains(&V::S(String::from("zloader companion start (v0.6.1-100")), &v_zl.clone()));
-    c.check(&V::S(String::from("内置 companion 标头 v0.6.1-100")), __ok, &V::N);
+    let __ok = (c.contains(&V::S(String::from("z-loader v0.6.2-114 · Pre-flight")), &v_zl.clone()));
+    c.check(&V::S(String::from("Pre-flight 标头 v0.6.2-114")), __ok, &V::N);
+    let __ok = (c.contains(&V::S(String::from("zloader companion start (v0.6.2-114")), &v_zl.clone()));
+    c.check(&V::S(String::from("内置 companion 标头 v0.6.2-114")), __ok, &V::N);
     let __ok = (!c.contains(&V::S(String::from("bin/zl_companion")), &v_names.clone()));
     c.check(&V::S(String::from("成品包不再包含独立 bin/zl_companion")), __ok, &V::N);
     let __ok = (c.contains(&V::B(Vec::from(&b"late-inject-ss"[..])), &v_zl.clone()));
@@ -681,8 +681,8 @@ pub fn run(c: &mut Ctx) -> Result<(), String> {
     c.check(&V::S(String::from("v0.3.8 任务1：late-trace 只保留 system_server，普通 App 首次同步读")), __ok, &V::N);
     let __ok = ((c.contains(&V::S(String::from("enabled_modules.list")), &v_monitor_src.clone()))) && ((c.contains(&V::S(String::from("enabled_path.clone()")), &v_monitor_src.clone())));
     c.check(&V::S(String::from("v0.2.6 热修：monitor 监控 enabled_modules.list")), __ok, &V::N);
-    let __ok = ((c.contains(&c.m(&c.join(&[V::S(String::from("version=")), V::S(c.fmt(&c.g("PKG_VER"), None))]), "encode", &[], &[]), &c.get(&c.g("new"), &V::S(String::from("module.prop")))))) && ((c.contains(&c.m(&c.join(&[V::S(String::from("versionCode=")), V::S(c.fmt(&c.g("VCODE"), None))]), "encode", &[], &[]), &c.get(&c.g("new"), &V::S(String::from("module.prop")))))) && ((c.contains(&V::S(String::from("crate::ZL_VERSION")), &v_monitor_src.clone()))) && ((c.contains(&V::S(String::from("v0.6.1-100")), &c.open_read(&[c.call("os.path.join", &[c.g("RUST"), V::S(String::from("loader/userspace/src/compat.rs"))], &[])], &[("encoding", V::S(String::from("utf-8")))])))) && ((c.contains(&V::S(String::from("v0.6.1-100")), &c.call("read_src_tree", &[V::S(String::from("companion/src"))], &[]))));
-    c.check(&V::S(String::from("v1.0：module.prop 版本=确定性 ver / versionCode，运行时前缀 v0.6.1-100 且无 hash 自引用")), __ok, &V::N);
+    let __ok = ((c.contains(&c.m(&c.join(&[V::S(String::from("version=")), V::S(c.fmt(&c.g("PKG_VER"), None))]), "encode", &[], &[]), &c.get(&c.g("new"), &V::S(String::from("module.prop")))))) && ((c.contains(&c.m(&c.join(&[V::S(String::from("versionCode=")), V::S(c.fmt(&c.g("VCODE"), None))]), "encode", &[], &[]), &c.get(&c.g("new"), &V::S(String::from("module.prop")))))) && ((c.contains(&V::S(String::from("crate::ZL_VERSION")), &v_monitor_src.clone()))) && ((c.contains(&V::S(String::from("v0.6.2-114")), &c.open_read(&[c.call("os.path.join", &[c.g("RUST"), V::S(String::from("loader/userspace/src/compat.rs"))], &[])], &[("encoding", V::S(String::from("utf-8")))])))) && ((c.contains(&V::S(String::from("v0.6.2-114")), &c.call("read_src_tree", &[V::S(String::from("companion/src"))], &[]))));
+    c.check(&V::S(String::from("v1.0：module.prop 版本=确定性 ver / versionCode，运行时前缀 v0.6.2-114 且无 hash 自引用")), __ok, &V::N);
     let mut v_zyg_src = c.open_read(&[c.call("os.path.join", &[c.g("RUST"), V::S(String::from("common/src/zygote.rs"))], &[])], &[("encoding", V::S(String::from("utf-8")))]);
     let mut v_ebpf_common_src = c.open_read(&[c.call("os.path.join", &[c.g("RUST"), V::S(String::from("loader/common/src/lib.rs"))], &[])], &[("encoding", V::S(String::from("utf-8")))]);
     let mut v_ebpf_src = c.open_read(&[c.call("os.path.join", &[c.g("RUST"), V::S(String::from("loader/ebpf/src/main.rs"))], &[])], &[("encoding", V::S(String::from("utf-8")))]);
@@ -744,12 +744,12 @@ pub fn run(c: &mut Ctx) -> Result<(), String> {
     c.check(&V::S(String::from("v0.5.9：原生诊断透出 expand_external_scope 布尔字段")), __ok, &V::N);
     let __ok = crate::pack::webui_checks::newui_ok(c, "v0.3.0 C：WebUI 导出诊断包入口与 DIAG_OK 解析").unwrap_or_else(|| ((c.contains(&V::S(String::from("btn-export-diag")), &v_web.clone()))) && ((c.contains(&V::S(String::from("export_diag.sh")), &v_web.clone()))) && ((c.contains(&V::S(String::from("DIAG_OK|")), &v_web.clone()))) && ((c.contains(&V::S(String::from("diagExported")), &v_web.clone()))) && ((c.contains(&V::S(String::from("diagExportFail")), &v_web.clone()))));
     c.check(&V::S(String::from("v0.3.0 C：WebUI 导出诊断包入口与 DIAG_OK 解析")), __ok, &V::N);
-    let __ok = ((c.contains(&c.m(&c.join(&[V::S(String::from("version=")), V::S(c.fmt(&c.g("PKG_VER"), None))]), "encode", &[], &[]), &c.get(&c.g("new"), &V::S(String::from("module.prop")))))) && ((c.contains(&c.m(&c.join(&[V::S(String::from("versionCode=")), V::S(c.fmt(&c.g("VCODE"), None))]), "encode", &[], &[]), &c.get(&c.g("new"), &V::S(String::from("module.prop")))))) && ((c.contains(&V::S(String::from("crate::ZL_VERSION")), &v_monitor_src.clone()))) && ((c.contains(&V::S(String::from("v0.6.1-100")), &c.open_read(&[c.call("os.path.join", &[c.g("RUST"), V::S(String::from("loader/userspace/src/compat.rs"))], &[])], &[("encoding", V::S(String::from("utf-8")))])))) && ((c.contains(&V::S(String::from("v0.6.1-100")), &c.call("read_src_tree", &[V::S(String::from("companion/src"))], &[]))));
+    let __ok = ((c.contains(&c.m(&c.join(&[V::S(String::from("version=")), V::S(c.fmt(&c.g("PKG_VER"), None))]), "encode", &[], &[]), &c.get(&c.g("new"), &V::S(String::from("module.prop")))))) && ((c.contains(&c.m(&c.join(&[V::S(String::from("versionCode=")), V::S(c.fmt(&c.g("VCODE"), None))]), "encode", &[], &[]), &c.get(&c.g("new"), &V::S(String::from("module.prop")))))) && ((c.contains(&V::S(String::from("crate::ZL_VERSION")), &v_monitor_src.clone()))) && ((c.contains(&V::S(String::from("v0.6.2-114")), &c.open_read(&[c.call("os.path.join", &[c.g("RUST"), V::S(String::from("loader/userspace/src/compat.rs"))], &[])], &[("encoding", V::S(String::from("utf-8")))])))) && ((c.contains(&V::S(String::from("v0.6.2-114")), &c.call("read_src_tree", &[V::S(String::from("companion/src"))], &[]))));
     c.check(&V::S(String::from("v1.0：版本统一为确定性 ver / versionCode，二进制不内嵌 hash")), __ok, &V::N);
     let __ok = crate::pack::webui_checks::newui_ok(c, "v0.3.0 D：WebUI 版本串与四语言终版文案").unwrap_or_else(|| ((c.ge(&c.m(&v_web.clone(), "count", &[c.g("VER")], &[]), &V::I(5)))) && (c.all_of(c.iter(&V::L(vec![V::S(String::from("scopeReadonlyHint")), V::S(String::from("scopeSyncTitle")), V::S(String::from("expandExternal")), V::S(String::from("syncScope")), V::S(String::from("diagExport")), V::S(String::from("scopeUid"))])), |c: &Ctx, __t: V| -> bool { let v_x = __t.clone(); (c.contains(&v_x.clone(), &v_web.clone())) })) && ((c.ge(&c.m(&v_web.clone(), "count", &[V::S(String::from("zh-CN"))], &[]), &V::I(1)))) && ((c.ge(&c.m(&v_web.clone(), "count", &[V::S(String::from("zh-TW"))], &[]), &V::I(1)))) && ((c.ge(&c.m(&v_web.clone(), "count", &[V::S(String::from("\"en\""))], &[]), &V::I(1)))) && ((c.ge(&c.m(&v_web.clone(), "count", &[V::S(String::from("\"ja\""))], &[]), &V::I(1)))));
     c.check(&V::S(String::from("v0.3.0 D：WebUI 版本串与四语言终版文案")), __ok, &V::N);
     let mut v_allow_src = c.open_read(&[c.call("os.path.join", &[c.g("MOD"), V::S(String::from("config/allow.list"))], &[])], &[("encoding", V::S(String::from("utf-8")))]);
-    let __ok = ((!c.contains(&V::S(String::from("com.coloros.calculator")), &v_allow_src.clone()))) && (c.all_of(c.iter(&V::L(vec![V::S(String::from("uid:1000")), V::S(String::from("uid:1001")), V::S(String::from("uid:2000")), V::S(String::from("org.matrix.vector.manager"))])), |c: &Ctx, __t: V| -> bool { let v_x = __t.clone(); (c.contains(&v_x.clone(), &v_allow_src.clone())) }));
+    let __ok = ((!c.contains(&V::S(String::from("com.coloros.calculator")), &v_allow_src.clone()))) && (c.all_of(c.iter(&V::L(vec![V::S(String::from("uid:1000")), V::S(String::from("uid:2000")), V::S(String::from("org.matrix.vector.manager"))])), |c: &Ctx, __t: V| -> bool { let v_x = __t.clone(); (c.contains(&v_x.clone(), &v_allow_src.clone())) }));
     c.check(&V::S(String::from("v0.3.0：默认白名单净化（无测试包残留，仅保留系统 uid 与 manager）")), __ok, &V::N);
     let mut v_svc_src = c.open_read(&[c.call("os.path.join", &[c.g("MOD"), V::S(String::from("service.sh"))], &[])], &[("encoding", V::S(String::from("utf-8")))]);
     let mut v_pfd_src = c.open_read(&[c.call("os.path.join", &[c.g("MOD"), V::S(String::from("post-fs-data.sh"))], &[])], &[("encoding", V::S(String::from("utf-8")))]);
@@ -930,7 +930,7 @@ pub fn run(c: &mut Ctx) -> Result<(), String> {
     c.check(&V::S(String::from("v0.3.9 任务2：api_get_flags 恢复官方语义，普通进程返回 0")), __ok, &V::N);
     let __ok = ((c.contains(&V::S(String::from("let gids = new_int_array_from(env, &current_process_groups());")), &v_bridge_src.clone()))) && ((c.contains(&V::S(String::from("vals[3] = gids as u64;")), &v_bridge_src.clone()))) && ((c.contains(&V::S(String::from("let mut attr = BpfMapBatchAttr")), &v_monitor_src_v038.clone()))) && ((c.contains(&V::S(String::from("&mut attr as *mut BpfMapBatchAttr")), &v_monitor_src_v038.clone())));
     c.check(&V::S(String::from("v0.3.9 任务3：setcontext gids 三路径对齐 + BpfMapBatchAttr 可变回写")), __ok, &V::N);
-    let __ok = ((!c.contains(&V::S(String::from("bin/zl_companion")), &v_names.clone()))) && ((c.contains(&V::S(String::from("zloader companion start (v0.6.1-100")), &v_zl.clone()))) && ((!c.contains(&V::B(Vec::from(&b"zl_companion start ("[..])), &v_zl.clone())));
+    let __ok = ((!c.contains(&V::S(String::from("bin/zl_companion")), &v_names.clone()))) && ((c.contains(&V::S(String::from("zloader companion start (v0.6.2-114")), &v_zl.clone()))) && ((!c.contains(&V::B(Vec::from(&b"zl_companion start ("[..])), &v_zl.clone())));
     c.check(&V::S(String::from("v0.3.2：成品包无独立 bin/zl_companion，zloader 内含 companion 标头")), __ok, &V::N);
     let __ok = ((c.contains(&c.m(&c.join(&[V::S(String::from("version=")), V::S(c.fmt(&c.g("PKG_VER"), None))]), "encode", &[], &[]), &c.get(&c.g("new"), &V::S(String::from("module.prop")))))) && ((c.contains(&c.m(&c.join(&[V::S(String::from("versionCode=")), V::S(c.fmt(&c.g("VCODE"), None))]), "encode", &[], &[]), &c.get(&c.g("new"), &V::S(String::from("module.prop"))))));
     c.check(&V::S(String::from("v0.3.8：module.prop 版本 v0.3.8 / 308")), __ok, &V::N);
@@ -958,7 +958,7 @@ pub fn run(c: &mut Ctx) -> Result<(), String> {
     c.check(&V::S(String::from("v0.3.2：WebUI 暴露软重启入口与独立管理器提示")), __ok, &V::N);
     let __ok = ((c.contains(&V::S(String::from("companion_broker")), &v__diag_src.clone()))) && ((c.contains(&V::S(String::from("org.matrix.vector.manager")), &v__diag_src.clone()))) && ((c.contains(&V::S(String::from("companion_alive=single-daemon")), &v__diag_src.clone()))) && ((!c.contains(&V::S(String::from("zl_companion")), &c.m(&v__diag_src.clone(), "replace", &[V::S(String::from("[z]l_companion")), V::S(String::from(""))], &[]))));
     c.check(&V::S(String::from("v0.5.9：诊断包移除 companion 进程，增加 broker 与独立管理器状态")), __ok, &V::N);
-    let __ok = ((!c.contains(&V::S(String::from("com.coloros.calculator")), &v_allow2.clone()))) && (c.all_of(c.iter(&V::L(vec![V::S(String::from("uid:1000")), V::S(String::from("uid:1001")), V::S(String::from("uid:2000")), V::S(String::from("org.matrix.vector.manager"))])), |c: &Ctx, __t: V| -> bool { let v_x = __t.clone(); (c.contains(&v_x.clone(), &v_allow2.clone())) }));
+    let __ok = ((!c.contains(&V::S(String::from("com.coloros.calculator")), &v_allow2.clone()))) && (c.all_of(c.iter(&V::L(vec![V::S(String::from("uid:1000")), V::S(String::from("uid:2000")), V::S(String::from("org.matrix.vector.manager"))])), |c: &Ctx, __t: V| -> bool { let v_x = __t.clone(); (c.contains(&v_x.clone(), &v_allow2.clone())) }));
     c.check(&V::S(String::from("v0.3.2：默认 allow.list 无 ColorOS 计算器残留")), __ok, &V::N);
     let __ok = ((!c.contains(&V::S(String::from("setsid \"$MODDIR/bin/zl_companion\"")), &v_sa2.clone()))) && ((!c.contains(&V::S(String::from("companion broker ready")), &v_sa2.clone()))) && ((!c.contains(&V::S(String::from("[ ! -s \"$_wl\" ]")), &v_sa2.clone()))) && ((c.contains(&V::S(String::from("[ ! -f \"$_wl\" ]")), &v_sa2.clone())));
     c.check(&V::S(String::from("v0.3.2：standalone 不再启动 companion 且播种只认文件不存在")), __ok, &V::N);
@@ -1397,5 +1397,547 @@ pub fn run(c: &mut Ctx) -> Result<(), String> {
     c.check(&V::S(String::from("v0.5.4 R1：撤除 SIGSTOP 前置 detach、保留 inject_avg_us 与防复发单测")), __ok, &V::N);
     let __ok = crate::pack::webui_checks::newui_ok(c, "v0.5.4：WebUI 双清单读写与升级保留覆盖").unwrap_or_else(|| ((c.contains(&V::S(String::from("umount_exclude.list")), &v_web.clone()))) && ((c.contains(&V::S(String::from("UMX|")), &v_web.clone()))) && ((c.contains(&V::S(String::from("umountExcludeScope")), &v_web.clone()))) && ((c.contains(&V::S(String::from("umount_exclude_scope=")), &v_web.clone()))) && ((c.contains(&V::S(String::from("umount_exclude.list")), &v_cz.clone()))) && ((c.contains(&V::S(String::from("umount_exclude.list")), &c.open_read(&[c.call("os.path.join", &[c.g("SRC_ROOT"), V::S(String::from("tools/test_customize_preserve.sh"))], &[])], &[("encoding", V::S(String::from("utf-8")))])))));
     c.check(&V::S(String::from("v0.5.4：WebUI 双清单读写与升级保留覆盖")), __ok, &V::N);
+    // --- v0.6.2-debug-r6 全检补丁：反空转接线门禁 + 动态 i18n 复核 ---
+    let rust_root_for_prod = c.rust.clone();
+    let read_prod = move |rel: &str| -> String {
+        let txt = std::fs::read_to_string(format!("{}/{}", rust_root_for_prod, rel)).unwrap_or_default();
+        txt.split("#[cfg(test)]").next().unwrap_or("").to_string()
+    };
+    let ksu_prod = read_prod("loader/userspace/src/ksu_bridge.rs");
+    let main_prod = read_prod("loader/userspace/src/main.rs");
+    let um_prod = read_prod("loader/userspace/src/umount.rs");
+    let ns_prod = read_prod("loader/userspace/src/ns_cache.rs");
+    let sym_prod = read_prod("crates/zld-zygisk-core/src/elf_loader/symlookup.rs");
+    let ext_prod = read_prod("crates/zld-zygisk-core/src/elf_loader/elf_ext.rs");
+    let scope_prod = read_prod("loader/userspace/src/scope_guard.rs");
+    let scope_all = std::fs::read_to_string(format!("{}/loader/userspace/src/scope_guard.rs", c.rust)).unwrap_or_default();
+    let state_prod = read_prod("loader/userspace/src/monitor/state.rs");
+    let audit_prod = read_prod("loader/userspace/src/self_audit.rs");
+    let web_json_prod = read_prod("loader/userspace/src/webui_json.rs");
+    let webui_html = c.new.get("webroot/index.html")
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_default();
+    let webui_ok = |needle: &str| -> bool { webui_html.contains(needle) };
+    let scope_cache_prod = read_prod("loader/userspace/src/monitor/scope_cache.rs");
+    let engine_prod = read_prod("crates/zld-zygisk-core/src/engine.rs");
+    let engine_all = std::fs::read_to_string(format!("{}/crates/zld-zygisk-core/src/engine.rs", c.rust)).unwrap_or_default();
+    let stage_prod = read_prod("loader/userspace/src/stage.rs");
+    let mod_allow = std::fs::read_to_string(format!("{}/config/allow.list", c.module)).unwrap_or_default();
+    let customize_src = std::fs::read_to_string(format!("{}/customize.sh", c.module)).unwrap_or_default();
+    let pfd_src = std::fs::read_to_string(format!("{}/post-fs-data.sh", c.module)).unwrap_or_default();
+
+    let ksu_wired = !ksu_prod.contains("extern \"C\"")
+        && !ksu_prod.contains("reboot(KSU_INSTALL_MAGIC1")
+        && ksu_prod.contains("libc::syscall")
+        && ksu_prod.contains("libc::SYS_reboot")
+        && ksu_prod.contains("KSU_INSTALL_MAGIC1")
+        && ksu_prod.contains("KSU_INSTALL_MAGIC2")
+        && main_prod.contains("ksu_bridge::detect_ksu_protocol()")
+        && main_prod.contains("protocol_label")
+        && main_prod.contains("[ksu_bridge] detected protocol:")
+        && state_prod.contains("record_ksu_protocol")
+        && state_prod.contains("ksu_protocol=")
+        && audit_prod.contains("ksu_protocol")
+        && web_json_prod.contains("ksuProtocol");
+    c.check(&V::S(String::from("P0-1 接线：四参 SYS_reboot 探测、启动日志/状态/self-audit/WebUI 均非空转")), ksu_wired, &V::N);
+
+    let ns_wired = ns_prod.contains("pub fn cache_mount_namespace")
+        && ns_prod.contains("pub fn send_fd_scm_rights")
+        && ns_prod.contains("pub fn recv_fd_scm_rights")
+        && um_prod.contains("crate::ns_cache::cache_mount_namespace()")
+        && um_prod.contains("crate::ns_cache::send_fd_scm_rights(")
+        && um_prod.contains("crate::ns_cache::recv_fd_scm_rights(")
+        && um_prod.contains("libc::setns(fd, libc::CLONE_NEWNS)")
+        && um_prod.contains("close_fd(fd)")
+        && um_prod.contains("susfs_kernel_umount_available")
+        && !main_prod.contains("unshare(");
+    c.check(&V::S(String::from("P0-2 接线：umount helper 初始化缓存 namespace、SCM_RIGHTS 传 FD、非 SuSFS 回退 setns+close")), ns_wired, &V::N);
+
+    let debugdata_wired = ext_prod.contains("pub fn extract_gnu_debugdata_section")
+        && ext_prod.contains("pub fn decompress_gnu_debugdata")
+        && sym_prod.contains("find_symbol_in_gnu_debugdata")
+        && sym_prod.contains("extract_gnu_debugdata_section(bytes)")
+        && sym_prod.contains("decompress_gnu_debugdata(&raw, 16 * 1024 * 1024)")
+        && sym_prod.contains("find_symbol_in_elf_bytes(bytes, parsed, name, want_ver)")
+        && sym_prod.contains("find_symbol_in_mini_elf(");
+    c.check(&V::S(String::from("P0-3 接线：symlookup 常规失败后按需解压 .gnu_debugdata 并回查符号")), debugdata_wired, &V::N);
+
+    let uid_wired = scope_prod.contains("format!(\"uid:{uid}\")")
+        && scope_prod.contains("active_pkg_owners") && scope_all.contains("f2_sanitize_blocks_active_module_uid_conflicts");
+    c.check(&V::S(String::from("P1-1 校验：scope_guard 将启用模块 m.uids 以 uid:<id> 参与冲突拦截")), uid_wired, &V::N);
+
+    let i18n_wired = webui_ok("function refreshToastLang()")
+        && webui_ok("toastState = { k: k, args: args || [] }")
+        && webui_ok("refreshToastLang();")
+        && webui_html.matches("ksu_proto_lbl:").count() == 4
+        && webui_ok("rt.ksuProtocol")
+        && webui_ok("reasonKindLabel(m.reasonKind)")
+        && webui_ok("apiErrorText");
+    c.check(&V::S(String::from("P1-3 复核：Toast key/args 切语言重译、KSU 协议/崩溃归因四语言键齐全")), i18n_wired, &V::N);
+
+    // --- v0.6.2-debug-r6 全检复盘：P0-1 / P0-2 / P0-3 / P1-1 / P1-2 防回归门禁 ---
+    let memfd_prod = read_prod("common/src/memfd.rs");
+    let skip_def = memfd_prod
+        .find("pub const DEFAULT_SKIP_ENTRIES")
+        .and_then(|p0| {
+            let tail = &memfd_prod[p0..];
+            tail.find("];").map(|p1| tail[..p1 + 2].to_string())
+        })
+        .unwrap_or_default();
+    let r4_skip_ok = skip_def.contains("com.android.webview:sandboxed_process")
+        && skip_def.contains("com.google.android.webview:sandboxed_process")
+        && skip_def.contains("com.android.chrome:sandboxed_process")
+        && [
+            "com.android.shell",
+            "com.android.providers.media.module",
+            "com.android.systemui",
+            "com.android.settings",
+            "com.android.phone",
+            "com.android.bluetooth",
+            "com.android.nfc",
+            "com.android.se",
+            "uid:1053",
+        ]
+        .iter()
+        .all(|bad| !skip_def.contains(bad));
+    c.check(&V::S(String::from("r4 P0-1：DEFAULT_SKIP_ENTRIES 仅保留 WebView/Chrome 沙箱子进程，严禁核心系统进程与 uid:1053")), r4_skip_ok, &V::N);
+
+    let web_json_eir = web_json_prod
+        .find("fn enabled_ids_in_roots")
+        .map(|p0| web_json_prod[p0..].chars().take(1800).collect::<String>())
+        .unwrap_or_default();
+    let r4_cleanup_ok = scope_prod.contains("reconcile_enabled_modules_file")
+        && scope_prod.contains("enabled_modules.list")
+        && scope_prod.contains("ModuleInstallState::Removed")
+        && scope_prod.contains("heal_skip_list_file")
+        && scope_prod.contains("LEGACY_R3_MISSEED_SKIP_ENTRIES")
+        && scope_prod.contains("refresh_global_policy")
+        && web_json_eir.contains("inspect_module_state")
+        && web_json_eir.contains("ModuleInstallState::Removed");
+    c.check(&V::S(String::from("r4 P0-1/P0-2：scope_guard 启动自愈清理 enabled_modules.list 已卸载模块并刷新共享策略，webui_json enabled_ids_in_roots 以 inspect_module_state 双保险过滤 Removed")), r4_cleanup_ok, &V::N);
+
+    let ensure_pos = main_prod.find("ensure_state_dir").unwrap_or(usize::MAX);
+    let detect_pos = main_prod.find("detect_ksu_protocol").unwrap_or(0);
+    let record_pos = main_prod.find("record_ksu_protocol").unwrap_or(0);
+    let r4_ksu_ok = ensure_pos < detect_pos
+        && detect_pos < record_pos
+        && state_prod.contains("ensure_state_dir")
+        && state_prod.contains("create_dir_all")
+        && scope_cache_prod.contains("/data/adb/zloader-vector")
+        && !scope_cache_prod.contains("zloader-probe")
+        && web_json_prod.contains("ksu_protocol.state")
+        && web_json_prod.contains("runtime_state")
+        && audit_prod.contains("ksu_protocol.state")
+        && ksu_prod.contains("SYS_reboot rc=")
+        && ksu_prod.contains("driver_fd=")
+        && ksu_prod.contains("ioctl(KSU_IOCTL_GET_INFO) rc=")
+        && ksu_prod.contains("prctl(PR_KSU_GET_VERSION)")
+        && ksu_prod.matches("errno=").count() >= 3;
+    c.check(&V::S(String::from("r4 P0-3：main 在 state_dir 就绪后探测/记录 ksu_protocol，三端统一唯一路径，ksu_bridge 补齐 SYS_reboot/ioctl/prctl Debug errno 日志")), r4_ksu_ok, &V::N);
+
+    let r4_lsposed_ok = scope_prod.contains("PROTECTED_UMOUNT_PACKAGES")
+        && scope_prod.contains("org.lsposed.manager")
+        && webui_ok("org.lsposed.manager")
+        && mod_allow.contains("org.lsposed.manager")
+        && stage_prod.contains("org.lsposed.manager")
+        && engine_prod.contains("is_internal_fd_cleanup_candidate")
+        && engine_prod.contains("is_temp_control_fd_candidate")
+        && engine_all.contains("r4_lsposed_manager_exempt_fd_and_companion_socket_survive_cleanup")
+        && engine_all.contains("/socket:[12345]");
+    c.check(&V::S(String::from("r4 P0-1：LSPosed 独立管理器 org.lsposed.manager 进入 umount 保护与默认白名单，exemptFd 与 Companion socket fd 清场不误关")), r4_lsposed_ok, &V::N);
+
+    let r4_migrate_ok = customize_src.contains("_zl_prune_legacy_skip")
+        && customize_src.contains("com.android.webview:sandboxed_process")
+        && customize_src.contains("com.google.android.webview:sandboxed_process")
+        && customize_src.contains("com.android.chrome:sandboxed_process")
+        && pfd_src.contains("com.android.webview:sandboxed_process")
+        && pfd_src.contains("com.google.android.webview:sandboxed_process")
+        && pfd_src.contains("com.android.chrome:sandboxed_process")
+        && !pfd_src.contains("com.android.systemui")
+        && !pfd_src.contains("com.android.shell")
+        && !pfd_src.contains("uid:1053")
+        && customize_src.contains("mv -f \"$_tmp\" \"$_sf\"");
+    c.check(&V::S(String::from("r4 P0-1：customize.sh 升级迁移与 post-fs-data/fresh 默认名单收缩为三项，自动剔除 r3 存量误杀项且保留用户自定义")), r4_migrate_ok, &V::N);
+
+    let r4_webui_ops_ok = webui_ok("data-act=\"soft-reload\"")
+        && webui_ok("data-act=\"restart-daemon\"")
+        && webui_ok("data-act=\"reboot-zygote\"")
+        && webui_ok("'confirm-reboot-zygote' : 'confirm-restart-daemon'")
+        && webui_ok("data-act=\"' + okAct + '\"")
+        && webui_ok("function renderConfirm()")
+        && webui_ok("state.confirmAction")
+        && webui_ok("data-act=\"close-confirm\"")
+        && webui_ok("zv-confirm-mask")
+        && webui_ok("sh /data/adb/modules/zloader_core/bin/reload_zloader.sh")
+        && webui_ok("sh /data/adb/modules/zloader_core/action.sh reboot")
+        && webui_html.matches("\n      restart_daemon_title:").count() == 4
+        && webui_html.matches("\n      reboot_zygote_title:").count() == 4
+        && webui_html.matches("\n      confirm_restart_daemon_title:").count() == 4
+        && webui_html.matches("\n      confirm_reboot_zygote_title:").count() == 4
+        && webui_html.matches("\n      toast_restart_daemon:").count() == 4
+        && webui_html.matches(", toast_reboot_zygote:").count() == 4;
+    c.check(&V::S(String::from("r4 P1-1：WebUI 工具栏保留软重载并新增重启守护/软重启 Zygote 二次确认弹窗，四语言键齐全且命令路径正确")), r4_webui_ops_ok, &V::N);
+
+    // --- v0.6.2-debug-r6 收口：P0-1 / P0-2 / P1-1 防回归门禁 ---
+    let r5_ksu_src = std::fs::read_to_string(format!("{}/loader/userspace/src/ksu_bridge.rs", c.rust)).unwrap_or_default();
+    let r5_soft_src = std::fs::read_to_string(format!("{}/bin/soft_reboot_prep.sh", c.module)).unwrap_or_default();
+    let r5_common_src = std::fs::read_to_string(format!("{}/bin/common_lib.sh", c.module)).unwrap_or_default();
+    let r5_ksu_ok = !r5_ksu_src.contains("rc >= 0 && driver_fd >= 0")
+        && r5_ksu_src.contains("if driver_fd >= 0")
+        && r5_ksu_src.contains("fn probe_ksu_ioctl")
+        && r5_ksu_src.contains("libc::close(fd)")
+        && r5_ksu_src.contains("rc as i64")
+        && r5_ksu_src.contains("rc_negative_with_valid_driver_fd_enters_ioctl_and_closes_fd");
+    c.check(&V::S(String::from("r5 P0-1：ksu_bridge 删除 rc >= 0 误拦，仅按 driver_fd >= 0 进入 ioctl 并在探测后无条件 close，含 rc=-1 合法 FD 单测")), r5_ksu_ok, &V::N);
+
+    let r5_pre_validate_before_kill = match (
+        r5_soft_src.find("[ ! -f \"$PRIMARY_DIR/service.sh\" ]"),
+        r5_soft_src.find("kill -TERM \"$_dp\""),
+        r5_soft_src.find("kill -TERM \"$_sp\""),
+    ) {
+        (Some(v), Some(d), Some(s)) => v < d && v < s,
+        _ => false,
+    };
+    let r5_soft_ok = r5_pre_validate_before_kill
+        && r5_soft_src.contains("find_primary_framework_fallback")
+        && r5_soft_src.contains("refusing to kill lspd/vectord")
+        && r5_soft_src.contains("while [ \"$_i\" -lt 25 ]")
+        && r5_soft_src.contains("not alive after 5s")
+        && r5_soft_src.contains("ctl.restart zygote")
+        && r5_common_src.contains("find_primary_framework_fallback")
+        && r5_common_src.contains("/data/adb/modules/zygisk_lsposed")
+        && r5_common_src.contains("/data/adb/modules/vector_zd");
+    c.check(&V::S(String::from("r5 P0-2：soft_reboot_prep 杀旧 supervisor/lspd 前校验 PRIMARY_DIR/service.sh，主探测为空有兜底扫描，失败拒杀，拉起后 5 秒存活校验")), r5_soft_ok, &V::N);
+
+    let r5_webui_ok = webui_ok("name=\"theme-color\"")
+        && webui_ok("id=\"zv-theme-color\"")
+        && webui_ok("color-scheme:light")
+        && webui_ok("color-scheme:dark")
+        && webui_ok("meta.setAttribute('content'")
+        && webui_ok("prefers-color-scheme: light")
+        && webui_ok("env(safe-area-inset-bottom)")
+        && webui_ok("calc(var(--tab-h) + 86px + env(safe-area-inset-bottom))")
+        && !webui_ok("infoRow(SVG.cpu, tr('pid_lbl')")
+        && !webui_ok("infoRow(SVG.cpu, tr('ksu_proto_lbl')")
+        && webui_ok("var ksuDisplay = formatKsuProtocol(ksuRaw)")
+        && webui_html.matches("ksu_unavailable:").count() == 4;
+    c.check(&V::S(String::from("r5 P1-1：WebUI 浅色状态栏 theme-color/color-scheme 适配、顶部安全区背景过渡、概览底部去重 PID/内核协议并增加底部安全留白、unavailable 四语言文案")), r5_webui_ok, &V::N);
+
+    // --- v0.6.2-debug-r6 收口：P0-1 / P0-2 / P0-3 / P1-1 防回归门禁 ---
+    let r6_module_root = c.module.clone();
+    let r6_rust_root = c.rust.clone();
+    let mut r6_sh_paths: Vec<std::path::PathBuf> = Vec::new();
+    r6_collect_sh(&std::path::Path::new(&r6_module_root), &mut r6_sh_paths);
+    r6_sh_paths.sort();
+    let r6_sh_bad: Vec<String> = r6_sh_paths
+        .iter()
+        .filter_map(|path| {
+            let text = std::fs::read_to_string(path).ok()?;
+            let bad = text.contains("%%|*") || text.contains("#*|") || text.contains("%|*");
+            if bad { Some(path.to_string_lossy().to_string()) } else { None }
+        })
+        .collect();
+    let r6_soft_src = std::fs::read_to_string(format!("{}/bin/soft_reboot_prep.sh", r6_module_root)).unwrap_or_default();
+    let r6_common_src = std::fs::read_to_string(format!("{}/bin/common_lib.sh", r6_module_root)).unwrap_or_default();
+    let r6_shell_ok = r6_sh_bad.is_empty()
+        && r6_soft_src.contains("IFS='|' read -r PRIMARY_ID PRIMARY_DIR")
+        && r6_common_src.contains("IFS='|' read -r PRIMARY_ID PRIMARY_DIR PRIMARY_PAYLOAD")
+        && r6_common_src.contains("framework.dex")
+        && r6_common_src.contains("lspd") && r6_common_src.contains("vectord")
+        && r6_common_src.contains("/data/adb/modules/zygisk_lsposed")
+        && r6_common_src.contains("/data/adb/modules/vector_zd")
+        && r6_common_src.contains("/data/adb/modules/lsposed");
+    c.check(&V::S(String::from("r6 P0-1：shell 静态扫描无未加引号管道参数展开，软重启/common_lib 改用 IFS 三端兼容 read，框架兜底仅扫已知目录或 lspd/vectord/framework.dex 特征")), r6_shell_ok, &V::S(r6_sh_bad.join(",")));
+
+    let r6_ksu_src = std::fs::read_to_string(format!("{}/loader/userspace/src/ksu_bridge.rs", r6_rust_root)).unwrap_or_default();
+    let r6_state_src = std::fs::read_to_string(format!("{}/loader/userspace/src/monitor/state.rs", r6_rust_root)).unwrap_or_default();
+    let r6_main_src = std::fs::read_to_string(format!("{}/loader/userspace/src/main.rs", r6_rust_root)).unwrap_or_default();
+    let r6_webjson_src = std::fs::read_to_string(format!("{}/loader/userspace/src/webui_json.rs", r6_rust_root)).unwrap_or_default();
+    let r6_ksu_ok = !r6_ksu_src.contains("log::debug!")
+        && r6_ksu_src.contains("[ksu_bridge] SYS_reboot rc={rc} driver_fd={driver_fd} errno={reboot_errno}")
+        && r6_ksu_src.contains("[ksu_bridge] ioctl(KSU_IOCTL_GET_INFO) rc={ioctl_rc} errno={ioctl_errno}")
+        && r6_ksu_src.contains("[ksu_bridge] prctl(PR_KSU_GET_VERSION) rc={pr_rc} errno={prctl_errno}")
+        && r6_ksu_src.contains("reboot_rc={rc},fd={driver_fd},errno={reboot_errno}")
+        && r6_main_src.contains("let (ksu_protocol, ksu_diag) = ksu_bridge::detect_ksu_protocol()")
+        && r6_main_src.contains("record_ksu_protocol(&ksu_label, &ksu_diag)")
+        && r6_state_src.contains("format!(\"protocol={label}\\ndiag={diag}\\n\")");
+    c.check(&V::S(String::from("r6 P0-2：ksu_bridge 三处探测日志升级 info 并输出 diag 字段，main 传递 diag 落盘 ksu_protocol.state")), r6_ksu_ok, &V::N);
+
+    let r6_stage_src = std::fs::read_to_string(format!("{}/loader/userspace/src/stage.rs", r6_rust_root)).unwrap_or_default();
+    let r6_stage_init = r6_stage_src
+        .find("fn init_allow_list")
+        .map(|start| {
+            let rest = &r6_stage_src[start..];
+            let end = rest.find("\n}").unwrap_or(rest.len());
+            &rest[..end]
+        })
+        .unwrap_or("");
+    let r6_sync_src = std::fs::read_to_string(format!("{}/loader/userspace/src/sync_scope.rs", r6_rust_root)).unwrap_or_default();
+    let r6_allow_src = std::fs::read_to_string(format!("{}/config/allow.list", r6_module_root)).unwrap_or_default();
+    let r6_pfd_src = std::fs::read_to_string(format!("{}/post-fs-data.sh", r6_module_root)).unwrap_or_default();
+    let r6_cust_src = std::fs::read_to_string(format!("{}/customize.sh", r6_module_root)).unwrap_or_default();
+    let r6_allow_ok = !r6_allow_src.lines().any(|l| l.trim() == "uid:1001")
+        && !r6_stage_init.contains("\"uid:1001\"")
+        && !r6_sync_src.contains("\"com.android.phone\" => \"uid:1001\"")
+        && r6_sync_src.contains("is_default_excluded_auto_entry")
+        && r6_sync_src.contains("default_sync_excludes_phone_uid1001")
+        && !r6_pfd_src.contains("echo 'uid:1001'")
+        && r6_pfd_src.contains(".r6_allow_seen")
+        && r6_cust_src.contains("_zl_prune_legacy_allow")
+        && r6_cust_src.contains("grep -vx 'uid:1001'");
+    c.check(&V::S(String::from("r6 P0-3：默认 allow.list 与 stage 初始化不再注入 uid:1001，sync_scope 默认跳过电话进程并含单测")), r6_allow_ok, &V::N);
+
+    let r6_web_ok = webui_ok("Zygisk v1–v5 · ZN v4")
+        && !webui_ok("'<div class=\"api\">v' + esc(state.data.meta.versionCode)")
+        && webui_ok("grid-template-columns:1fr auto 1fr")
+        && webui_ok("ksuProtocol: (st.runtime && st.runtime.ksuProtocol)")
+        && r6_webjson_src.contains("\\\"ksuProtocol\\\":{ksu_protocol_json}");
+    c.check(&V::S(String::from("r6 P1-1：WebUI 顶部卡片显示兼容层 API 文案、引擎卡片三列居中，刷新链路透传 ksuProtocol 保证 unavailable 四语言渲染")), r6_web_ok, &V::N);
+
+    // --- v0.6.2-114 收口修复：P0-1 / P0-2 / P0-3 / P0-4 防回归门禁 ---
+    let r7_module_root = c.module.clone();
+    let r7_rust_root = c.rust.clone();
+    let r7_ksu_src = std::fs::read_to_string(format!("{}/loader/userspace/src/ksu_bridge.rs", r7_rust_root.clone())).unwrap_or_default();
+    let r7_soft_src = std::fs::read_to_string(format!("{}/bin/soft_reboot_prep.sh", r7_module_root.clone())).unwrap_or_default();
+    let r7_html = std::fs::read_to_string(format!("{}/webroot_src/index.html", r7_module_root.clone())).unwrap_or_default();
+    let r7_pack_src = std::fs::read_to_string(format!("{}/xbuild/src/pack/mod.rs", r7_rust_root.clone())).unwrap_or_default();
+    let mut r7_sh_paths = Vec::new();
+    r6_collect_sh(std::path::Path::new(&r7_module_root), &mut r7_sh_paths);
+    let r7_pm_bad: Vec<String> = r7_sh_paths
+        .iter()
+        .filter_map(|path| {
+            let text = std::fs::read_to_string(path).ok()?;
+            if text.contains("/proc/sys/kernel/pid_max") || text.contains("ns_last_pid") {
+                Some(path.to_string_lossy().to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let r7_core_lines: usize = ["post-fs-data.sh", "start_standalone.sh", "bin/reload_zloader.sh", "bin/soft_reboot_prep.sh", "bin/common_lib.sh"]
+        .iter()
+        .map(|n| c.new.get(*n).map(|b| String::from_utf8_lossy(b).lines().count()).unwrap_or(0))
+        .sum();
+    let r7_soft_ok = r7_pm_bad.is_empty()
+        && !r7_soft_src.contains("pid_max")
+        && !r7_soft_src.contains("ns_last_pid")
+        && r7_soft_src.contains(r#"LOCK_DIR="/data/adb/zloader-vector/.soft_reboot_prep.lock""#)
+        && r7_soft_src.contains(r#"if ! mkdir "$LOCK_DIR" 2>/dev/null"#)
+        && r7_soft_src.contains(r#"echo "$$" > "$LOCK_DIR/pid""#)
+        && r7_soft_src.contains(r#"trap 'rm -rf "$LOCK_DIR"' EXIT INT TERM"#)
+        && r7_soft_src.contains("IFS='|' read -r PRIMARY_ID PRIMARY_DIR PRIMARY_PAYLOAD")
+        && r7_soft_src.contains("-f \"$PRIMARY_DIR/emulated-soft-reboot.sh\"")
+        && r7_soft_src.contains("sh \"$PRIMARY_DIR/emulated-soft-reboot.sh\"")
+        && r7_soft_src.contains("while [ \"$_i\" -lt 15 ]")
+        && r7_soft_src.contains("kill -TERM \"$_dp\"")
+        && r7_soft_src.contains("kill -9 \"$_dp\"")
+        && r7_soft_src.contains(r#"setsid sh "$PRIMARY_DIR/service.sh""#)
+        && r7_soft_src.contains(r#"nohup sh "$PRIMARY_DIR/service.sh""#)
+        && r7_soft_src.contains("while [ \"$_i\" -lt 25 ]")
+        && r7_soft_src.contains("not alive after 5s")
+        && r7_soft_src.contains("if [ -x /data/adb/ksud ] && /data/adb/ksud soft-reboot --help >/dev/null 2>&1; then")
+        && r7_soft_src.contains("log \"- detected native ksud soft-reboot; delegating to FinaSU engine\"")
+        && r7_soft_src.contains("setsid /data/adb/ksud soft-reboot </dev/null >/dev/null 2>&1 &")
+        && r7_soft_src.contains("nohup /data/adb/ksud soft-reboot </dev/null >/dev/null 2>&1 &")
+        && r7_soft_src.contains("running reload_zloader.sh")
+        && r7_soft_src.find("soft_reboot.ts written").unwrap_or(usize::MAX) < r7_soft_src.find("ksud soft-reboot --help").unwrap_or(0)
+        && r7_soft_src.find("ksud soft-reboot --help").unwrap_or(usize::MAX) < r7_soft_src.find("kill -TERM \"$_dp\"").unwrap_or(0)
+        && r7_soft_src.find("emulated-soft-reboot.sh").unwrap_or(usize::MAX) < r7_soft_src.find("running reload_zloader.sh").unwrap_or(0)
+        && r7_soft_src.find("running reload_zloader.sh").unwrap_or(usize::MAX) < r7_soft_src.find("setprop ctl.restart zygote").unwrap_or(0)
+        && r7_soft_src.contains("setsid sh -c 'sleep 0.3; setprop ctl.restart zygote'")
+        && r7_soft_src.contains("nohup sh -c 'sleep 0.3; setprop ctl.restart zygote'")
+        && r7_core_lines > 0 && r7_core_lines <= 1650;
+    c.check(&V::S(String::from("v0.6.2-114 P0-1/P0-2：全部 shell 禁用 pid_max/ns_last_pid；soft_reboot_prep 入口 mkdir 互斥锁+陈旧锁清理+trap 释放，setsid/nohup 脱离会话拉起 service.sh，保留官方 emulated-soft-reboot.sh+5s 存活轮询与 ctl.restart zygote 脱离触发，五脚本 <=1650")), r7_soft_ok, &V::S(format!("lines={r7_core_lines} bad={}", r7_pm_bad.join(","))));
+
+    let r7_ksu_ok = r7_ksu_src.contains("KSU_IOCTL_GET_INFO_16: c_ulong = 0x8010_4B02")
+        && r7_ksu_src.contains("KSU_IOCTL_GET_INFO_12: c_ulong = 0x800C_4B02")
+        && r7_ksu_src.contains("KSU_IOCTL_GET_INFO_8: c_ulong = 0x8008_4B02")
+        && r7_ksu_src.contains("KSU_IOCTL_CANDIDATES: [c_ulong; 3] = [\n    KSU_IOCTL_GET_INFO_16,\n    KSU_IOCTL_GET_INFO_12,\n    KSU_IOCTL_GET_INFO_8,\n];")
+        && r7_ksu_src.contains("let recorded_errno = if hit { 0 } else { errno };")
+        && r7_ksu_src.contains("let ioctl_errno = if ioctl_rc == 0 {")
+        && r7_ksu_src.contains("fn ioctl_retryable")
+        && r7_ksu_src.contains("errno == libc::ENOTTY || errno == libc::EINVAL")
+        && r7_ksu_src.contains("ioctl_cmd=0x{:08X}")
+        && r7_ksu_src.contains("libc::close(fd)")
+        && r7_ksu_src.contains("ioctl_16_enotty_falls_back_to_12_and_clears_errno")
+        && r7_ksu_src.contains("ioctl_production_order_is_16_12_8_and_stops_on_first_hit")
+        && r7_ksu_src.contains("assert_eq!(hit.errno, 0");
+    c.check(&V::S(String::from("v0.6.2-111 P0-1：ksu_bridge 按 16B->12B->8B 探测 GET_INFO，命中时 ioctl_errno 归零并记录 ioctl_cmd，ENOTTY/EINVAL 回退且无条件 close(fd)，含对应单测")), r7_ksu_ok, &V::N);
+
+    let r7_web_ok = r7_html.contains("CORE_UID_EQUIV = ['uid:1000', 'system_server', 'android']")
+        && r7_html.contains("function entryEquivalent")
+        && r7_html.contains("function entryMatchesApp")
+        && r7_html.contains("function isAppSelected")
+        && r7_html.contains("function selectedEntryForApp")
+        && r7_html.contains("function getCustomDraftEntries")
+        && r7_html.contains("function getFilteredCustomEntries")
+        && r7_html.contains("function buildCustomRowsHtml")
+        && r7_html.contains("function formatKsuProtocol")
+        && r7_html.contains("if (s.indexOf('ioctl:') === 0) return 'IOCTL';")
+        && r7_html.contains("if (s.indexOf('prctl:') === 0) return 'PRCTL';")
+        && r7_html.contains("function formatKsuVersion")
+        && r7_html.contains("return v ? 'v' + v : '';")
+        && r7_html.contains("var ksuDisplay = formatKsuProtocol(ksuRaw)")
+        && r7_html.contains("var ksuVersion = formatKsuVersion(ksuRaw)")
+        && r7_html.contains("var ksuSub = (ksuVersion ? ksuVersion + ' · ' : '') + tr('pid_lbl') + ' ' + rt.daemonPid;")
+        && r7_html.contains("stCard('status_ksu', ksuDisplay, ksuKnown ? 'ok' : 'warn', esc(ksuSub), 'ksu-card')")
+        && r7_html.contains(".zv-m3-status-card.ksu-card .zv-m3-v{white-space:nowrap}")
+        && r7_html.contains(".zv-m3-status-card.ksu-card .zv-card-sub{white-space:nowrap;overflow:hidden;text-overflow:ellipsis")
+        && r7_html.contains("esc(String(ub).toUpperCase())")
+        && r7_html.contains("reboot_zygote_title: '软重启系统'")
+        && r7_html.contains("confirm_reboot_zygote_title: '确认软重启系统？'")
+        && r7_html.contains("reboot_zygote_title: '軟重啟系統'")
+        && r7_html.contains("confirm_reboot_zygote_title: '確認軟重啟系統？'")
+        && r7_html.contains("reboot_zygote_title: 'Soft Reboot System'")
+        && r7_html.contains("confirm_reboot_zygote_title: 'Soft reboot system?'")
+        && r7_html.contains("reboot_zygote_title: 'システムをソフト再起動'")
+        && r7_html.contains("confirm_reboot_zygote_title: 'システムをソフト再起動しますか？'")
+        && r7_html.matches("\n      reboot_zygote_title:").count() == 4
+        && r7_html.matches("\n      confirm_reboot_zygote_title:").count() == 4
+        && !r7_html.contains("reboot_zygote_title: '软重启 Zygote'")
+        && r7_html.contains("custom_entry_badge")
+        && r7_html.matches("custom_entry_badge:").count() == 4
+        && r7_html.contains("buildCustomRowsHtml(customEntries)")
+        && r7_html.contains("(filtered.length + getFilteredCustomEntries().length)");
+    c.check(&V::S(String::from("v0.6.2-114 P0-2/P0-3：WebUI 概览内核协议拆分主值 IOCTL/PRCTL + 副标题 v版本 · 守护 PID 单行排版，AUTO 保持大写；工具页软重启系统四语言键完整，保留作用域 uid:1000 等价与虚拟条目")), r7_web_ok, &V::N);
+
+    let r7_ver_parts: Vec<&str> = c.ver.split('-').collect();
+    let r7_ver_regex_ok = r7_ver_parts.len() == 4
+        && r7_ver_parts[0] == "v0.6.2"
+        && r7_ver_parts[1].len() == 3
+        && r7_ver_parts[1].as_bytes()[0] == b'1'
+        && r7_ver_parts[1].as_bytes()[1..].iter().all(|b| b.is_ascii_digit())
+        && r7_ver_parts[2].len() == 5
+        && r7_ver_parts[2].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && (r7_ver_parts[3] == "debug" || r7_ver_parts[3] == "release");
+    let r7_vcode_num = c.vcode.parse::<u32>().ok();
+    let r7_src_prop = std::fs::read_to_string(format!("{}/module.prop", r7_module_root.clone())).unwrap_or_default();
+    let r7_src_upd = std::fs::read_to_string(format!("{}/update.json", c.src_root)).unwrap_or_default();
+    let r7_src_updd = std::fs::read_to_string(format!("{}/update-debug.json", c.src_root)).unwrap_or_default();
+    let r7_want_suffix = if c.variant == "debug" { "debug" } else { "release" };
+    let r7_prop_manifest = if r7_want_suffix == "debug" { "update-debug.json" } else { "update.json" };
+    let r7_version_ok = r7_ver_regex_ok
+        && r7_vcode_num == Some(602)
+        && r7_vcode_num.map(|v| v <= 602).unwrap_or(false)
+        && c.ver == "v0.6.2-114-".to_string() + r7_ver_parts.get(2).copied().unwrap_or("") + "-" + r7_want_suffix
+        && r7_src_prop.contains(&format!("version={}", c.ver))
+        && r7_src_prop.contains("versionCode=602")
+        && r7_src_prop.contains(&format!("updateJson=https://raw.githubusercontent.com/wangxin3531/ZLoader-Vega/main/{r7_prop_manifest}"))
+        && r7_src_upd.contains(&format!("\"version\": \"{}\"", c.ver))
+        && r7_src_updd.contains(&format!("\"version\": \"{}\"", c.ver))
+        && r7_src_updd.contains(&format!("ZLoader-Vega-{}.zip", c.ver))
+        && r7_pack_src.contains("dynamic_version(variant, &payload_hash)")
+        && r7_pack_src.contains("variant.to_ascii_lowercase()")
+        && !r7_pack_src.contains("variant.to_ascii_uppercase()")
+        && r7_pack_src.contains("inject_workspace_metadata(&src_root, &ver, &vcode)")
+        && r7_html.contains(&format!("version: window.ZLOADER_MOCK_VERSION || 'v0.6.2-114-00000-{r7_want_suffix}'"))
+        && std::fs::read_to_string(format!("{}/loader/userspace/src/main.rs", r7_rust_root)).unwrap_or_default().contains("ZL_VERSION: &str = \"v0.6.2-114\"");
+    c.check(&V::S(format!("v0.6.2-114 R0-4：版本串严格匹配 v0.6.2-114-<5位小写hex>-(debug|release)，versionCode=602<=602，module.prop updateJson 随变体指向正式/调试清单，元数据/包名/WebUI mock 自动注入且后缀保持小写 (variant={r7_want_suffix})")), r7_version_ok, &V::S(format!("ver={} vcode={}", c.ver, c.vcode)));
+
+    // --- v0.6.2-114 新功能防回归：P0-1 ksud 委派 / P0-2 硬超时 / P0-3 交互 / P1-1 潜伏故障 ---
+    let r8_handlers = std::fs::read_to_string(format!("{}/loader/userspace/src/loader/handlers.rs", r7_rust_root.clone())).unwrap_or_default();
+    let r8_tracee = std::fs::read_to_string(format!("{}/loader/userspace/src/loader/tracee.rs", r7_rust_root.clone())).unwrap_or_default();
+    let r8_remote = std::fs::read_to_string(format!("{}/loader/userspace/src/loader/remote_call.rs", r7_rust_root.clone())).unwrap_or_default();
+    let r8_handlers_ok = r8_handlers.contains("const TP_SPECIALIZE_TIMEOUT: Option<Duration> = Some(Duration::from_millis(3000));")
+        && r8_handlers.contains("wrapper.call_timeout(")
+        && !r8_handlers.contains("wrapper.call(")
+        && r8_handlers.contains("pkg={pkg} server={is_server}")
+        && r8_handlers.contains("detach_once(None, false)")
+        && r8_handlers.contains("Signal::SIGCONT")
+        && r8_tracee.contains("fn wait_until_return_timeout")
+        && r8_tracee.contains("WaitPidFlag::__WALL | WaitPidFlag::WNOHANG")
+        && r8_tracee.contains("fn stop_for_timeout")
+        && r8_tracee.contains("std::thread::sleep(std::time::Duration::from_millis(1))")
+        && r8_remote.contains("fn call_timeout(")
+        && r8_remote.contains("fn call_ex_timeout(")
+        && r8_remote.contains("tracee.call_timeout(&regs, func, &real_args, return_addr, timeout)?");
+    c.check(&V::S(String::from("v0.6.2-114 P0-2：handlers spec_fn 3s 硬超时并打印 pid/pkg/server 告警，失败路径恢复寄存器+detach+SIGCONT；tracee 支持 WNOHANG deadline 与超时停点，remote_call 提供 call_timeout/call_ex_timeout")), r8_handlers_ok, &V::N);
+
+    let r8_broker = std::fs::read_to_string(format!("{}/companion/src/broker.rs", r7_rust_root.clone())).unwrap_or_default();
+    let r8_proto = std::fs::read_to_string(format!("{}/companion/src/protocol.rs", r7_rust_root.clone())).unwrap_or_default();
+    let r8_rot = std::fs::read_to_string(format!("{}/loader/userspace/src/log_rotate.rs", r7_rust_root.clone())).unwrap_or_default();
+    let r8_broker_ok = r8_broker.contains("set_recv_timeout_ms(pair_fd, PRIMARY_COMPANION_TIMEOUT_MS)")
+        && r8_broker.contains("set_send_timeout_ms(pair_fd, PRIMARY_COMPANION_TIMEOUT_MS)")
+        && !r8_broker.contains("set_recv_timeout_ms(pair_fd, 0)")
+        && r8_broker.contains("primary companion timeout after {elapsed_ms}ms fd={pair_fd}; closing pair")
+        && r8_broker.contains("close_client(pair_fd, inode)")
+        && r8_proto.contains("PRIMARY_COMPANION_TIMEOUT_MS: i64 = 3_000")
+        && r8_proto.contains("fn log_debug(")
+        && r8_proto.contains("log_debug(&format!(\"fd={fd} 已被载荷关闭或编号已被复用，跳过 close\"))")
+        && !r8_proto.contains("log(&format!(\"fd={fd} 已被载荷关闭或编号已被复用，跳过 close\"))")
+        && r8_rot.contains("\"companion.log\"");
+    c.check(&V::S(String::from("v0.6.2-114 P0-2/P1-1：pair_fd 收发均设 3s 有限超时并超时告警+inode 校验关闭；close skip 日志降为 log_debug；companion.log 纳入轮转上限")), r8_broker_ok, &V::N);
+
+    let r8_web_ok = r7_html.contains("function tryHaptic(ms)")
+        && r7_html.contains("navigator && typeof navigator.vibrate === 'function'")
+        && r7_html.contains("tryHaptic(10)")
+        && r7_html.contains("transform:scale(0.97)")
+        && r7_html.contains("transition:transform 0.12s ease, opacity 0.12s ease")
+        && r7_html.contains("function setBusy(el, busy)")
+        && r7_html.contains("'<span class=\"zv-spinner\"></span>' + esc(tr('busy_running'))")
+        && r7_html.contains("el.disabled = true")
+        && r7_html.contains("var activeActions = {}")
+        && r7_html.contains("function runBusy(key, el, fn)")
+        && r7_html.contains("id=\"toast-dot\" class=\"zv-toast-dot\"")
+        && r7_html.contains("role=\"status\" aria-live=\"polite\"")
+        && r7_html.contains("}, 2200);")
+        && r7_html.contains("bottom:calc(var(--tab-h) + 28px + max(12px, env(safe-area-inset-bottom)))")
+        && r7_html.contains(".zv-toast.warn .zv-toast-dot")
+        && r7_html.contains(".zv-toast.bad .zv-toast-dot")
+        && r7_html.contains("function toastResult(res, okKey)")
+        && r7_html.contains("function toastApiError(res)")
+        && r7_html.contains("function detectRebootEngine()")
+        && r7_html.contains("/data/adb/ksud") && r7_html.contains("soft-reboot --help")
+        && r7_html.contains("reboot_engine_label")
+        && r7_html.contains("reboot_engine_ksud")
+        && r7_html.contains("reboot_engine_zygote")
+        && r7_html.matches("reboot_engine_label:").count() == 4
+        && r7_html.matches("busy_running:").count() == 4
+        && r7_html.matches("toast_reason_timeout:").count() == 4
+        && r7_html.contains("white-space:nowrap;overflow:hidden;text-overflow:ellipsis")
+        && r7_html.contains(".zv-tabs-wrap{bottom:calc(10px + env(safe-area-inset-bottom));padding:0 14px}")
+        && r7_html.contains(".zv-tab{height:54px;min-height:54px")
+        && r7_html.contains("@media (max-width:380px)");
+    c.check(&V::S(String::from("v0.6.2-114 P0-3：WebUI 按压缩放/0.12s 过渡与触觉反馈、异步按钮 disabled+spinner+执行中防连点、成功失败超时三态 Toast 2.2s、软重启弹窗动态引擎标签、主副标题 ellipsis 与窄屏/底部安全区导航")), r8_web_ok, &V::N);
+
+    let r8_scope = std::fs::read_to_string(format!("{}/bin/on_scope_change.sh", r7_module_root.clone())).unwrap_or_default();
+    let r8_service = std::fs::read_to_string(format!("{}/service.sh", r7_module_root.clone())).unwrap_or_default();
+    let r8_postfs = std::fs::read_to_string(format!("{}/post-fs-data.sh", r7_module_root.clone())).unwrap_or_default();
+    let r8_p1_ok = r8_scope.contains("*-shm|*-journal)")
+        && !r8_scope.contains("*modules_config.db-shm)")
+        && !r8_scope.contains("*modules_config_lsposed.db-shm)")
+        && r8_scope.contains("mkdir \"$WLOCK\" 2>/dev/null || exit 0")
+        && r8_scope.contains("\"$SLEEP\" 1")
+        && !r8_scope.contains("\"$SLEEP\" 2")
+        && r8_service.contains("if [ ! -e \"$VARDIR/cold_zygote.pid\" ] && [ ! -e \"$VARDIR/cold_zygote.done\" ]")
+        && r8_service.contains("pidof zygote64")
+        && r8_service.contains("\"$_czp\" -lt 4000")
+        && r8_service.find("cold_zygote.done").unwrap_or(usize::MAX) < r8_service.find("if [ ! -e \"$VARDIR/boot_reloaded\" ]").unwrap_or(0)
+        && r8_postfs.contains("rm -f \"$VARDIR/cold_zygote.pid\" \"$VARDIR/cold_zygote.done\"");
+    c.check(&V::S(String::from("v0.6.2-114 R0-2/P1-1：on_scope_change 保留 mkdir 互斥锁并改为 1s 防抖，显式忽略 -shm/-journal；post-fs-data 重置冷启动标记，service.sh 在 boot_reloaded 之外按 zygote64 PID<4000 每轮开机只写一次 cold_zygote.pid 快照")), r8_p1_ok, &V::N);
+
+    let r9_log_ok = r7_soft_src.contains("log \"- detected native ksud soft-reboot; delegating to FinaSU engine\"")
+        && !r7_soft_src.contains("log \"detected native ksud soft-reboot");
+    c.check(&V::S(String::from("v0.6.2-114 R0-2：soft_reboot_prep 委派日志统一带 '-' 前缀，与既有 log '-' 格式一致")), r9_log_ok, &V::N);
+
+    let r9_release_ok = r7_want_suffix != "release"
+        || (r7_src_prop.contains("updateJson=https://raw.githubusercontent.com/wangxin3531/ZLoader-Vega/main/update.json")
+            && r7_html.contains("version: window.ZLOADER_MOCK_VERSION || 'v0.6.2-114-00000-release'")
+            && !r7_html.contains("v0.6.2-113")
+            && !r7_soft_src.contains("v0.6.2-113"));
+    c.check(&V::S(String::from("v0.6.2-114 R0-4：release 封版 module.prop 指向 update.json、WebUI mock 占位为 v0.6.2-114-00000-release，且模块脚本/HTML 无 113 旧版残留")), r9_release_ok, &V::S(format!("suffix={r7_want_suffix}")));
+
     Ok(())
+}
+
+fn r6_collect_sh(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            r6_collect_sh(&path, out);
+        } else if path.extension().and_then(|s| s.to_str()) == Some("sh") {
+            out.push(path);
+        }
+    }
 }

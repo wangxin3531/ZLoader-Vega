@@ -134,6 +134,9 @@ struct LoadedLib {
     /// （beta9 原版每查一个符号就把全部系统库重读重解析一遍，system_server 里
     /// 几百个符号 × 上百个库，会把注入拖到秒级以上）。
     parsed: std::cell::RefCell<Option<(Vec<u8>, Parsed)>>,
+    /// P0-3：按需提取/解压一次的 `.gnu_debugdata` 内嵌 mini ELF。
+    /// 外层 None=尚未尝试，Some(None)=尝试后不可用（静默降级并缓存失败）。
+    minidebug_elf: std::cell::RefCell<Option<Option<Vec<u8>>>>,
 }
 
 /// 解析 `/proc/self/maps`，只收 `offset == 00000000` 的 ELF 头映射。
@@ -161,6 +164,7 @@ fn parse_maps_libs(txt: &str) -> Vec<LoadedLib> {
             out.push(LoadedLib {
                 soname, base: start, path,
                 parsed: std::cell::RefCell::new(None),
+                minidebug_elf: std::cell::RefCell::new(None),
             });
         }
     }
@@ -509,6 +513,115 @@ fn find_symbol_in_elf_bytes(
     None
 }
 
+/// P0-3：从已解压的 mini ELF（`.gnu_debugdata`）的 `.symtab` 线性查符号。
+/// 仅接受无版本约束的查找（mini symtab 无版本段）；任何解析异常均静默返回 None。
+fn find_symbol_in_mini_elf(mini: &[u8], name: &str, want_ver: Option<&str>) -> Option<(usize, u8)> {
+    if want_ver.is_some() || mini.len() < 64 || &mini[0..4] != b"\x7fELF" || mini[5] != 1 {
+        return None;
+    }
+    let is64 = mini[4] == 2;
+    let is32 = mini[4] == 1;
+    if !is64 && !is32 { return None; }
+    let rd16_at = |o: usize| -> Option<usize> {
+        Some(u16::from_le_bytes(mini.get(o..o + 2)?.try_into().ok()?) as usize)
+    };
+    let rd32_at = |o: usize| -> Option<usize> {
+        Some(u32::from_le_bytes(mini.get(o..o + 4)?.try_into().ok()?) as usize)
+    };
+    let rd64_at = |o: usize| -> Option<usize> {
+        Some(u64::from_le_bytes(mini.get(o..o + 8)?.try_into().ok()?) as usize)
+    };
+    let (shoff, shentsize, shnum) = if is64 {
+        (rd64_at(0x28)?, rd16_at(0x3a)?, rd16_at(0x3c)?)
+    } else {
+        (rd32_at(0x20)?, rd16_at(0x2e)?, rd16_at(0x30)?)
+    };
+    if shentsize < if is64 { 64 } else { 40 } || shnum == 0 { return None; }
+    let sh_end = shoff.checked_add(shnum.checked_mul(shentsize)?)?;
+    if sh_end > mini.len() { return None; }
+    let sh = |idx: usize| -> Option<&[u8]> {
+        let o = shoff.checked_add(idx.checked_mul(shentsize)?)?;
+        mini.get(o..o.checked_add(shentsize)?)
+    };
+    for idx in 0..shnum {
+        let sec = sh(idx)?;
+        let typ = u32::from_le_bytes(sec.get(4..8)?.try_into().ok()?) as usize;
+        if typ != 2 { continue; } // SHT_SYMTAB
+        let (off, size, link, entsize) = if is64 {
+            (
+                u64::from_le_bytes(sec.get(24..32)?.try_into().ok()?) as usize,
+                u64::from_le_bytes(sec.get(32..40)?.try_into().ok()?) as usize,
+                u32::from_le_bytes(sec.get(40..44)?.try_into().ok()?) as usize,
+                u64::from_le_bytes(sec.get(56..64)?.try_into().ok()?) as usize,
+            )
+        } else {
+            (
+                u32::from_le_bytes(sec.get(16..20)?.try_into().ok()?) as usize,
+                u32::from_le_bytes(sec.get(20..24)?.try_into().ok()?) as usize,
+                u32::from_le_bytes(sec.get(24..28)?.try_into().ok()?) as usize,
+                u32::from_le_bytes(sec.get(36..40)?.try_into().ok()?) as usize,
+            )
+        };
+        let min_ent = if is64 { 24 } else { 16 };
+        if entsize < min_ent || link >= shnum { continue; }
+        let str_sec = sh(link)?;
+        let (str_off, str_sz) = if is64 {
+            (
+                u64::from_le_bytes(str_sec.get(24..32)?.try_into().ok()?) as usize,
+                u64::from_le_bytes(str_sec.get(32..40)?.try_into().ok()?) as usize,
+            )
+        } else {
+            (
+                u32::from_le_bytes(str_sec.get(16..20)?.try_into().ok()?) as usize,
+                u32::from_le_bytes(str_sec.get(20..24)?.try_into().ok()?) as usize,
+            )
+        };
+        let strtab = mini.get(str_off..str_off.checked_add(str_sz)?)?;
+        let sym_end = off.checked_add(size)?.min(mini.len());
+        let count = (sym_end.saturating_sub(off) / entsize).min(1_000_000);
+        for i in 0..count {
+            let so = off.checked_add(i.checked_mul(entsize)?)?;
+            let sym = mini.get(so..so.checked_add(entsize)?)?;
+            let name_off = u32::from_le_bytes(sym.get(0..4)?.try_into().ok()?) as usize;
+            let (value, info, shndx) = if is64 {
+                (
+                    u64::from_le_bytes(sym.get(8..16)?.try_into().ok()?) as usize,
+                    *sym.get(4)?,
+                    u16::from_le_bytes(sym.get(6..8)?.try_into().ok()?) as usize,
+                )
+            } else {
+                (
+                    u32::from_le_bytes(sym.get(4..8)?.try_into().ok()?) as usize,
+                    *sym.get(12)?,
+                    u16::from_le_bytes(sym.get(14..16)?.try_into().ok()?) as usize,
+                )
+            };
+            if shndx == 0 || value == 0 { continue; }
+            let tail = strtab.get(name_off..)?;
+            let nul = tail.iter().position(|&b| b == 0)?;
+            if std::str::from_utf8(&tail[..nul]).ok() == Some(name) {
+                return Some((value, info & 0x0f));
+            }
+        }
+    }
+    None
+}
+
+/// P0-3：常规 dynsym/symtab 查找失败后的 `.gnu_debugdata` 回退查找。
+/// mini ELF 的提取/解压仅首次按需触发一次，结果（含失败）缓存在 LoadedLib。
+fn find_symbol_in_gnu_debugdata(
+    lib: &LoadedLib, bytes: &[u8], name: &str, want_ver: Option<&str>,
+) -> Option<(usize, u8)> {
+    if lib.minidebug_elf.borrow().is_none() {
+        let got = extract_gnu_debugdata_section(bytes)
+            .and_then(|raw| decompress_gnu_debugdata(&raw, 16 * 1024 * 1024).ok());
+        *lib.minidebug_elf.borrow_mut() = Some(got);
+    }
+    let slot = lib.minidebug_elf.borrow();
+    let mini = slot.as_ref().and_then(|v| v.as_ref())?;
+    find_symbol_in_mini_elf(mini, name, want_ver)
+}
+
 unsafe fn scan_library_symbol(
     lib: &LoadedLib, name: &str, want_ver: Option<&str>,
 ) -> Option<(usize, bool)> {
@@ -522,7 +635,10 @@ unsafe fn scan_library_symbol(
     let borrow = lib.parsed.borrow();
     let (bytes, parsed) = borrow.as_ref()?;
     let bias = lib.base.wrapping_sub(min_load_vaddr(parsed));
-    let (value, sym_type) = find_symbol_in_elf_bytes(bytes, parsed, name, want_ver)?;
+    let (value, sym_type) = match find_symbol_in_elf_bytes(bytes, parsed, name, want_ver) {
+        Some(hit) => hit,
+        None => find_symbol_in_gnu_debugdata(lib, bytes, name, want_ver)?,
+    };
     let addr = bias.wrapping_add(value);
     if sym_type == 10 /* STT_GNU_IFUNC */ {
         ifunc_addr(name, addr).map(|a| (a, true))

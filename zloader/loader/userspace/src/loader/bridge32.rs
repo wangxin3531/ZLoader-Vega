@@ -126,6 +126,7 @@ fn load_bridge_32(tracee: &Tracee, config: &BridgeConfig) -> Result<()> {
     let leaked = maps_path_leaks(&maps);
     let private_state = wrapper.dyn_private;
     let handshake = wrapper.private_syms.contains_key("ZLB_TRAMPOLINE");
+    let _ = (&leaked, &private_state, &handshake);
     tlog_debug!(
         "[{}] 32-bit maps: private_loader={private_state} handshake={handshake} leaked={leaked:?}",
         tracee.pid
@@ -256,6 +257,14 @@ pub fn handle_proc(pid: i32, config: &BridgeConfig, stop_ms: u32) -> Result<()> 
     let real_uid = tracee.arg(config.entry_sp, &backup, 1)? as u32;
     let is_server = real_uid == 1000;
     let pkg = boot_cfg_pkg(real_uid, is_server);
+    if crate::monitor::should_skip_process_by_policy(&pkg, &pkg, real_uid as i32, is_server) {
+        let _ = tracee.set_regs(&backup);
+        maybe_umount_for_uid(pid, real_uid, is_server, "policy_skip");
+        tlog(format!(
+            "[{pid}] skip policy_skip: uid={real_uid} pkg={pkg} path=uproxy"
+        ));
+        return Ok(());
+    }
     if uprobe_should_skip_empty_dispatch(real_uid, is_server, &pkg) {
         let _ = tracee.set_regs(&backup);
         maybe_umount_for_uid(pid, real_uid, is_server, "uprobe_empty_dispatch");
@@ -319,6 +328,7 @@ fn proc_comm(pid: i32) -> Vec<u8> {
 /// 旧 tracepoint 路径连续读 comm、stat、status 三次；`status` 本身已经包含
 /// 这两个字段，合并后省掉两次 `/proc` open/read/close。`Name` 按原始字节保留，
 /// 支持空格与特殊字符；任何字段缺失都返回空/None，不 panic。
+#[cfg(any(target_arch = "aarch64", test))]
 pub(crate) fn parse_proc_status_meta(status: &str) -> (Vec<u8>, Option<i32>) {
     let mut comm = Vec::new();
     let mut ppid = None;
@@ -339,6 +349,7 @@ pub(crate) fn parse_proc_status_meta(status: &str) -> (Vec<u8>, Option<i32>) {
 /// 因此停点处 `Groups:` 为空；普通 App 此时已写入 shared/cache/everybody
 /// 等附加组。只对普通 App UID 生效，system_server（1000）、shell（2000）
 /// 与 isolated_app（90000..98999）一律不判，避免误杀。
+#[cfg(any(target_arch = "aarch64", test))]
 pub(crate) fn is_child_zygote_status(status: &str, uid: u32) -> bool {
     let app_id = uid % 100_000;
     if app_id < 10_000 || common::zygote::is_isolated_app(uid) {

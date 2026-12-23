@@ -32,6 +32,11 @@ use crate::abi::trace_api;
 /// bionic 的 `mremap` 标志位，libc crate 没给 android 暴露。
 const MREMAP_MAYMOVE: libc::c_int = 1;
 const MREMAP_FIXED: libc::c_int = 2;
+/// Linux `prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, addr, len, name)`：
+/// 给空名 memfd / 匿名映射打上 ART JIT 风格的中性 VMA 名，避免裸匿名可执行段。
+const PR_SET_VMA: libc::c_int = 0x53564d41;
+const PR_SET_VMA_ANON_NAME: libc::c_ulong = 0;
+const ANON_VMA_NAME: &[u8] = b"dalvik-jit-code-cache\0";
 // 前缀由宿主后端提供（`RuntimeBackend::module_payload_prefix`），核心不写死路径。
 
 /// 开关是否打开（后端每次调用都重新判定，用户删 flag 即时生效）。
@@ -58,14 +63,43 @@ fn parse_prot(perms: &str) -> i32 {
     prot
 }
 
-/// 把 `[start, end)` 这段文件映射换成同内容的匿名内存。成功返回 true。
-unsafe fn replace_with_anon(seg: &Seg) -> bool {
-    let len = seg.end - seg.start;
-    if len == 0 {
-        return false;
-    }
+/// T3：为空名 memfd 映射打上 `dalvik-jit-code-cache` VMA 名；失败保持匿名映射语义。
+unsafe fn name_anon_vma(addr: usize, len: usize) -> bool {
+    let rc = libc::prctl(
+        PR_SET_VMA,
+        PR_SET_VMA_ANON_NAME,
+        addr as libc::c_ulong,
+        len as libc::c_ulong,
+        ANON_VMA_NAME.as_ptr() as libc::c_ulong,
+    );
+    rc == 0
+}
 
-    let anon = libc::mmap(
+/// 分配一段空名 memfd 缓冲（失败回退 MAP_ANONYMOUS）。返回 (addr, fd)；fd=-1 表示匿名回退。
+unsafe fn alloc_anon_buffer(len: usize) -> (usize, libc::c_int) {
+    let name = common::memfd::MEMFD_NAME_C;
+    let fd = libc::syscall(
+        libc::SYS_memfd_create,
+        name.as_ptr() as *const libc::c_char,
+        (libc::MFD_CLOEXEC) as libc::c_uint,
+    ) as libc::c_int;
+    if fd >= 0 {
+        if libc::ftruncate(fd, len as libc::off_t) == 0 {
+            let p = libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            );
+            if p != libc::MAP_FAILED {
+                return (p as usize, fd);
+            }
+        }
+        libc::close(fd);
+    }
+    let p = libc::mmap(
         std::ptr::null_mut(),
         len,
         libc::PROT_READ | libc::PROT_WRITE,
@@ -73,16 +107,33 @@ unsafe fn replace_with_anon(seg: &Seg) -> bool {
         -1,
         0,
     );
-    if anon == libc::MAP_FAILED {
+    if p == libc::MAP_FAILED {
+        (libc::MAP_FAILED as usize, -1)
+    } else {
+        (p as usize, -1)
+    }
+}
+
+/// 把 `[start, end)` 这段文件映射换成同内容的匿名内存（空名 memfd 优先）。
+/// 成功返回 true。替换后 VMA 名统一为 `dalvik-jit-code-cache`，maps 不暴露模块路径。
+unsafe fn replace_with_anon(seg: &Seg) -> bool {
+    let len = seg.end - seg.start;
+    if len == 0 {
         return false;
     }
+
+    let (anon_addr, memfd) = alloc_anon_buffer(len);
+    if anon_addr == libc::MAP_FAILED as usize {
+        return false;
+    }
+    let anon = anon_addr as *mut libc::c_void;
     std::ptr::copy_nonoverlapping(seg.start as *const u8, anon as *mut u8, len);
 
     // 关键：保护位要打在**匿名块**上，mremap 会把它带过去。
-    // 打在目标区间上没用 —— mremap(MREMAP_FIXED) 会先把那一段整个拆掉。
     // 这一步失败（典型是 SELinux 拒 execmem）就整段放弃，原映射保持不动。
     if libc::mprotect(anon, len, seg.prot) != 0 {
         libc::munmap(anon, len);
+        if memfd >= 0 { libc::close(memfd); }
         return false;
     }
 
@@ -97,8 +148,15 @@ unsafe fn replace_with_anon(seg: &Seg) -> bool {
     );
     if r == -1 {
         libc::munmap(anon, len);
+        if memfd >= 0 { libc::close(memfd); }
         return false;
     }
+    // mremap 完成后映射已在新地址；空名 memfd 的 fd 可立即关闭，映射保持有效。
+    if memfd >= 0 {
+        libc::close(memfd);
+    }
+    // VMA 中性名：ART JIT cache 同名，规避裸 r-xp /memfd: 痕迹。
+    let _ = name_anon_vma(seg.start, len);
     true
 }
 
@@ -157,4 +215,27 @@ pub fn anonymize_third_party() {
         ));
     }
     trace_api(&format!("anon: 完成 {ok}/{total} 段"));
+}
+
+
+#[cfg(test)]
+mod t3_anon_mem_tests {
+    use super::*;
+
+    #[test]
+    fn t3_anon_mem_uses_empty_memfd_and_art_like_vma_name() {
+        assert_eq!(common::memfd::MEMFD_NAME, "");
+        assert_eq!(ANON_VMA_NAME, b"dalvik-jit-code-cache\0");
+        assert_eq!(PR_SET_VMA, 0x53564d41);
+        // 在宿主上验证空名 memfd + PR_SET_VMA 可用性（老内核不支持命名则容忍）。
+        unsafe {
+            let (addr, fd) = alloc_anon_buffer(4096);
+            assert_ne!(addr, libc::MAP_FAILED as usize);
+            assert!(fd >= 0 || fd == -1);
+            assert!(libc::mprotect(addr as *mut libc::c_void, 4096, libc::PROT_READ | libc::PROT_WRITE) == 0);
+            let _ = name_anon_vma(addr, 4096);
+            if fd >= 0 { libc::close(fd); }
+            libc::munmap(addr as *mut libc::c_void, 4096);
+        }
+    }
 }

@@ -2,12 +2,13 @@
 //!
 //! 安全约束：
 //! * 不信任 ELF 内所有 offset/size，全部 checked bounds；
-//! * `.gnu_debugdata` 解压输出硬上限 32 MiB，撞上限立即由 CappedWriter 拒绝；
+//! * `.gnu_debugdata` 解压输出硬上限 32 MiB，撞上限由共享解压器直接拒绝；
 //! * 恶意/损坏的 `.gnu_debugdata` 只丢调试符号，不影响主 ELF 符号解析。
 
 use std::collections::HashSet;
+
+use crate::elf_loader::{decompress_gnu_debugdata, extract_gnu_debugdata_section};
 use std::ffi::{c_void, CStr};
-use std::io::{self, Cursor, Write};
 use std::path::Path;
 
 pub(crate) const MAX_DEBUGDATA_BYTES: usize = 32 * 1024 * 1024;
@@ -281,63 +282,10 @@ fn parse_symbol_sections(
     added
 }
 
-/// 写输出上限 writer：任何一次写入超过 cap 立即返回错误，防止解压炸弹 OOM。
-struct CappedWriter {
-    buf: Vec<u8>,
-    limit: usize,
-}
-
-impl CappedWriter {
-    fn new(limit: usize) -> Self {
-        Self { buf: Vec::new(), limit }
-    }
-    fn into_inner(self) -> Vec<u8> { self.buf }
-}
-
-impl Write for CappedWriter {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let new_len = self.buf.len().checked_add(data.len()).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "debugdata size overflow")
-        })?;
-        if new_len > self.limit {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("debugdata exceeds decompression cap ({} bytes)", self.limit),
-            ));
-        }
-        self.buf.extend_from_slice(data);
-        Ok(data.len())
-    }
-    fn flush(&mut self) -> io::Result<()> { Ok(()) }
-}
-
 fn decompress_debugdata(raw: &[u8], limit: usize) -> Result<Vec<u8>, String> {
-    if raw.is_empty() {
-        return Err("empty .gnu_debugdata".into());
-    }
-    let mut cur = Cursor::new(raw);
-    let mut out = CappedWriter::new(limit);
-    const XZ_MAGIC: &[u8] = &[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00];
-    if raw.starts_with(XZ_MAGIC) {
-        lzma_rs::xz_decompress(&mut cur, &mut out).map_err(|e| format!("xz: {e:?}"))?;
-    } else {
-        // 兼容 legacy LZMA-alone（13 字节头：props + dict_size + unpacked_size）。
-        if raw.len() < 13 {
-            return Err("lzma: header too short".into());
-        }
-        let mut cur = std::io::BufReader::new(Cursor::new(raw));
-        let opts = lzma_rs::decompress::Options {
-            memlimit: Some(limit),
-            ..Default::default()
-        };
-        lzma_rs::lzma_decompress_with_options(&mut cur, &mut out, &opts)
-            .map_err(|e| format!("lzma: {e:?}"))?;
-    }
-    let out = out.into_inner();
-    if out.len() > limit {
-        return Err(format!("debugdata output {} > cap {limit}", out.len()));
-    }
-    Ok(out)
+    // v0.6.2-r3 T2：与 symlookup.rs 共用 elf_ext::decompress_gnu_debugdata，
+    // 统一 XZ / legacy LZMA-alone 解压与输出上限（32 MiB）语义，避免两套分支漂移。
+    decompress_gnu_debugdata(raw, limit)
 }
 
 fn parse_elf_bytes_with_limit(
@@ -380,7 +328,14 @@ fn parse_elf_bytes_with_limit(
                 }
             };
             if debugdata_error.is_none() {
-                match decompress_debugdata(raw, max_decompressed) {
+                // ELF64 复用 elf_ext 的段提取（与 symlookup 同一实现）；ELF32 继续走本文件
+                // 的通用 section_at 逻辑，保持 32 位 ZN 模块兼容。
+                let raw = if h.is64 {
+                    extract_gnu_debugdata_section(data).map(|v| v).unwrap_or_else(|| raw.to_vec())
+                } else {
+                    raw.to_vec()
+                };
+                match decompress_debugdata(&raw, max_decompressed) {
                     Ok(inner) => match parse_ehdr(&inner) {
                         Some(ih) => {
                             // 内嵌 ELF 的 st_value 仍是原 ELF 虚拟地址；继续使用外层
@@ -495,6 +450,7 @@ pub(crate) fn open_resolver(path: &str, base_addr: Option<usize>) -> Result<ZnSy
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::io::Cursor;
     use super::*;
     use std::path::PathBuf;
 
@@ -752,6 +708,26 @@ pub(crate) mod tests {
         let r = parse_elf_bytes_with_limit(&elf, 0x7200_0000_0000, MAX_DEBUGDATA_BYTES).unwrap();
         assert_eq!(r.lookup_exact("sym").unwrap().addr, 0x7200_0000_0000 + 0x123);
         assert!(!r.debugdata_hit());
+    }
+
+    #[test]
+    fn zn_symbol_resolver_reuses_shared_debugdata_and_hits_trimmed_symbol() {
+        // T2：主 ELF 的 .symtab 被裁剪为空，仅 .gnu_debugdata 内含目标私有符号；
+        // 经 open_resolver（与 ZN newSymbolResolver 同一入口）必须命中并缓存结果。
+        let inner = build_debug_elf64(&[("zn_private_target", 0x4567, 1)]);
+        let comp = xz(&inner);
+        let elf = build_elf64(0x1000, &[], Some(&comp));
+        let path = temp_path("zn_debugdata_hit");
+        std::fs::write(&path, &elf).unwrap();
+        let r = open_resolver(path.to_str().unwrap(), Some(0x7400_0000_0000)).unwrap();
+        assert!(r.debugdata_hit());
+        assert_eq!(r.debugdata_symbols(), 1);
+        assert_eq!(r.debugdata_error(), None);
+        let mut sz = 0usize;
+        assert_eq!(r.lookup("zn_private_target", false, &mut sz), Some(0x7400_0000_0000 - 0x1000 + 0x4567));
+        assert_eq!(sz, 0x10);
+        assert!(r.lookup("zn_private_target", false, &mut sz).is_some(), "缓存后重复查询仍命中");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

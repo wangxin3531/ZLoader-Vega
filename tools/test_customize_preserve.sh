@@ -134,8 +134,8 @@ run_case migrate "$case3/var" "$case3/old"
 [ -f "$case3/var/no_self_unload.flag" ] || fail "no_self_unload.flag 未迁移"
 [ -f "$case3/var/scopes/legacy.list" ] || fail "legacy scopes 未迁移"
 cmp -s "$case3/var/allow.list" "$case3/old/allow.list" || fail "迁移后 allow.list 内容不符"
-grep -Fq 'migrated 7' "$case3/out.log" || fail "迁移计数错误"
-ok "旧目录迁移：6 个缺失文件按不覆盖原则补齐"
+grep -Fq 'migrated 12' "$case3/out.log" || fail "迁移计数错误"
+ok "旧目录迁移：7 个旧文件 + 5 项默认种子按不覆盖原则补齐（migrated=12）"
 
 # 场景 4：post-fs-data 的 scopes 镜像只允许 VARDIR -> tmpfs，绝不允许把
 # 模块目录 config/scopes 反向写回 VARDIR。
@@ -627,7 +627,7 @@ ok "临时 Root：ksud patch 优先 + soft_reboot.ts + standalone.active 清理"
     for fn in find_vector_dir find_primary_framework find_framework_32_payload vector_payload_64 vector_payload_32 detect_primary_framework sync_primary_framework clear_primary_framework; do sed -n "/^${fn}()/,/^}/p" "$COMMON"; done
 } > "$TMP/r6_framework_funcs.sh"
 [ -s "$TMP/r6_framework_funcs.sh" ] || fail "无法截取五框架探测函数"
-grep -Fq 'PRIMARY_ID=${_dpf%%|*}' "$TMP/r6_framework_funcs.sh" || fail "主框架返回值未拆出 PRIMARY_ID"
+grep -Fq "IFS='|' read -r PRIMARY_ID PRIMARY_DIR PRIMARY_PAYLOAD" "$TMP/r6_framework_funcs.sh" || fail "主框架返回值未拆出 PRIMARY_ID"
 grep -Fq 'primary_framework.id' "$TMP/r6_framework_funcs.sh" || fail "未同步 primary_framework.id"
 
 _r6="$TMP/r6_framework"

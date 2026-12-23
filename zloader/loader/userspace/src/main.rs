@@ -18,16 +18,20 @@ mod diag;
 mod reload;
 mod filter;
 mod sync_scope;
+mod scope_guard;
+mod ksu_bridge;
+mod ns_cache;
 mod log_rotate;
 mod pid_hide;
 mod webui_json;
 mod integrity;
+mod self_audit;
 
 /// v0.6.1 正式版语义版本串（最终包名由打包器附加 5 位静态载荷摘要与 release 后缀）。
 #[cfg(feature = "zld-debug")]
-pub const ZL_VERSION: &str = "v0.6.1-100";
+pub const ZL_VERSION: &str = "v0.6.2-114";
 #[cfg(not(feature = "zld-debug"))]
-pub const ZL_VERSION: &str = "v0.6.1-100";
+pub const ZL_VERSION: &str = "v0.6.2-114";
 
 #[cfg(feature = "zld-debug")]
 pub const ZL_DEBUG_BUILD: bool = true;
@@ -115,6 +119,9 @@ fn main() -> Result<()> {
     // v0.5.7：`zloader --stage` 是 post-fs-data 的同步暂存入口，必须排在
     // umount / companion / Tokio / logger 之前 —— 它跑完就退出，不需要常驻。
     // zld100-debug：WebUI 数据子命令（--webui-json）同样必须在 clap / Tokio 之前。
+    if let Some(code) = self_audit::maybe_run() {
+        std::process::exit(code);
+    }
     if let Some(code) = webui_json::maybe_run() {
         std::process::exit(code);
     }
@@ -167,6 +174,15 @@ fn main() -> Result<()> {
 async fn async_main() -> Result<()> {
     init_logger();
     dump_tombstone_on_panic();
+
+    // v0.6.2-r4 P0-3：先确保 state_dir() 就绪，再探测并记录 KSU 协议，
+    // 保证守护写入与 --self-audit / webui_json 读取落到同一路径。
+    let state_dir = crate::monitor::ensure_state_dir();
+    log::debug!("[ksu_bridge] state_dir ready: {state_dir}");
+    let (ksu_protocol, ksu_diag) = ksu_bridge::detect_ksu_protocol();
+    let ksu_label = ksu_bridge::protocol_label(ksu_protocol);
+    log::info!("[ksu_bridge] detected protocol: {ksu_label} diag={ksu_diag}");
+    crate::monitor::record_ksu_protocol(&ksu_label, &ksu_diag);
 
     // panic 时不只有 tombstone，还要在 zloader.exit 里留一行
     let prev_hook = std::panic::take_hook();

@@ -53,8 +53,10 @@ const NO_SELF_UNLOAD_FLAGS: [&str; 2] = [
     "/dev/zloader-lsposed/no_self_unload.flag",
     "/debug_ramdisk/zloader-lsposed/no_self_unload.flag",
 ];
-const ANON_FLAGS: [&str; 2] = [
+const ANON_FLAGS: [&str; 4] = [
+    "/dev/zloader-lsposed/anon_mem.flag",
     "/dev/zloader-lsposed/anon_thirdparty.flag",
+    "/debug_ramdisk/zloader-lsposed/anon_mem.flag",
     "/debug_ramdisk/zloader-lsposed/anon_thirdparty.flag",
 ];
 
@@ -105,6 +107,14 @@ impl RuntimeBackend for VegaEbpfBackend {
             return out;
         }
         if self.sealed.load(Ordering::Acquire) {
+            return out;
+        }
+        // T4：派生进程直接 mmap 共享策略页查跳过名单，零 IPC；命中即不注入。
+        if self.policy_should_skip(ctx) {
+            trace(&format!(
+                "backend: skip by shared policy name={} uid={}",
+                ctx.process_name.as_deref().unwrap_or(""), ctx.uid
+            ));
             return out;
         }
         if wants_lsposed(ctx.uid, ctx.is_system_server) {

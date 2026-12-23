@@ -40,7 +40,7 @@ mod plthook;
 mod zn_api;
 mod zn_symbols;
 
-pub use abi::{is_placeholder_proc_name, merge_exempt_fds_with_env, read_nice_name};
+pub use abi::{deref_jni_env, is_placeholder_proc_name, merge_exempt_fds_with_env, read_nice_name};
 pub use backend::{
     install_backend, ModuleAbiKind, ModuleDescriptor, ModuleRuntimeState, ModuleRuntimeStatus, TargetArch,
     ProcessContext, RuntimeBackend, ScopeZone,

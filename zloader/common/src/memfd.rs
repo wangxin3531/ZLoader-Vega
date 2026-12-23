@@ -207,6 +207,253 @@ pub fn map_shared_flags(fd: std::os::fd::RawFd) -> std::io::Result<SharedProcFla
     parsed.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad shared flags page"))
 }
 
+// ============================================================================
+// v0.6.2-r3 T4：只读共享策略页 v2
+//
+// 在原有 12B SharedProcFlags 头部之后追加紧凑策略段，把活跃作用域、
+// umount_scope.list 与跳过名单编译进同一张 4KiB sealed memfd。守护进程热更新时
+// 构建完整新页后原子 swap fd；派生进程直接 mmap 查表，零 IPC、零文件读。
+// ============================================================================
+
+/// v2 扩展魔数（"ZLP2"）。
+pub const POLICY_PAGE_MAGIC: u32 = 0x3250_4C5A;
+pub const POLICY_HEADER_OFF: usize = 16;
+const POLICY_HEADER_LEN: usize = 32;
+/// 三个定长记录区（每区 1344 字节，尾部 32 字节保留）。
+const POLICY_REGION_OFF: [usize; 3] = [32, 1376, 2720];
+const POLICY_REGION_LEN: usize = 1344;
+
+/// 卸载后端策略编码（与 loader::umount::UmountBackendPolicy 对齐）。
+pub const UMOUNT_BACKEND_AUTO: u8 = 0;
+pub const UMOUNT_BACKEND_FORCE_NS_CACHE: u8 = 1;
+pub const UMOUNT_BACKEND_SUSFS_ONLY: u8 = 2;
+
+/// v0.6.2-r4 P0-1：默认跳过名单只保留 WebView/Chrome 隔离沙箱子进程。
+/// 严禁包含 system_server、systemui、shell、media provider 等核心/系统进程；
+/// 用户仍可通过 `$VARDIR/skip.list` 自行增补，system_server 永不在此列。
+pub const DEFAULT_SKIP_ENTRIES: &[&str] = &[
+    "com.android.webview:sandboxed_process",
+    "com.google.android.webview:sandboxed_process",
+    "com.android.chrome:sandboxed_process",
+];
+
+pub fn default_skip_list_text() -> String {
+    let mut out = String::from("# ZLoader-Vega 默认跳过注入名单（每行一个包名/进程名/uid:N；可按需自定义）\n");
+    for e in DEFAULT_SKIP_ENTRIES {
+        out.push_str(e);
+        out.push('\n');
+    }
+    out
+}
+
+pub fn builtin_default_skip_entries() -> Vec<String> {
+    DEFAULT_SKIP_ENTRIES.iter().map(|s| (*s).to_string()).collect()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SharedPolicy {
+    pub flags: SharedProcFlags,
+    pub umount_backend: u8,
+    pub anon_mem: bool,
+    pub active_scopes: Vec<String>,
+    pub umount_scopes: Vec<String>,
+    pub skip_entries: Vec<String>,
+}
+
+impl SharedPolicy {
+    pub fn is_v2(&self) -> bool {
+        self.flags.magic == PROC_FLAGS_MAGIC && self.flags.is_valid()
+    }
+}
+
+fn encode_entries(entries: &[String], dst: &mut [u8]) -> (u16, usize) {
+    let mut off = 0usize;
+    let mut count = 0u16;
+    for raw in entries {
+        let e = raw.trim();
+        if e.is_empty() || e.len() > 120 {
+            continue;
+        }
+        let need = 1 + e.len();
+        if off + need > dst.len() {
+            break;
+        }
+        dst[off] = e.len() as u8;
+        dst[off + 1..off + need].copy_from_slice(e.as_bytes());
+        off += need;
+        count = count.saturating_add(1);
+    }
+    (count, off)
+}
+
+fn decode_entries(raw: &[u8], count: u16) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    for _ in 0..count {
+        if off >= raw.len() {
+            break;
+        }
+        let len = raw[off] as usize;
+        let start = off + 1;
+        let end = start.saturating_add(len);
+        if len == 0 || end > raw.len() {
+            break;
+        }
+        if let Ok(s) = std::str::from_utf8(&raw[start..end]) {
+            out.push(s.to_string());
+        }
+        off = end;
+    }
+    out
+}
+
+/// 把完整共享策略编码为 4KiB 页面（纯函数，便于单测与原子换页前校验）。
+pub fn encode_shared_policy(policy: &SharedPolicy) -> Vec<u8> {
+    let mut page = vec![0u8; PROC_FLAGS_PAGE];
+    page[0..PROC_FLAGS_SIZE].copy_from_slice(&policy.flags.to_bytes());
+    page[POLICY_HEADER_OFF..POLICY_HEADER_OFF + 4]
+        .copy_from_slice(&POLICY_PAGE_MAGIC.to_le_bytes());
+    page[POLICY_HEADER_OFF + 4] = policy.umount_backend.min(2);
+    page[POLICY_HEADER_OFF + 5] = u8::from(policy.anon_mem);
+    let mut counts = [0u16; 3];
+    for (i, src) in [&policy.active_scopes, &policy.umount_scopes, &policy.skip_entries]
+        .into_iter()
+        .enumerate()
+    {
+        let (count, _) = encode_entries(
+            src,
+            &mut page[POLICY_REGION_OFF[i]..POLICY_REGION_OFF[i] + POLICY_REGION_LEN],
+        );
+        counts[i] = count;
+    }
+    for (i, count) in counts.iter().enumerate() {
+        let off = POLICY_HEADER_OFF + 8 + i * 2;
+        page[off..off + 2].copy_from_slice(&count.to_le_bytes());
+    }
+    page
+}
+
+/// 从页面字节解析 v2（兼容 v1：无 v2 魔数时只返回 flags，列表为空）。
+pub fn decode_shared_policy(raw: &[u8]) -> Option<SharedPolicy> {
+    let flags = SharedProcFlags::from_bytes(raw)?;
+    if raw.len() < POLICY_HEADER_LEN {
+        return Some(SharedPolicy { flags, ..Default::default() });
+    }
+    let magic = u32::from_le_bytes(raw[POLICY_HEADER_OFF..POLICY_HEADER_OFF + 4].try_into().ok()?);
+    if magic != POLICY_PAGE_MAGIC {
+        return Some(SharedPolicy { flags, ..Default::default() });
+    }
+    let umount_backend = raw[POLICY_HEADER_OFF + 4].min(2);
+    let anon_mem = raw[POLICY_HEADER_OFF + 5] != 0;
+    let mut lists = [Vec::new(), Vec::new(), Vec::new()];
+    for i in 0..3 {
+        let off = POLICY_HEADER_OFF + 8 + i * 2;
+        let count = u16::from_le_bytes(raw[off..off + 2].try_into().ok()?);
+        let start = POLICY_REGION_OFF[i];
+        let end = start + POLICY_REGION_LEN;
+        if end > raw.len() {
+            return None;
+        }
+        lists[i] = decode_entries(&raw[start..end], count);
+    }
+    Some(SharedPolicy {
+        flags,
+        umount_backend,
+        anon_mem,
+        active_scopes: std::mem::take(&mut lists[0]),
+        umount_scopes: std::mem::take(&mut lists[1]),
+        skip_entries: std::mem::take(&mut lists[2]),
+    })
+}
+
+/// 创建 v2 sealed 共享策略页（空名 memfd + 只读封存）。
+pub fn create_sealed_policy(policy: &SharedPolicy) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
+    let name = std::ffi::CString::new(MEMFD_NAME).unwrap_or_default();
+    let raw = unsafe {
+        libc::syscall(
+            libc::SYS_memfd_create,
+            name.as_ptr(),
+            (libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) as libc::c_uint,
+        ) as i32
+    };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(raw) };
+    let page = encode_shared_policy(policy);
+    file.set_len(PROC_FLAGS_PAGE as u64)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&page)?;
+    file.flush()?;
+    seal_memfd(raw)?;
+    let raw = file.into_raw_fd();
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+/// 直接 mmap sealed 策略页并解析（零 IPC）。
+pub fn map_shared_policy(fd: std::os::fd::RawFd) -> std::io::Result<SharedPolicy> {
+    if fd < 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid policy fd"));
+    }
+    let path = std::ffi::CString::new(format!("/proc/self/fd/{fd}"))
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad policy fd"))?;
+    let ro_fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if ro_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let ptr = unsafe {
+        libc::mmap(std::ptr::null_mut(), PROC_FLAGS_PAGE, libc::PROT_READ, libc::MAP_SHARED, ro_fd, 0)
+    };
+    let err = if ptr == libc::MAP_FAILED { Some(std::io::Error::last_os_error()) } else { None };
+    unsafe { libc::close(ro_fd) };
+    if let Some(e) = err {
+        return Err(e);
+    }
+    let raw = unsafe { std::slice::from_raw_parts(ptr as *const u8, PROC_FLAGS_PAGE) };
+    let parsed = decode_shared_policy(raw);
+    unsafe { libc::munmap(ptr, PROC_FLAGS_PAGE) };
+    parsed.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad shared policy page"))
+}
+
+/// 派生侧零 IPC 活跃作用域查表。
+pub fn policy_has_active_entry(policy: &SharedPolicy, entry: &str) -> bool {
+    let entry = entry.trim();
+    policy.active_scopes.iter().any(|e| e == entry)
+        || policy.active_scopes.iter().any(|e| e == "*")
+}
+
+/// 跳过名单匹配：支持精确包名/进程名、`pkg:*` 子进程前缀与 `uid:N`。
+pub fn skip_entry_matches(entry: &str, pkg: &str, process_name: &str, uid: i32) -> bool {
+    let e = entry.trim();
+    if e.is_empty() || e.starts_with('#') {
+        return false;
+    }
+    if let Some(rest) = e.strip_prefix("uid:") {
+        return rest.trim().parse::<i32>().ok() == Some(uid);
+    }
+    let p = pkg.trim();
+    let n = process_name.trim();
+    let base_n = n.split(':').next().unwrap_or(n);
+    if e == p || e == n || e == base_n {
+        return true;
+    }
+    // 包名条目覆盖其 `:remote` 等子进程，但不反向用子进程条目覆盖主进程。
+    if !e.contains(':') && (p.starts_with(&format!("{e}:")) || n.starts_with(&format!("{e}:"))) {
+        return true;
+    }
+    false
+}
+
+/// 派生进程是否应跳过注入；system_server 永不因默认名单被跳过（HMA 需要它）。
+pub fn policy_should_skip(policy: &SharedPolicy, pkg: &str, process_name: &str, uid: i32, is_server: bool) -> bool {
+    if is_server {
+        return false;
+    }
+    policy.skip_entries.iter().any(|e| skip_entry_matches(e, pkg, process_name, uid))
+}
+
 /// 从环境变量取共享策略页 fd（缺失/非法返回 -1）。
 pub fn policy_fd_from_env() -> std::os::fd::RawFd {
     std::env::var(POLICY_FD_ENV)
@@ -297,6 +544,85 @@ mod tests {
             assert_eq!(back, f, "step {step}");
             assert_eq!(back.to_bytes(), bytes);
         }
+    }
+
+
+    #[test]
+    fn t4_shared_policy_page_roundtrip_and_zero_ipc_lookup() {
+        let mut p = SharedPolicy {
+            flags: SharedProcFlags::new(2, true, true),
+            umount_backend: UMOUNT_BACKEND_FORCE_NS_CACHE,
+            anon_mem: true,
+            active_scopes: vec!["com.example.app".into(), "uid:10123".into()],
+            umount_scopes: vec!["com.example.app".into()],
+            skip_entries: vec!["com.android.webview:sandboxed_process".into(), "uid:1053".into()],
+        };
+        p.flags.seq = 14;
+        let bytes = encode_shared_policy(&p);
+        assert_eq!(bytes.len(), PROC_FLAGS_PAGE);
+        assert_eq!(decode_shared_policy(&bytes), Some(p.clone()));
+        let fd = create_sealed_policy(&p).expect("sealed policy");
+        use std::os::fd::AsRawFd;
+        let rawfd = fd.as_raw_fd();
+        let seals = unsafe { libc::fcntl(rawfd, libc::F_GET_SEALS) };
+        assert_eq!(seals & (libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE),
+            libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE);
+        let mapped = map_shared_policy(rawfd).expect("mmap policy");
+        assert_eq!(mapped, p);
+        assert!(policy_has_active_entry(&mapped, "com.example.app"));
+        assert!(policy_has_active_entry(&mapped, "uid:10123"));
+        assert!(!policy_has_active_entry(&mapped, "com.other"));
+        assert!(policy_should_skip(&mapped, "com.android.webview", "com.android.webview:sandboxed_process", 1000, false));
+        assert!(!policy_should_skip(&mapped, "com.android.chrome", "com.android.chrome:sandboxed_process", 1000, false));
+        assert!(!policy_should_skip(&mapped, "com.android.systemui", "com.android.systemui", 1000, false));
+        assert!(policy_should_skip(&mapped, "x", "x", 1053, false));
+        assert!(!policy_should_skip(&mapped, "android", "system_server", 1000, true));
+        assert!(!policy_should_skip(&mapped, "com.example.app", "com.example.app", 10123, false));
+        // 旧 v1 页面兼容：仅 flags 有效。
+        let legacy = create_sealed_flags(SharedProcFlags::new(1, false, false)).unwrap();
+        let lp = map_shared_policy(legacy.as_raw_fd()).unwrap();
+        assert_eq!(lp.flags.umount_mode, 1);
+        assert!(lp.active_scopes.is_empty());
+    }
+
+
+    #[test]
+    fn r4_default_skip_list_only_contains_webview_chrome_sandboxed_processes() {
+        assert_eq!(DEFAULT_SKIP_ENTRIES, &[
+            "com.android.webview:sandboxed_process",
+            "com.google.android.webview:sandboxed_process",
+            "com.android.chrome:sandboxed_process",
+        ]);
+        let text = default_skip_list_text();
+        for e in DEFAULT_SKIP_ENTRIES {
+            assert!(text.contains(e));
+            assert!(!e.eq_ignore_ascii_case("android"));
+            assert!(!e.eq_ignore_ascii_case("system_server"));
+        }
+        for bad in [
+            "com.android.shell",
+            "com.android.providers.media.module",
+            "com.android.systemui",
+            "com.android.settings",
+            "com.android.phone",
+            "com.android.bluetooth",
+            "com.android.nfc",
+            "com.android.se",
+            "uid:1053",
+        ] {
+            assert!(!DEFAULT_SKIP_ENTRIES.contains(&bad), "default skip must not contain {bad}");
+            assert!(!text.contains(bad), "default skip text must not contain {bad}");
+        }
+        let mut p = SharedPolicy::default();
+        p.flags = SharedProcFlags::new(2, true, true);
+        p.skip_entries = builtin_default_skip_entries();
+        assert!(policy_should_skip(&p, "com.android.chrome", "com.android.chrome:sandboxed_process", 10123, false));
+        assert!(policy_should_skip(&p, "com.android.webview", "com.android.webview:sandboxed_process", 10123, false));
+        assert!(!policy_should_skip(&p, "com.android.shell", "com.android.shell", 2000, false));
+        assert!(!policy_should_skip(&p, "com.android.systemui", "com.android.systemui", 1000, false));
+        assert!(!policy_should_skip(&p, "com.android.providers.media.module", "com.android.providers.media.module", 10123, false));
+        assert!(!policy_should_skip(&p, "org.lsposed.manager", "org.lsposed.manager", 10123, false));
+        assert!(!policy_should_skip(&p, "android", "system_server", 1000, true));
     }
 
 }

@@ -720,6 +720,12 @@ extern "C" fn api_set_option(ctx: *mut ModuleContext, opt: c_int) {
 
     // v0.2（W2.3）：opt == 0 真联动到后端的用户态 umount 路径。
     if opt == 0 {
+        // T5：按模块独立作用域聚合，同一模块重复调用不重复踩后端；
+        // 其它模块的 context 各有自己的 force_unmount_requested，互不覆盖。
+        if c.force_unmount_requested {
+            trace_api(&format!("API setOption({id}) 0 = FORCE_DENYLIST_UNMOUNT (已聚合，跳过重复请求)"));
+            return;
+        }
         c.force_unmount_requested = true;
         let rc = crate::backend::backend()
             .request_force_unmount(c.process.uid as u32, c.process.pid);
@@ -800,6 +806,22 @@ extern "C" fn api_get_flags(ctx: *mut ModuleContext) -> u32 {
     flags
 }
 
+/// 安全解引用 JNI env 槽：外层槽指针为 null、或槽内 env 为 null 时均返回 None。
+///
+/// # Safety
+/// `env_slot` 若非空，必须指向一个对齐且可读的 `*mut c_void` 槽。
+pub unsafe fn deref_jni_env(env_slot: *mut *mut c_void) -> Option<*mut c_void> {
+    if env_slot.is_null() {
+        return None;
+    }
+    let env = *env_slot;
+    if env.is_null() {
+        None
+    } else {
+        Some(env)
+    }
+}
+
 /// 从 `SpecializeArgs.managed_nice_name` 读真实包名/进程名。
 ///
 /// 明确拒绝占位名（`zygote64` / `usap32` / `app_zygote` …）：v0.6.0 的
@@ -812,8 +834,11 @@ pub fn read_nice_name(args: &SpecializeArgs) -> Option<String> {
     // 旧代码少解一层 `*`：把 `JNIEnvExt*` 当函数表，随后读 `JNIEnvExt + 0x548`
     // 落到只读 DEX 页 → SEGV_ACCERR。JNI 调用一律原样传真实 `env_ptr`，绝不
     // 在栈上重包。
-    let env_ptr = args.env() as *mut jni_sys::JNIEnv;
-    if env_ptr.is_null() || args.managed_nice_name.is_null() {
+    let Some(env_ptr) = (unsafe { deref_jni_env(args.env as *mut *mut c_void) }) else {
+        return None;
+    };
+    let env_ptr = env_ptr as *mut jni_sys::JNIEnv;
+    if args.managed_nice_name.is_null() {
         return None;
     }
     let table = unsafe { *env_ptr } as *const jni_sys::JNINativeInterface__1_6;
@@ -861,6 +886,10 @@ pub fn is_placeholder_proc_name(name: &str) -> bool {
 /// 其首字才是 `JNINativeInterface*` 函数表。旧代码在栈上造 `env_slot` 并把
 /// `&mut env_slot` 当 `JNIEnv*` 传给 ART，真机上 ART 读 `env->self_` 会直接踩
 /// 栈垃圾崩溃；现在一律解一层 `*env` 拿虚表，把**原始 `env`** 原样交给 JNI。
+///
+/// # Safety
+/// `env` 必须指向有效 JNIEnv 二级指针，`slot` 必须指向有效 jintArray 槽位；
+/// 二者均可为 null（函数会直接返回 false）。
 pub unsafe fn merge_exempt_fds_with_env(
     env: *mut jni_sys::JNIEnv,
     slot: *mut jintArray,
@@ -1463,6 +1492,16 @@ mod hook_jni_tests {
     }
 
     #[test]
+    fn deref_jni_env_rejects_outer_and_inner_null() {
+        assert!(unsafe { super::deref_jni_env(std::ptr::null_mut()) }.is_none());
+        let mut null_inner: *mut c_void = std::ptr::null_mut();
+        assert!(unsafe { super::deref_jni_env(&mut null_inner as *mut _) }.is_none());
+        let mut value = 0x1234usize as *mut c_void;
+        let got = unsafe { super::deref_jni_env(&mut value as *mut *mut c_void) };
+        assert_eq!(got, Some(0x1234usize as *mut c_void));
+    }
+
+    #[test]
     fn read_nice_name_dereferences_three_level_specialize_args_env() {
         // R6 三级指针布局（与真机 ART 一致）：
         //   vals[0]  = fake_env_ptr       → 真实 C++ JNIEnv*（指向 FakeJniEnvExt）
@@ -1597,6 +1636,45 @@ mod hook_jni_tests {
             "seal 路径净增 fd: before={before} after={after}"
         );
         super::SEALED.store(false, std::sync::atomic::Ordering::Release);
+    }
+
+
+    #[test]
+    fn t5_multi_module_exempt_fd_and_set_option_are_isolated() {
+        let mk_desc = |id: &str| ModuleDescriptor {
+            module_id: id.to_string(),
+            nice_name: id.to_string(),
+            so_path: String::new(),
+            flags: 0,
+            arch: crate::backend::TargetArch::current(),
+            abi: crate::backend::ModuleAbiKind::StandardV1ToV5,
+            elf_memfd: -1,
+            module_dir_fd: -1,
+        };
+        let proc = ProcessContext {
+            pid: unsafe { libc::getpid() },
+            uid: 10123,
+            is_system_server: false,
+            process_name: Some("com.example.app".into()),
+            zone: crate::backend::ScopeZone::App,
+            arch: crate::backend::TargetArch::current(),
+        };
+        let mut a = ModuleContext::new(mk_desc("mod_a"), proc.clone());
+        let mut b = ModuleContext::new(mk_desc("mod_b"), proc);
+        assert!(try_exempt_fd(&mut a as *mut _, 7, 9));
+        assert!(try_exempt_fd(&mut a as *mut _, 9, 9) == false, "control fd 永不豁免");
+        assert!(try_exempt_fd(&mut a as *mut _, 7, 9), "同模块重复登记幂等");
+        assert!(try_exempt_fd(&mut b as *mut _, 11, 9));
+        assert_eq!(a.exempted_fds, vec![7]);
+        assert_eq!(b.exempted_fds, vec![11]);
+        assert_eq!(crate::engine::merge_exempted_fds_sets(&[a.exempted_fds.clone(), b.exempted_fds.clone()]), vec![7, 11]);
+        api_set_option(&mut a as *mut _, 1);
+        api_set_option(&mut b as *mut _, 0);
+        assert!(a.dlclose_requested && !a.force_unmount_requested);
+        assert!(b.force_unmount_requested && !b.dlclose_requested);
+        // 重复 setOption(0) 不应清掉其它模块或重复发送；标志保持。
+        api_set_option(&mut b as *mut _, 0);
+        assert!(b.force_unmount_requested);
     }
 
 }

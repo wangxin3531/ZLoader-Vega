@@ -256,7 +256,9 @@ fn should_defer_to_setcontext_hook(
 ///   uid/gid  = 真实 uid（tracepoint 返回后的 cred）
 ///   nice_name/datadir = 用 NewStringUTF 生成**真实 jstring**，模块可正常解引用
 ///   其余数组/布尔一律指向有效零值，避免模块解引用空指针
+// FFI 入口由 loader 以有效 C 字符串/空指针调用，空指针在函数体内显式检查。
 #[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn zlb_tp_specialize(
     uid: i32,
     gid: i32,
@@ -302,9 +304,9 @@ pub extern "C" fn zlb_tp_specialize(
         let data = new_jstring(env, datadir);
         // Build 11：uprobe 档一直带 se_info / instruction_set，tracepoint 档此前漏填，
         // 导致 hma_oss_zygisk / fuckgetpriority 在普通 App 上跳过核心分支。
-        let se = if seinfo.is_null() {
-            std::ptr::null_mut()
-        } else if std::ffi::CStr::from_ptr(seinfo).to_bytes().is_empty() {
+        let se = if seinfo.is_null()
+            || std::ffi::CStr::from_ptr(seinfo).to_bytes().is_empty()
+        {
             std::ptr::null_mut()
         } else {
             new_jstring(env, seinfo)
@@ -379,10 +381,13 @@ pub extern "C" fn zlb_tp_specialize(
 
 /// R12：为 uid>0 的 Zygote 子进程（cmdline 仍为 zygote64/zygote/<pre-initialized>，
 /// SetArgV0 尚未执行）挂一次性 `selinux_android_setcontext` GOT 钩子。
+///
 /// `call_after != 0` 时钩子在调用原 setcontext 后通过 `G_BRIDGE.after_specialize()`
 /// 完成 post 并封口控制通道。`datadir` 允许为 null（延迟到真实 pkgname 解析）。
 /// 返回 1 成功，0 失败。
+// FFI 入口由 loader 传入可能为 null 的 datadir，空指针在 setcontext_hook 内检查。
 #[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn zlb_tp_arm_setcontext(
     uid: i32,
     gid: i32,
@@ -541,7 +546,7 @@ thread_local! {
     /// v0.3.5：tracepoint pre 创建的 5 个 JNI 局部引用必须活到 post 回调结束，
     /// 由同一线程统一释放。线程本地避免多进程/多线程并发覆盖。
     static TP_LOCAL_REFS: RefCell<Option<(*mut jni_sys::JNIEnv, [jni_sys::jobject; 5])>> =
-        RefCell::new(None);
+        const { RefCell::new(None) };
 }
 
 fn stash_tp_local_refs(env: *mut jni_sys::JNIEnv, refs: [jni_sys::jobject; 5]) {

@@ -12,7 +12,7 @@
 //! 32 位下 `jlong` 占两个 4 字节槽，槽号与字段序号不是简单偏移；
 //! 用一张显式的表，构造、校验、单元测试都只看同一份数据，不会两处改漏。
 
-use std::{mem, ptr, slice};
+use std::{cmp::Ordering, mem, ptr, slice};
 use jni_sys::{jint, jintArray, jlong, JNIEnv, jobjectArray, jstring};
 use crate::lazy::Lazy;
 use crate::properties::getprop;
@@ -186,9 +186,11 @@ impl SpecializeArgs {
     /// 指针数组" —— 那样 env 会变成槽地址，解引用直接 SIGSEGV。
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn from_with_sdk(value: *mut u64, sdk: i32) -> Self {
-        let mut out = Self::default();
-        out.ptr = value;
-        out.sdk = sdk;
+        let mut out = Self {
+            ptr: value,
+            sdk,
+            ..Default::default()
+        };
 
         // 未知 SDK / 空指针：保持全空。调用方读到 null 会安全退化（不注入 system_server
         // 特判、env 为 null），但**绝不会崩** —— 这就是任务书要的"去 panic 加固"。
@@ -477,19 +479,17 @@ pub fn check_argc(sdk: i32, actual: usize, core_ok: bool) -> ArgCheck {
                 ArgCheck::Mismatch
             }
         }
-        37 => {
-            if actual == 22 {
-                ArgCheck::Pass
-            } else if actual > 22 {
+        37 => match actual.cmp(&22) {
+            Ordering::Equal => ArgCheck::Pass,
+            Ordering::Greater => {
                 if core_ok {
                     ArgCheck::PassForwardCompat
                 } else {
                     ArgCheck::CoreSignatureMismatch
                 }
-            } else {
-                ArgCheck::Mismatch
             }
-        }
+            Ordering::Less => ArgCheck::Mismatch,
+        },
         _ => ArgCheck::UnsupportedSdk,
     }
 }

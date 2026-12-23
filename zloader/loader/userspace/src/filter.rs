@@ -2,14 +2,14 @@ use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use libc::c_char;
-use log::{debug, warn};
+use log::debug;
+#[cfg(debug_assertions)]
+use log::warn;
 use rusqlite::{Connection, OpenFlags};
 use tokio::io::unix::AsyncFd;
 
@@ -225,6 +225,7 @@ pub extern "C" fn check_process(uid: libc::uid_t, pkg: *const c_char, _name: *co
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use super::*;
     use std::fs;
 

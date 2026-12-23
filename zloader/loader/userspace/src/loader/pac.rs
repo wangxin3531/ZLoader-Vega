@@ -1,10 +1,26 @@
 
-fn module_base(pid: i32, needle: &str) -> Option<usize> {
-    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
-    module_base_in(&maps, needle)
+/// 读取 `/proc/<pid>/maps` 中包含当前 `sp` 的可读写栈区间。
+/// 只接受 `rw` 映射；返回半开区间 `[lo, hi)`，帧指针校验需保证 `fp + 16 <= hi`。
+#[cfg(any(target_arch = "aarch64", test))]
+fn rw_stack_range_in(maps: &str, sp: usize) -> Option<(usize, usize)> {
+    for line in maps.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(range), Some(perms)) = (it.next(), it.next()) else { continue };
+        if !perms.starts_with("rw") {
+            continue;
+        }
+        let Some((start, end)) = range.split_once('-') else { continue };
+        let lo = usize::from_str_radix(start, 16).ok()?;
+        let hi = usize::from_str_radix(end, 16).ok()?;
+        if sp >= lo && sp < hi && lo < hi {
+            return Some((lo, hi));
+        }
+    }
+    None
 }
 
-/// v0.6.0-R2：纯函数版本，供同一次注入复用同一份 maps 文本。
+/// 同一次注入复用同一份 maps 文本查找模块基址（仅 AArch64 tracepoint 路径使用）。
+#[cfg(any(target_arch = "aarch64", test))]
 fn module_base_in(maps: &str, needle: &str) -> Option<usize> {
     for line in maps.lines() {
         if !line.contains(needle) {
@@ -24,41 +40,9 @@ fn module_base_in(maps: &str, needle: &str) -> Option<usize> {
 }
 
 /// SpecializeCommon 的运行时区间 `[start, end)`。符号缺失时返回 `None`（走兜底）。
-///
 /// 符号解析只做一次并缓存：`.gnu_debugdata` 是 XZ 压缩的迷你符号表，每次
 /// App 启动都读盘解压代价太大。首个调用者失败时缓存 `None`，后续直接兜底。
-/// 读取 `/proc/<pid>/maps` 中包含当前 `sp` 的可读写栈区间。
-///
-/// 只接受 `rw` 映射（Guard Page 是 `--`/`---`，不会命中）；返回的 `hi` 是
-/// 半开区间末端，帧指针校验必须保证 `fp + 16 <= hi`。
-#[allow(dead_code)]
-fn rw_stack_range(pid: i32, sp: usize) -> Option<(usize, usize)> {
-    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
-    rw_stack_range_in(&maps, sp)
-}
-
-fn rw_stack_range_in(maps: &str, sp: usize) -> Option<(usize, usize)> {
-    for line in maps.lines() {
-        let mut it = line.split_whitespace();
-        let (Some(range), Some(perms)) = (it.next(), it.next()) else { continue };
-        if !perms.starts_with("rw") {
-            continue;
-        }
-        let Some((start, end)) = range.split_once('-') else { continue };
-        let lo = usize::from_str_radix(start, 16).ok()?;
-        let hi = usize::from_str_radix(end, 16).ok()?;
-        if sp >= lo && sp < hi && lo < hi {
-            return Some((lo, hi));
-        }
-    }
-    None
-}
-
-fn spec_range(pid: i32) -> Option<(usize, usize)> {
-    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
-    spec_range_in(&maps, pid)
-}
-
+#[cfg(any(target_arch = "aarch64", test))]
 fn spec_range_in(maps: &str, pid: i32) -> Option<(usize, usize)> {
     const LIB: &str = "/system/lib64/libandroid_runtime.so";
     // Itanium C++ ABI 名字修饰：_ZN12_GLOBAL__N_116SpecializeCommonE
@@ -78,7 +62,7 @@ fn spec_range_in(maps: &str, pid: i32) -> Option<(usize, usize)> {
                 Ok((addr, size)) => tlog(format!(
                     "[{pid}] tp: `{prefix}` 解析到 addr={addr:#x} size={size:#x}，地址为 0 跳过"
                 )),
-                Err(err) => tlog_debug!("[{pid}] tp: `{prefix}` 未命中（{err}）"),
+                Err(err) => { let _ = &err; tlog_debug!("[{pid}] tp: `{prefix}` 未命中（{err}）"); }
             }
         }
         tlog(format!("[{pid}] tp: 读不到 SpecializeCommon 符号（含 .gnu_debugdata），退回同步 post"));
@@ -94,14 +78,7 @@ fn spec_range_in(maps: &str, pid: i32) -> Option<(usize, usize)> {
     Some((lo, lo.wrapping_add(size)))
 }
 
-#[allow(dead_code)]
-fn is_exec_addr(pid: i32, addr: usize) -> bool {
-    let Ok(maps) = std::fs::read_to_string(format!("/proc/{pid}/maps")) else {
-        return false;
-    };
-    is_exec_addr_in(&maps, addr)
-}
-
+#[cfg(any(target_arch = "aarch64", test))]
 fn is_exec_addr_in(maps: &str, addr: usize) -> bool {
     let a = addr & LOW48;
     for line in maps.lines() {
@@ -125,6 +102,7 @@ fn is_exec_addr_in(maps: &str, addr: usize) -> bool {
 }
 
 /// 读 SpecializeCommon 首指令判断 PAC 形态（`paciasp` / `pacibsp`）。
+#[cfg(any(target_arch = "aarch64", test))]
 fn detect_pac_at(tracee: &Tracee, start: usize) -> PacMode {
     let Some(w) = tracee.peek(start).ok() else {
         return PacMode::None;
@@ -137,6 +115,7 @@ fn detect_pac_at(tracee: &Tracee, start: usize) -> PacMode {
 }
 
 /// 把 ZLB_TRAMPOLINE 写进 SpecializeCommon 的 LR 槽（PAC 时先在目标进程里签名）。
+#[cfg(any(target_arch = "aarch64", test))]
 fn arm_trampoline(
     wrapper: &TraceeWrapper,
     tracee: &Tracee,
@@ -172,6 +151,7 @@ fn arm_trampoline(
 
 /// v0.4.9：最近一次确认存活的 system_server PID。
 /// 0 表示未缓存；命中缓存时只需读 `/proc/<pid>/comm` 一次，避免全 `/proc` 扫描。
+#[cfg(any(target_arch = "aarch64", test))]
 static SYSTEM_SERVER_PID: AtomicI32 = AtomicI32::new(0);
 
 /// tracepoint 档的目标身份解析。
@@ -179,6 +159,7 @@ static SYSTEM_SERVER_PID: AtomicI32 = AtomicI32::new(0);
 /// uid==1000 必须按进程上下文区分：system_server 由 zygote 直接 fork，
 /// comm/cmdline 是 `system_server`；系统 App（如 Settings）虽然也是 uid 1000，
 /// 但不能被当成 system_server 覆写 nice_name，否则模块分流会全走 server 分支。
+#[cfg(any(target_arch = "aarch64", test))]
 fn resolve_tp_target(pid: i32, uid: u32) -> (String, String, String, bool) {
     if uid == 1000 {
         let comm = proc_text(&format!("/proc/{pid}/comm"));
@@ -207,6 +188,7 @@ fn resolve_tp_target(pid: i32, uid: u32) -> (String, String, String, bool) {
 
 /// /proc 里是否已有**别的**存活进程叫 system_server（已改名的那种）。
 /// 注入停点在 setresuid 刚返回时，当前进程还没改名，所以要排除自己。
+#[cfg(any(target_arch = "aarch64", test))]
 fn other_system_server_alive(self_pid: i32) -> bool {
     // 快速路径：ColorOS/MIUI 的 uid=1000 伴随服务会频繁进这里。缓存里的
     // system_server 仍存活时，只读一次 comm 即可确认，不再遍历 /proc。
@@ -241,6 +223,7 @@ fn other_system_server_alive(self_pid: i32) -> bool {
     false
 }
 
+#[cfg(any(target_arch = "aarch64", test))]
 fn proc_text(path: &str) -> String {
     std::fs::read(path)
         .map(|b| {

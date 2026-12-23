@@ -189,7 +189,16 @@ fn vardir() -> PathBuf {
 }
 
 fn module_roots() -> Vec<PathBuf> {
-    vec![PathBuf::from("/data/adb/modules"), PathBuf::from("/data/adb/modules_update")]
+    let mut roots = Vec::new();
+    if let Ok(env_root) = std::env::var("ZLOADER_MODULES_DIR") {
+        let env_root = env_root.trim();
+        if !env_root.is_empty() {
+            roots.push(PathBuf::from(env_root));
+        }
+    }
+    roots.push(PathBuf::from("/data/adb/modules"));
+    roots.push(PathBuf::from("/data/adb/modules_update"));
+    roots
 }
 
 fn module_dirs(id: &str) -> Vec<PathBuf> {
@@ -330,20 +339,24 @@ fn app_label_map(vd: &Path) -> BTreeMap<String, String> {
     m
 }
 
+/// T6：后端不再返回硬编码中文名；系统应用统一返回包名 + 稳定 i18nKey，
+/// 由 WebUI 四语言字典按当前语言渲染，en/ja/zh-TW 下 0 处简体中文残留。
+pub fn app_display_i18n_key(pkg: &str) -> Option<&'static str> {
+    match pkg {
+        "system_server" => Some("app_system_server"),
+        "com.android.systemui" => Some("app_systemui"),
+        "com.android.settings" => Some("app_settings"),
+        "com.android.providers.media.module" | "com.google.android.providers.media.module" => Some("app_media_storage"),
+        "com.android.shell" => Some("app_shell"),
+        "com.android.phone" => Some("app_phone"),
+        "com.android.bluetooth" => Some("app_bluetooth"),
+        "com.android.nfc" => Some("app_nfc"),
+        _ => None,
+    }
+}
+
 pub fn known_app_label(pkg: &str) -> String {
-    let label = match pkg {
-        "system_server" => "系统服务",
-        "com.android.systemui" => "系统界面",
-        "com.android.settings" => "设置",
-        "com.android.providers.media.module" | "com.google.android.providers.media.module" => "媒体存储",
-        "com.android.shell" => "Shell",
-        "com.android.phone" => "电话",
-        "com.android.chrome" => "Chrome",
-        "com.android.bluetooth" => "蓝牙",
-        "com.android.nfc" => "NFC",
-        _ => return pkg.to_string(),
-    };
-    label.to_string()
+    pkg.to_string()
 }
 
 /// 模块分类标签：TEE / HMA / FuseHide / Core / App（前后端共同使用同一枚举值）。
@@ -374,6 +387,34 @@ fn umount_mode_file_value(mode: &str) -> Option<&'static str> {
     }
 }
 
+/// T1：卸载后端显式配置（auto / force_ns_cache / susfs_only）。
+pub fn normalize_umount_backend(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" | "default" => Some("auto"),
+        "force_ns_cache" | "ns_cache" | "userns" => Some("force_ns_cache"),
+        "susfs_only" | "susfs" | "kernel" => Some("susfs_only"),
+        _ => None,
+    }
+}
+
+pub fn umount_backend_from_dir(vd: &Path) -> &'static str {
+    if let Ok(t) = fs::read_to_string(vd.join("umount.backend")) {
+        if let Some(v) = normalize_umount_backend(&t) {
+            return v;
+        }
+    }
+    if let Ok(t) = fs::read_to_string(vd.join("runtime_state")) {
+        for line in t.lines() {
+            if let Some(v) = line.trim().strip_prefix("umount_backend=") {
+                if let Some(n) = normalize_umount_backend(v) {
+                    return n;
+                }
+            }
+        }
+    }
+    "auto"
+}
+
 fn global_umount_mode(vd: &Path, st: &BTreeMap<String, String>) -> &'static str {
     if let Ok(t) = fs::read_to_string(vd.join("umount.mode")) {
         if !t.trim().is_empty() {
@@ -395,6 +436,34 @@ fn engine_mode(vd: &Path) -> &'static str {
 
 fn json_str_array(items: &[String]) -> String {
     format!("[{}]", items.iter().map(|s| jstr(s)).collect::<Vec<_>>().join(","))
+}
+
+/// v0.6.2-r4 P0-3：统一从 `$ZLOADER_VARDIR`（即 vd）读取协议状态，
+/// 优先 `ksu_protocol.state`，再回退 `runtime_state` 的 `ksu_protocol=`。
+pub(crate) fn read_ksu_protocol_state(vd: &Path) -> String {
+    if let Ok(text) = fs::read_to_string(vd.join("ksu_protocol.state")) {
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(v) = line.strip_prefix("protocol=") {
+                let v = v.trim();
+                if !v.is_empty() {
+                    return v.to_string();
+                }
+            }
+        }
+    }
+    if let Ok(text) = fs::read_to_string(vd.join("runtime_state")) {
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(v) = line.strip_prefix("ksu_protocol=") {
+                let v = v.trim();
+                if !v.is_empty() {
+                    return v.to_string();
+                }
+            }
+        }
+    }
+    "unknown".to_string()
 }
 
 fn action_status(vd: &Path) -> String {
@@ -439,9 +508,11 @@ fn action_status(vd: &Path) -> String {
     let missed_json = json_str_array(&missed);
     let ver = status_version(vd, &st);
     let vcode = status_version_code(vd, &st);
-    let vcode_num: i64 = vcode.parse().unwrap_or(601);
+    let vcode_num: i64 = vcode.parse().unwrap_or(602);
     let dv = debug_visible(vd);
     let gu = global_umount_mode(vd, &st);
+    let uback = umount_backend_from_dir(vd);
+    let uback_json = jstr(uback);
     let eng = engine_mode(vd);
     let p50 = num_or(&st, "inject_p50_us", 0);
     let p95 = num_or(&st, "inject_p95_us", 0);
@@ -464,6 +535,7 @@ fn action_status(vd: &Path) -> String {
     let mode = get("mode");
     let origin = get("origin");
     let lifecycle = get("lifecycle");
+    let ksu_protocol = read_ksu_protocol_state(vd);
     let daemon_dir_json = jstr(&vd.to_string_lossy());
     let proc_json = jstr("ZLoader code");
     let modules_json = modules_array(vd);
@@ -485,17 +557,18 @@ fn action_status(vd: &Path) -> String {
     format!(
         "{{\
 \"ok\":true,\
-\"meta\":{{\"moduleName\":\"z-loader\",\"project\":\"ZLoader-Vega\",\"version\":{ver_json},\"versionCode\":{vcode_num},\"author\":\"wangxin3531 / Mufanc\",\"qqGroup\":\"1136233660\"}},\
-\"runtime\":{{\"running\":{running},\"daemonDir\":{daemon_dir_json},\"daemonPid\":{pid},\"daemonProcName\":{proc_json},\"processName\":{proc_json},\"lifecycle\":{lifecycle_json},\"circuitOpen\":{circuit},\"counts\":{{\"core\":{core},\"media\":{media},\"app\":{app},\"modules\":{modules_n}}}{debug_runtime_json}}},\
+\"meta\":{{\"moduleName\":\"z-loader\",\"project\":\"ZLoader-Vega\",\"version\":{ver_json},\"versionCode\":{vcode_num},\"ksuProtocol\":{ksu_protocol_json},\"author\":\"wangxin3531 / Mufanc\",\"qqGroup\":\"1136233660\"}},\
+\"runtime\":{{\"running\":{running},\"daemonDir\":{daemon_dir_json},\"daemonPid\":{pid},\"daemonProcName\":{proc_json},\"processName\":{proc_json},\"lifecycle\":{lifecycle_json},\"ksuProtocol\":{ksu_protocol_json},\"circuitOpen\":{circuit},\"counts\":{{\"core\":{core},\"media\":{media},\"app\":{app},\"modules\":{modules_n}}}{debug_runtime_json}}},\
 \"modules\":{modules_json},\
 \"apps\":{apps_json},\
 \"globalUmount\":{{\"mode\":{gu_json}}},\
 \"debugVisible\":{dv_json},\
-\"version\":{ver_json},\"versionCode\":{vcode_num},\"mode\":{mode_json},\"loader_mode\":{loader_json},\"origin\":{origin_json},\"pid\":{pid},\"rss_kb\":{rss_kb},\"btf\":{btf},\"page_size\":{ps},\"circuit_open\":{circuit},\"crash_count\":{crash},\"quarantined_count\":{qcnt},\"native_skip\":{native_skip},\"uid1000_skip\":{uid1000_skip},\"scope_count\":{scope_count},\"umount_mode\":{umode_json},\"umount_scope\":{umscope},\"umount_exclude_scope\":{umexcl},\"umountScopeEntries\":{umscope_entries_json},\"umount_checked\":{umchk},\"umount_ok\":{umok},\"umount_worker\":{umworker_json},\"umount_avg_us\":{umavg},\"inject_avg_us\":{iavg},\"inject_samples\":{isamp},\"inject_p50_us\":{p50},\"inject_p95_us\":{p95},\"inject_p99_us\":{p99},\"webui_json_us\":{webui_json_us},\"last_error\":{last_err_json},\"lifecycle\":{lifecycle_json},\"reload_count\":{reload},\"nested_zygote_skipped\":{nested},\"zygoteBlacklist\":{zblacklist_json},\"engineMode\":{eng_json},\"debugVisibleFlag\":{dv_json},\"flags\":{flags_json},\"zones\":{{\"core\":{core},\"media\":{media},\"app\":{app}}},\"updated_at\":{updated}}}",
+\"version\":{ver_json},\"versionCode\":{vcode_num},\"ksuProtocol\":{ksu_protocol_json},\"umountBackend\":{uback_json},\"umount_backend\":{uback_json},\"mode\":{mode_json},\"loader_mode\":{loader_json},\"origin\":{origin_json},\"pid\":{pid},\"rss_kb\":{rss_kb},\"btf\":{btf},\"page_size\":{ps},\"circuit_open\":{circuit},\"crash_count\":{crash},\"quarantined_count\":{qcnt},\"native_skip\":{native_skip},\"uid1000_skip\":{uid1000_skip},\"scope_count\":{scope_count},\"umount_mode\":{umode_json},\"umount_scope\":{umscope},\"umount_exclude_scope\":{umexcl},\"umountScopeEntries\":{umscope_entries_json},\"umount_checked\":{umchk},\"umount_ok\":{umok},\"umount_worker\":{umworker_json},\"umount_avg_us\":{umavg},\"inject_avg_us\":{iavg},\"inject_samples\":{isamp},\"inject_p50_us\":{p50},\"inject_p95_us\":{p95},\"inject_p99_us\":{p99},\"webui_json_us\":{webui_json_us},\"last_error\":{last_err_json},\"lifecycle\":{lifecycle_json},\"reload_count\":{reload},\"nested_zygote_skipped\":{nested},\"zygoteBlacklist\":{zblacklist_json},\"engineMode\":{eng_json},\"debugVisibleFlag\":{dv_json},\"flags\":{flags_json},\"zones\":{{\"core\":{core},\"media\":{media},\"app\":{app}}},\"updated_at\":{updated}}}",
         ver_json = jstr(&ver),
         vcode_num = vcode_num,
         daemon_dir_json = daemon_dir_json,
         proc_json = proc_json,
+        ksu_protocol_json = jstr(&ksu_protocol),
         circuit = if num_or(&st, "circuit_open", 0) != 0 { "true" } else { "false" },
         debug_runtime_json = debug_runtime_json,
         loader_json = jstr(&loader_mode),
@@ -526,6 +599,14 @@ fn action_status(vd: &Path) -> String {
     )
 }
 
+fn module_state_in_roots(id: &str, roots: &[PathBuf]) -> crate::scope_guard::ModuleInstallState {
+    roots
+        .iter()
+        .map(|r| crate::scope_guard::inspect_module_state_in(r, id))
+        .find(|st| *st != crate::scope_guard::ModuleInstallState::Removed)
+        .unwrap_or_else(|| crate::scope_guard::inspect_module_state(id))
+}
+
 fn enabled_ids_in_roots(vd: &Path, roots: &[PathBuf]) -> Vec<String> {
     let t = fs::read_to_string(vd.join("enabled_modules.list")).unwrap_or_default();
     let mut out = Vec::new();
@@ -536,6 +617,16 @@ fn enabled_ids_in_roots(vd: &Path, roots: &[PathBuf]) -> Vec<String> {
             && valid_module_id(id)
             && !out.iter().any(|x| x == id)
         {
+            // v0.6.2-r4 P0-2 双保险：物理已卸载（Removed）的模块绝不重新出现在
+            // enabled_ids / WebUI / 作用域活跃清单中，彻底杜绝幽灵卡片复活。
+            let st = roots
+                .iter()
+                .map(|r| crate::scope_guard::inspect_module_state_in(r, id))
+                .find(|st| *st != crate::scope_guard::ModuleInstallState::Removed)
+                .unwrap_or_else(|| crate::scope_guard::inspect_module_state(id));
+            if st == crate::scope_guard::ModuleInstallState::Removed {
+                continue;
+            }
             out.push(id.to_string());
         }
     }
@@ -553,11 +644,96 @@ fn parse_missed_early_boot(vd: &Path) -> Vec<String> {
     mods.split(',').map(str::trim).filter(|m| !m.is_empty() && valid_module_id(m)).map(String::from).collect()
 }
 
-fn module_items(vd: &Path) -> Vec<String> {
-    let ids = enabled_ids(vd);
+fn parse_module_status(vd: &Path) -> BTreeMap<String, (bool, String, Vec<String>)> {
+    let mut out = BTreeMap::new();
+    let text = fs::read_to_string(vd.join("module_status.state")).unwrap_or_default();
+    for line in text.lines() {
+        let mut it = line.splitn(4, '|');
+        let (Some(id), Some(state), Some(detail)) = (it.next(), it.next(), it.next()) else { continue };
+        if id.trim().is_empty() { continue; }
+        let hits_field = it.next().unwrap_or("");
+        let hits: Vec<String> = hits_field.strip_prefix("hits=").unwrap_or("")
+            .split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
+        if state == "ok" {
+            out.insert(id.trim().to_string(), (true, String::new(), hits));
+        } else if state == "fail" {
+            out.insert(id.trim().to_string(), (false, detail.trim().to_string(), hits));
+        }
+    }
+    out
+}
+
+fn reason_kind(reason: &str) -> &'static str {
+    let low = reason.to_ascii_lowercase();
+    if low.contains("dlopen") { "load" }
+    else if low.contains("pre callback") || low.contains("pras") || low.contains("prss") { "preAppSpecialize" }
+    else if low.contains("entry panic") || low.contains("entry timeout") { "entry" }
+    else if low.contains("signal") || low.contains("sig=") || low.contains("crash") { "signal" }
+    else if low.contains("timeout") { "timeout" }
+    else if low.contains("panic") { "panic" }
+    else { "other" }
+}
+
+fn extract_signal(reason: &str) -> String {
+    for key in ["signal=", "sig="] {
+        if let Some(pos) = reason.find(key) {
+            let rest = &reason[pos + key.len()..];
+            let sig: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+            if !sig.is_empty() { return sig; }
+        }
+    }
+    String::new()
+}
+
+fn module_status_fields(status: &BTreeMap<String, (bool, String, Vec<String>)>, id: &str) -> String {
+    let Some((ok, reason, hits)) = status.get(id) else {
+        return format!("\"loadState\":\"unknown\",\"reason\":\"\",\"reasonKind\":\"\",\"signal\":\"\",\"hits\":[]");
+    };
+    if *ok {
+        return format!("\"loadState\":\"loaded\",\"reason\":\"\",\"reasonKind\":\"\",\"signal\":\"\",\"hits\":{}", json_str_array(hits));
+    }
+    let kind = reason_kind(reason);
+    let signal = extract_signal(reason);
+    format!(
+        "\"loadState\":\"failed\",\"reason\":{},\"reasonKind\":{},\"signal\":{},\"hits\":{}",
+        jstr(reason), jstr(kind), jstr(&signal), json_str_array(hits)
+    )
+}
+
+fn module_items_in_roots(vd: &Path, roots: &[PathBuf]) -> Vec<String> {
+    let ids = enabled_ids_in_roots(vd, roots);
     let missed = parse_missed_early_boot(vd);
+    let status = parse_module_status(vd);
     let mut items = Vec::new();
+    let mut disabled: Vec<String> = Vec::new();
     for id in &ids {
+        // v0.6.2-r4 P0-2：Disabled 保留配置但归入已停用区；Removed 不应出现在 ids。
+        let st = module_state_in_roots(id, roots);
+        if st == crate::scope_guard::ModuleInstallState::Removed {
+            continue;
+        }
+        if st == crate::scope_guard::ModuleInstallState::Disabled {
+            let scope_path = ["list", "scope"]
+                .iter()
+                .map(|ext| vd.join("scopes").join(format!("{id}.{ext}")))
+                .find(|p| p.is_file());
+            let entries = scope_path
+                .and_then(|p| fs::read_to_string(p).ok())
+                .map(|lit| parse_scope_list(&lit))
+                .unwrap_or_default();
+            let name = module_name(id);
+            let zone = module_zone(&entries);
+            let category = module_category(id, &name);
+            let st_fields = "\"loadState\":\"disabled\",\"reason\":\"\",\"reasonKind\":\"\",\"signal\":\"\",\"hits\":[]";
+            disabled.push(format!(
+                "{{\"id\":{},\"name\":{},\"enabled\":false,\"disabled\":true,\"category\":{},\"activeCount\":{},\"scopeEntries\":[{}],\"hasPreset\":false,\"presetCount\":0,\"zone\":{},\"source\":\"manual\",\"count\":{},\"preset_count\":0,\"early_boot_missed\":false,\"entries\":[{}],\"preset\":[],{st_fields}}}",
+                jstr(id), jstr(&name), jstr(category), entries.len(),
+                entries.iter().map(|e| jstr(e)).collect::<Vec<_>>().join(","),
+                jstr(zone), entries.len(),
+                entries.iter().map(|e| jstr(e)).collect::<Vec<_>>().join(",")
+            ));
+            continue;
+        }
         let lit = fs::read_to_string(vd.join("scopes").join(format!("{id}.list"))).unwrap_or_default();
         let entries = parse_scope_list(&lit);
         let preset = module_preset(id).unwrap_or_default();
@@ -567,8 +743,9 @@ fn module_items(vd: &Path) -> Vec<String> {
         let category = module_category(id, &name);
         let early_missed = missed.iter().any(|m| m == id) || fs::metadata(vd.join("early_boot_missed").join(id)).is_ok();
         let has_preset = !preset.is_empty();
+        let st_fields = module_status_fields(&status, id);
         items.push(format!(
-            "{{\"id\":{},\"name\":{},\"enabled\":true,\"category\":{},\"activeCount\":{},\"scopeEntries\":[{}],\"hasPreset\":{has_preset},\"presetCount\":{},\"zone\":{},\"source\":{},\"count\":{},\"preset_count\":{},\"early_boot_missed\":{early_missed},\"entries\":[{}],\"preset\":[{}]}}",
+            "{{\"id\":{},\"name\":{},\"enabled\":true,\"category\":{},\"activeCount\":{},\"scopeEntries\":[{}],\"hasPreset\":{has_preset},\"presetCount\":{},\"zone\":{},\"source\":{},\"count\":{},\"preset_count\":{},\"early_boot_missed\":{early_missed},\"entries\":[{}],\"preset\":[{}],{st_fields}}}",
             jstr(id), jstr(&name), jstr(category), entries.len(),
             entries.iter().map(|e| jstr(e)).collect::<Vec<_>>().join(","),
             preset.len(), jstr(zone), jstr(source), entries.len(), preset.len(),
@@ -576,7 +753,40 @@ fn module_items(vd: &Path) -> Vec<String> {
             preset.iter().map(|e| jstr(e)).collect::<Vec<_>>().join(",")
         ));
     }
+    // F1：已 disable 但保留 scope 配置的模块，附在末尾并标记 enabled=false，
+    // WebUI 置底折叠展示；彻底卸载的孤儿清单已由 scope_guard 清理。
+    let scopes_dir = vd.join("scopes");
+    if let Ok(rd) = fs::read_dir(&scopes_dir) {
+        for e in rd.flatten() {
+            let path = e.path();
+            let ext = path.extension().and_then(|x| x.to_str());
+            if ext != Some("list") && ext != Some("scope") { continue; }
+            let Some(id) = path.file_stem().and_then(|x| x.to_str()).map(String::from) else { continue };
+            if ids.iter().any(|x| *x == id) { continue; }
+            let state = module_state_in_roots(&id, roots);
+            if state != crate::scope_guard::ModuleInstallState::Disabled { continue; }
+            let lit = fs::read_to_string(&path).unwrap_or_default();
+            let entries = parse_scope_list(&lit);
+            let name = module_name(&id);
+            let zone = module_zone(&entries);
+            let category = module_category(&id, &name);
+            let st_fields = format!("\"loadState\":\"disabled\",\"reason\":\"\",\"reasonKind\":\"\",\"signal\":\"\",\"hits\":[]");
+            disabled.push(format!(
+                "{{\"id\":{},\"name\":{},\"enabled\":false,\"disabled\":true,\"category\":{},\"activeCount\":{},\"scopeEntries\":[{}],\"hasPreset\":false,\"presetCount\":0,\"zone\":{},\"source\":\"manual\",\"count\":{},\"preset_count\":0,\"early_boot_missed\":false,\"entries\":[{}],\"preset\":[],{st_fields}}}",
+                jstr(&id), jstr(&name), jstr(category), entries.len(),
+                entries.iter().map(|e| jstr(e)).collect::<Vec<_>>().join(","),
+                jstr(zone), entries.len(),
+                entries.iter().map(|e| jstr(e)).collect::<Vec<_>>().join(",")
+            ));
+        }
+        disabled.sort();
+        items.extend(disabled);
+    }
     items
+}
+
+fn module_items(vd: &Path) -> Vec<String> {
+    module_items_in_roots(vd, &module_roots())
 }
 
 fn modules_array(vd: &Path) -> String {
@@ -587,6 +797,11 @@ fn action_modules(vd: &Path) -> String {
     format!("{{\"ok\":true,\"modules\":{}}}", modules_array(vd))
 }
 
+#[cfg(test)]
+fn action_modules_in_roots(vd: &Path, roots: &[PathBuf]) -> String {
+    format!("{{\"ok\":true,\"modules\":[{}]}}", module_items_in_roots(vd, roots).join(","))
+}
+
 fn apps_array(vd: &Path) -> String {
     let text = fs::read_to_string(packages_list_path(vd)).unwrap_or_default();
     let rows = parse_packages_list(&text);
@@ -595,9 +810,10 @@ fn apps_array(vd: &Path) -> String {
         .iter()
         .map(|(p, uid, sys)| {
             let label = labels.get(p).cloned().unwrap_or_else(|| known_app_label(p));
+            let i18n_key = app_display_i18n_key(p).unwrap_or("");
             format!(
-                "{{\"pkg\":{},\"uid\":{uid},\"label\":{},\"isSystem\":{sys},\"iconUri\":{},\"system\":{sys},\"zone\":{}}}",
-                jstr(p), jstr(&label), jstr(&format!("ksu://icon/{p}")), jstr(zone_of_entry(p))
+                "{{\"pkg\":{},\"uid\":{uid},\"label\":{},\"i18nKey\":{},\"isSystem\":{sys},\"iconUri\":{},\"system\":{sys},\"zone\":{}}}",
+                jstr(p), jstr(&label), jstr(i18n_key), jstr(&format!("ksu://icon/{p}")), jstr(zone_of_entry(p))
             )
         })
         .collect();
@@ -728,7 +944,14 @@ pub fn flag_paths(vd: &Path, key: &str) -> Option<Vec<PathBuf>> {
     match key {
         "use_system_linker" => Some(vec![vd.join("use_system_linker.flag")]),
         "no_self_unload" => Some(vec![vd.join("no_self_unload.flag"), PathBuf::from("/dev/zloader-lsposed/no_self_unload.flag")]),
-        "anon" => Some(vec![vd.join("anon_thirdparty.flag")]),
+        "anon" | "anon_mem" => Some(vec![
+            vd.join("anon_mem.flag"),
+            vd.join("anon_thirdparty.flag"),
+            PathBuf::from("/dev/zloader-lsposed/anon_mem.flag"),
+            PathBuf::from("/dev/zloader-lsposed/anon_thirdparty.flag"),
+            PathBuf::from("/debug_ramdisk/zloader-lsposed/anon_mem.flag"),
+            PathBuf::from("/debug_ramdisk/zloader-lsposed/anon_thirdparty.flag"),
+        ]),
         "force_uprobe" => Some(vec![vd.join("force_uprobe.flag")]),
         "use_uprobe" => Some(vec![vd.join("use_uprobe.flag")]),
         "use_tracepoint" => Some(vec![vd.join("use_tracepoint.flag")]),
@@ -809,6 +1032,17 @@ fn action_set_global_umount(vd: &Path, mode: &str) -> Result<String, String> {
     Ok(format!("{{\"ok\":true,\"globalUmount\":{{\"mode\":{}}}}}", jstr(m)))
 }
 
+fn action_set_umount_backend(vd: &Path, mode: &str) -> Result<String, String> {
+    let normalized = normalize_umount_backend(mode)
+        .ok_or("set-umount-backend expects auto|force_ns_cache|susfs_only")?;
+    atomic_write(&vd.join("umount.backend"), format!("{normalized}\n").as_bytes())?;
+    update_runtime_state_kv(vd, "umount_backend", normalized);
+    Ok(format!(
+        "{{\"ok\":true,\"umountBackend\":{},\"umount_backend\":{}}}",
+        jstr(normalized), jstr(normalized)
+    ))
+}
+
 /// 读取全局卸载白名单；主文件不存在时回退旧 umount_exclude.list。
 fn read_umount_scope(vd: &Path) -> Vec<String> {
     let text = fs::read_to_string(vd.join("umount_scope.list"))
@@ -829,8 +1063,33 @@ fn action_umount_scope(vd: &Path) -> String {
     format_umount_scope(&read_umount_scope(vd))
 }
 
+fn active_scope_records(vd: &Path) -> Vec<crate::scope_guard::ModuleScopeRecord> {
+    let mut records = Vec::new();
+    for id in enabled_ids(vd) {
+        for ext in ["list", "scope"] {
+            let path = vd.join("scopes").join(format!("{id}.{ext}"));
+            if !path.exists() { continue; }
+            if let Ok((packages, uids)) = crate::scope_guard::parse_scope_file(&path) {
+                records.push(crate::scope_guard::ModuleScopeRecord {
+                    module_id: id.clone(),
+                    state: crate::scope_guard::ModuleInstallState::Enabled,
+                    packages,
+                    uids,
+                });
+                break;
+            }
+        }
+    }
+    records
+}
+
 fn action_set_umount_scope(vd: &Path, body: &str) -> Result<String, String> {
     let entries = parse_set_scope_json(body)?;
+    // F2：写入前硬拦截核心系统进程与活跃 Zygisk 模块作用域冲突包名。
+    let active = active_scope_records(vd);
+    if let Some(reason) = crate::scope_guard::umount_block_reason(&entries, &active) {
+        return Err(reason);
+    }
     let rendered = render_scope_list(&entries);
     // 真源 umount_scope.list；同步镜像 umount_exclude.list 供 monitor 热重载生效。
     atomic_write(&vd.join("umount_scope.list"), rendered.as_bytes())?;
@@ -975,6 +1234,14 @@ fn dispatch(args: &[String]) -> Result<String, String> {
             let mode = args.get(1).ok_or("set-global-umount: missing mode")?;
             action_set_global_umount(&vd, mode)
         }
+        Some("umount-backend") => Ok(format!(
+            "{{\"ok\":true,\"umountBackend\":{},\"umount_backend\":{}}}",
+            jstr(umount_backend_from_dir(&vd)), jstr(umount_backend_from_dir(&vd))
+        )),
+        Some("set-umount-backend") => {
+            let mode = args.get(1).ok_or("set-umount-backend: missing mode")?;
+            action_set_umount_backend(&vd, mode)
+        }
         Some("umount-scope") => Ok(action_umount_scope(&vd)),
         Some("set-umount-scope") => {
             let body = args.get(1).ok_or("set-umount-scope: missing json")?;
@@ -1006,14 +1273,34 @@ pub fn maybe_run() -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(2).collect();
     match dispatch(&args) {
         Ok(json) => {
-            println!("{json}");
+            println!("{}", inject_i18n_meta(&json, "ok", &[]));
             Some(0)
         }
         Err(e) => {
-            println!("{{\"ok\":false,\"error\":{}}}", jstr(&e));
+            let (key, iargs): (&str, Vec<String>) = if let Some(rest) = e.strip_prefix("umount.prohibited:") {
+                ("umount.prohibited", rest.split(',').map(String::from).collect())
+            } else if let Some(rest) = e.strip_prefix("umount.conflict:") {
+                ("umount.conflict", rest.split(',').map(String::from).collect())
+            } else if e.starts_with("set-") || e.starts_with("invalid") || e.starts_with("unknown") {
+                ("error.invalid_request", vec![e.clone()])
+            } else {
+                ("error.operation_failed", vec![e.clone()])
+            };
+            let base = format!("{{\"ok\":false,\"error\":{}}}", jstr(&e));
+            println!("{}", inject_i18n_meta(&base, key, &iargs));
             Some(2)
         }
     }
+}
+
+/// F5：为 WebUI JSON 响应统一附加 `i18nKey` / `i18nArgs` 字段。
+fn inject_i18n_meta(json: &str, key: &str, args: &[String]) -> String {
+    let t = json.trim();
+    if !t.starts_with('{') || !t.ends_with('}') || t.contains("\"i18nKey\"") {
+        return json.to_string();
+    }
+    let args_json = json_str_array(args);
+    format!("{},\"i18nKey\":{},\"i18nArgs\":{}}}", &t[..t.len()-1], jstr(key), args_json)
 }
 
 #[cfg(test)]
@@ -1104,15 +1391,38 @@ mod tests {
     fn modules_action_reads_enabled_and_scope() {
         let vd = tmpdir("mods");
         fs::create_dir_all(vd.join("scopes")).unwrap();
-        fs::write(vd.join("enabled_modules.list"), "# c\nmod.a\nmod.b\n../bad\nmod.a\n").unwrap();
+        let mods = vd.join("modules");
+        fs::create_dir_all(mods.join("mod.a")).unwrap();
+        fs::create_dir_all(mods.join("mod.b")).unwrap();
+        fs::create_dir_all(mods.join("mod.off")).unwrap();
+        fs::write(mods.join("mod.off/disable"), b"").unwrap();
+        fs::write(vd.join("enabled_modules.list"), "# c\nmod.a\nmod.b\nmod.off\nmod.ghost\n../bad\nmod.a\n").unwrap();
         fs::write(vd.join("scopes/mod.a.list"), "uid:1000\ncom.foo\n").unwrap();
-        let j = action_modules(&vd);
+        fs::write(vd.join("scopes/mod.off.list"), "com.bar\n").unwrap();
+        fs::write(vd.join("scopes/mod.ghost.list"), "com.ghost\n").unwrap();
+        let j = action_modules_in_roots(&vd, &[mods]);
         assert!(j.contains("\"id\":\"mod.a\""));
         assert!(j.contains("\"zone\":\"CoreSystem\""));
         assert!(j.contains("\"source\":\"manual\""));
         assert!(j.contains("\"id\":\"mod.b\""));
         assert_eq!(j.matches("\"id\":\"mod.a\"").count(), 1);
         assert!(!j.contains("../bad"));
+        assert!(!j.contains("mod.ghost"), "Removed 幽灵模块不得出现在列表");
+        assert!(j.contains("\"id\":\"mod.off\",") && j.contains("\"enabled\":false"));
+        let _ = fs::remove_dir_all(&vd);
+    }
+
+    #[test]
+    fn status_prefers_ksu_protocol_state_over_runtime_state() {
+        let vd = tmpdir("ksustat");
+        fs::create_dir_all(&vd).unwrap();
+        fs::write(vd.join("runtime_state"), "version=v0.6.2-114\nksu_protocol=unknown\n").unwrap();
+        assert!(action_status(&vd).contains("\"ksuProtocol\":\"unknown\""));
+        fs::write(vd.join("ksu_protocol.state"), "protocol=unavailable\n").unwrap();
+        assert!(action_status(&vd).contains("\"ksuProtocol\":\"unavailable\""));
+        fs::remove_file(vd.join("ksu_protocol.state")).unwrap();
+        fs::write(vd.join("runtime_state"), "ksu_protocol=apatch\n").unwrap();
+        assert!(action_status(&vd).contains("\"ksuProtocol\":\"apatch\""));
         let _ = fs::remove_dir_all(&vd);
     }
 
@@ -1337,8 +1647,12 @@ mod proptests {
         }
         if let Some((id, entries)) = last {
             fs::create_dir_all(&vd).unwrap();
+            let mods = vd.join("modules");
+            for m in ["mod.a", "mod-b", "mod_c.1", "x"] {
+                fs::create_dir_all(mods.join(m)).unwrap();
+            }
             fs::write(vd.join("enabled_modules.list"), "mod.a\nmod-b\nmod_c.1\nx\n").unwrap();
-            let j = action_modules(&vd);
+            let j = action_modules_in_roots(&vd, &[mods]);
             assert!(j.contains(&jstr(&id)));
             assert_eq!(j.matches(&format!("\"id\":{}", jstr(&id))).count(), 1);
             assert!(j.contains(&format!("\"count\":{}", entries.len())));
@@ -1537,4 +1851,36 @@ mod proptests {
         assert!(vd.join("early_boot_repair.epoch").is_file());
         let _ = fs::remove_dir_all(&vd);
     }
+
+    #[test]
+    fn t1_webui_umount_backend_roundtrip_and_validation() {
+        let vd = std::env::temp_dir().join(format!("zl_webui_uback_{}", std::process::id()));
+        let _ = fs::create_dir_all(&vd);
+        assert_eq!(umount_backend_from_dir(&vd), "auto");
+        let ok = action_set_umount_backend(&vd, "force_ns_cache").unwrap();
+        assert!(ok.contains("\"umountBackend\":\"force_ns_cache\""), "{ok}");
+        assert_eq!(fs::read_to_string(vd.join("umount.backend")).unwrap(), "force_ns_cache\n");
+        assert_eq!(umount_backend_from_dir(&vd), "force_ns_cache");
+        let ok2 = action_set_umount_backend(&vd, "SUSFS_ONLY").unwrap();
+        assert!(ok2.contains("susfs_only"), "{ok2}");
+        assert!(action_set_umount_backend(&vd, "bogus").is_err());
+        assert!(normalize_umount_backend("auto").is_some());
+        let _ = fs::remove_dir_all(&vd);
+    }
+
+
+    #[test]
+    fn t6_system_app_labels_are_pkg_or_i18n_key_without_hardcoded_chinese() {
+        assert_eq!(known_app_label("system_server"), "system_server");
+        assert_eq!(known_app_label("com.android.systemui"), "com.android.systemui");
+        assert_eq!(known_app_label("com.android.settings"), "com.android.settings");
+        assert_eq!(app_display_i18n_key("com.android.settings"), Some("app_settings"));
+        assert_eq!(app_display_i18n_key("com.android.bluetooth"), Some("app_bluetooth"));
+        assert_eq!(app_display_i18n_key("com.example.app"), None);
+        let src = include_str!("webui_json.rs");
+        assert!(!src.contains("\"系统服务\""));
+        assert!(!src.contains("\"系统界面\""));
+        assert!(!src.contains("\"媒体存储\""));
+    }
+
 }

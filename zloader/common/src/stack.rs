@@ -60,6 +60,8 @@ where
 /// 映射。每次读 `fp` / `fp + 8` 前都校验：8 字节对齐、严格落在区间内、
 /// 读 16 字节不越过区间末端；帧指针只能单调递增，最多 8 帧。任何一条
 /// 不满足立即返回 `None`，绝不越界读，也绝不进入循环。
+// 参数已按调用点固定约定展开，保持显式传参避免叠加临时结构体。
+#[allow(clippy::too_many_arguments)]
 pub fn walk_spec_lr_bounded<F>(
     peek: F,
     sp: usize,

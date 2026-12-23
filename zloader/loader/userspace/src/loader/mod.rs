@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::Ordering;
+#[cfg(any(target_arch = "aarch64", test))]
+use std::sync::atomic::AtomicI32;
 use std::ffi::{c_char, CString};
 use std::io::IoSlice;
 use std::{mem, ptr};

@@ -9,10 +9,10 @@
 TARGET="${3:-$2}"
 #
 # 设计要点：
-#   * 只放行 Vector 的作用域库（含 -wal/-shm），其它文件变动直接退出，
-#     避免 WebUI / 日志之类的小动作把注入器反复打断；
-#   * mkdir 目录锁防重入：一次 sqlite 事务会连续吐出多个事件，
-#     没有锁就会并发跑多份 zl_scope_sync 互相踩;
+#   * 只放行 Vector 的作用域库（含 -wal），其它文件变动直接退出；
+#     -shm / -journal 等 sqlite 临时文件高频抖动一律忽略，避免空转 fork；
+#   * mkdir 目录锁防重入 + 1 秒防抖：一次 sqlite 事务会连续吐出多个事件，
+#     没有锁/防抖就会并发跑多份 zl_scope_sync 互相踩;
 #   * 用 sha256sum 比对 allow.list 的真实内容，**只有名单变了才热重载** ——
 #     只靠 inotify 事件判断会把"写库但 scope 没变"也当成变更。
 
@@ -34,14 +34,14 @@ LIST="$VARDIR/allow.list"
 
 [ -e "$MODDIR/disable" ] && exit 0
 
-# 只放行作用域数据库（含 WAL/SHM）；TARGET 是 inotifyd 给的文件绝对路径
+# 只放行作用域数据库（含 WAL）；TARGET 是 inotifyd 给的文件绝对路径。
+# v0.6.2-114 P1-1：显式忽略 -shm / -journal 临时文件，防止高频抖动堆积子进程。
 case "$TARGET" in
+    *-shm|*-journal)                 exit 0 ;;
     *modules_config.db)              ;;
     *modules_config.db-wal)          ;;
-    *modules_config.db-shm)          ;;
     *modules_config_lsposed.db)      ;;
     *modules_config_lsposed.db-wal)  ;;
-    *modules_config_lsposed.db-shm)  ;;
     *) exit 0 ;;
 esac
 
@@ -49,8 +49,8 @@ esac
 mkdir "$WLOCK" 2>/dev/null || exit 0
 trap 'rmdir "$WLOCK" 2>/dev/null' EXIT INT TERM
 
-# 防抖：sqlite 提交到落盘之间还会继续产生事件，等 2 秒再统一处理
-"$SLEEP" 2
+# v0.6.2-114 P1-1：1 秒防抖，合并 sqlite 提交期间的连续事件
+"$SLEEP" 1
 
 BEFORE=""
 [ -f "$LIST" ] && BEFORE=$(sha256sum "$LIST" 2>/dev/null | cut -d' ' -f1)
