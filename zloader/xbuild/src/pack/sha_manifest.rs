@@ -67,10 +67,10 @@ pub fn version_hash(entries: &BTreeMap<String, Vec<u8>>) -> String {
     format!("{:x}", h.finalize()).chars().take(5).collect()
 }
 
-/// 单测用版本串：`v0.6.2-114-<5位sha256>-release`。
+/// 单测用版本串：`v0.6.3-119-<5位sha256>-release`。
 #[cfg(test)]
 pub fn version_string(entries: &BTreeMap<String, Vec<u8>>) -> String {
-    format!("v0.6.2-114-{}-release", version_hash(entries))
+    format!("v0.6.3-119-{}-release", version_hash(entries))
 }
 
 fn random_u16() -> u16 {

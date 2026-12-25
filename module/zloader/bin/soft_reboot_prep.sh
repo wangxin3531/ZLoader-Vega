@@ -13,7 +13,7 @@ REBOOT=0; [ "$1" = --reboot ] && REBOOT=1
 mkdir -p "$VARDIR" 2>/dev/null
 [ "$(id -u)" != 0 ] && { echo "! soft_reboot_prep.sh must be run as root (uid 0)"; exit 1; }
 
-# v0.6.2-114 R0-2：入口 mkdir 原子互斥锁，防止 WebUI/action 并发重入；陈旧锁自动清理。
+# v0.6.3-119 R0-2：入口 mkdir 原子互斥锁，防止 WebUI/action 并发重入；陈旧锁自动清理。
 LOCK_DIR="/data/adb/zloader-vector/.soft_reboot_prep.lock"
 if ! mkdir "$LOCK_DIR" 2>/dev/null; then
     if [ -f "$LOCK_DIR/pid" ]; then
@@ -29,7 +29,7 @@ fi
 echo "$$" > "$LOCK_DIR/pid"
 trap 'rm -rf "$LOCK_DIR"' EXIT INT TERM
 
-# v0.6.2-114 R0-2：--reboot 入口先写时间戳并优先探测 FinaSU 原生 ksud soft-reboot；
+# v0.6.3-119 R0-2：--reboot 入口先写时间戳并优先探测 FinaSU 原生 ksud soft-reboot；
 # 原生引擎自带并发锁与生命周期重放，可用时直接委派并退出，不走 ptrace/兜底流程。
 if [ "$REBOOT" = 1 ]; then
     date +%s > "$VARDIR/soft_reboot.ts" 2>/dev/null
@@ -46,7 +46,7 @@ if [ "$REBOOT" = 1 ]; then
     fi
 fi
 
-# v0.6.2-r5 P0-2：杀任何旧 supervisor/框架守护前，先解析并校验 PRIMARY_DIR/service.sh。
+# v0.6.3-119 P0-2：杀任何旧 supervisor/框架守护前，先解析并校验 PRIMARY_DIR/service.sh。
 FRAMEWORK_MODE=standalone
 PF=$(find_primary_framework) || PF=""
 if [ -z "$PF" ]; then PF=$(find_primary_framework_fallback) || PF=""; fi
@@ -127,7 +127,7 @@ if [ "$FRAMEWORK_MODE" = primary ]; then
     if [ -n "$_new" ]; then log "- $_daemon ready pid=$_new ($PRIMARY_ID)"
     else log "! $_daemon not alive after 5s (see framework_service.out); abort soft reboot"; _ok=0; fi
 fi
-# v0.6.2-114 R0-2：兜底顺序修正——先 restart 主框架 service.sh 并等待新 lspd 就绪，
+# v0.6.3-119 R0-2：兜底顺序修正——先 restart 主框架 service.sh 并等待新 lspd 就绪，
 # 再重载 zloader（service.sh 拉起新 supervisor，reload_zloader 确保持久实例就绪），
 # 最后才脱离会话触发 ctl.restart zygote。
 rm "$VARDIR/standalone.active" 2>/dev/null || :

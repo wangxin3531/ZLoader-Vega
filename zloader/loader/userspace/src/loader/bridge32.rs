@@ -217,10 +217,14 @@ fn maybe_umount_for_uid(pid: i32, uid: u32, is_server: bool, tag: &str) {
             if ok > 0 {
                 crate::monitor::note_umount_success(ok);
             }
-            if checked || ok > 0 {
+            let debugfs_hits = report.nonstd_debugfs_hits;
+            if debugfs_hits > 0 {
+                crate::monitor::note_nonstd_debugfs_umount_hits(debugfs_hits);
+            }
+            if checked || ok > 0 || debugfs_hits > 0 {
                 crate::monitor::publish_runtime_state_for_umount();
             }
-            tlog(format!("[{pid}] umount ({tag}): uid={uid} outcome={outcome:?} worker={} elapsed_us={}", report.worker.label(), report.elapsed_us));
+            tlog(format!("[{pid}] umount ({tag}): uid={uid} outcome={outcome:?} worker={} elapsed_us={} nonstd_debugfs_hits={}", report.worker.label(), report.elapsed_us, debugfs_hits));
         }
         Err(err) => {
             tlog(format!("[{pid}] umount ({tag}) failed: uid={uid} {err:#}"));

@@ -375,6 +375,30 @@ fn load_bridge(
     // is_child_zygote 槽位；命中后只计数并干净返回，不改寄存器、不 dlopen。
     if specialize.is_child_zygote() {
         crate::monitor::note_nested_zygote_skip();
+        let zygote_uid = args.get(1).copied().unwrap_or(0) as u32;
+        // v0.6.3：app_zygote 跳过注入，但清理其私有 mount namespace 中的
+        // 非标 /dev/** debugfs 挂载点（仅在当前卸载模式允许时）。
+        if crate::monitor::should_cleanup_nonstd_debugfs_uid(zygote_uid as i32) {
+        match crate::umount::umount_nonstd_debugfs_for_process(tracee.pid.as_raw(), zygote_uid) {
+            Ok(report) => {
+                let hits = report.nonstd_debugfs_hits;
+                if hits > 0 {
+                    crate::monitor::note_nonstd_debugfs_umount_hits(hits);
+                    crate::monitor::publish_runtime_state_for_umount();
+                }
+                tlog_debug!(
+                    "[{}] child_zygote nonstd debugfs cleanup uid={} outcome={:?} hits={}",
+                    tracee.pid, zygote_uid, report.outcome, hits
+                );
+            }
+            Err(err) => {
+                tlog(format!(
+                    "[{}] child_zygote nonstd debugfs cleanup failed uid={}: {err:#}",
+                    tracee.pid, zygote_uid
+                ));
+            }
+        }
+        }
         tlog(format!(
             "[{}] skip child_zygote (uprobe): pid={} uid={} comm={:?}",
             tracee.pid,

@@ -33,10 +33,10 @@ fn package_prop(c: &Ctx) -> String {
 }
 
 fn version_ok(ver: &str) -> bool {
-    let Some(rest) = ver.strip_prefix("v0.6.2-") else { return false; };
+    let Some(rest) = ver.strip_prefix("v0.6.3-") else { return false; };
     let Some((iteration, rest)) = rest.split_once('-') else { return false; };
     let Some((hash, suffix)) = rest.split_once('-') else { return false; };
-    iteration == "114"
+    iteration == "119"
         && hash.len() == 5
         && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         && (suffix == "debug" || suffix == "release")
@@ -46,7 +46,7 @@ fn update_manifest_ok(c: &Ctx) -> bool {
     let path = if c.variant == "debug" { "update-debug.json" } else { "update.json" };
     let txt = rd(&format!("{}/{}", c.src_root, path));
     txt.contains(&format!("\"version\": \"{}\"", c.ver))
-        && txt.contains("\"versionCode\": 602")
+        && txt.contains("\"versionCode\": 603")
         && txt.contains(&format!("/{}/ZLoader-Vega-{}.zip", c.ver, c.ver))
         && txt.contains("CHANGELOG.md")
 }
@@ -143,9 +143,11 @@ impl Assets {
         self.h(&[
             "--glass-bg:rgba",
             "--glass-line:",
+            "--glass-panel:rgba",
             "--glass-shadow:",
             ".zv-tabs-wrap{position:fixed;left:0;right:0;bottom:calc(14px + env(safe-area-inset-bottom))",
-            "backdrop-filter:blur(20px) saturate(1.9)",
+            "backdrop-filter:blur(18px) saturate(160%)",
+            "-webkit-backdrop-filter:blur(18px) saturate(160%)",
             "border-radius:999px",
             "grid-template-columns:repeat(4,1fr)",
             "--hero-ok-bg:linear-gradient",
@@ -545,7 +547,7 @@ pub fn newui_ok(c: &Ctx, name: &str) -> Option<bool> {
                 && prop.contains("name=z-loader")
                 && prop.contains("id=zloader_core")
                 && prop.contains(&format!("version={}", c.ver))
-                && prop.contains("versionCode=602")
+                && prop.contains("versionCode=603")
                 && update_manifest_ok(c)
                 && !prop.contains("ZLD-100")
                 && !a.html.contains("ZLD-100")
@@ -603,16 +605,16 @@ pub fn extra_checks(c: &mut Ctx) {
     let prop = package_prop(c);
     let suffix = if c.ver.ends_with("-debug") { "debug" } else { "release" };
     let manifest = if suffix == "debug" { "update-debug.json" } else { "update.json" };
-    label(c, &format!("v0.6.2-114：{suffix} 版本号严格为 v0.6.2-114-<sha5>-{suffix}（小写后缀）且 versionCode=602"),
-        version_ok(&c.ver) && c.ver.ends_with(&format!("-{suffix}")) && c.vcode == "602");
-    label(c, &format!("v0.6.2-114：module.prop id=zloader_core name=z-loader versionCode=602 updateJson={manifest}"),
+    label(c, &format!("v0.6.3-119：{suffix} 版本号严格为 v0.6.3-119-<sha5>-{suffix}（小写后缀）且 versionCode=603"),
+        version_ok(&c.ver) && c.ver.ends_with(&format!("-{suffix}")) && c.vcode == "603");
+    label(c, &format!("v0.6.3-119：module.prop id=zloader_core name=z-loader versionCode=603 updateJson={manifest}"),
         prop.contains("id=zloader_core")
             && prop.contains("name=z-loader")
             && prop.contains(&format!("version={}", c.ver))
-            && prop.contains("versionCode=602")
+            && prop.contains("versionCode=603")
             && prop.contains("author=wangxin3531 / Mufanc")
             && prop.contains(&format!("updateJson=https://raw.githubusercontent.com/wangxin3531/ZLoader-Vega/main/{manifest}")));
-    label(c, "v0.6.2-114：更新清单 version/versionCode=602/zipUrl=ZLoader-Vega-<ver>.zip 与最终版本一致",
+    label(c, "v0.6.3-119：更新清单 version/versionCode=603/zipUrl=ZLoader-Vega-<ver>.zip 与最终版本一致",
         update_manifest_ok(c));
 
     // --- abi.rs 零分叉 / sepolicy 0 规则 ---
@@ -744,10 +746,10 @@ pub fn extra_checks(c: &mut Ctx) {
     };
     label(c, "v0.6.2-F4：I18N 四语言字典统一 + tr/applyI18n/data-i18n-placeholder，I18N 字典外零硬编码中文",
         a.lang4() && a.h(&["function applyI18n()", "data-i18n-placeholder=\"ed_search\"", "document.querySelectorAll('[data-i18n]')", "applyI18n();"]) && !outside_i18n_has_cjk);
-    label(c, "v0.6.2-F5：FUSEHIDE_IDS 含 zaldsu_fusehide，版本/versionCode=602，abi.rs JNI env null 加固",
+    label(c, "v0.6.2-F5：FUSEHIDE_IDS 含 zaldsu_fusehide，版本/versionCode=603，abi.rs JNI env null 加固",
         scope_cache_src.contains("\"zaldsu_fusehide\"")
-            && a.html.contains("versionCode: 602")
-            && main_src.contains("ZL_VERSION: &str = \"v0.6.2-114\"")
+            && a.html.contains("versionCode: 603")
+            && main_src.contains("ZL_VERSION: &str = \"v0.6.3-119-00000-debug\"") && main_src.contains("ZL_VERSION: &str = \"v0.6.3-119-00000-release\"")
             && abi_txt.contains("pub unsafe fn deref_jni_env"));
     label(c, "v0.6.2-F6：elf_ext 提供 cleanup_module_atexit/extract_gnu_debugdata_section，卸载接入 atexit，符号支持 XZ+LZMA",
         elf_ext.contains("pub unsafe fn cleanup_module_atexit")
@@ -951,4 +953,216 @@ pub fn extra_checks(c: &mut Ctx) {
             && a.h(&["function renderOverview", "status_engine", "status_ksu", "status_umount", "status_anon", "status_modules", "abnormal_modules", "state.data.runtime.umountBackend"])
             && !a.html.contains("zv-preview-chip")
             && a.h(&["id=\"zv-app-list\"", "state.draftEntries.indexOf(a.pkg) >= 0 ? 0 : 1", "UID ' + a.uid", "zv-check"]));
+
+    // --- v0.6.3：动态非标 debugfs / Zygisk 生命周期加固 / 失败回滚 / self-audit 扩展 ---
+    let v063_api = rd(&format!("{}/crates/zld-zygisk-core/src/api.rs", c.rust));
+    let v063_backend = rd(&format!("{}/crates/zld-zygisk-core/src/backend.rs", c.rust));
+    let v063_lsp = rd(&format!("{}/api/lsposed-loader/src/lib.rs", c.rust));
+    let v063_broker = rd(&format!("{}/companion/src/broker.rs", c.rust));
+    let v063_ebpf = rd(&format!("{}/loader/ebpf/src/main.rs", c.rust));
+    label(c, "v0.6.3 模块A：非标 debugfs 动态逆序 MNT_DETACH + 仅目标私有 mount namespace + 累计命中字段 + 三类派生进程覆盖",
+        umount_src.contains("pub fn select_nonstd_debugfs_targets")
+            && umount_src.contains("fs_type != \"debugfs\"")
+            && umount_src.contains("mount_point.starts_with(\"/dev/\")")
+            && umount_src.contains("targets.reverse()") && umount_src.contains("let debugfs_targets = select_nonstd_debugfs_targets")
+            && umount_src.contains("libc::MNT_DETACH")
+            && umount_src.contains("nonstd_debugfs_hits")
+            && umount_src.contains("umount_nonstd_debugfs_for_process")
+            && self_audit.contains("nonstd_debugfs_umount_enabled")
+            && manifest_src.contains("nonstd_debugfs_umount_hits")
+            && rd(&format!("{}/loader/userspace/src/monitor/scope_cache.rs", c.rust)).contains("note_nonstd_debugfs_umount_hits")
+            && rd(&format!("{}/loader/userspace/src/monitor/fexit.rs", c.rust)).contains("is_isolated_app")
+            && rd(&format!("{}/loader/userspace/src/loader/handlers.rs", c.rust)).contains("umount_nonstd_debugfs_for_process")
+            && v063_ebpf.contains("RequireUmount(pid, gid)")
+            && v063_ebpf.contains("VAL_UMOUNT_ALL"));
+    label(c, "v0.6.3 模块B：api_table 回调时序/上下文 panic 安全 + 三项标准 flags 真实语义 + Companion 超时/断连回收",
+        abi_txt.contains("struct CtxGuard")
+            && abi_txt.contains("impl Drop for CtxGuard")
+            && abi_txt.contains("FORCE_UNMOUNT_SENT")
+            && abi_txt.contains("reset_process_option_state")
+            && abi_txt.contains("self.pras as usize != 0")
+            && engine_src.contains("skip pre for failed entry")
+            && v063_backend.contains("fn process_flags(&self, ctx: &ProcessContext) -> u32")
+            && v063_backend.contains("PROCESS_GRANTED_ROOT")
+            && v063_backend.contains("policy_should_denylist")
+            && !v063_lsp.contains("fn process_flags(&self, _ctx: &ProcessContext) -> u32")
+            && v063_lsp.contains("COMPANION_IO_TIMEOUT_MS")
+            && v063_lsp.contains("recover_companion_control")
+            && v063_lsp.contains("SO_RCVTIMEO")
+            && v063_lsp.contains("fn companion_timeout_protects_blocking_read")
+            && v063_broker.contains("fn recv_request_with_timeout")
+            && v063_broker.contains("wait_request_readable")
+            && !v063_broker.contains("set_recv_timeout_ms(ctrl_fd, 0)"));
+    label(c, "v0.6.3 模块C：缺符号/dlopen/onLoad 异常失败模块回滚句柄与映射并隔离跳过，保留既有 dlclose 保护",
+        v063_api.contains("symbol_missing: zygisk_module_entry")
+            && v063_api.contains("handle.close()")
+            && v063_api.contains("fn rollback_failed_load")
+            && engine_src.contains("rollback_failed_load()")
+            && engine_src.contains("rollback={rolled}")
+            && engine_src.contains("symbol_missing")
+            && engine_src.contains("dlopen_err")
+            && engine_src.contains("dlclose_if_requested"));
+    label(c, "v0.6.3 模块D：self-audit 主线版本 + nonstd_debugfs_umount_enabled/modules_loaded/modules_skipped，版本号 v0.6.3-119 / versionCode=603",
+        self_audit.contains("nonstd_debugfs_umount_enabled")
+            && self_audit.contains("modules_loaded")
+            && self_audit.contains("modules_skipped")
+            && self_audit.contains("parse_module_load_summary")
+            && self_audit.contains("normalize_skip_reason")
+            && self_audit.contains("symbol_missing")
+            && self_audit.contains("dlopen_err")
+            && self_audit.contains("crate::ZL_VERSION")
+            && c.ver.starts_with("v0.6.3-119-")
+            && c.vcode == "603");
+
+    // --- v0.6.3-119：WebUI 玻璃拟态 + 诊断区块 + 兼容层深化门禁 ---
+    let app_row_block = {
+        let start = a.html.find(".zv-app-row{").unwrap_or(0);
+        let end = a.html[start..].find('}').map(|x| start + x + 1).unwrap_or(a.html.len());
+        &a.html[start..end]
+    };
+    label(c, "v0.6.3-119 模块A：毛玻璃顶栏/卡片/弹窗/底栏统一 blur(18px) saturate(160%) + webkit 前缀 + 明暗边线 + 环境光网格，长列表行不套 backdrop-filter",
+        a.h(&[
+            "backdrop-filter:blur(18px) saturate(160%)",
+            "-webkit-backdrop-filter:blur(18px) saturate(160%)",
+            "--glass-panel:rgba(22,27,36,.58)",
+            "--glass-panel:rgba(255,255,255,.62)",
+            "--edge-line:rgba(255,255,255,.12)",
+            "--edge-line:rgba(15,23,42,.08)",
+            "body::before{content:\"\";position:fixed;inset:0;z-index:-2",
+            "body::after{content:\"\";position:fixed;inset:0;z-index:-1",
+            ".zv-topbar{position:sticky;top:0;z-index:25",
+            ".zv-card,.zv-mod-card,.zv-m3-status-card,.zv-confirm-card,.zv-app-list{background:var(--glass-panel)",
+        ]) && !app_row_block.contains("backdrop-filter"));
+    label(c, "v0.6.3-119 模块A2：字体栈/字号层级/1.55 行高/等宽与 tabular-nums/长包名路径安全截断与换行",
+        a.h(&[
+            "--font:-apple-system,BlinkMacSystemFont,\"HarmonyOS Sans\",\"MiSans\",\"PingFang SC\",\"Noto Sans SC\",system-ui,sans-serif",
+            "--mono:\"JetBrains Mono\",\"SF Mono\",\"Cascadia Mono\",ui-monospace,Menlo,monospace",
+            "line-height:1.55",
+            "font-variant-numeric:tabular-nums",
+            "overflow-wrap:anywhere",
+            "letter-spacing:-.01em",
+            ".zv-app-pkg{font-family:var(--mono);font-size:11.5px;color:var(--text2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
+            "text-rendering:optimizeLegibility",
+        ]));
+    label(c, "v0.6.3-119 模块A3：诊断区块展示非标 debugfs 开关/真实命中数、已加载/跳过模块与四类规范化原因，后端直接消费 module_status.state",
+        a.h(&[
+            "function renderDiagnosticsCard",
+            "nonstdDebugfsUmountEnabled",
+            "nonstdDebugfsUmountHits",
+            "modulesLoaded",
+            "modulesSkipped",
+            "compatEvents",
+            "skipReasonLabel",
+            "skip_symbol_missing",
+            "skip_dlopen_err",
+            "skip_entry_panic",
+            "skip_companion_timeout",
+            "diag_card_title",
+            "nonstd_debugfs_umount_hits",
+            "module_status.state",
+            "zv-diag-card",
+        ]) && a.b(&[
+            "nonstd_debugfs_umount_enabled",
+            "nonstd_debugfs_umount_hits",
+            "modules_loaded",
+            "modules_skipped",
+            "compat_events",
+            "parse_module_load_summary",
+            "parse_status_events",
+            "module_status.state",
+        ]));
+    label(c, "v0.6.3-119 模块B：Companion 1500ms 超时+指数退避重连降级+非阻塞 connect + broker 客户端上限，结构化写入 companion_timeout 事件",
+        v063_lsp.contains("COMPANION_IO_TIMEOUT_MS")
+            && v063_lsp.contains("COMPANION_RETRY_BASE_MS")
+            && v063_lsp.contains("COMPANION_RETRY_MAX_MS")
+            && v063_lsp.contains("companion_next_backoff_ms")
+            && v063_lsp.contains("companion_degraded")
+            && v063_lsp.contains("mark_companion_failure")
+            && v063_lsp.contains("mark_companion_success")
+            && v063_lsp.contains("SOCK_NONBLOCK")
+            && v063_lsp.contains("libc::poll")
+            && v063_lsp.contains("emit_compat_event")
+            && v063_lsp.contains("companion_timeout")
+            && v063_lsp.contains("clear_companion_timeout(fd)")
+            && v063_broker.contains("MAX_ACTIVE_BROKER_CLIENTS")
+            && v063_broker.contains("BrokerClientSlot"));
+    label(c, "v0.6.3-119 模块B2：compat.rs linker64/ART 厂商路径探测与降级事件、Soter/TEE 白名单边界，失败模块回滚禁止重复 dlclose",
+        rd(&format!("{}/loader/userspace/src/compat.rs", c.rust)).contains("LINKER_CANDIDATES")
+            && rd(&format!("{}/loader/userspace/src/compat.rs", c.rust)).contains("ART_CANDIDATES")
+            && rd(&format!("{}/loader/userspace/src/compat.rs", c.rust)).contains("detected_tee_service_hints")
+            && rd(&format!("{}/loader/userspace/src/compat.rs", c.rust)).contains("linker_fallback")
+            && rd(&format!("{}/common/src/scope.rs", c.rust)).contains("is_tee_service_package")
+            && v063_api.contains("rollback_done")
+            && v063_api.contains("self.rollback_done || self.handle.is_null()")
+            && engine_src.contains("skip dlclose for rolled-back module"));
+    label(c, "v0.6.3-119 模块C：module_status.state 结构化事件持久化/去重/上限，self-audit 与 WebUI 统一消费并支持 companion_timeout",
+        linker_src.contains("MAX_STATUS_EVENTS")
+            && linker_src.contains("normalize_status_event")
+            && linker_src.contains("parse_trace_compat_event")
+            && linker_src.contains("append_module_status_event")
+            && self_audit.contains("parse_status_events")
+            && self_audit.contains("compat_events")
+            && self_audit.contains("companion_timeout"));
+    label(c, "v0.6.3-119 模块C2：非标 debugfs 解析进程快速通道不 fork，fork 2 字节结果解码与超时回收纯函数化",
+        umount_src.contains("target_mi")
+            && umount_src.contains("decode_fork_exit_status")
+            && umount_src.contains("fork_result_decode_matches_legacy_and_debugfs_semantics"));
+
+    // --- v0.6.3-119：Zygisk API 深度补齐与洁净室增强门禁 ---
+    let abi118 = rd(&format!("{}/crates/zld-zygisk-core/src/abi.rs", c.rust));
+    let plthook118 = rd(&format!("{}/crates/zld-zygisk-core/src/plthook.rs", c.rust));
+    let compat118 = rd(&format!("{}/loader/userspace/src/compat.rs", c.rust));
+    let log_rotate118 = rd(&format!("{}/loader/userspace/src/log_rotate.rs", c.rust));
+    label(c, "v0.6.3-119 模块A：hookJniNativeMethods 空指针/方法名与签名校验/重复 Hook 登记/异常恢复与结构化事件；exemptFd 在 specialize 收尾与回滚时清空登记",
+        abi118.contains("jni_method_name_valid")
+            && abi118.contains("jni_signature_valid")
+            && abi118.contains("jni_table_slot")
+            && abi118.contains("null_jni_table")
+            && abi118.contains("remember_jni_hook")
+            && abi118.contains("compat_event|compat_degrade|jni_hook")
+            && abi118.contains("hook_jni_invalid_signature_is_rejected_without_touching_table")
+            && abi118.contains("hook_jni_register_failure_clears_exception_and_releases_local_ref")
+            && abi118.contains("hook_jni_duplicate_is_tracked_for_idempotent_registration")
+            && abi118.contains("exempt_fd_registry_is_cleared_after_specialize_window")
+            && abi118.contains("clear_ctx_exempted_fds")
+            && engine_src.contains("exemptFd registry cleared")
+            && engine_src.contains("clear_exempted_fds")
+            && v063_api.contains("pub fn clear_exempted_fds"));
+    label(c, "v0.6.3-119 模块B：plthook 仅单页 mprotect、按 maps 原始权限还原、缓存维护、重复 Hook 原始目标链、按 owner/base 安全复原",
+        plthook118.contains("fn page_span_for")
+            && plthook118.contains("struct ProtGuard")
+            && plthook118.contains("flush_cache")
+            && plthook118.contains("PROT_WRITE")
+            && plthook118.contains("span.start")
+            && plthook118.contains("span.len")
+            && plthook118.contains("restore_owner")
+            && plthook118.contains("restore_by_base")
+            && plthook118.contains("PatchedSlot")
+            && plthook118.contains("original")
+            && plthook118.contains("links: Vec<PatchLink>")
+            && plthook118.contains("register_by_dev_ino_owned")
+            && plthook118.contains("page_span_is_strictly_single_runtime_page")
+            && plthook118.contains("single_page_got_patch_restores_original_permissions_and_chain")
+            && v063_api.contains("restore_owner(&self.id)")
+            && v063_api.contains("restore_owner"));
+    label(c, "v0.6.3-119 模块C：linker64/solist 特征定位→标准路径回退→安全降级，降级写入 linker_layout_fallback 结构化事件并由 self-audit/WebUI 消费",
+        compat118.contains("enum LinkerLayoutTier")
+            && compat118.contains("classify_linker_layout")
+            && compat118.contains("solist")
+            && compat118.contains("sonext")
+            && compat118.contains("linker_layout_fallback")
+            && compat118.contains("linker_layout_degrade_detail")
+            && compat118.contains("linker layout :")
+            && compat118.contains("linker_layout_degrade_prefers_feature_then_path_then_safe_degrade")
+            && linker_src.contains("linker_layout_degrade_detail")
+            && linker_src.contains("linker_layout_fallback")
+            && self_audit.contains("parse_status_events")
+            && a.b(&["compat_events", "parse_status_events"]));
+    label(c, "v0.6.3-119 模块D：inject.log/companion.log 在 debug/release 共用 256KB/120 行轮转上限且默认配置有单测覆盖",
+        log_rotate118.contains("DEFAULT_MAX_KB")
+            && log_rotate118.contains("TAIL_LINES")
+            && log_rotate118.contains("ROTATED_LOGS")
+            && log_rotate118.contains("inject.log")
+            && log_rotate118.contains("companion.log")
+            && log_rotate118.contains("inject_and_companion_logs_rotate_under_default_limits"));
 }

@@ -2,6 +2,7 @@
 name = "zloader-ebpf"
 version = "0.1.0"
 edition = "2021"
+license-file = "../../../LICENSE"
 
 [dependencies]
 aya-ebpf = { git = "https://github.com/aya-rs/aya" }

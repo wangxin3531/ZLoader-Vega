@@ -32,16 +32,57 @@ fn recv_msg_with_fd(sock: c_int, buf: &mut [u8]) -> (isize, Option<c_int>) {
         let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
         while !cmsg.is_null() {
             if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let v = *(libc::CMSG_DATA(cmsg) as *const c_int);
-                if v >= 0 {
-                    got_fd = Some(v);
+                let header = libc::CMSG_LEN(0) as usize;
+                let total = (*cmsg).cmsg_len as usize;
+                if total >= header {
+                    let count = (total - header) / std::mem::size_of::<c_int>();
+                    let ptr = libc::CMSG_DATA(cmsg) as *const c_int;
+                    for idx in 0..count {
+                        let v = *ptr.add(idx);
+                        if v < 0 {
+                            continue;
+                        }
+                        if got_fd.is_none() {
+                            got_fd = Some(v);
+                        } else {
+                            // 防御异常多 fd 应答：只保留首 fd，其余立即关闭。
+                            libc::close(v);
+                        }
+                    }
                 }
-                break;
             }
             cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
         }
     }
     (n, got_fd)
+}
+
+/// v0.6.3：空闲时用 poll 等待下一请求（保持持久控制通道），收到首字节后
+/// 再设置 REQ_TIMEOUT_MS 收发超时，防止半包请求永久占住 broker 线程。
+fn wait_request_readable(fd: c_int) -> bool {
+    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    loop {
+        let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if rc == 0 {
+            continue;
+        }
+        return pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0;
+    }
+}
+
+fn recv_request_with_timeout(sock: c_int, buf: &mut [u8]) -> (isize, Option<c_int>) {
+    if !wait_request_readable(sock) {
+        return (-1, None);
+    }
+    set_recv_timeout_ms(sock, REQ_TIMEOUT_MS);
+    set_send_timeout_ms(sock, REQ_TIMEOUT_MS);
+    recv_msg_with_fd(sock, buf)
 }
 
 /// vega101 W3：accept 后立即校验 peercred 并设置 1.5s 收发超时，防异常连接挂死守护。
@@ -100,7 +141,9 @@ mod guard_tests {
 /// 服务一个由 zloader 经 pidfd_getfd 转交的持久化多路复用匿名控制通道。
 /// 目标进程退出或桥接库自卸载关闭对端时立即 EOF 退出，零线程/fd 泄漏。
 fn serve_brokered_client(ctrl_fd: c_int, cred: libc::ucred, payload_entry: Option<usize>) {
-    set_recv_timeout_ms(ctrl_fd, 0);
+    // v0.6.3：不再把接收超时清零（半包请求会永久阻塞）；send 保持有界，
+    // recv 由 recv_request_with_timeout 在每次收到首字节后按请求加超时。
+    set_send_timeout_ms(ctrl_fd, REQ_TIMEOUT_MS);
     // v0.2.0：broker 路径改用专用准入，不再查不含扩白条目的 allow.list。
     // R4：会话准入与命令准入分离，寄生管理器可建立会话后再走主框架命令闸门。
     if !broker_can_open_session(cred.uid) {
@@ -114,7 +157,7 @@ fn serve_brokered_client(ctrl_fd: c_int, cred: libc::ucred, payload_entry: Optio
 
     let mut buf = [0u8; 256];
     loop {
-        let (n, pass_fd) = recv_msg_with_fd(ctrl_fd, &mut buf);
+        let (n, pass_fd) = recv_request_with_timeout(ctrl_fd, &mut buf);
         if n <= 0 {
             if let Some(fd) = pass_fd {
                 unsafe { libc::close(fd) };
@@ -285,6 +328,37 @@ fn serve_brokered_client(ctrl_fd: c_int, cred: libc::ucred, payload_entry: Optio
     unsafe { libc::close(ctrl_fd) };
 }
 
+/// v0.6.3-119：限制 broker 同时存活客户端线程/句柄数，防止高频拉起 App 或
+/// 异常连接堆积时耗尽 fd / 线程资源；超限直接关闭并快速返回给客户端重连退避。
+const MAX_ACTIVE_BROKER_CLIENTS: usize = 128;
+static ACTIVE_BROKER_CLIENTS: AtomicUsize = AtomicUsize::new(0);
+
+struct BrokerClientSlot;
+impl BrokerClientSlot {
+    fn acquire() -> Option<Self> {
+        let mut cur = ACTIVE_BROKER_CLIENTS.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_ACTIVE_BROKER_CLIENTS {
+                return None;
+            }
+            match ACTIVE_BROKER_CLIENTS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(v) => cur = v,
+            }
+        }
+    }
+}
+impl Drop for BrokerClientSlot {
+    fn drop(&mut self) {
+        ACTIVE_BROKER_CLIENTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn run_broker_loop(payload_entry: Option<usize>) {
     let broker_path = broker_sock_path();
     if let Some(dir) = std::path::Path::new(&broker_path).parent() {
@@ -349,6 +423,17 @@ fn run_broker_loop(payload_entry: Option<usize>) {
         unsafe { libc::close(cfd) };
         if n == 12 {
             if let Some(fd) = ctrl_fd {
+                if ACTIVE_BROKER_CLIENTS.load(Ordering::Acquire) >= MAX_ACTIVE_BROKER_CLIENTS {
+                    log_err(&format!(
+                        "[broker] active client limit {MAX_ACTIVE_BROKER_CLIENTS} reached; reject fd={fd}"
+                    ));
+                    unsafe { libc::close(fd) };
+                    continue;
+                }
+                let Some(slot) = BrokerClientSlot::acquire() else {
+                    unsafe { libc::close(fd) };
+                    continue;
+                };
                 let cred = libc::ucred {
                     pid: i32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]),
                     uid: u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]),
@@ -356,7 +441,10 @@ fn run_broker_loop(payload_entry: Option<usize>) {
                 };
                 let spawned = std::thread::Builder::new()
                     .name("io-client".into())
-                    .spawn(move || serve_brokered_client(fd, cred, payload_entry));
+                    .spawn(move || {
+                        let _slot = slot;
+                        serve_brokered_client(fd, cred, payload_entry);
+                    });
                 if let Err(e) = spawned {
                     log_err(&format!("[broker] spawn client thread failed: {e}"));
                     unsafe { libc::close(fd) };

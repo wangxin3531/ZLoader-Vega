@@ -162,16 +162,24 @@ impl ZygiskContext {
                     ok += 1;
                 }
                 Err(err) => {
+                    let err_text = err.to_string();
+                    let reason = if err_text.contains("symbol_missing")
+                        || err_text.contains("zygisk_module_entry")
+                    {
+                        "symbol_missing"
+                    } else {
+                        "dlopen_err"
+                    };
                     trace_api(&format!(
-                        "mod[{}]: dlopen FAILED path={} err={err}",
-                        desc.module_id, desc.so_path
+                        "mod[{}]: dlopen FAILED reason={} path={} err={err}",
+                        desc.module_id, reason, desc.so_path
                     ));
                     failed += 1;
                     backend::backend().report_module_status(&ModuleRuntimeStatus {
                         module_id: desc.module_id.clone(),
                         nice_name: desc.nice_name.clone(),
                         state: ModuleRuntimeState::LoadFailed,
-                        reason: Some(format!("dlopen: {err}")),
+                        reason: Some(reason.to_string()),
                     });
                 }
             }
@@ -293,6 +301,7 @@ impl ApiBridge for ZygiskCompat {
         let _ = crate::zn_api::load_for_current_process_named(&process.nice_name());
         crate::zn_api::dispatch_hyos_app_specialize_for_process(&process);
 
+        abi::reset_process_option_state();
         with_ctx(|lock| {
         // 兼容：on_dlopen 阶段没有加载到任何模块时补一次（后端会重新按 uid 过滤）。
         if lock.modules.is_empty() && !lock.primary_loaded {
@@ -301,21 +310,32 @@ impl ApiBridge for ZygiskCompat {
         }
 
         let n = lock.modules.len();
+        // v0.6.3：回调时序校准——先按序完成所有模块 onLoad(entry)，再按序派发
+        // preAppSpecialize / preServerSpecialize。任一模块 entry 失败立即回滚句柄
+        // 并标记失败，不阻断后续模块。
         for i in 0..n {
             let mid = lock.modules[i].desc.module_id.clone();
             let ctx_ptr = lock.modules[i].module.ctx_ptr();
-
             let entry_res = catch_unwind(AssertUnwindSafe(|| {
                 abi::with_current_ctx(ctx_ptr, || lock.modules[i].module.entry(env));
             }));
             if entry_res.is_err() {
-                trace_api(&format!("mod[{mid}]: entry PANIC (isolated)"));
+                let rolled = lock.modules[i].module.as_mut().get_mut().rollback_failed_load();
+                trace_api(&format!("mod[{mid}]: entry PANIC (isolated, rollback={rolled})"));
                 lock.modules[i].failed = true;
                 lock.modules[i].fail_reason = Some("entry panic (isolated)".to_string());
+            } else {
+                trace_api(&format!("mod[{mid}]: entry ok"));
+            }
+        }
+
+        for i in 0..n {
+            let mid = lock.modules[i].desc.module_id.clone();
+            if lock.modules[i].failed {
+                trace_api(&format!("mod[{mid}]: skip pre for failed entry"));
                 continue;
             }
-            trace_api(&format!("mod[{mid}]: entry ok"));
-
+            let ctx_ptr = lock.modules[i].module.ctx_ptr();
             let has_module = lock.modules[i].module.is_registered();
             let cb_res = catch_unwind(AssertUnwindSafe(|| {
                 abi::with_current_ctx(ctx_ptr, || {
@@ -334,18 +354,21 @@ impl ApiBridge for ZygiskCompat {
             }));
             match cb_res {
                 Err(_) => {
-                    trace_api(&format!("mod[{mid}]: pre callback PANIC (isolated)"));
+                    let rolled = lock.modules[i].module.as_mut().get_mut().rollback_failed_load();
+                    trace_api(&format!("mod[{mid}]: pre callback PANIC (isolated, rollback={rolled})"));
                     lock.modules[i].failed = true;
                     lock.modules[i].fail_reason = Some("preAppSpecialize panic (isolated)".to_string());
                 }
                 Ok(false) if !has_module => trace_api(&format!("mod[{mid}]: 未 registerModule，跳过回调")),
                 Ok(false) if is_server => {
-                    trace_api(&format!("mod[{mid}]: prss FAILED reason=returned_false"));
+                    let rolled = lock.modules[i].module.as_mut().get_mut().rollback_failed_load();
+                    trace_api(&format!("mod[{mid}]: prss FAILED reason=returned_false (rollback={rolled})"));
                     lock.modules[i].failed = true;
                     lock.modules[i].fail_reason = Some("prss failed: returned_false".to_string());
                 }
                 Ok(false) => {
-                    trace_api(&format!("mod[{mid}]: pras FAILED reason=returned_false"));
+                    let rolled = lock.modules[i].module.as_mut().get_mut().rollback_failed_load();
+                    trace_api(&format!("mod[{mid}]: pras FAILED reason=returned_false (rollback={rolled})"));
                     lock.modules[i].failed = true;
                     lock.modules[i].fail_reason = Some("pras failed: returned_false".to_string());
                 }
@@ -398,7 +421,12 @@ impl ApiBridge for ZygiskCompat {
             }));
             match res {
                 Ok(()) => trace_api(&format!("on_zygote: module[{i}] entry called")),
-                Err(_) => trace_api(&format!("on_zygote: module[{i}] entry PANIC (isolated)")),
+                Err(_) => {
+                    let rolled = lock.modules[i].module.as_mut().get_mut().rollback_failed_load();
+                    lock.modules[i].failed = true;
+                    lock.modules[i].fail_reason = Some("entry panic (isolated)".to_string());
+                    trace_api(&format!("on_zygote: module[{i}] entry PANIC (isolated, rollback={rolled})"));
+                }
             }
         }
         });
@@ -443,7 +471,8 @@ impl ApiBridge for ZygiskCompat {
                 })
             }));
             if res.is_err() {
-                trace_api(&format!("after_specialize: mod[{mid}] post PANIC (isolated)"));
+                let rolled = lock.modules[i].module.as_mut().get_mut().rollback_failed_load();
+                trace_api(&format!("after_specialize: mod[{mid}] post PANIC (isolated, rollback={rolled})"));
                 lock.modules[i].failed = true;
                 lock.modules[i].fail_reason = Some("postAppSpecialize panic (isolated)".to_string());
             }
@@ -463,6 +492,14 @@ impl ApiBridge for ZygiskCompat {
         if plan.dlclose_allowed {
             for i in 0..n {
                 if lock.modules[i].desc.is_primary() {
+                    continue;
+                }
+                // v0.6.3-119：entry/pre 阶段已回滚释放的模块不得再次 dlclose。
+                if lock.modules[i].failed {
+                    trace_api(&format!(
+                        "mod[{}]: skip dlclose for rolled-back module",
+                        lock.modules[i].desc.module_id
+                    ));
                     continue;
                 }
                 let mid = lock.modules[i].desc.module_id.clone();
@@ -529,10 +566,16 @@ impl ApiBridge for ZygiskCompat {
 /// 第 ④ 步：封口控制通道 + 关闭所有模板 `cached_dir_fd`（幂等）。
 fn seal_and_cleanup(lock: &mut ZygiskContext) {
     abi::seal_control();
+    let mut cleared = 0usize;
     for m in lock.modules.iter() {
         m.module.close_cached_dir_fd();
+        // v0.6.3-119：豁免 fd 集合只在本次 specialize 窗口有效，收尾时清空
+        // 登记（fd 本体不关），避免常驻桥接库把旧 fd 号带到后续进程/阶段。
+        cleared += m.module.clear_exempted_fds();
     }
-    trace_api("after_specialize: ④ sealed + templates closed");
+    trace_api(&format!(
+        "after_specialize: ④ sealed + templates closed + exemptFd registry cleared ({cleared})"
+    ));
 }
 
 /// vega101 W2 + T4：纯判定——std fd(0/1/2) 与模块 exempt_fds 永不被清理；
@@ -739,8 +782,11 @@ mod tests {
         };
 
         let payload = payload_fd(&desc).expect("elf_memfd 直通不得再 open so_path");
-        // 缺 `zygisk_module_entry`，加载必然返回 Err；无论成败 fd 都必须关闭。
-        assert!(ZygiskModule::new(desc, proc, payload).is_err());
+        // 缺 `zygisk_module_entry`，加载必然返回 Err（且已回滚库句柄）；fd 必须关闭。
+        let err = ZygiskModule::new(desc, proc, payload)
+            .err()
+            .expect("缺 zygisk_module_entry 必须失败");
+        assert!(format!("{err:#}").contains("symbol_missing"), "{err:#}");
 
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
         if flags != -1 {

@@ -1,13 +1,13 @@
-## v0.6.2-114-fe513-release (versionCode=602)
+## v0.6.3-119 debugfs 传播组隔离、MITNC 协议切换与正式版封板 (versionCode=603)
 
-- 修复远端注入调用与主伴随通道无超时导致的进程卡死/黑屏死锁：`handlers.rs` 的 `zlb_tp_specialize` 与 `companion/broker.rs` 的 `REQ_PRIMARY_COMPANION` 增加超时；异常路径恢复寄存器、`detach_once` 并补发 `SIGCONT`。
-- 软重启升级：`soft_reboot_prep.sh` 修正 `lspd` 与 `zloader` 的启动时序竞态，优先探测并委派 `/data/adb/ksud soft-reboot`。
-- 作用域监听：`on_scope_change.sh` 忽略 SQLite 临时文件事件（`-shm`/`-journal`），防抖收敛到 1 秒。
-- 覆盖安装保留历史配置：`customize.sh` 升级迁移对齐 12 项旧配置与默认种子。
-- WebUI 大版本重构：单文件 116.1 KB，四语言 183 键，按压/震动反馈、防连点锁、三态 Toast、窄屏适配。
-- 注入引擎 / 私有 ELF 加载 / umount 链路强化；新增 `scope_guard`、`ksu_bridge`、`self_audit`、`ns_cache`、`elf_ext` 模块与 3000 ms 硬超时原语。
-- 新增冷启动 `zygote64` 低位 PID 只读快照与 WebUI 软重启引擎实时探测。
-- 打包审计断言 672 条、Release 单测 416、宿主测试 97、升级保留测试 42 通过；`cargo check --workspace` 零警告。
+- **debugfs 传播组自动隔离（119）**：守护启动时及运行期每 15 秒巡检 init 与 zygote/zygote64 等 zygote mount namespace；仅针对仍带 `shared:<N>` 且位于 `/dev/**` 的非标 debugfs 挂载点，在独立子进程中 `setns` 后执行 `mount(NULL, target, NULL, MS_PRIVATE, NULL)`，不卸载 init 侧挂载；目标已私有化时选择器为空，热路径无触发不产生日志。
+- **peer group 空洞自检与诊断（119）**：解析 `/proc/1/mountinfo`，若非标 `/dev/**` debugfs 的 `shared:<N>` 小于全系统最大 shared 编号，则写入结构化事件 `@event|compat_degrade|debugfs|peer_group_mid|id=<N>,max=<MAX>`；`self-audit` 与 `compat_check.log` 同步记录，WebUI 诊断卡新增四语言提示（建议延后模块自启如 `sleep 30`）。
+
+- **协议统一（118）**：全仓自研部分切换为 **MITNC (MIT + Not Claude)** 单一协议；根 `LICENSE` 写入完整 MITNC 正文（标准 MIT 条款 + Not Claude 附加限制：禁止 Anthropic/Claude 相关主体使用及模型训练、读取、衍生使用），根目录不再保留其他协议全文；各 `Cargo.toml` 统一改用 `license-file` 指向根 `LICENSE`；README / README_EN 与 WebUI 关于卡统一展示 MITNC；`third_party/aya` 保持原样隔离。
+- **协议门禁与封板（118）**：`xbuild` 新增 MITNC 协议门禁，校验根 `LICENSE` 含 MITNC/Not Claude 且自研目录与成品包不含旧协议残留；清理版本与构建文档残留；复核 `umount.rs` 自研挂载白名单仅命中真实 Root/模块暴露路径与非标 `/dev` debugfs，冷启动无目标继续短路跳过 fork/setns；确认 `companion.log`/`zloader.out`/`inject.log`/`seed.log` 保持 256KB / 120 行轮转。
+- **挂载隔离与诊断增强（115）**：新增动态非标 debugfs 隔离（仅 `/dev/**`、fstype=debugfs）、卸载自审计与结构化状态事件。
+- **WebUI 玻璃拟态与兼容层收敛（116）**：WebUI 升级玻璃拟态与诊断区块；Companion 增加断连超时退避，TEE 边界收口，兼容层事件结构化并加入非标 debugfs 快速通道。
+- **洁净室与 Hook 加固（117）**：specialize 收尾/异常回滚清空 `exemptFd` 登记；`hookJniNativeMethods` 补齐名称/签名/重复登记边界与异常清理；PLT/GOT Hook 单页权限复原、原始目标链与 owner 回滚；linker64 / solist 三级布局探测与 `linker_layout_fallback` 结构化事件；日志轮转常量与回归单测。
 
 ## vega101 生态兼容、副 Zygote 黑名单与 WebUI 合流 (versionCode=1004)
 

@@ -11,7 +11,7 @@
 //! `after_specialize` 必关控制通道与模板 fd。
 
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use zld_zygisk_core::backend::{
     ModuleAbiKind, ModuleDescriptor, ModuleRuntimeStatus, ProcessContext, RuntimeBackend, TargetArch,
@@ -70,6 +70,13 @@ const REQ_COMPANION: u8 = 0x02;
 const REQ_PRIMARY_COMPANION: u8 = 0x03;
 const REQ_FORCE_UNMOUNT: u8 = 0x04;
 const REPL_OK: u8 = b'K';
+/// v0.6.3：单次 companion 请求的收发超时（毫秒）；防止对端卡死把目标进程拖死。
+const COMPANION_IO_TIMEOUT_MS: i64 = 1_500;
+/// v0.6.3-119：companion 断连/超时后的指数退避重连窗口（2s 起，上限 30s）。
+const COMPANION_RETRY_BASE_MS: i64 = 2_000;
+const COMPANION_RETRY_MAX_MS: i64 = 30_000;
+static COMPANION_DEGRADED_UNTIL_MS: AtomicI64 = AtomicI64::new(0);
+static COMPANION_NEXT_BACKOFF_MS: AtomicI64 = AtomicI64::new(COMPANION_RETRY_BASE_MS);
 
 const SYSTEM_UID: i32 = 1000;
 
@@ -166,21 +173,37 @@ impl RuntimeBackend for VegaEbpfBackend {
             ));
             return -(libc::ENOENT as i32);
         }
+        if companion_degraded() {
+            return -(libc::EAGAIN as i32);
+        }
         let payload = format!("{pid}:{uid}");
         if !send_request(ctrl, REQ_FORCE_UNMOUNT, &payload) {
+            recover_companion_control();
+            mark_companion_failure();
+            emit_compat_event("force_unmount", "companion_timeout", "force_unmount send failed");
             trace(&format!("backend: force unmount 发送失败 uid={uid} pid={pid}"));
             return -(libc::EAGAIN as i32);
         }
         match read_ack_byte(ctrl) {
             Some(REPL_OK) => {
+                mark_companion_success();
                 trace(&format!("backend: force unmount 已受理 uid={uid} pid={pid}"));
                 0
             }
-            other => {
+            Some(other) => {
                 trace(&format!(
-                    "backend: force unmount 被拒/无应答 uid={uid} pid={pid} ack={other:?}"
+                    "backend: force unmount 被拒 uid={uid} pid={pid} ack={other:?}"
                 ));
                 -(libc::EINVAL as i32)
+            }
+            None => {
+                recover_companion_control();
+                mark_companion_failure();
+                emit_compat_event("force_unmount", "companion_timeout", "force_unmount ack timeout");
+                trace(&format!(
+                    "backend: force unmount 超时/断连 uid={uid} pid={pid}（控制通道已回收）"
+                ));
+                -(libc::ETIMEDOUT as i32)
             }
         }
     }
@@ -251,12 +274,6 @@ impl RuntimeBackend for VegaEbpfBackend {
             }
         }
         -1
-    }
-
-    fn process_flags(&self, _ctx: &ProcessContext) -> u32 {
-        // v0.6.0 语义：Zygisk `getFlags()` 没有独立状态源时返回 0，
-        // 绝不用「是否在 LSPosed 作用域」冒充 root 授权 / DenyList。
-        0
     }
 
     fn zn_module_list(&self) -> Option<String> {
@@ -507,9 +524,75 @@ fn open_dir(path: &str) -> RawFd {
     unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) }
 }
 
+fn monotonic_ms() -> i64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if rc == 0 {
+        (ts.tv_sec as i64)
+            .saturating_mul(1000)
+            .saturating_add((ts.tv_nsec as i64) / 1_000_000)
+    } else {
+        0
+    }
+}
+
+fn companion_next_backoff_ms(current: i64) -> i64 {
+    current.saturating_mul(2).clamp(COMPANION_RETRY_BASE_MS, COMPANION_RETRY_MAX_MS)
+}
+
+/// 兼容层降级事件写入目标进程 trace，由 root 侧 zl_loader 汇总到
+/// `module_status.state` 的 `@event|` 行，供 --self-audit 与 WebUI 消费。
+fn emit_compat_event(id: &str, reason: &str, detail: &str) {
+    let clean = |raw: &str, max_chars: usize| -> String {
+        raw.chars()
+            .map(|c| match c {
+                '|' | '\n' | '\r' | '\0' => ' ',
+                c => c,
+            })
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(max_chars)
+            .collect()
+    };
+    trace(&format!(
+        "compat_event|compat_degrade|{}|{}|{}",
+        clean(id, 48),
+        clean(reason, 32),
+        clean(detail, 120)
+    ));
+}
+
+fn mark_companion_failure() {
+    let backoff = COMPANION_NEXT_BACKOFF_MS
+        .load(Ordering::Relaxed)
+        .clamp(COMPANION_RETRY_BASE_MS, COMPANION_RETRY_MAX_MS);
+    let now = monotonic_ms();
+    COMPANION_DEGRADED_UNTIL_MS.store(now.saturating_add(backoff), Ordering::Relaxed);
+    COMPANION_NEXT_BACKOFF_MS.store(companion_next_backoff_ms(backoff), Ordering::Relaxed);
+    trace(&format!(
+        "companion: 进入降级窗口 backoff_ms={backoff}（短时高频请求直接快速失败）"
+    ));
+}
+
+fn mark_companion_success() {
+    COMPANION_DEGRADED_UNTIL_MS.store(0, Ordering::Relaxed);
+    COMPANION_NEXT_BACKOFF_MS.store(COMPANION_RETRY_BASE_MS, Ordering::Relaxed);
+}
+
+fn companion_degraded() -> bool {
+    monotonic_ms() < COMPANION_DEGRADED_UNTIL_MS.load(Ordering::Relaxed)
+}
+
 fn connect_unix(path: &str) -> Option<RawFd> {
     let c_path = std::ffi::CString::new(path).ok()?;
-    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
     if fd < 0 {
         return None;
     }
@@ -526,13 +609,83 @@ fn connect_unix(path: &str) -> Option<RawFd> {
     let len = (std::mem::size_of::<libc::sa_family_t>() + bytes.len()) as libc::socklen_t;
     let rc = unsafe { libc::connect(fd, &addr as *const _ as *const libc::sockaddr, len) };
     if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINPROGRESS) {
+            unsafe { libc::close(fd) };
+            return None;
+        }
+        // 非阻塞 connect + poll 限时，避免 broker 重启期间阻塞主线程。
+        let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+        let poll_rc = unsafe { libc::poll(&mut pfd, 1, COMPANION_IO_TIMEOUT_MS as libc::c_int) };
+        if poll_rc <= 0 {
+            unsafe { libc::close(fd) };
+            return None;
+        }
+        let mut so_err: libc::c_int = 0;
+        let mut so_len: libc::socklen_t = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let ok = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                &mut so_err as *mut _ as *mut libc::c_void,
+                &mut so_len,
+            ) == 0
+                && so_err == 0
+        };
+        if !ok {
+            unsafe { libc::close(fd) };
+            return None;
+        }
+    }
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
         unsafe { libc::close(fd) };
         return None;
     }
     Some(fd)
 }
 
+fn set_companion_timeout_ms(fd: RawFd, timeout_ms: i64) {
+    if fd < 0 {
+        return;
+    }
+    let tv = libc::timeval {
+        tv_sec: (timeout_ms / 1000) as libc::time_t,
+        tv_usec: ((timeout_ms % 1000) * 1000) as libc::suseconds_t,
+    };
+    for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                opt,
+                &tv as *const libc::timeval as *const libc::c_void,
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
+fn arm_companion_timeout(fd: RawFd) {
+    set_companion_timeout_ms(fd, COMPANION_IO_TIMEOUT_MS);
+}
+
+fn clear_companion_timeout(fd: RawFd) {
+    set_companion_timeout_ms(fd, 0);
+}
+
+/// 异常断连回收：原子接管并关闭共享控制 fd，后续请求回退具名 socket。
+fn recover_companion_control() {
+    let fd = bridge::take_companion_fd();
+    if fd >= 0 {
+        unsafe { libc::close(fd) };
+        trace(&format!("companion: 控制通道 fd={fd} 已关闭并回收"));
+    }
+}
+
 fn write_all(fd: RawFd, mut buf: &[u8]) -> bool {
+    arm_companion_timeout(fd);
     while !buf.is_empty() {
         let n = unsafe { libc::write(fd, buf.as_ptr() as *const libc::c_void, buf.len()) };
         if n <= 0 {
@@ -561,6 +714,7 @@ fn send_request(fd: RawFd, cmd: u8, id: &str) -> bool {
 }
 
 fn send_request_with_fd(ctrl_fd: RawFd, cmd: u8, id: &str, pass_fd: RawFd) -> bool {
+    arm_companion_timeout(ctrl_fd);
     let mut req = build_request(cmd, id);
     let mut iov = libc::iovec {
         iov_base: req.as_mut_ptr() as *mut libc::c_void,
@@ -597,6 +751,7 @@ fn send_request_with_fd(ctrl_fd: RawFd, cmd: u8, id: &str, pass_fd: RawFd) -> bo
 }
 
 fn read_ack_byte(fd: RawFd) -> Option<u8> {
+    arm_companion_timeout(fd);
     let mut b = [0u8; 1];
     loop {
         let n = unsafe { libc::read(fd, b.as_mut_ptr() as *mut libc::c_void, 1) };
@@ -611,6 +766,7 @@ fn read_ack_byte(fd: RawFd) -> Option<u8> {
 }
 
 fn recv_with_fd(fd: RawFd) -> (Option<u8>, Option<RawFd>) {
+    arm_companion_timeout(fd);
     let mut data = [0u8; 8];
     let mut iov = libc::iovec {
         iov_base: data.as_mut_ptr() as *mut libc::c_void,
@@ -632,11 +788,24 @@ fn recv_with_fd(fd: RawFd) -> (Option<u8>, Option<RawFd>) {
         let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
         while !cmsg.is_null() {
             if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let v = *(libc::CMSG_DATA(cmsg) as *const libc::c_int);
-                if v >= 0 {
-                    got = Some(v);
+                let header = libc::CMSG_LEN(0) as usize;
+                let total = (*cmsg).cmsg_len as usize;
+                if total >= header {
+                    let count = (total - header) / std::mem::size_of::<libc::c_int>();
+                    let data_ptr = libc::CMSG_DATA(cmsg) as *const libc::c_int;
+                    for idx in 0..count {
+                        let v = *data_ptr.add(idx);
+                        if v < 0 {
+                            continue;
+                        }
+                        if got.is_none() {
+                            got = Some(v);
+                        } else {
+                            // 防御异常多 fd 应答：只保留首 fd，其余立即关闭避免泄漏。
+                            libc::close(v);
+                        }
+                    }
                 }
-                break;
             }
             cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
         }
@@ -646,32 +815,68 @@ fn recv_with_fd(fd: RawFd) -> (Option<u8>, Option<RawFd>) {
 
 /// `getModuleDir` 的 root 代理：优先匿名控制通道，其次 legacy 具名 socket。
 fn request_dir_via_companion(id: &str) -> Option<RawFd> {
+    if companion_degraded() {
+        return None;
+    }
+    let mut control_broken = false;
     let ctrl = bridge::companion_fd_value();
     if ctrl >= 0 && !VEGA.sealed.load(Ordering::Acquire) {
         if send_request(ctrl, REQ_MODULE_DIR, id) {
             let (status, dirfd) = recv_with_fd(ctrl);
             if let (Some(REPL_OK), Some(dfd)) = (status, dirfd) {
+                mark_companion_success();
                 return Some(dfd);
             }
             if let Some(fd) = dirfd {
                 unsafe { libc::close(fd) };
             }
+            if status.is_none() || status == Some(REPL_OK) {
+                recover_companion_control();
+                control_broken = true;
+            } else {
+                return None;
+            }
+        } else {
+            recover_companion_control();
+            control_broken = true;
         }
     }
-    let fd = connect_unix(COMPANION_SOCKET)?;
-    if !send_request(fd, REQ_MODULE_DIR, id) {
+    // 控制通道不可用后回退具名 socket；失败则进入退避窗口，避免高频拉起
+    // App 时反复 1500ms 阻塞或堆积 socket fd。
+    let Some(fd) = connect_unix(COMPANION_SOCKET) else {
+        if control_broken {
+            emit_compat_event(id, "companion_timeout", "request_dir control broken; named socket unavailable");
+        } else {
+            emit_compat_event(id, "companion_timeout", "request_dir named socket unavailable");
+        }
+        mark_companion_failure();
+        return None;
+    };
+    let sent = send_request(fd, REQ_MODULE_DIR, id);
+    if !sent {
         unsafe { libc::close(fd) };
+        mark_companion_failure();
+        emit_compat_event(id, "companion_timeout", "request_dir named send failed");
         return None;
     }
     let (status, dirfd) = recv_with_fd(fd);
     unsafe { libc::close(fd) };
     match (status, dirfd) {
-        (Some(REPL_OK), Some(dfd)) => Some(dfd),
+        (Some(REPL_OK), Some(dfd)) => {
+            mark_companion_success();
+            Some(dfd)
+        }
         (_, Some(dfd)) => {
             unsafe { libc::close(dfd) };
+            mark_companion_failure();
+            emit_compat_event(id, "companion_timeout", "request_dir named protocol error");
             None
         }
-        _ => None,
+        _ => {
+            mark_companion_failure();
+            emit_compat_event(id, "companion_timeout", "request_dir named recv timeout");
+            None
+        }
     }
 }
 
@@ -680,6 +885,10 @@ fn connect_companion_impl(id: &str, primary: bool) -> RawFd {
         trace(&format!("API connectCompanion: 模块 ID 非法 {id:?}，拒绝"));
         return -1;
     }
+    if companion_degraded() {
+        return -1;
+    }
+    let mut control_broken = false;
 
     let ctrl = bridge::companion_fd_value();
     if ctrl >= 0 {
@@ -697,9 +906,10 @@ fn connect_companion_impl(id: &str, primary: bool) -> RawFd {
             let req_id: &str = if primary { "" } else { id };
             let sent = send_request_with_fd(ctrl, cmd, req_id, pair[1]);
             unsafe { libc::close(pair[1]) };
-            if sent {
+            let recover = if sent {
                 match read_ack_byte(ctrl) {
                     Some(REPL_OK) => {
+                        mark_companion_success();
                         trace(&format!(
                             "API connectCompanion({id}) -> fd={} (匿名 socketpair)",
                             pair[0]
@@ -713,17 +923,32 @@ fn connect_companion_impl(id: &str, primary: bool) -> RawFd {
                     }
                     None => {
                         unsafe { libc::close(pair[0]) };
+                        true
                     }
                 }
             } else {
                 unsafe { libc::close(pair[0]) };
+                true
+            };
+            if recover {
+                recover_companion_control();
+                control_broken = true;
+                emit_compat_event(id, "companion_timeout", "connect_companion control broken");
             }
+        } else {
+            control_broken = true;
         }
     }
 
     let fd = match connect_unix(COMPANION_SOCKET) {
         Some(fd) => fd,
         None => {
+            mark_companion_failure();
+            emit_compat_event(
+                id,
+                "companion_timeout",
+                if control_broken { "connect_companion control broken; named unavailable" } else { "connect_companion named unavailable" },
+            );
             trace(&format!(
                 "API connectCompanion({id}): connect {COMPANION_SOCKET} 失败: {}",
                 std::io::Error::last_os_error()
@@ -732,10 +957,15 @@ fn connect_companion_impl(id: &str, primary: bool) -> RawFd {
         }
     };
     if !primary && !send_request(fd, REQ_COMPANION, id) {
+        mark_companion_failure();
+        emit_compat_event(id, "companion_timeout", "connect_companion named handshake failed");
         trace(&format!("API connectCompanion({id}): 发送握手失败"));
         unsafe { libc::close(fd) };
         return -1;
     }
+    // 握手超时只约束客户端握手阶段；返回给模块的长连接必须恢复阻塞语义。
+    clear_companion_timeout(fd);
+    mark_companion_success();
     trace(&format!(
         "API connectCompanion({id}) -> fd={fd}{}",
         if primary { "（主载荷，legacy 裸连接）" } else { "（第三方 legacy 0x02 握手）" }
@@ -779,6 +1009,29 @@ pub fn bridge_main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn companion_backoff_is_exponential_and_bounded() {
+        assert_eq!(companion_next_backoff_ms(COMPANION_RETRY_BASE_MS), 4_000);
+        assert_eq!(companion_next_backoff_ms(COMPANION_RETRY_MAX_MS), COMPANION_RETRY_MAX_MS);
+        assert_eq!(companion_next_backoff_ms(1), COMPANION_RETRY_BASE_MS);
+    }
+
+    #[test]
+    fn companion_timeout_protects_blocking_read() {
+        let mut sv = [-1 as RawFd; 2];
+        let rc = unsafe {
+            libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr())
+        };
+        assert_eq!(rc, 0);
+        set_companion_timeout_ms(sv[0], 50);
+        let mut b = [0u8; 1];
+        let n = unsafe { libc::read(sv[0], b.as_mut_ptr() as *mut libc::c_void, 1) };
+        assert_eq!(n, -1);
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        assert!(err == libc::EAGAIN || err == libc::EWOULDBLOCK, "errno={err}");
+        unsafe { libc::close(sv[0]); libc::close(sv[1]); }
+    }
 
     #[test]
     fn internal_env_keys_cover_loader_and_tmp_paths() {

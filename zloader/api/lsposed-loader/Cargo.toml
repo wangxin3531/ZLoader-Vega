@@ -2,6 +2,7 @@
 name = "lsposed-loader"
 version = "0.1.3"
 edition = "2021"
+license-file = "../../../LICENSE"
 
 [lib]
 crate-type = ["cdylib"]

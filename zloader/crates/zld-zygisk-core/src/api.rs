@@ -19,6 +19,9 @@ pub struct ZygiskModule {
     /// v1.0.4：dlopen 句柄。模块喊 `DLCLOSE_MODULE_LIBRARY` 时用它真正卸载，
     /// 让 .so 从 `/proc/self/maps` 里消失（否则一开模块就全网裸奔）。
     handle: LibraryHandle,
+    /// v0.6.3-119：entry/pre 异常回滚后置位；之后 afterSpecialize 的 dlclose
+    /// 阶段必须跳过本模块，禁止重复 dlclose 或再次访问已释放的 dir_fd/映射。
+    rollback_done: bool,
 }
 
 impl Debug for ZygiskModule {
@@ -46,9 +49,16 @@ impl ZygiskModule {
         fd: OwnedFd,
     ) -> Result<Pin<Box<Self>>> {
         let handle = dlopen_fd(fd.as_fd(), libc::RTLD_NOW)?;
-        let entry_fn: fn(*const ApiAbi, JNIEnv) = unsafe {
-            mem::transmute(dlsym(&handle, "zygisk_module_entry")?)
+        // v0.6.3：入口符号缺失时必须先回滚已加载的库句柄/内存映射，再返回错误，
+        // 不能把已 dlopen 的句柄留在栈上随 drop 静默泄漏。
+        let sym = match dlsym(&handle, "zygisk_module_entry") {
+            Ok(sym) => sym,
+            Err(err) => {
+                handle.close();
+                return Err(anyhow::anyhow!("symbol_missing: zygisk_module_entry ({err})"));
+            }
         };
+        let entry_fn: fn(*const ApiAbi, JNIEnv) = unsafe { mem::transmute(sym) };
         let id = descriptor.module_id.clone();
 
         Ok(Box::pin(Self {
@@ -56,6 +66,7 @@ impl ZygiskModule {
             entry: entry_fn,
             api: Fragile::new(Box::pin(ApiAbi::new(descriptor, process))),
             handle,
+            rollback_done: false,
         }))
     }
 
@@ -87,6 +98,16 @@ impl ZygiskModule {
             return Vec::new();
         }
         unsafe { (*ctx).exempted_fds.clone() }
+    }
+
+    /// v0.6.3-119：specialize 收尾后清空豁免 fd 集合（只清登记，不关 fd），
+    /// 防止常驻桥接库把本轮放行的 fd 号带到下一次清理/复用。
+    pub fn clear_exempted_fds(&self) -> usize {
+        let ctx = self.api().impl_ptr;
+        if ctx.is_null() {
+            return 0;
+        }
+        unsafe { crate::abi::clear_ctx_exempted_fds(&mut *ctx) }
     }
     
     #[allow(dead_code)]
@@ -151,7 +172,8 @@ impl ZygiskModule {
     /// 模块自己的 `entry` 指针同样悬垂，但 `entry` 只在 zygote 阶段调用过，
     /// 那时还没到 dlclose。
     pub fn dlclose_if_requested(&mut self) -> bool {
-        if !self.dlclose_requested() {
+        // v0.6.3-119：已异常回滚的模块句柄/目录 fd 已释放，禁止重复 dlclose。
+        if self.rollback_done || self.handle.is_null() || !self.dlclose_requested() {
             return false;
         }
         unsafe {
@@ -160,12 +182,51 @@ impl ZygiskModule {
                 (*ctx).module_abi = std::ptr::null();
             }
         }
+        // v0.6.3-119：先按 owner 复原该模块打过的 PLT/GOT 槽位（幂等），
+        // 再真正卸载库句柄；未登记过 patch 时为空操作。
+        let restored = crate::plthook::restore_owner(&self.id);
+        if restored > 0 {
+            crate::abi::trace_api(&format!(
+                "mod[{}]: restored {restored} PLT/GOT slot(s) before dlclose",
+                self.id
+            ));
+        }
+        self.clear_exempted_fds();
         // v0.1-beta9：自研加载器与系统 linker 两条卸载路径在这里统一收口。
         // 必须先把字段换走再 close：beta9 原版 `self.handle.clone().close()` 让 Arc 计数
         // 永远 ≥ 2，`Arc::try_unwrap` 必然失败，Custom 句柄从不真正 unload。
         let handle = std::mem::replace(&mut self.handle, LibraryHandle::null());
         handle.close();
         true
+    }
+
+    /// v0.6.3：失败模块回滚（dlopen 后 entry/pre 异常或返回失败时调用）。
+    ///
+    /// 顺序仍遵循先清 `module_abi` 再关闭句柄，防止任何迟到回调跳进已卸载映射；
+    /// 同时关闭 getModuleDir 模板 fd 并复位模块级请求标志，重复调用幂等。
+    pub fn rollback_failed_load(&mut self) -> bool {
+        let ctx = self.api().impl_ptr;
+        if !ctx.is_null() {
+            unsafe {
+                (*ctx).module_abi = std::ptr::null();
+                (*ctx).dlclose_requested = false;
+                (*ctx).force_unmount_requested = false;
+            }
+        }
+        self.close_cached_dir_fd();
+        let restored = crate::plthook::restore_owner(&self.id);
+        let cleared = self.clear_exempted_fds();
+        if restored > 0 || cleared > 0 {
+            crate::abi::trace_api(&format!(
+                "mod[{}]: rollback restored {restored} PLT/GOT slot(s), cleared {cleared} exemptFd(s)",
+                self.id
+            ));
+        }
+        self.rollback_done = true;
+        let handle = std::mem::replace(&mut self.handle, LibraryHandle::null());
+        let had_handle = !handle.is_null();
+        handle.close();
+        had_handle
     }
 
     pub fn args_app(&self, args: &SpecializeArgs) -> Option<AppSpecializeArgs> {

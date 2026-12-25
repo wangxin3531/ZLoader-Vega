@@ -546,6 +546,15 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
     publish_runtime_state();
     let _ = (&global_link, &link_32, &_tp_link, &_fexit_link, &_kprobe_links);
 
+    // v0.6.3-119：Scene 等工具可能在守护启动后才挂载 `/dev/*` debugfs；
+    // 周期巡检 init/zygote 命名空间并自动 MS_PRIVATE，空闲时不产生附加日志。
+    task::spawn(async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            let _ = task::spawn_blocking(crate::umount::isolate_nonstd_debugfs_propagation).await;
+        }
+    });
+
     // v1.4.0：uprobe 已 load + attach，eBPF 指令里的 ZYGOTE_PID fd 引用已固化；
     // 此时 take_map 只移走 Rust 侧的 map 句柄，不影响已加载程序。
     // 该句柄由两个后端共享：① allow.list 轮询热更新（冷启动/手工编辑兜底）
@@ -931,7 +940,9 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                         if let Err(err) = kill(Pid::from_raw(pid), Signal::SIGCONT) {
                             warn!("[{pid}] umount circuit-open SIGCONT failed: {err}");
                         }
-                    } else if !should_umount_uid(uid) {
+                    } else if !should_umount_uid(uid)
+                        && !common::zygote::is_isolated_app(uid as u32)
+                    {
                         crate::loader::tlog(format!(
                             "[{pid}] umount skipped: mode/uid disallows (uid={uid}), SIGCONT"
                         ));
@@ -939,6 +950,10 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                             warn!("[{pid}] umount skip SIGCONT failed: {err}");
                         }
                     } else {
+                        // v0.6.3：isolated_app (99000..99999) / app_zygote 走仅
+                        // 非标 debugfs 的专用清理，不参与普通 App 模块卸载。
+                        let debugfs_only = !should_umount_uid(uid)
+                            && common::zygote::is_isolated_app(uid as u32);
                         // v0.4.8：卸载可能耗时数百毫秒，绝不能在主 eBPF 事件循环里 await。
                         // 与 RequireInjectTp / NativeExec 一致，先 spawn 异步任务，任务内再
                         // spawn_blocking 执行 fork+setns+umount；结束前无条件 SIGCONT。
@@ -946,12 +961,16 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                         task::spawn(async move {
                             let _permit = permits.acquire_owned().await;
                             let result = task::spawn_blocking(move || {
-                                crate::umount::umount_process_mounts(pid, uid as u32)
+                                if debugfs_only {
+                                    crate::umount::umount_nonstd_debugfs_for_process(pid, uid as u32)
+                                } else {
+                                    crate::umount::umount_process_mounts(pid, uid as u32)
+                                }
                             }).await;
                             match result {
                                 Ok(Ok(report)) => {
                                     let outcome = report.outcome;
-                                    let checked = matches!(
+                                    let checked = !debugfs_only && matches!(
                                         outcome,
                                         crate::umount::UmountOutcome::NothingToUmount
                                             | crate::umount::UmountOutcome::Done { .. }
@@ -963,13 +982,17 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
                                     if ok > 0 {
                                         note_umount_success(ok);
                                     }
-                                    if checked || ok > 0 {
+                                    let debugfs_hits = report.nonstd_debugfs_hits;
+                                    if debugfs_hits > 0 {
+                                        note_nonstd_debugfs_umount_hits(debugfs_hits);
+                                    }
+                                    if checked || ok > 0 || debugfs_hits > 0 {
                                         // Custom 立即刷；Global 2s 合并，避免后台写风暴。
                                         publish_runtime_state_for_umount();
                                     }
                                     crate::loader::tlog(format!(
-                                        "[{pid}] umount uid={uid} outcome={outcome:?} worker={} elapsed_us={}",
-                                        report.worker.label(), report.elapsed_us
+                                        "[{pid}] umount uid={uid} outcome={outcome:?} worker={} elapsed_us={} nonstd_debugfs_hits={}",
+                                        report.worker.label(), report.elapsed_us, debugfs_hits
                                     ));
                                     if matches!(outcome, crate::umount::UmountOutcome::Done { .. }) {
                                         info!("[{pid}] umount done: {outcome:?}");

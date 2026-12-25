@@ -73,6 +73,8 @@ struct Entry {
     /// v0.3.2：hook_by_base 的登记来源；0 表示普通 register。
     /// 还原时只删除同一 base+symbol 的条目，不会误删标准 Zygisk 的 hook。
     base_key: usize,
+    /// v0.6.3-119：登记该 hook 的模块 owner（回调窗口外为空串）。
+    owner: String,
 }
 
 static REGISTRY: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
@@ -82,7 +84,15 @@ static REGISTRY: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 /// 所有调用都在 REGISTRY 锁内串行化，避免并发 pltHook 互相污染过滤条件。
 static ONLY_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+#[allow(dead_code)]
 pub fn register(lib_pattern: &str, symbol: &str, new_fn: usize, old_out: usize) {
+    register_owned(lib_pattern, symbol, new_fn, old_out, "");
+}
+
+/// v0.6.3-119：带模块归属的登记入口；`owner` 用于失败回滚/卸载时按模块复原。
+pub fn register_owned(
+    lib_pattern: &str, symbol: &str, new_fn: usize, old_out: usize, owner: &str,
+) {
     if let Ok(mut r) = REGISTRY.lock() {
         r.push(Entry {
             lib_pattern: lib_pattern.to_string(),
@@ -90,6 +100,7 @@ pub fn register(lib_pattern: &str, symbol: &str, new_fn: usize, old_out: usize) 
             new_fn,
             old_out,
             base_key: 0,
+            owner: owner.to_string(),
         });
     }
 }
@@ -151,15 +162,22 @@ fn resolve_paths(dev: u64, inode: u64) -> Vec<String> {
 }
 
 /// API v4 入口。返回是否匹配到至少一个库（未匹配不算错误，只记日志）。
+#[allow(dead_code)]
 pub fn register_by_dev_ino(
     dev: u64, inode: u64, symbol: &str, new_fn: usize, old_out: usize,
+) -> bool {
+    register_by_dev_ino_owned(dev, inode, symbol, new_fn, old_out, "")
+}
+
+pub fn register_by_dev_ino_owned(
+    dev: u64, inode: u64, symbol: &str, new_fn: usize, old_out: usize, owner: &str,
 ) -> bool {
     let paths = resolve_paths(dev, inode);
     if paths.is_empty() {
         return false;
     }
     for p in &paths {
-        register(p, symbol, new_fn, old_out);
+        register_owned(p, symbol, new_fn, old_out, owner);
     }
     true
 }
@@ -192,10 +210,51 @@ fn pattern_matches(pattern: &str, path: &str) -> bool {
 // 段错误（任务书里点名的"防炸红线"）。
 // ============================================================================
 
-/// 返回 `addr` 所在映射的 `(start, end, prot)`。
+/// 将 /proc/self/maps 的权限字符串解析为 mprotect 位；含未知字符返回 None。
+fn prot_from_perms(perms: &str) -> Option<libc::c_int> {
+    let b = perms.as_bytes();
+    if b.len() < 3 {
+        return None;
+    }
+    let mut prot = 0;
+    match b[0] {
+        b'r' => prot |= libc::PROT_READ,
+        b'-' => {}
+        _ => return None,
+    }
+    match b[1] {
+        b'w' => prot |= libc::PROT_WRITE,
+        b'-' => {}
+        _ => return None,
+    }
+    match b[2] {
+        b'x' => prot |= libc::PROT_EXEC,
+        b'-' => {}
+        _ => return None,
+    }
+    Some(prot)
+}
+
+/// 单页跨度：GOT 槽位所在页的 `[start, start+len)`；用于严格限制 mprotect 范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PageSpan {
+    start: usize,
+    len: usize,
+}
+
+fn page_span_for(addr: usize, ps: usize) -> Option<PageSpan> {
+    if ps == 0 || !ps.is_power_of_two() {
+        return None;
+    }
+    let start = addr & !(ps - 1);
+    let end = start.checked_add(ps)?;
+    Some(PageSpan { start, len: end - start })
+}
+
+/// 返回 `addr` 所在映射的 `(start, end, prot)`，并从 maps 读取原始权限。
 ///
-/// 用 VMA 的真实起止而不是按页掩码硬算：部分设备内核页大小是 16 KB，
-/// 按 4 KB 对齐会拿到非页对齐地址，mprotect 直接 EINVAL。
+/// 用 VMA 的真实起止判断地址合法性；实际 mprotect 只作用于该地址所在单页，
+/// 不再整段改写 VMA。若地址所在页跨出该 VMA 边界（异常布局）则返回 None。
 fn map_region_of(addr: usize) -> Option<(usize, usize, libc::c_int)> {
     let text = std::fs::read_to_string("/proc/self/maps").ok()?;
     for line in text.lines() {
@@ -215,75 +274,244 @@ fn map_region_of(addr: usize) -> Option<(usize, usize, libc::c_int)> {
         if addr < start || addr >= end {
             continue;
         }
-        let b = perms.as_bytes();
-        let mut prot = 0;
-        if b.first() == Some(&b'r') {
-            prot |= libc::PROT_READ;
-        }
-        if b.get(1) == Some(&b'w') {
-            prot |= libc::PROT_WRITE;
-        }
-        if b.get(2) == Some(&b'x') {
-            prot |= libc::PROT_EXEC;
-        }
+        let prot = prot_from_perms(perms)?;
         return Some((start, end, prot));
     }
     None
 }
 
-/// 单个回调内的 VMA 缓存：同一页上连续的 GOT 项只查一次 maps。
-/// mprotect 会拆分/合并 VMA，所以每次动过权限就作废缓存。
+/// AArch64 缓存维护：数据缓存清理到 PoU，再同步并失效指令缓存。
+/// GOT 是数据页，但写回并恢复只读后立即做一次完整维护，避免旧缓存/预取
+/// 状态与改写后的目标地址不一致；其它架构为无操作。
+#[inline]
+fn flush_cache(addr: usize, len: usize) {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        const LINE: usize = 64;
+        let start = addr & !(LINE - 1);
+        let end = addr.saturating_add(len.max(1));
+        let mut p = start;
+        while p < end {
+            core::arch::asm!("dc cvau, {p}", p = in(reg) p, options(nostack, preserves_flags));
+            p = p.saturating_add(LINE);
+        }
+        core::arch::asm!("dsb ish", options(nostack, preserves_flags));
+        let mut p = start;
+        while p < end {
+            core::arch::asm!("ic ivau, {p}", p = in(reg) p, options(nostack, preserves_flags));
+            p = p.saturating_add(LINE);
+        }
+        core::arch::asm!("dsb ish", options(nostack, preserves_flags));
+        core::arch::asm!("isb", options(nostack, preserves_flags));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (addr, len);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// 单页精准改写守卫：仅对命中槽位所在单个页面临时加 W，写后刷新缓存并
+/// 按 `/proc/self/maps` 读到的原始权限（如 `r--p` / `rw-p`）严格还原。
 struct ProtGuard {
-    region: Option<(usize, usize, libc::c_int)>,
+    last_page: Option<(PageSpan, libc::c_int)>,
 }
 
 impl ProtGuard {
     fn new() -> Self {
-        Self { region: None }
+        Self { last_page: None }
     }
 
-    /// 临时放开写权限 → 写 → 按原始权限还原。
-    unsafe fn write<T: Copy>(&mut self, addr: *mut T, value: T) {
+    /// 写一个 GOT 槽位；失败（无法读 maps / 提权失败 / 地址异常）时不写并返回 false。
+    unsafe fn write<T: Copy>(&mut self, addr: *mut T, value: T) -> bool {
         let a = addr as usize;
-        let cached = match self.region {
-            Some((s, e, p)) if a >= s && a < e => Some((s, e, p)),
-            _ => map_region_of(a),
+        let Some(span) = page_span_for(a, page_size()) else {
+            return false;
         };
-        let Some((start, end, orig)) = cached else {
-            // maps 里查不到（理论上不会发生）：退回"只放开这一页"，至少不崩。
-            // 页大小按运行时取，16 KB 页机型上不会算错；mprotect 失败就放弃这一项，
-            // 硬写只会在只读页上 SIGSEGV。
-            let ps = page_size();
-            let page = a & !(ps - 1);
-            if libc::mprotect(
-                page as *mut c_void,
-                ps,
-                libc::PROT_READ | libc::PROT_WRITE,
-            ) != 0
-            {
-                return;
-            }
-            *addr = value;
-            return;
+        let orig = match self.last_page {
+            Some((sp, p)) if sp == span => p,
+            _ => match map_region_of(a) {
+                Some((start, end, p)) => {
+                    // 单页必须完整落在该 VMA 内，否则 mprotect 会碰相邻映射。
+                    if span.start < start || span.start.saturating_add(span.len) > end {
+                        return false;
+                    }
+                    p
+                }
+                None => return false,
+            },
         };
-        self.region = Some((start, end, orig));
-
-        // 本来就是可写页（.got.plt 未开 full RELRO）：直接写，权限一动不动。
+        let len = std::mem::size_of::<T>();
         if orig & libc::PROT_WRITE != 0 {
-            *addr = value;
-            return;
+            std::ptr::write_volatile(addr, value);
+            flush_cache(a, len);
+            return true;
         }
-
-        let len = end - start;
-        if libc::mprotect(start as *mut c_void, len, orig | libc::PROT_WRITE) != 0 {
-            // 放开失败就放弃这一项 —— 硬写只会 SIGSEGV。
-            self.region = None;
-            return;
+        if libc::mprotect(
+            span.start as *mut c_void,
+            span.len,
+            orig | libc::PROT_WRITE,
+        ) != 0
+        {
+            self.last_page = None;
+            return false;
         }
-        *addr = value;
-        let _ = libc::mprotect(start as *mut c_void, len, orig);
-        self.region = None;
+        self.last_page = Some((span, orig));
+        std::ptr::write_volatile(addr, value);
+        flush_cache(a, len);
+        let restored = libc::mprotect(span.start as *mut c_void, span.len, orig) == 0;
+        self.last_page = None;
+        if !restored {
+            crate::abi::trace_api(&format!(
+                "plthook: restore original prot failed page={:#x} orig={:#x}",
+                span.start, orig
+            ));
+        }
+        true
     }
+}
+
+/// v0.6.3-119：已改写槽位链。同一槽位重复 Hook 时保留首次原始目标地址，
+/// 并用 links 记录各 owner 的覆盖链；owner 回滚/卸载时弹出该 owner 的条目，
+/// 仍有后续 owner 时写回链顶函数，否则恢复原始目标。
+#[derive(Clone)]
+struct PatchLink {
+    owner: String,
+    new_fn: usize,
+}
+
+#[derive(Clone)]
+struct PatchedSlot {
+    addr: usize,
+    width: usize,
+    base: usize,
+    symbol: String,
+    original: usize,
+    links: Vec<PatchLink>,
+}
+
+static PATCHED: Mutex<Vec<PatchedSlot>> = Mutex::new(Vec::new());
+
+fn read_slot(addr: usize, width: usize) -> Option<usize> {
+    match width {
+        8 => Some(unsafe { std::ptr::read_volatile(addr as *const u64) } as usize),
+        4 => Some(unsafe { std::ptr::read_volatile(addr as *const u32) } as usize),
+        _ => None,
+    }
+}
+
+/// 精准改写一个槽位并登记链；返回该槽位首次记录的原始目标地址。
+unsafe fn patch_slot(
+    addr: usize, width: usize, base: usize, symbol: &str, new_fn: usize, owner: &str,
+) -> Option<usize> {
+    let mut patched = PATCHED.lock().ok()?;
+    let existing = patched.iter().position(|p| p.addr == addr && p.width == width);
+    let original = match existing {
+        Some(i) => patched[i].original,
+        None => read_slot(addr, width)?,
+    };
+    let mut guard = ProtGuard::new();
+    let ok = match width {
+        8 => guard.write(addr as *mut u64, new_fn as u64),
+        4 => guard.write(addr as *mut u32, new_fn as u32),
+        _ => false,
+    };
+    if !ok {
+        return None;
+    }
+    if let Some(i) = existing {
+        patched[i].links.push(PatchLink { owner: owner.to_string(), new_fn });
+    } else {
+        patched.push(PatchedSlot {
+            addr,
+            width,
+            base,
+            symbol: symbol.to_string(),
+            original,
+            links: vec![PatchLink { owner: owner.to_string(), new_fn }],
+        });
+    }
+    Some(original)
+}
+
+/// 把一个已登记槽位写回目标值（仍走单页权限严格恢复）。
+fn restore_slot_value(addr: usize, width: usize, value: usize) -> bool {
+    let mut guard = ProtGuard::new();
+    unsafe {
+        match width {
+            8 => guard.write(addr as *mut u64, value as u64),
+            4 => guard.write(addr as *mut u32, value as u32),
+            _ => false,
+        }
+    }
+}
+
+/// 复原指定模块 owner 打过的全部槽位；返回复原的槽位数。
+pub fn restore_owner(owner: &str) -> usize {
+    if owner.is_empty() {
+        return 0;
+    }
+    let Ok(mut patched) = PATCHED.lock() else { return 0 };
+    let mut restored = 0usize;
+    let mut i = 0usize;
+    while i < patched.len() {
+        let has_owner = patched[i].links.iter().any(|l| l.owner == owner);
+        if !has_owner {
+            i += 1;
+            continue;
+        }
+        patched[i].links.retain(|l| l.owner != owner);
+        let target = patched[i].links.last().map(|l| l.new_fn).unwrap_or(patched[i].original);
+        let addr = patched[i].addr;
+        let width = patched[i].width;
+        if restore_slot_value(addr, width, target) {
+            restored += 1;
+            if patched[i].links.is_empty() {
+                patched.remove(i);
+                continue;
+            }
+        }
+        i += 1;
+    }
+    restored
+}
+
+/// 按加载基址（+可选符号）复原槽位；用于 `unhook_by_base` 与回滚兜底。
+pub fn restore_by_base(base: usize, symbol: &str) -> usize {
+    let Ok(mut patched) = PATCHED.lock() else { return 0 };
+    let mut restored = 0usize;
+    let mut i = 0usize;
+    while i < patched.len() {
+        let hit = patched[i].base == base
+            && (symbol.is_empty() || patched[i].symbol == symbol);
+        if !hit {
+            i += 1;
+            continue;
+        }
+        if restore_slot_value(patched[i].addr, patched[i].width, patched[i].original) {
+            restored += 1;
+            patched.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    restored
+}
+
+/// 安全兜底：复原全部已登记槽位（模块整体卸载/测试清理用）。
+#[allow(dead_code)]
+pub fn restore_all() -> usize {
+    let Ok(mut patched) = PATCHED.lock() else { return 0 };
+    let mut restored = 0usize;
+    for slot in patched.iter() {
+        if restore_slot_value(slot.addr, slot.width, slot.original) {
+            restored += 1;
+        }
+    }
+    if restored == patched.len() {
+        patched.clear();
+    }
+    restored
 }
 
 pub fn commit() -> bool {
@@ -441,8 +669,7 @@ unsafe extern "C" fn callback(
         return 0;
     }
 
-    let mut guard = ProtGuard::new();
-    let mut patch_table = |table: usize, size: usize, hooks: &mut usize| {
+    let patch_table = |table: usize, size: usize, hooks: &mut usize| {
         if table == 0 || size == 0 || !in_loaded_seg(table, size) {
             return;
         }
@@ -480,12 +707,12 @@ unsafe extern "C" fn callback(
                 if !in_loaded_seg(got_addr, 8) {
                     continue;
                 }
-                let got = got_addr as *mut usize;
-                let original = *got;
+                let Some(original) = (unsafe {
+                    patch_slot(got_addr, 8, base, sym_name, e.new_fn, &e.owner)
+                }) else { continue };
                 if e.old_out != 0 {
-                    *(e.old_out as *mut usize) = original;
+                    std::ptr::write_volatile(e.old_out as *mut usize, original);
                 }
-                guard.write(got, e.new_fn);
                 *hooks += 1;
 
                 crate::abi::trace_api(&format!(
@@ -516,12 +743,14 @@ pub fn hook_by_base(
         Ok(v) => v,
         Err(_) => return false,
     };
+    let owner = crate::abi::current_module_id();
     regs.push(Entry {
         lib_pattern: "*".to_string(),
         symbol: symbol.to_string(),
         new_fn,
         old_out,
         base_key: base,
+        owner,
     });
     ONLY_BASE.store(base, std::sync::atomic::Ordering::Release);
     let mut hooks = 0usize;
@@ -548,6 +777,13 @@ pub fn hook_by_base(
 pub fn unhook_by_base(base: usize, symbol: &str) {
     if let Ok(mut regs) = REGISTRY.lock() {
         regs.retain(|e| !(e.base_key == base && e.symbol == symbol));
+    }
+    // v0.6.3-119：同时把已改写的 GOT 槽位按原始权限安全复原。
+    let restored = restore_by_base(base, symbol);
+    if restored > 0 {
+        crate::abi::trace_api(&format!(
+            "zn pltHook: restored {restored} GOT slot(s) base={base:#x} symbol={symbol}"
+        ));
     }
 }
 
@@ -686,7 +922,6 @@ unsafe extern "C" fn callback(
         return 0;
     }
 
-    let mut guard = ProtGuard::new();
     let mut patch_table = |table: usize, size: usize, hooks: &mut usize| {
         if table == 0 || size == 0 || !in_loaded_seg(table, size) {
             return;
@@ -725,12 +960,12 @@ unsafe extern "C" fn callback(
                 if !in_loaded_seg(got_addr, 4) {
                     continue;
                 }
-                let got = got_addr as *mut u32;
-                let original = *got;
+                let Some(original) = (unsafe {
+                    patch_slot(got_addr, 4, base, sym_name, e.new_fn, &e.owner)
+                }) else { continue };
                 if e.old_out != 0 {
-                    *(e.old_out as *mut usize) = original as usize;
+                    std::ptr::write_volatile(e.old_out as *mut usize, original);
                 }
-                guard.write(got, e.new_fn as u32);
                 *hooks += 1;
 
                 crate::abi::trace_api(&format!(
@@ -782,4 +1017,80 @@ struct Elf64Sym {
     st_shndx: u16,
     st_value: u64,
     st_size: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn perms_of(addr: usize) -> String {
+        let text = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+        for line in text.lines() {
+            let mut it = line.split_whitespace();
+            let (Some(range), Some(perms)) = (it.next(), it.next()) else { continue };
+            let Some((s, e)) = range.split_once('-') else { continue };
+            let (Ok(start), Ok(end)) = (
+                usize::from_str_radix(s, 16),
+                usize::from_str_radix(e, 16),
+            ) else { continue };
+            if addr >= start && addr < end {
+                return perms.to_string();
+            }
+        }
+        String::new()
+    }
+
+    #[test]
+    fn page_span_is_strictly_single_runtime_page() {
+        let ps = page_size();
+        let span = page_span_for(ps * 3 + 17, ps).unwrap();
+        assert_eq!(span.start, ps * 3);
+        assert_eq!(span.len, ps);
+        assert!(page_span_for(0, 0).is_none());
+        assert!(page_span_for(0, 123).is_none());
+        assert_eq!(prot_from_perms("r--p"), Some(libc::PROT_READ));
+        assert_eq!(prot_from_perms("rw-p"), Some(libc::PROT_READ | libc::PROT_WRITE));
+        assert_eq!(prot_from_perms("r-xp"), Some(libc::PROT_READ | libc::PROT_EXEC));
+        assert!(prot_from_perms("bad").is_none());
+    }
+
+    #[test]
+    fn single_page_got_patch_restores_original_permissions_and_chain() {
+        let ps = page_size();
+        let addr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                ps * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert!(!addr.is_null(), "mmap failed: {}", std::io::Error::last_os_error());
+        let base = addr as usize;
+        let slot = base as *mut u64;
+        unsafe {
+            std::ptr::write_volatile(slot, 0x1111_2222_3333_4444);
+            assert_eq!(libc::mprotect(base as *mut c_void, ps, libc::PROT_READ), 0);
+        }
+        assert_eq!(perms_of(base), "r--p");
+        let owner = format!("plthook-test-{}", std::process::id());
+        let orig1 = unsafe { patch_slot(base, 8, 0xabc000, "target", 0x5555, &owner) };
+        assert_eq!(orig1, Some(0x1111_2222_3333_4444));
+        assert_eq!(unsafe { std::ptr::read_volatile(slot) }, 0x5555);
+        assert_eq!(perms_of(base), "r--p", "写入后必须严格恢复原始只读权限");
+        let orig2 = unsafe { patch_slot(base, 8, 0xabc000, "target", 0x6666, &owner) };
+        assert_eq!(orig2, Some(0x1111_2222_3333_4444), "重复 Hook 必须保留原始目标地址链");
+        assert_eq!(unsafe { std::ptr::read_volatile(slot) }, 0x6666);
+        assert_eq!(restore_owner(&owner), 1);
+        assert_eq!(unsafe { std::ptr::read_volatile(slot) }, 0x1111_2222_3333_4444);
+        assert_eq!(perms_of(base), "r--p", "复原后仍必须保持原始权限");
+        // 第二页保持原权限，未被扩段 mprotect 影响。
+        assert_eq!(perms_of(base + ps), "rw-p");
+        unsafe {
+            assert_eq!(libc::mprotect(base as *mut c_void, ps, libc::PROT_READ | libc::PROT_WRITE), 0);
+            libc::munmap(addr, ps * 2);
+        }
+    }
 }

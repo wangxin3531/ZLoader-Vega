@@ -257,6 +257,217 @@ pub fn detect_pac_of(path: &str, offset: u64) -> PacMode {
     }
 }
 
+/// v0.6.3-119：不同厂商 ROM 的 linker64 / libart 路径探测结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutProbe {
+    pub kind: &'static str,
+    pub path: &'static str,
+    pub degraded: bool,
+}
+
+pub const LINKER_CANDIDATES: &[(&str, &str, bool)] = &[
+    ("apex", "/apex/com.android.runtime/bin/linker64", false),
+    ("system", "/system/bin/linker64", true),
+    ("system_bak", "/system/bin/linker64.bak", true),
+    ("vendor", "/vendor/bin/linker64", true),
+    ("system32", "/system/bin/linker", true),
+];
+
+pub const ART_CANDIDATES: &[(&str, &str, bool)] = &[
+    ("apex64", "/apex/com.android.art/lib64/libart.so", false),
+    ("apex32", "/apex/com.android.art/lib/libart.so", false),
+    ("system64", "/system/lib64/libart.so", true),
+    ("system32", "/system/lib/libart.so", true),
+];
+
+pub const TEE_SERVICE_HINTS: &[(&str, &str)] = &[
+    ("/vendor/bin/hw/android.hardware.security.keymint-service", "KeyMint HAL"),
+    ("/vendor/bin/hw/android.hardware.security.keymint-service.qti", "QTI KeyMint HAL"),
+    ("/vendor/bin/hw/android.hardware.keymaster@4.1-service", "Keymaster HAL"),
+    ("/system_ext/priv-app/SoterService", "Soter Service"),
+    ("/vendor/app/SoterService", "Soter Service"),
+];
+
+/// v0.6.3-119：linker64 / solist 布局探测等级。
+/// 优先用内部特征符号（solist+sonext）定位，其次回退到标准路径，最后安全降级。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkerLayoutTier {
+    Feature,
+    PathFallback,
+    SafeDegrade,
+}
+
+impl LinkerLayoutTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Feature => "feature",
+            Self::PathFallback => "path_fallback",
+            Self::SafeDegrade => "safe_degrade",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkerLayoutProbe {
+    pub tier: LinkerLayoutTier,
+    pub path: Option<String>,
+    pub solist: bool,
+    pub sonext: bool,
+    pub detail: String,
+}
+
+fn is_standard_linker_path(path: &str) -> bool {
+    path == "/system/bin/linker64"
+        || (path.starts_with("/apex/") && path.ends_with("/bin/linker64"))
+}
+
+/// 纯分类器（单测可注入）：特征符号齐备且映射为标准 linker64 → Feature；
+/// 标准路径存在但特征缺失、或非标准映射回退标准候选 → PathFallback；
+/// 仅非标准路径/完全缺失 → SafeDegrade。绝不把非标准路径当标准布局使用。
+pub fn classify_linker_layout(
+    solist: bool,
+    sonext: bool,
+    mapped_path: Option<&str>,
+    standard_candidate: Option<&str>,
+) -> LinkerLayoutProbe {
+    let mapped_standard = mapped_path.filter(|p| is_standard_linker_path(p));
+    if solist && sonext {
+        if let Some(p) = mapped_standard {
+            return LinkerLayoutProbe {
+                tier: LinkerLayoutTier::Feature,
+                path: Some(p.to_string()),
+                solist,
+                sonext,
+                detail: format!("solist+sonext feature located standard linker64 {p}"),
+            };
+        }
+    }
+    if let Some(p) = mapped_standard {
+        return LinkerLayoutProbe {
+            tier: LinkerLayoutTier::PathFallback,
+            path: Some(p.to_string()),
+            solist,
+            sonext,
+            detail: format!(
+                "solist={solist} sonext={sonext}; standard linker64 path fallback {p}"
+            ),
+        };
+    }
+    if let Some(p) = standard_candidate {
+        let mapped = mapped_path.unwrap_or("none");
+        return LinkerLayoutProbe {
+            tier: LinkerLayoutTier::PathFallback,
+            path: Some(p.to_string()),
+            solist,
+            sonext,
+            detail: format!(
+                "non-standard linker layout mapped={mapped}; fallback candidate {p} (solist={solist} sonext={sonext})"
+            ),
+        };
+    }
+    LinkerLayoutProbe {
+        tier: LinkerLayoutTier::SafeDegrade,
+        path: mapped_path.map(|p| p.to_string()),
+        solist,
+        sonext,
+        detail: format!(
+            "no standard linker64 path; mapped={} solist={solist} sonext={sonext}",
+            mapped_path.unwrap_or("none")
+        ),
+    }
+}
+
+fn mapped_linker64_path() -> Option<String> {
+    let text = std::fs::read_to_string("/proc/self/maps").ok()?;
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 6 {
+            continue;
+        }
+        let path = parts[5..].join(" ");
+        if path.contains("linker64") {
+            return Some(path.replace(" (deleted)", ""));
+        }
+    }
+    None
+}
+
+fn probe_linker_layout() -> LinkerLayoutProbe {
+    let solist = unsafe {
+        !libc::dlsym(
+            libc::RTLD_DEFAULT,
+            b"__dl__ZL6solist\0".as_ptr() as *const libc::c_char,
+        )
+        .is_null()
+    };
+    let sonext = unsafe {
+        !libc::dlsym(
+            libc::RTLD_DEFAULT,
+            b"__dl__ZL6sonext\0".as_ptr() as *const libc::c_char,
+        )
+        .is_null()
+    };
+    let mapped = mapped_linker64_path();
+    let candidate = LINKER_CANDIDATES
+        .iter()
+        .filter(|(kind, _, _)| matches!(*kind, "apex" | "system"))
+        .find(|(_, p, _)| Path::new(p).exists())
+        .map(|(_, p, _)| *p);
+    classify_linker_layout(solist, sonext, mapped.as_deref(), candidate)
+}
+
+/// 若当前 linker 布局不是特征定位（非标准/回退/缺失），返回可写入
+/// `@event|compat_degrade|linker64|linker_layout_fallback|...` 的 detail。
+pub(crate) fn linker_layout_degrade_detail() -> Option<String> {
+    let p = probe_linker_layout();
+    if p.tier == LinkerLayoutTier::Feature {
+        None
+    } else {
+        Some(format!(
+            "tier={} path={} {}",
+            p.tier.as_str(),
+            p.path.as_deref().unwrap_or("none"),
+            p.detail
+        ))
+    }
+}
+
+/// 纯选择器：输入 `(kind, path, exists)`，返回首个存在的候选。
+pub fn choose_layout(candidates: &[(&'static str, &'static str, bool)]) -> Option<LayoutProbe> {
+    candidates.iter().find(|(_, _, exists)| *exists).map(|(kind, path, _)| LayoutProbe {
+        kind,
+        path,
+        degraded: !matches!(*kind, "apex" | "apex64" | "apex32"),
+    })
+}
+
+fn probe_layout(candidates: &[(&'static str, &'static str, bool)]) -> Option<LayoutProbe> {
+    let available: Vec<(&'static str, &'static str, bool)> = candidates
+        .iter()
+        .map(|(kind, path, _)| (*kind, *path, Path::new(path).exists()))
+        .collect();
+    choose_layout(&available)
+}
+
+fn tee_service_boundary_ok() -> bool {
+    let blocked = [
+        "com.tencent.soter.soterserver",
+        "android.hardware.security.keymint-service",
+        "vendor.tee.server",
+    ];
+    let allowed = ["com.example.app", "uid:1000"];
+    blocked.iter().all(|p| common::scope::is_tee_service_package(p))
+        && allowed.iter().all(|p| !common::scope::is_tee_service_package(p))
+}
+
+fn detected_tee_service_hints() -> Vec<&'static str> {
+    TEE_SERVICE_HINTS
+        .iter()
+        .filter(|(path, _)| Path::new(path).exists())
+        .map(|(_, label)| *label)
+        .collect()
+}
+
 /// 写报告头部：硬件 + 系统 + 内核 + 页大小 + 32 位链路 + zygote。
 ///
 /// 返回 `PacMode` 以外的信息都只进文件；调用方不需要解析。
@@ -288,11 +499,40 @@ pub fn begin() {
         Some(false) => "disabled",
         None => "unknown (config.gz unreadable)",
     };
+    let linker_probe = probe_layout(LINKER_CANDIDATES);
+    let art_probe = probe_layout(ART_CANDIDATES);
+    let linker_line = match &linker_probe {
+        Some(p) if !p.degraded => format!("{} ({})", p.kind, p.path),
+        Some(p) => format!("{} ({}) [degraded: non-standard ROM linker layout]", p.kind, p.path),
+        None => "missing (all known linker64 paths absent) [degraded]".to_string(),
+    };
+    let art_line = match &art_probe {
+        Some(p) if !p.degraded => format!("{} ({})", p.kind, p.path),
+        Some(p) => format!("{} ({}) [degraded: system fallback, verify ART symbol offsets]", p.kind, p.path),
+        None => "missing (no libart.so under apex/system) [degraded]".to_string(),
+    };
+    let api_matrix = if (34..=36).contains(&api_level) {
+        format!("API {api_level} within Android 14-16 verified matrix")
+    } else {
+        format!("API {api_level} outside Android 14-16 matrix (fallback signature checks active)")
+    };
+    let tee_hints = detected_tee_service_hints();
+    let tee_line = format!(
+        "auto-expand excludes soter/keymint/keystore/tee; keymint default=uid:1000; boundary={}; detected={}",
+        if tee_service_boundary_ok() { "ok" } else { "broken" },
+        if tee_hints.is_empty() { "none".to_string() } else { tee_hints.join(", ") }
+    );
+    let linker_layout = probe_linker_layout();
+    let linker_layout_line = format!(
+        "{} ({})",
+        linker_layout.tier.as_str(),
+        linker_layout.detail
+    );
 
     #[cfg(feature = "zld-debug")]
-    const PREFLIGHT_HEADER: &str = "=== z-loader v0.6.2-114 · Pre-flight 体检 ===";
+    const PREFLIGHT_HEADER: &str = "=== z-loader v0.6.3-119 · Pre-flight 体检 ===";
     #[cfg(not(feature = "zld-debug"))]
-    const PREFLIGHT_HEADER: &str = "=== z-loader v0.6.2-114 · Pre-flight 体检 ===";
+    const PREFLIGHT_HEADER: &str = "=== z-loader v0.6.3-119 · Pre-flight 体检 ===";
     let text = format!(
         "{PREFLIGHT_HEADER}\n\
          time          : {}\n\
@@ -300,6 +540,11 @@ pub fn begin() {
          soc           : {} / {} / {}\n\
          android sdk   : {}\n\
          linker_compat : {linker_note} (sdk={api_level})\n\
+         linker64      : {linker_line}\n\
+         art runtime   : {art_line}\n\
+         api matrix    : {api_matrix}\n\
+         tee boundary  : {tee_line}\n\
+         linker layout : {linker_layout_line}\n\
          kernel        : {}\n\
          page size     : {}\n\
          arm64 bti     : {}\n\
@@ -327,6 +572,58 @@ pub fn begin() {
 
     write_new(&text);
     log::info!("compat_check: {}", log_path());
+
+    // v0.6.3-119：将探测到的兼容层降级统一结构化写入 module_status.state。
+    match &linker_probe {
+        Some(p) if !p.degraded => {}
+        Some(p) => crate::loader::append_module_status_event(
+            "compat_degrade", "linker64", "linker_fallback", &format!("{} {}", p.kind, p.path),
+        ),
+        None => crate::loader::append_module_status_event(
+            "compat_degrade", "linker64", "linker_missing", "no known linker64 path",
+        ),
+    }
+    match &art_probe {
+        Some(p) if !p.degraded => {}
+        Some(p) => crate::loader::append_module_status_event(
+            "compat_degrade", "art", "art_symbol_fallback", &format!("{} {}", p.kind, p.path),
+        ),
+        None => crate::loader::append_module_status_event(
+            "compat_degrade", "art", "art_symbol_fallback", "libart.so missing",
+        ),
+    }
+    if !(34..=36).contains(&api_level) {
+        crate::loader::append_module_status_event(
+            "compat_degrade", "api", "api_matrix_fallback", &format!("sdk={api_level}"),
+        );
+    }
+    if !btf.ready() {
+        crate::loader::append_module_status_event(
+            "compat_degrade", "btf", "btf_fallback", &btf.label(),
+        );
+    }
+    if !tee_service_boundary_ok() {
+        crate::loader::append_module_status_event(
+            "compat_degrade", "scope", "tee_scope_boundary", "tee boundary self-check failed",
+        );
+    }
+    if let Some(detail) = linker_layout_degrade_detail() {
+        crate::loader::append_module_status_event(
+            "compat_degrade", "linker64", "linker_layout_fallback", &detail,
+        );
+    }
+    // v0.6.3-119：解析 /proc/1/mountinfo 的 shared:<N> 传播组，若非标
+    // /dev/** debugfs 组号夹在系统后段挂载中间，写入 peer_group_mid 事件并落盘诊断。
+    if let Ok(mi) = std::fs::read_to_string("/proc/1/mountinfo") {
+        if let Some((id, max)) = crate::umount::report_debugfs_peer_gap(&mi) {
+            append(&format!(
+                "--- debugfs peer group 自检 ---\n\
+                 result        : peer_group_mid\n\
+                 id / max      : {id} / {max}\n\
+                 advice        : 请延后对应模块自启时机（如 sleep 30）后重启\n"
+            ));
+        }
+    }
 }
 
 /// 记录 `SpecializeCommon` 的签名校验结果。
@@ -343,6 +640,11 @@ pub fn record_specialize(sym: &str, sdk: i32, actual: usize, expect: usize, chec
         check.label()
     );
     append(&text);
+    if !check.is_pass() {
+        crate::loader::append_module_status_event(
+            "compat_degrade", sym, "specialize_arg_mismatch", check.label(),
+        );
+    }
 }
 
 /// 记录 32 位链路的校验结果（与 64 位分开，互不影响）。
@@ -357,6 +659,11 @@ pub fn record_specialize_32(sym: &str, sdk: i32, actual: usize, expect: usize, c
         check.label()
     );
     append(&text);
+    if !check.is_pass() {
+        crate::loader::append_module_status_event(
+            "compat_degrade", sym, "specialize_arg_mismatch", check.label(),
+        );
+    }
 }
 
 /// 记录 PAC 检测结果。
@@ -385,11 +692,17 @@ pub fn record_ebpf_failure(diag: &str) {
          \n\
          {KERNEL_CONFIG_HINTS}\n"
     ));
+    crate::loader::append_module_status_event(
+        "compat_degrade", "ebpf", "ebpf_load_failed", diag.lines().next().unwrap_or(""),
+    );
 }
 
 /// 其它预检错误（符号解析失败、SDK 不支持……）。
 pub fn record_error(msg: &str) {
     append(&format!("--- 预检错误 ---\n{msg}\n"));
+    crate::loader::append_module_status_event(
+        "compat_degrade", "preflight", "preflight_error", msg.lines().next().unwrap_or(""),
+    );
 }
 
 #[cfg(test)]
@@ -467,5 +780,73 @@ mod tests {
         assert_eq!(config_btf_hint_from_gz(&gz), Some(false));
 
         assert_eq!(config_btf_hint_from_gz(b"not gzip"), None);
+    }
+
+    #[test]
+    fn layout_probe_prefers_apex_and_marks_vendor_fallback_degraded() {
+        let apex = choose_layout(&[
+            ("apex", "/apex/com.android.runtime/bin/linker64", true),
+            ("vendor", "/vendor/bin/linker64", true),
+        ])
+        .unwrap();
+        assert_eq!(apex.kind, "apex");
+        assert!(!apex.degraded);
+        let vendor = choose_layout(&[
+            ("apex", "/apex/com.android.runtime/bin/linker64", false),
+            ("vendor", "/vendor/bin/linker64", true),
+        ])
+        .unwrap();
+        assert_eq!(vendor.kind, "vendor");
+        assert!(vendor.degraded);
+        assert!(choose_layout(&[("apex", "/missing", false)]).is_none());
+    }
+
+    #[test]
+    fn tee_service_boundary_self_check_passes() {
+        assert!(tee_service_boundary_ok());
+    }
+
+    #[test]
+    fn linker_layout_degrade_prefers_feature_then_path_then_safe_degrade() {
+        let f = classify_linker_layout(
+            true,
+            true,
+            Some("/apex/com.android.runtime/bin/linker64"),
+            Some("/system/bin/linker64"),
+        );
+        assert_eq!(f.tier, LinkerLayoutTier::Feature);
+        assert_eq!(f.path.as_deref(), Some("/apex/com.android.runtime/bin/linker64"));
+
+        let p = classify_linker_layout(
+            false,
+            false,
+            Some("/apex/com.android.runtime/bin/linker64"),
+            Some("/system/bin/linker64"),
+        );
+        assert_eq!(p.tier, LinkerLayoutTier::PathFallback);
+
+        let v = classify_linker_layout(
+            false,
+            false,
+            Some("/vendor/bin/linker64"),
+            Some("/system/bin/linker64"),
+        );
+        assert_eq!(v.tier, LinkerLayoutTier::PathFallback);
+        assert_eq!(v.path.as_deref(), Some("/system/bin/linker64"));
+
+        let d = classify_linker_layout(false, false, Some("/vendor/bin/linker64"), None);
+        assert_eq!(d.tier, LinkerLayoutTier::SafeDegrade);
+        let m = classify_linker_layout(false, false, None, None);
+        assert_eq!(m.tier, LinkerLayoutTier::SafeDegrade);
+    }
+
+    #[test]
+    fn linker_layout_events_are_recognized_by_self_audit_parser() {
+        let detail = "tier=safe_degrade path=/vendor/bin/linker64";
+        let parsed = crate::self_audit::parse_status_events(&format!(
+            "@event|compat_degrade|linker64|linker_layout_fallback|{detail}\n"
+        ));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].reason, "linker_layout_fallback");
     }
 }

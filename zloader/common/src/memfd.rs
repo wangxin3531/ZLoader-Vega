@@ -454,6 +454,15 @@ pub fn policy_should_skip(policy: &SharedPolicy, pkg: &str, process_name: &str, 
     policy.skip_entries.iter().any(|e| skip_entry_matches(e, pkg, process_name, uid))
 }
 
+/// v0.6.3：进程是否命中 umount/denylist 作用域（Zygisk `PROCESS_ON_DENYLIST`
+/// 的真实状态源，与 umount.list / 全局卸载作用域同表，不另造状态）。
+pub fn policy_should_denylist(policy: &SharedPolicy, pkg: &str, process_name: &str, uid: i32) -> bool {
+    policy
+        .umount_scopes
+        .iter()
+        .any(|e| skip_entry_matches(e, pkg, process_name, uid))
+}
+
 /// 从环境变量取共享策略页 fd（缺失/非法返回 -1）。
 pub fn policy_fd_from_env() -> std::os::fd::RawFd {
     std::env::var(POLICY_FD_ENV)

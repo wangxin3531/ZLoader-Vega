@@ -178,6 +178,9 @@ pub fn external_app_scope(expand: bool, targets: &[String]) -> Vec<String> {
         if t.is_empty() {
             continue;
         }
+        if is_tee_service_package(t) {
+            continue;
+        }
         if !out.iter().any(|x| x == t) {
             out.push(t.to_string());
         }
@@ -216,6 +219,43 @@ pub fn expand_flag_present(path: &str) -> bool {
     Path::new(path).exists()
 }
 
+/// v0.6.3-119：Soter / TEE / Keymint 服务包边界。
+///
+/// 这些服务本身属于 TEE 信任链的代理/宿主，无论用户是否打开普通 App 扩白开关，
+/// 都不得由“自动扩白”把模块注入进去；显式 allow.list / umount_scope 仍可单独管理，
+/// 但 keymint scoop 与 external_app_scope 必须在此处守住默认边界。
+pub fn is_tee_service_package(entry: &str) -> bool {
+    let raw = entry.trim();
+    let bare = raw.split(':').next().unwrap_or(raw).trim();
+    if bare.is_empty() {
+        return false;
+    }
+    // uid: 形式是系统侧共享 uid，不按服务包处理，交给调用方显式开关。
+    if bare.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let lower = bare.to_ascii_lowercase();
+    contains_any(
+        &lower,
+        &[
+            "soter",
+            "keymint",
+            "keymaster",
+            "keystore",
+            "attestation",
+            "trustzone",
+            "trustonic",
+            "kinibi",
+            "teeservice",
+            "tee_service",
+            "tee-server",
+            ".tee",
+            "weaver",
+            "gatekeeper",
+        ],
+    )
+}
+
 /// 计算 Oh My Keymint 需要并入 eBPF 白名单的条目。
 ///
 /// * `expand == false`：只返回 `["uid:1000"]`，`toml_targets` 一律忽略 ——
@@ -232,6 +272,11 @@ pub fn keymint_scope(expand: bool, toml_targets: &[String]) -> Vec<String> {
     for t in toml_targets {
         let t = t.trim();
         if t.is_empty() {
+            continue;
+        }
+        // v0.6.3-119：即使显式展开 scoop，也不自动把 Soter/TEE 服务包拉进
+        // 注入范围，避免破坏 TEE 信任链；系统侧仍由 uid:1000 覆盖。
+        if is_tee_service_package(t) {
             continue;
         }
         if !out.iter().any(|x| x == t) {
@@ -771,5 +816,24 @@ mod prop_scope_tests {
             assert_eq!(scope_partition_conflict(ModuleCategory::MediaProvider, &[]), None);
             assert!(!needs_auto_repair(ModuleCategory::MediaProvider, &[]));
         }
+    }
+
+    #[test]
+    fn tee_service_packages_are_never_auto_expanded() {
+        assert!(is_tee_service_package("com.tencent.soter.soterserver"));
+        assert!(is_tee_service_package("android.hardware.security.keymint-service"));
+        assert!(is_tee_service_package("vendor.tee.server"));
+        assert!(!is_tee_service_package("com.example.app"));
+        assert!(!is_tee_service_package("uid:1000"));
+        let scope = keymint_scope(true, &[
+            "com.tencent.soter.soterserver".to_string(),
+            "com.example.app".to_string(),
+        ]);
+        assert_eq!(scope, vec!["uid:1000".to_string(), "com.example.app".to_string()]);
+        let ext = external_app_scope(true, &[
+            "android.hardware.security.keymint-service".to_string(),
+            "com.example.keep".to_string(),
+        ]);
+        assert_eq!(ext, vec!["com.example.keep".to_string()]);
     }
 }

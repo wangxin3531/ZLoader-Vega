@@ -11,7 +11,11 @@ use std::path::{Path, PathBuf};
 
 const FLAG: &str = "--rotate-logs";
 const DEFAULT_VARDIR: &str = "/data/adb/zloader-vector";
+/// v0.6.3-119：debug/release 共用同一组保守上限（默认 256 KB，保留最近 120 行），
+/// 覆盖 inject.log / companion.log，保持真机日志极低占用。
+const DEFAULT_MAX_KB: u64 = 256;
 const TAIL_LINES: usize = 120;
+const ROTATED_LOGS: &[&str] = &["companion.log", "zloader.out", "inject.log", "seed.log"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogPolicy {
@@ -21,7 +25,7 @@ pub struct LogPolicy {
 
 impl Default for LogPolicy {
     fn default() -> Self {
-        Self { max_kb: 256, keep_backup: false }
+        Self { max_kb: DEFAULT_MAX_KB, keep_backup: false }
     }
 }
 
@@ -109,7 +113,7 @@ pub fn rotate_logs(vardir: &Path) -> std::io::Result<usize> {
     let policy = load_policy(vardir);
     let mut targets = vec![primary_log(vardir)];
     // v0.6.2-114 P1-1：companion.log 高频日志同样纳入轮转与 max_kb 上限。
-    for name in ["companion.log", "zloader.out", "inject.log", "seed.log"] {
+    for name in ROTATED_LOGS {
         targets.push(vardir.join(name));
     }
     let mut n = 0;
@@ -231,5 +235,28 @@ mod tests {
         let out = fs::read_to_string(&log).unwrap();
         assert_eq!(out.lines().count(), 120);
         assert!(out.starts_with("companion-180"));
+    }
+
+    #[test]
+    fn inject_and_companion_logs_rotate_under_default_limits() {
+        assert_eq!(DEFAULT_MAX_KB, 256);
+        assert!(ROTATED_LOGS.contains(&"inject.log"));
+        assert!(ROTATED_LOGS.contains(&"companion.log"));
+        let d = tmpdir("inject-companion");
+        let pad = "x".repeat(1000);
+        for name in ["inject.log", "companion.log"] {
+            let mut body = String::new();
+            for i in 0..300 {
+                body.push_str(&format!("{name}-line-{i:03}{pad}\n"));
+            }
+            fs::write(d.join(name), body).unwrap();
+        }
+        assert_eq!(rotate_logs(&d).unwrap(), 2);
+        for name in ["inject.log", "companion.log"] {
+            let size = fs::metadata(d.join(name)).unwrap().len();
+            assert!(size <= DEFAULT_MAX_KB * 1024, "{name} rotated size={size}");
+            let lines = fs::read_to_string(d.join(name)).unwrap().lines().count();
+            assert!(lines <= TAIL_LINES, "{name} kept {lines} lines");
+        }
     }
 }

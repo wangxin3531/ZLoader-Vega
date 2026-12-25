@@ -6,7 +6,7 @@ mod tests {
     use crate::pack::sha_manifest::{build_verify, build_verify_meta, is_variable_path, sha256_hex, verify_package};
     use std::collections::BTreeMap;
 
-    /// v0.6.2-114 R0-3：默认 512 轮，可由 PROPTEST_CASES 加压（只增不减，保证确定性下限）。
+    /// v0.6.3-119 R0-3：默认 512 轮，可由 PROPTEST_CASES 加压（只增不减，保证确定性下限）。
     fn prop_cases(default: usize) -> usize {
         std::env::var("PROPTEST_CASES")
             .ok()
@@ -36,7 +36,7 @@ mod tests {
         for i in 0..19 {
             e.insert(format!("system/bin/tool{i}"), (0..(64 + i * 37)).map(|j| ((j * 13 + i * 7) & 0xff) as u8).collect());
         }
-        e.insert("module.prop".into(), b"id=zloader_core\nversion=v0.6.2-114-00000-release\n".to_vec());
+        e.insert("module.prop".into(), b"id=zloader_core\nversion=v0.6.3-119-00000-release\n".to_vec());
         e.insert("config/allow.list".into(), b"com.example.allow\n".to_vec());
         e.insert("customize.sh".into(), b"# v0.6.1 release\n".to_vec());
         e.insert("META-INF/com/google/android/update-binary".into(), b"#!/sbin/sh\n".to_vec());
@@ -295,7 +295,7 @@ mod tests {
         }
         let mut rng = Sm64(0x7E51_0000_0009);
         let is_re = |s: &str| -> bool {
-            let Some(rest) = s.strip_prefix("v0.6.2-114-") else { return false };
+            let Some(rest) = s.strip_prefix("v0.6.3-119-") else { return false };
             let Some(h) = rest.strip_suffix("-release") else { return false };
             h.len() == 5 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         };
@@ -311,7 +311,7 @@ mod tests {
             assert!(h1.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
             let vs = version_string(&e);
             assert!(is_re(&vs), "step {step}: bad release version {vs}");
-            assert_eq!(vs, format!("v0.6.2-114-{h1}-release"));
+            assert_eq!(vs, format!("v0.6.3-119-{h1}-release"));
             // 修改 module.prop version= 行以及追加换行位置不影响哈希
             let variants = [
                 format!("id=zloader_core\nversion=vega101-{:010x}-debug\n", rng.next() & 0xffffffffff),
@@ -327,9 +327,9 @@ mod tests {
             ev.insert("config/allow.list".into(), vec![rng.next() as u8; 1 + rng.below(32)]);
             assert_eq!(version_hash(&ev), h1, "step {step}: allow.list affected hash");
         }
-        // 固定样例：v0.6.2-114-<5位>-release
+        // 固定样例：v0.6.3-119-<5位>-release
         let e = base_entries();
-        assert_eq!(version_string(&e), format!("v0.6.2-114-{}-release", version_hash(&e)));
+        assert_eq!(version_string(&e), format!("v0.6.3-119-{}-release", version_hash(&e)));
     }
 
 }

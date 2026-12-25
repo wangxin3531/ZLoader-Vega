@@ -254,16 +254,52 @@ thread_local! {
     static CURRENT_CTX: Cell<*mut ModuleContext> = const { Cell::new(ptr::null_mut()) };
 }
 
-/// 在回调窗口内绑定当前模块上下文。
+/// 回调窗口上下文守卫：即使用户模块 panic 被 catch_unwind 隔离，Drop 也会恢复
+/// 进入前的模块上下文，绝不把上一模块的指针泄漏给下一个模块或窗口外调用。
+struct CtxGuard {
+    prev: *mut ModuleContext,
+}
+
+impl Drop for CtxGuard {
+    fn drop(&mut self) {
+        CURRENT_CTX.with(|c| c.set(self.prev));
+    }
+}
+
+/// 在回调窗口内绑定当前模块上下文（多模块串联互不覆盖，panic 安全）。
 pub fn with_current_ctx<R>(ctx: *mut ModuleContext, f: impl FnOnce() -> R) -> R {
     let prev = CURRENT_CTX.with(|c| c.replace(ctx));
-    let out = f();
-    CURRENT_CTX.with(|c| c.set(prev));
-    out
+    let _guard = CtxGuard { prev };
+    f()
+}
+
+/// v0.6.3：`FORCE_DENYLIST_UNMOUNT` 是进程级 option，多模块同时调用时只向
+/// 后端发一次请求；每个进程 specialize 开始时复位。
+static FORCE_UNMOUNT_SENT: AtomicBool = AtomicBool::new(false);
+
+pub fn reset_process_option_state() {
+    FORCE_UNMOUNT_SENT.store(false, Ordering::Release);
 }
 
 fn current_ctx() -> *mut ModuleContext {
     CURRENT_CTX.with(|c| c.get())
+}
+
+/// 当前回调窗口内的模块 ID（窗口外为空串）。供 plthook 归属与回滚复原使用。
+pub(crate) fn current_module_id() -> String {
+    let ctx = current_ctx();
+    if ctx.is_null() {
+        return String::new();
+    }
+    unsafe { (*ctx).module_id.clone() }
+}
+
+/// 清空模块级 exemptFd 登记表（specialize 收尾或模块回滚/卸载时调用），
+/// 不关闭 fd 本体，只移除登记，避免跨进程/跨阶段误放行已复用 fd 号。
+pub(crate) fn clear_ctx_exempted_fds(ctx: &mut ModuleContext) -> usize {
+    let n = ctx.exempted_fds.len();
+    ctx.exempted_fds.clear();
+    n
 }
 
 /// 安全取上下文：空指针直接返回 None，绝不解引用。
@@ -280,8 +316,12 @@ impl ModuleAbi {
         if self.imp.is_null() {
             return false
         }
-
-        self.pras as usize & self.poas as usize & self.prss as usize & self.poss as usize != 0
+        // v0.6.3：四个回调指针必须逐个非空；旧实现用按位与判定，多个合法地址
+        // 可能按位与为 0 而误拒绝，也不能保证空指针被逐项挡住。
+        self.pras as usize != 0
+            && self.poas as usize != 0
+            && self.prss as usize != 0
+            && self.poss as usize != 0
     }
 }
 
@@ -414,95 +454,320 @@ const _: () = assert!(std::mem::size_of::<RawNativeMethod>() == 3 * std::mem::si
 /// Zygisk 模块传入的是目标进程内的裸数组，`num` 也可能来自模块。这里先按
 /// `num` 复制固定 3 指针结构，逐项校验名字/签名/函数指针，全部通过后才调
 /// `JNIEnv->RegisterNatives`。任何一项失败都直接返回，原方法表保持不变。
+///
+/// v0.6.3-119：校验 env 二级指针、方法名/签名字符串、重复 Hook 登记与
+/// 宿主 JNIEnv 异常状态；失败只记录结构化事件并清理异常，绝不破坏宿主环境。
+const MAX_JNI_HOOK_RECORDS: usize = 256;
+
+#[derive(Clone, PartialEq, Eq)]
+struct JniHookRecord {
+    class_name: String,
+    method_name: String,
+    signature: String,
+}
+
+static JNI_HOOK_RECORDS: std::sync::Mutex<Vec<JniHookRecord>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// 合法的 JNI native 方法名：非空、长度受限，只含 JVM 标识符常见字符。
+fn jni_method_name_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_JNI_NAME
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'<'))
+}
+
+/// 校验一个 JNI 类型描述符；`allow_void` 仅返回类型允许 `V`。
+fn jni_type_descriptor_valid(s: &str, allow_void: bool) -> bool {
+    let b = s.as_bytes();
+    fn parse_type(b: &[u8], i: usize, allow_void: bool) -> Option<usize> {
+        let c = *b.get(i)?;
+        match c {
+            b'V' if allow_void => Some(i + 1),
+            b'B' | b'C' | b'D' | b'F' | b'I' | b'J' | b'S' | b'Z' => Some(i + 1),
+            b'[' => parse_type(b, i + 1, false),
+            b'L' => {
+                let mut j = i + 1;
+                let mut seg_start = true;
+                while let Some(&ch) = b.get(j) {
+                    if ch == b';' {
+                        return if j > i + 1 && !seg_start { Some(j + 1) } else { None };
+                    }
+                    if ch == b'/' {
+                        if seg_start {
+                            return None;
+                        }
+                        seg_start = true;
+                    } else if ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'$') {
+                        seg_start = false;
+                    } else {
+                        return None;
+                    }
+                    j += 1;
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+    parse_type(b, 0, allow_void) == Some(b.len())
+}
+
+/// 合法 JNI 方法签名：`(参数描述符...)返回描述符`，拒绝空白、非法符号与
+/// 未闭合对象/数组类型，避免把垃圾指针内容交给 ART `RegisterNatives`。
+fn jni_signature_valid(sig: &str) -> bool {
+    let b = sig.as_bytes();
+    if b.first() != Some(&b'(') || sig.len() > MAX_JNI_NAME {
+        return false;
+    }
+    let mut i = 1usize;
+    loop {
+        match b.get(i) {
+            Some(b')') => {
+                i += 1;
+                break;
+            }
+            Some(_) => match jni_param_len(b, i) {
+                Some(n) if n > 0 => i += n,
+                _ => return false,
+            },
+            None => return false,
+        }
+    }
+    i < b.len() && jni_type_descriptor_valid(&sig[i..], true)
+}
+
+fn jni_param_len(b: &[u8], mut i: usize) -> Option<usize> {
+    let start = i;
+    while b.get(i) == Some(&b'[') {
+        i += 1;
+    }
+    match *b.get(i)? {
+        b'B' | b'C' | b'D' | b'F' | b'I' | b'J' | b'S' | b'Z' => Some(i + 1 - start),
+        b'L' => {
+            let mut j = i + 1;
+            while let Some(&ch) = b.get(j) {
+                if ch == b';' {
+                    return if j > i + 1 { Some(j + 1 - start) } else { None };
+                }
+                if !(ch.is_ascii_alphanumeric() || matches!(ch, b'/' | b'_' | b'$')) {
+                    return None;
+                }
+                j += 1;
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn jni_hook_event_line(reason: &str, detail: &str) -> String {
+    let clean = |s: &str| -> String {
+        s.chars()
+            .map(|c| if c == '|' || c == '\n' || c == '\r' { '_' } else { c })
+            .take(160)
+            .collect()
+    };
+    format!(
+        "compat_event|compat_degrade|jni_hook|{}|{}",
+        clean(reason),
+        clean(detail)
+    )
+}
+
+fn report_jni_hook_error(reason: &str, detail: &str) {
+    trace_api(&format!(
+        "API hookJniNativeMethods: {reason} ({detail})，原方法表未改"
+    ));
+    trace_api(&jni_hook_event_line(reason, detail));
+}
+
+/// 记录一次成功注册；返回 `true` 表示同一 class/name/signature 已登记过。
+fn remember_jni_hook(class_name: &str, method_name: &str, signature: &str) -> bool {
+    let mut guard = JNI_HOOK_RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+    let dup = guard.iter().any(|r| {
+        r.class_name == class_name
+            && r.method_name == method_name
+            && r.signature == signature
+    });
+    if !dup {
+        if guard.len() >= MAX_JNI_HOOK_RECORDS {
+            guard.remove(0);
+        }
+        guard.push(JniHookRecord {
+            class_name: class_name.to_string(),
+            method_name: method_name.to_string(),
+            signature: signature.to_string(),
+        });
+    }
+    dup
+}
+
+/// 读取 JNI 函数表某个指针槽位（不构造共享引用，null 槽位安全返回 0）。
+unsafe fn jni_table_slot(table_ptr: usize, offset: usize) -> usize {
+    std::ptr::read_unaligned(table_ptr.wrapping_add(offset) as *const usize)
+}
+
 extern "C" fn api_hook_jni(
     env: *mut c_void, class_name: *const c_char, methods: *mut c_void, num: c_int,
 ) {
     if env.is_null() {
-        trace_api("API hookJniNativeMethods: env=null，拒绝");
+        report_jni_hook_error("null_env", "env=null");
         return;
     }
     if class_name.is_null() {
-        trace_api("API hookJniNativeMethods: class_name=null，拒绝");
+        report_jni_hook_error("null_class", "class_name=null");
         return;
     }
     if methods.is_null() {
-        trace_api("API hookJniNativeMethods: methods=null，拒绝");
+        report_jni_hook_error("null_methods", "methods=null");
         return;
     }
     if num <= 0 || num as usize > MAX_JNI_METHODS {
-        trace_api(&format!("API hookJniNativeMethods: num={num} 非法，拒绝"));
+        report_jni_hook_error("invalid_num", &format!("num={num}"));
         return;
     }
 
     let name = match unsafe { read_self_cstr(class_name, MAX_JNI_NAME) } {
         Some(v) => v,
         None => {
-            trace_api("API hookJniNativeMethods: class_name 不可读/无 NUL/非 UTF-8，拒绝");
+            report_jni_hook_error("unreadable_class", "class_name不可读/无NUL/非UTF-8");
             return;
         }
     };
     if name.is_empty() || !name.contains('/') {
-        trace_api(&format!("API hookJniNativeMethods: class_name={name:?} 非合法 JNI 类名，拒绝"));
+        report_jni_hook_error("invalid_class", &format!("class_name={name:?}"));
         return;
     }
 
+    // 只通过安全只读拷贝取 JNIEnv 首字（函数表指针），避免模块传坏 env
+    // 时在本进程直接解引用 SIGSEGV。2 级指针布局：*env = 函数表。
     let env_ptr = env as *mut jni_sys::JNIEnv;
-    let table = unsafe { &**(env_ptr as *const *const jni_sys::JNINativeInterface__1_6) };
-    if (table.FindClass as usize) == 0 || (table.RegisterNatives as usize) == 0 {
-        trace_api("API hookJniNativeMethods: JNI 函数表 FindClass/RegisterNatives 为空，拒绝");
+    let mut table_word = [0u8; std::mem::size_of::<usize>()];
+    if !unsafe { read_self_mem(env as usize, &mut table_word) } {
+        report_jni_hook_error("unreadable_env", "env不可读");
         return;
     }
+    // 已通过只读拷贝确认 env 可读，再直接取首字（函数表指针）避免把字节
+    // 重组结果交给 LLVM 做未知 provenance 的退化优化。
+    let table_ptr = unsafe { *(env as *const usize) };
+    if usize::from_ne_bytes(table_word) != table_ptr {
+        report_jni_hook_error("env_race", "env首字读取不一致");
+        return;
+    }
+    if table_ptr == 0 {
+        report_jni_hook_error("null_jni_table", "JNI函数表为空");
+        return;
+    }
+    // 不创建 `&JNINativeInterface` 共享引用：JNI 表字段是原始函数指针，
+    // 测试 mock 或异常表项可能为 null，构造引用会触发 Rust 有效性 UB并
+    // 被 release 优化器利用。改为按 offset_of! 逐槽读取 usize（null 安全）。
+    let find_addr = unsafe { jni_table_slot(table_ptr, std::mem::offset_of!(jni_sys::JNINativeInterface__1_6, FindClass)) };
+    let register_addr = unsafe { jni_table_slot(table_ptr, std::mem::offset_of!(jni_sys::JNINativeInterface__1_6, RegisterNatives)) };
+    if find_addr == 0 || register_addr == 0 {
+        report_jni_hook_error("incomplete_jni_table", "FindClass/RegisterNatives为空");
+        return;
+    }
+    type FindClassFn = unsafe extern "system" fn(*mut jni_sys::JNIEnv, *const c_char) -> jni_sys::jclass;
+    type RegisterNativesFn = unsafe extern "system" fn(
+        *mut jni_sys::JNIEnv, jni_sys::jclass, *const jni_sys::JNINativeMethod, jint,
+    ) -> jint;
+    type ExceptionCheckFn = unsafe extern "system" fn(*mut jni_sys::JNIEnv) -> jboolean;
+    type ExceptionClearFn = unsafe extern "system" fn(*mut jni_sys::JNIEnv);
+    type DeleteLocalRefFn = unsafe extern "system" fn(*mut jni_sys::JNIEnv, jni_sys::jobject);
+    let find_class: FindClassFn = unsafe { std::mem::transmute(find_addr) };
+    let register_natives: RegisterNativesFn = unsafe { std::mem::transmute(register_addr) };
 
     let bytes = match (num as usize).checked_mul(std::mem::size_of::<RawNativeMethod>()) {
         Some(n) => n,
         None => {
-            trace_api("API hookJniNativeMethods: num 乘法溢出，拒绝");
+            report_jni_hook_error("overflow", "num乘法溢出");
             return;
         }
     };
     let mut raw = vec![0u8; bytes];
     if !unsafe { read_self_mem(methods as usize, &mut raw) } {
-        trace_api(&format!("API hookJniNativeMethods: methods 数组不可读（{bytes} B），拒绝"));
+        report_jni_hook_error("unreadable_methods", &format!("methods数组不可读（{bytes} B）"));
         return;
     }
     for i in 0..num as usize {
         let off = i * std::mem::size_of::<RawNativeMethod>();
         let item = unsafe { &*(raw.as_ptr().add(off) as *const RawNativeMethod) };
         if item.fn_ptr == 0 {
-            trace_api(&format!("API hookJniNativeMethods: methods[{i}].fnPtr=null，拒绝"));
+            report_jni_hook_error("null_fn_ptr", &format!("methods[{i}].fnPtr=null"));
             return;
         }
-        if unsafe { read_self_cstr(item.name as *const c_char, MAX_JNI_NAME) }.is_none() {
-            trace_api(&format!("API hookJniNativeMethods: methods[{i}].name 不可读/非法，拒绝"));
+        let mname = match unsafe { read_self_cstr(item.name as *const c_char, MAX_JNI_NAME) } {
+            Some(v) => v,
+            None => {
+                report_jni_hook_error("unreadable_method_name", &format!("methods[{i}].name"));
+                return;
+            }
+        };
+        if !jni_method_name_valid(&mname) {
+            report_jni_hook_error("invalid_method_name", &format!("methods[{i}].name={mname:?}"));
             return;
         }
-        if unsafe { read_self_cstr(item.signature as *const c_char, MAX_JNI_NAME) }.is_none() {
-            trace_api(&format!("API hookJniNativeMethods: methods[{i}].signature 不可读/非法，拒绝"));
+        let sig = match unsafe { read_self_cstr(item.signature as *const c_char, MAX_JNI_NAME) } {
+            Some(v) => v,
+            None => {
+                report_jni_hook_error("unreadable_signature", &format!("methods[{i}].signature"));
+                return;
+            }
+        };
+        if !jni_signature_valid(&sig) {
+            report_jni_hook_error("invalid_signature", &format!("methods[{i}].signature={sig:?}"));
             return;
+        }
+        let dup = remember_jni_hook(&name, &mname, &sig);
+        if dup {
+            trace_api(&format!(
+                "API hookJniNativeMethods: duplicate hook {name}->{mname}{sig}（幂等重注册）"
+            ));
         }
     }
 
-    let class = unsafe { (table.FindClass)(env_ptr, class_name) };
+    // 进入前若宿主已有未决异常，先清理，保证 FindClass/RegisterNatives
+    // 在干净的 JNIEnv 状态上执行；不让模块的失败污染宿主后续 JNI 调用。
+    let check_addr = unsafe { jni_table_slot(table_ptr, std::mem::offset_of!(jni_sys::JNINativeInterface__1_6, ExceptionCheck)) };
+    let clear_addr = unsafe { jni_table_slot(table_ptr, std::mem::offset_of!(jni_sys::JNINativeInterface__1_6, ExceptionClear)) };
+    let delete_addr = unsafe { jni_table_slot(table_ptr, std::mem::offset_of!(jni_sys::JNINativeInterface__1_6, DeleteLocalRef)) };
+    let clear: Option<ExceptionClearFn> = if clear_addr != 0 {
+        Some(unsafe { std::mem::transmute(clear_addr) })
+    } else {
+        None
+    };
+    if check_addr != 0 {
+        let check: ExceptionCheckFn = unsafe { std::mem::transmute(check_addr) };
+        if unsafe { check(env_ptr) } {
+            if let Some(clear_fn) = clear {
+                unsafe { clear_fn(env_ptr); }
+                trace_api("API hookJniNativeMethods: 清理进入前挂起的 JNI 异常");
+            }
+        }
+    }
+
+    let class = unsafe { find_class(env_ptr, class_name) };
     if class.is_null() {
-        trace_api(&format!("API hookJniNativeMethods: FindClass({name}) 返回 null，拒绝"));
-        if (table.ExceptionClear as usize) != 0 {
-            unsafe { (table.ExceptionClear)(env_ptr); }
+        report_jni_hook_error("find_class_null", &format!("FindClass({name}) 返回 null"));
+        if let Some(clear_fn) = clear {
+            unsafe { clear_fn(env_ptr); }
         }
         return;
     }
     let rc = unsafe {
-        (table.RegisterNatives)(env_ptr, class, methods as *const jni_sys::JNINativeMethod, num)
+        register_natives(env_ptr, class, methods as *const jni_sys::JNINativeMethod, num)
     };
     if rc == 0 {
         trace_api(&format!("API hookJniNativeMethods: {name} 注册 {num} 个 native 方法成功"));
     } else {
-        trace_api(&format!("API hookJniNativeMethods: {name} RegisterNatives 返回 {rc}，原表未改"));
-        if (table.ExceptionClear as usize) != 0 {
-            unsafe { (table.ExceptionClear)(env_ptr); }
+        report_jni_hook_error("register_natives_failed", &format!("{name} rc={rc}"));
+        if let Some(clear_fn) = clear {
+            unsafe { clear_fn(env_ptr); }
         }
     }
-    if (table.DeleteLocalRef as usize) != 0 {
-        unsafe { (table.DeleteLocalRef)(env_ptr, class); }
+    if delete_addr != 0 {
+        let delete: DeleteLocalRefFn = unsafe { std::mem::transmute(delete_addr) };
+        unsafe { delete(env_ptr, class); }
     }
 }
 
@@ -521,7 +786,10 @@ extern "C" fn api_plt_register(
     let sym = unsafe { cstr(symbol) };
     let d = dev as u64;
     let i = inode as u64;
-    let hit = crate::plthook::register_by_dev_ino(d, i, &sym, new_fn as usize, old as usize);
+    let owner = current_module_id();
+    let hit = crate::plthook::register_by_dev_ino_owned(
+        d, i, &sym, new_fn as usize, old as usize, &owner,
+    );
     trace_api(&format!(
         "API pltHookRegister[v4] dev={d:#x} ino={i} sym={sym:?} -> {}",
         if hit { "已登记" } else { "未匹配到库（不崩，仅跳过）" }
@@ -536,7 +804,8 @@ extern "C" fn api_plt_register_legacy(
     let re = unsafe { cstr(regex) };
     let sym = unsafe { cstr(symbol) };
     trace_api(&format!("API pltHookRegister[v1-v3] regex={re:?} sym={sym:?}"));
-    crate::plthook::register(&re, &sym, new_fn as usize, old as usize);
+    let owner = current_module_id();
+    crate::plthook::register_owned(&re, &sym, new_fn as usize, old as usize, &owner);
 }
 
 unsafe fn cstr(p: *const c_char) -> String {
@@ -723,10 +992,18 @@ extern "C" fn api_set_option(ctx: *mut ModuleContext, opt: c_int) {
         // T5：按模块独立作用域聚合，同一模块重复调用不重复踩后端；
         // 其它模块的 context 各有自己的 force_unmount_requested，互不覆盖。
         if c.force_unmount_requested {
-            trace_api(&format!("API setOption({id}) 0 = FORCE_DENYLIST_UNMOUNT (已聚合，跳过重复请求)"));
+            trace_api(&format!("API setOption({id}) 0 = FORCE_DENYLIST_UNMOUNT (本模块已登记，跳过重复请求)"));
             return;
         }
         c.force_unmount_requested = true;
+        // v0.6.3：标准语义是进程级 option；多模块都调用时只触发一次后端请求，
+        // 各模块自己的 force_unmount_requested 仍独立保留，互不覆盖。
+        if FORCE_UNMOUNT_SENT.swap(true, Ordering::AcqRel) {
+            trace_api(&format!(
+                "API setOption({id}) 0 = FORCE_DENYLIST_UNMOUNT (进程级已转发，跳过重复请求)"
+            ));
+            return;
+        }
         let rc = crate::backend::backend()
             .request_force_unmount(c.process.uid as u32, c.process.pid);
         trace_api(&format!(
@@ -1677,4 +1954,145 @@ mod hook_jni_tests {
         assert!(b.force_unmount_requested);
     }
 
+
+    #[test]
+    fn jni_name_and_signature_validators_reject_malformed_input() {
+        assert!(jni_method_name_valid("foo"));
+        assert!(jni_method_name_valid("native_$init$1"));
+        assert!(!jni_method_name_valid(""));
+        assert!(!jni_method_name_valid("bad name"));
+        assert!(!jni_method_name_valid("a/b"));
+        for sig in [
+            "()V",
+            "(I)V",
+            "(ILjava/lang/String;[B)Ljava/lang/Object;",
+            "(Z[Ljava/lang/String;)J",
+            "(Landroid/os/Bundle;)V",
+            "(Ljava/lang/String;)V",
+            "()Ljava/lang/Void;",
+        ] {
+            assert!(jni_signature_valid(sig), "应接受合法签名 {sig}");
+        }
+        for sig in [
+            "",
+            "V",
+            "(V)V",
+            "()X",
+            "(Ljava/lang/String)V",
+            "(I)V extra",
+            "(I",
+            "(L;)V",
+            "()",
+            "()Ljava/lang/String",
+            "()I\n",
+        ] {
+            assert!(!jni_signature_valid(sig), "应拒绝非法签名 {sig:?}");
+        }
+    }
+
+    #[test]
+    fn hook_jni_invalid_signature_is_rejected_without_touching_table() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        FIND_CALLS.store(0, Ordering::SeqCst);
+        REGISTER_CALLS.store(0, Ordering::SeqCst);
+        CLEAR_CALLS.store(0, Ordering::SeqCst);
+        DELETE_CALLS.store(0, Ordering::SeqCst);
+        let (env, _table) = fake_env();
+        let class = CString::new("java/lang/String").unwrap();
+        let name = CString::new("foo").unwrap();
+        let sig = CString::new("(V)V").unwrap();
+        let mut methods = [jni_sys::JNINativeMethod {
+            name: name.as_ptr() as *mut c_char,
+            signature: sig.as_ptr() as *mut c_char,
+            fnPtr: 1 as *mut c_void,
+        }];
+        let mut env_ptr = env;
+        api_hook_jni(
+            &mut env_ptr as *mut _ as *mut c_void,
+            class.as_ptr(),
+            methods.as_mut_ptr() as *mut c_void,
+            1,
+        );
+        assert_eq!(FIND_CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(REGISTER_CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(CLEAR_CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(DELETE_CALLS.load(Ordering::SeqCst), 0);
+    }
+
+    unsafe extern "system" fn fake_register_fail(
+        _env: *mut jni_sys::JNIEnv, _clazz: jni_sys::jclass,
+        _methods: *const jni_sys::JNINativeMethod, _n: jint,
+    ) -> jint {
+        REGISTER_CALLS.fetch_add(1, Ordering::SeqCst);
+        -1
+    }
+
+    #[test]
+    fn hook_jni_register_failure_clears_exception_and_releases_local_ref() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        FIND_CALLS.store(0, Ordering::SeqCst);
+        REGISTER_CALLS.store(0, Ordering::SeqCst);
+        CLEAR_CALLS.store(0, Ordering::SeqCst);
+        DELETE_CALLS.store(0, Ordering::SeqCst);
+        let mut table = Box::new(MaybeUninit::<jni_sys::JNINativeInterface__1_6>::zeroed());
+        unsafe {
+            (*table.as_mut_ptr()).FindClass = fake_find;
+            (*table.as_mut_ptr()).RegisterNatives = fake_register_fail;
+            (*table.as_mut_ptr()).ExceptionClear = fake_clear;
+            (*table.as_mut_ptr()).DeleteLocalRef = fake_delete;
+        }
+        let env = table.as_ptr() as jni_sys::JNIEnv;
+        let class = CString::new("java/lang/String").unwrap();
+        let name = CString::new("foo").unwrap();
+        let sig = CString::new("()V").unwrap();
+        let mut methods = [jni_sys::JNINativeMethod {
+            name: name.as_ptr() as *mut c_char,
+            signature: sig.as_ptr() as *mut c_char,
+            fnPtr: 1 as *mut c_void,
+        }];
+        let mut env_ptr = env;
+        api_hook_jni(
+            &mut env_ptr as *mut _ as *mut c_void,
+            class.as_ptr(),
+            methods.as_mut_ptr() as *mut c_void,
+            1,
+        );
+        assert_eq!(FIND_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(REGISTER_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(CLEAR_CALLS.load(Ordering::SeqCst), 1, "失败后必须清理宿主 JNI 异常");
+        assert_eq!(DELETE_CALLS.load(Ordering::SeqCst), 1, "本地引用必须释放");
+    }
+
+    #[test]
+    fn hook_jni_bad_env_pointer_is_rejected_without_deref_crash() {
+        let class = CString::new("java/lang/String").unwrap();
+        api_hook_jni(
+            1 as *mut c_void,
+            class.as_ptr(),
+            1 as *mut c_void,
+            1,
+        );
+    }
+
+    #[test]
+    fn hook_jni_duplicate_is_tracked_for_idempotent_registration() {
+        let class = format!("com/example/Dup{}", std::process::id());
+        assert!(!remember_jni_hook(&class, "foo", "()V"));
+        assert!(remember_jni_hook(&class, "foo", "()V"));
+        assert!(!remember_jni_hook(&class, "bar", "()V"));
+        assert!(jni_hook_event_line("invalid_signature", "bad|sig\n")
+            .starts_with("compat_event|compat_degrade|jni_hook|invalid_signature|bad_sig_"));
+    }
+
+    #[test]
+    fn exempt_fd_registry_is_cleared_after_specialize_window() {
+        let mut ctx = test_ctx(-1);
+        let p = &mut *ctx as *mut ModuleContext;
+        assert!(try_exempt_fd(p, 21, 8));
+        assert!(try_exempt_fd(p, 22, 8));
+        assert_eq!(ctx.exempted_fds, vec![21, 22]);
+        assert_eq!(clear_ctx_exempted_fds(&mut ctx), 2);
+        assert!(ctx.exempted_fds.is_empty(), "specialize 收尾后必须清空登记表");
+        assert!(!try_exempt_fd(std::ptr::null_mut(), 21, 8), "窗口外调用必须拒绝");
+    }
 }

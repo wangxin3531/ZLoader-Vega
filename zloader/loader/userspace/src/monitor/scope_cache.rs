@@ -844,6 +844,13 @@ pub(crate) fn note_umount_success(count: usize) {
     }
 }
 
+/// v0.6.3：累计非标 debugfs 隔离卸载成功命中数（runtime_state 展示）。
+pub(crate) fn note_nonstd_debugfs_umount_hits(count: usize) {
+    if count > 0 {
+        NONSTD_DEBUGFS_UMOUNT_HITS.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
 /// v0.5.4：一次 attach→detach 的注入窗口耗时，单位微秒。
 pub(crate) fn note_inject_avg_us(elapsed_us: u64) {
     INJECT_TOTAL_US.fetch_add(elapsed_us, Ordering::Relaxed);

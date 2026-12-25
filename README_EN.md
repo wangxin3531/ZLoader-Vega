@@ -1,5 +1,7 @@
 # ZLoader-Vega
 
+[![License: MITNC (MIT + Not Claude)](https://img.shields.io/badge/License-MITNC%20%28MIT%20%2B%20Not%20Claude%29-blue.svg)](LICENSE)
+
 [简体中文](README.md) | English
 
 ZLoader-Vega is an **eBPF-based Zygote process injection and compatibility
@@ -134,6 +136,14 @@ cargo run --manifest-path zloader/Cargo.toml -p xbuild --offline -- pack --src-r
 
 The build requires the Android NDK, Rust nightly, and `bpf-linker`. SHA-256
 values for the module and source packages are listed in the Release notes.
+
+## License
+
+Original ZLoader-Vega code is licensed under the **MITNC (MIT + Not Claude)**
+license only. See the root [`LICENSE`](LICENSE) for the full terms. The
+`third_party/aya` directory is kept isolated as an independent third-party
+dependency under its own license and is not covered by the main project
+license.
 
 ## Acknowledgements
 

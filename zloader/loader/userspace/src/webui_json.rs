@@ -308,7 +308,7 @@ fn status_version(vd: &Path, st: &BTreeMap<String, String>) -> String {
 fn status_version_code(vd: &Path, st: &BTreeMap<String, String>) -> String {
     let pvc = prop_value(&module_prop_text(vd), "versionCode");
     if !pvc.is_empty() { return pvc; }
-    st.get("version_code").cloned().filter(|v| !v.is_empty()).unwrap_or_else(|| "601".to_string())
+    st.get("version_code").cloned().filter(|v| !v.is_empty()).unwrap_or_else(|| "603".to_string())
 }
 
 fn packages_list_path(vd: &Path) -> PathBuf {
@@ -508,7 +508,7 @@ fn action_status(vd: &Path) -> String {
     let missed_json = json_str_array(&missed);
     let ver = status_version(vd, &st);
     let vcode = status_version_code(vd, &st);
-    let vcode_num: i64 = vcode.parse().unwrap_or(602);
+    let vcode_num: i64 = vcode.parse().unwrap_or(603);
     let dv = debug_visible(vd);
     let gu = global_umount_mode(vd, &st);
     let uback = umount_backend_from_dir(vd);
@@ -546,6 +546,36 @@ fn action_status(vd: &Path) -> String {
     );
     let zblacklist = read_zygote_blacklist_file(vd);
     let zblacklist_json = json_str_array(&zblacklist);
+    // v0.6.3-119：诊断字段直接消费 module_status.state（模块状态 + 结构化降级事件）
+    // 与 runtime_state 的非标 debugfs 命中计数；self-audit 与 WebUI 共享同一数据源。
+    let module_status_text = fs::read_to_string(vd.join("module_status.state")).unwrap_or_default();
+    let (modules_loaded, modules_skipped) = crate::self_audit::parse_module_load_summary(&module_status_text);
+    let modules_skipped_json = {
+        let rows: Vec<String> = modules_skipped
+            .iter()
+            .map(|(id, reason)| format!("{{\"id\":{},\"reason\":{}}}", jstr(id), jstr(reason)))
+            .collect();
+        format!("[{}]", rows.join(","))
+    };
+    let compat_events_json = {
+        let events = crate::self_audit::parse_status_events(&module_status_text);
+        let rows: Vec<String> = events
+            .iter()
+            .map(|ev| {
+                format!(
+                    "{{\"kind\":{},\"id\":{},\"reason\":{},\"detail\":{}}}",
+                    jstr(&ev.kind), jstr(&ev.id), jstr(&ev.reason), jstr(&ev.detail)
+                )
+            })
+            .collect();
+        format!("[{}]", rows.join(","))
+    };
+    let nonstd_enabled = st
+        .get("nonstd_debugfs_umount_enabled")
+        .map(|v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    let nonstd_enabled_json = if nonstd_enabled { "true" } else { "false" };
+    let nonstd_hits = num_or(&st, "nonstd_debugfs_umount_hits", 0);
     let debug_runtime_json = if dv {
         format!(
             ",\"debug\":{{\"loaderInfo\":{},\"engineInfo\":{},\"rssKb\":{rss_kb},\"p50Us\":{p50},\"p95Us\":{p95},\"avgUs\":{iavg},\"samples\":{isamp},\"crashCount\":{crash},\"quarantinedCount\":{qcnt},\"skipCount\":{skip_total},\"missedEarlyBoot\":{missed_json},\"umountTelemetry\":{{\"mode\":{gu_json},\"checked\":{umchk},\"ok\":{umok},\"avgUs\":{umavg},\"worker\":{umworker_json},\"scopeCount\":{umscope},\"excludeCount\":{umexcl}}}}}",
@@ -558,12 +588,12 @@ fn action_status(vd: &Path) -> String {
         "{{\
 \"ok\":true,\
 \"meta\":{{\"moduleName\":\"z-loader\",\"project\":\"ZLoader-Vega\",\"version\":{ver_json},\"versionCode\":{vcode_num},\"ksuProtocol\":{ksu_protocol_json},\"author\":\"wangxin3531 / Mufanc\",\"qqGroup\":\"1136233660\"}},\
-\"runtime\":{{\"running\":{running},\"daemonDir\":{daemon_dir_json},\"daemonPid\":{pid},\"daemonProcName\":{proc_json},\"processName\":{proc_json},\"lifecycle\":{lifecycle_json},\"ksuProtocol\":{ksu_protocol_json},\"circuitOpen\":{circuit},\"counts\":{{\"core\":{core},\"media\":{media},\"app\":{app},\"modules\":{modules_n}}}{debug_runtime_json}}},\
+\"runtime\":{{\"running\":{running},\"daemonDir\":{daemon_dir_json},\"daemonPid\":{pid},\"daemonProcName\":{proc_json},\"processName\":{proc_json},\"lifecycle\":{lifecycle_json},\"ksuProtocol\":{ksu_protocol_json},\"circuitOpen\":{circuit},\"counts\":{{\"core\":{core},\"media\":{media},\"app\":{app},\"modules\":{modules_n}}},\"nonstdDebugfsUmountEnabled\":{nonstd_enabled_json},\"nonstdDebugfsUmountHits\":{nonstd_hits},\"modulesLoaded\":{modules_loaded},\"modulesSkipped\":{modules_skipped_json},\"compatEvents\":{compat_events_json}{debug_runtime_json}}},\
 \"modules\":{modules_json},\
 \"apps\":{apps_json},\
 \"globalUmount\":{{\"mode\":{gu_json}}},\
 \"debugVisible\":{dv_json},\
-\"version\":{ver_json},\"versionCode\":{vcode_num},\"ksuProtocol\":{ksu_protocol_json},\"umountBackend\":{uback_json},\"umount_backend\":{uback_json},\"mode\":{mode_json},\"loader_mode\":{loader_json},\"origin\":{origin_json},\"pid\":{pid},\"rss_kb\":{rss_kb},\"btf\":{btf},\"page_size\":{ps},\"circuit_open\":{circuit},\"crash_count\":{crash},\"quarantined_count\":{qcnt},\"native_skip\":{native_skip},\"uid1000_skip\":{uid1000_skip},\"scope_count\":{scope_count},\"umount_mode\":{umode_json},\"umount_scope\":{umscope},\"umount_exclude_scope\":{umexcl},\"umountScopeEntries\":{umscope_entries_json},\"umount_checked\":{umchk},\"umount_ok\":{umok},\"umount_worker\":{umworker_json},\"umount_avg_us\":{umavg},\"inject_avg_us\":{iavg},\"inject_samples\":{isamp},\"inject_p50_us\":{p50},\"inject_p95_us\":{p95},\"inject_p99_us\":{p99},\"webui_json_us\":{webui_json_us},\"last_error\":{last_err_json},\"lifecycle\":{lifecycle_json},\"reload_count\":{reload},\"nested_zygote_skipped\":{nested},\"zygoteBlacklist\":{zblacklist_json},\"engineMode\":{eng_json},\"debugVisibleFlag\":{dv_json},\"flags\":{flags_json},\"zones\":{{\"core\":{core},\"media\":{media},\"app\":{app}}},\"updated_at\":{updated}}}",
+\"version\":{ver_json},\"versionCode\":{vcode_num},\"ksuProtocol\":{ksu_protocol_json},\"umountBackend\":{uback_json},\"umount_backend\":{uback_json},\"mode\":{mode_json},\"loader_mode\":{loader_json},\"origin\":{origin_json},\"pid\":{pid},\"rss_kb\":{rss_kb},\"btf\":{btf},\"page_size\":{ps},\"circuit_open\":{circuit},\"crash_count\":{crash},\"quarantined_count\":{qcnt},\"native_skip\":{native_skip},\"uid1000_skip\":{uid1000_skip},\"scope_count\":{scope_count},\"umount_mode\":{umode_json},\"umount_scope\":{umscope},\"umount_exclude_scope\":{umexcl},\"umountScopeEntries\":{umscope_entries_json},\"umount_checked\":{umchk},\"umount_ok\":{umok},\"umount_worker\":{umworker_json},\"umount_avg_us\":{umavg},\"inject_avg_us\":{iavg},\"inject_samples\":{isamp},\"inject_p50_us\":{p50},\"inject_p95_us\":{p95},\"inject_p99_us\":{p99},\"webui_json_us\":{webui_json_us},\"last_error\":{last_err_json},\"lifecycle\":{lifecycle_json},\"reload_count\":{reload},\"nested_zygote_skipped\":{nested},\"zygoteBlacklist\":{zblacklist_json},\"engineMode\":{eng_json},\"debugVisibleFlag\":{dv_json},\"flags\":{flags_json},\"zones\":{{\"core\":{core},\"media\":{media},\"app\":{app}}},\"nonstd_debugfs_umount_enabled\":{nonstd_enabled_json},\"nonstd_debugfs_umount_hits\":{nonstd_hits},\"modules_loaded\":{modules_loaded},\"modules_skipped\":{modules_skipped_json},\"compat_events\":{compat_events_json},\"updated_at\":{updated}}}",
         ver_json = jstr(&ver),
         vcode_num = vcode_num,
         daemon_dir_json = daemon_dir_json,
@@ -1416,7 +1446,7 @@ mod tests {
     fn status_prefers_ksu_protocol_state_over_runtime_state() {
         let vd = tmpdir("ksustat");
         fs::create_dir_all(&vd).unwrap();
-        fs::write(vd.join("runtime_state"), "version=v0.6.2-114\nksu_protocol=unknown\n").unwrap();
+        fs::write(vd.join("runtime_state"), "version=v0.6.3-119-abcde-debug\nksu_protocol=unknown\n").unwrap();
         assert!(action_status(&vd).contains("\"ksuProtocol\":\"unknown\""));
         fs::write(vd.join("ksu_protocol.state"), "protocol=unavailable\n").unwrap();
         assert!(action_status(&vd).contains("\"ksuProtocol\":\"unavailable\""));

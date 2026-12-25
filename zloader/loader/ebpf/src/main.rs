@@ -571,6 +571,25 @@ fn handle_setresgid_hit<C: EbpfContext>(ctx: &C) -> u32 {
     // Android isolated_app (99000..99999) 与 app_zygote/webview_zygote (90000..98999)
     // 处于受限域，不参与注入；webview_zygote 自身在 AID 1053 下，也必须放行。
     if is_isolated_app(gid as u32) || (gid as u32) % 100_000 == AID_WEBVIEW_ZYGOTE {
+        // v0.6.3：Global 卸载模式下，isolated_app / app_zygote 不注入，但仍派发
+        // RequireUmount 事件，由用户态只清理其私有 namespace 的 /dev/** debugfs。
+        let allow_flags = unsafe { ZYGOTE_PID.get(&ALLOW_ALL_KEY).copied().unwrap_or(0) };
+        if is_isolated_app(gid as u32)
+            && (gid as u32) % 100_000 != AID_WEBVIEW_ZYGOTE
+            && allow_flags & VAL_UMOUNT_ALL != 0
+        {
+            mark_child(pid, ProcessState::Injected as u32, now_ms());
+            stop_current();
+            if !emit(ctx, EbpfEvent::RequireUmount(pid, gid)) {
+                if IS_DEBUG {
+                    error!(ctx, "failed to require isolated debugfs umount");
+                }
+                resume_current();
+            }
+            telem_add(TELEM_TP_SKIP_NESTED, 1);
+            record_probe(probe_start);
+            return 0;
+        }
         telem_add(TELEM_TP_SKIP_NESTED, 1);
         record_probe(probe_start);
         return 0;

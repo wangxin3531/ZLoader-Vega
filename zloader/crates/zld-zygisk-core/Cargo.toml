@@ -3,7 +3,7 @@ name = "zld-zygisk-core"
 version = "0.2.0"
 edition = "2021"
 description = "ZLoader-Vega / XLoader M4 公共纯 Rust Zygisk 兼容层（v0.2 合同）"
-license = "GPL-3.0-only"
+license-file = "../../../LICENSE"
 
 [lib]
 crate-type = ["rlib"]

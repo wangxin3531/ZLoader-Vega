@@ -156,6 +156,8 @@ static UMOUNT_SCOPE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static UMOUNT_EXCLUDE_SCOPE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static UMOUNT_OK_COUNT: AtomicUsize = AtomicUsize::new(0);
 static UMOUNT_CHECKED_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// v0.6.3：动态非标 `/dev/**` debugfs 隔离卸载累计命中次数。
+static NONSTD_DEBUGFS_UMOUNT_HITS: AtomicUsize = AtomicUsize::new(0);
 /// v0.5.3：零锁零堆分配的卸载耗时累计。平均值由 total/count 现算，
 /// 不新增独立浮点/格式化缓冲区，也不新增任何磁盘统计文件。
 static UMOUNT_TOTAL_US: AtomicU64 = AtomicU64::new(0);
@@ -397,6 +399,16 @@ fn refresh_umount_mode() -> UmountMode {
     mode
 }
 
+/// v0.6.3：特殊派生进程（app_zygote / isolated_app）与非豁免普通 App 的
+/// 非标 debugfs 清理判定：普通 UID 沿用 `should_umount_uid`（尊重 Off/Custom/
+/// Global 与 umount_exclude.list），isolated/app_zygote 只在 Global 模式清理。
+pub(crate) fn should_cleanup_nonstd_debugfs_uid(uid: i32) -> bool {
+    if common::zygote::is_isolated_app(uid as u32) {
+        return current_umount_mode() == UmountMode::Global;
+    }
+    should_umount_uid(uid)
+}
+
 /// 双路径统一判定：eBPF RequireUmount 与注入后卸载都必须走这里，
 /// 避免「全局卸载 + 已注入 App」在 loader 侧漏执行或漏计数。
 pub(crate) fn should_umount_uid(uid: i32) -> bool {
@@ -556,7 +568,7 @@ pub(crate) fn note_inject_latency(delta_ms: u64) {
 }
 
 /// 原子更新 runtime_state：临时文件写入 + rename，不做破坏性清理。
-fn runtime_version_label() -> String {
+pub(crate) fn runtime_version_label() -> String {
     let mut cands = Vec::new();
     if let Ok(m) = std::env::var("ZLOADER_MODDIR") {
         if !m.trim().is_empty() {
@@ -592,13 +604,14 @@ fn runtime_state_body(
 ) -> String {
     let runtime_ver = runtime_version_label();
     let ksu_protocol = ksu_protocol_label();
+    let nonstd_debugfs_umount_hits = NONSTD_DEBUGFS_UMOUNT_HITS.load(Ordering::Relaxed);
     // Debug 版保留微秒级六段分段计时；普通版不输出逐段遥测行，避免冗余。
     #[cfg(feature = "zld-debug")]
     let seg_line = format!("{}\n", crate::monitor::inject_seg_line());
     #[cfg(not(feature = "zld-debug"))]
     let seg_line = String::new();
     format!(
-        "version={runtime_ver}\nmode={mode}\nksu_protocol={ksu_protocol}\nloader_mode={loader_mode}\nbtf={}\npage_size={}\ncircuit_open={}\nscope_count={scope_count}\nzn_modules={zn_modules}\n{}crash_count={crash_count}\nlifecycle={lifecycle}\nnested_zygote_skipped={nested_zygote_skipped}\nreload_count={reload_count}\numount_mode={umount_mode}\numount_scope={umount_scope}\numount_exclude_scope={umount_exclude_scope}\numount_checked={umount_checked}\numount_ok={umount_ok}\numount_worker={umount_worker}\numount_avg_us={umount_avg_us}\ninject_avg_us={inject_avg_us}\ninject_samples={inject_samples}\ninject_p50_us={inject_p50_us}\ninject_p95_us={inject_p95_us}\ninject_p99_us={inject_p99_us}\nquarantined_count={quarantined}\n{}uid1000_skip={}\norigin={origin}\nnative_skip={native_skip}\ndaemon_pid={}\npid_hide={}\nupdated_at={}\n",
+        "version={runtime_ver}\nmode={mode}\nksu_protocol={ksu_protocol}\nloader_mode={loader_mode}\nbtf={}\npage_size={}\ncircuit_open={}\nscope_count={scope_count}\nzn_modules={zn_modules}\n{}crash_count={crash_count}\nlifecycle={lifecycle}\nnested_zygote_skipped={nested_zygote_skipped}\nreload_count={reload_count}\numount_mode={umount_mode}\numount_scope={umount_scope}\numount_exclude_scope={umount_exclude_scope}\numount_checked={umount_checked}\numount_ok={umount_ok}\nnonstd_debugfs_umount_hits={nonstd_debugfs_umount_hits}\numount_worker={umount_worker}\numount_avg_us={umount_avg_us}\ninject_avg_us={inject_avg_us}\ninject_samples={inject_samples}\ninject_p50_us={inject_p50_us}\ninject_p95_us={inject_p95_us}\ninject_p99_us={inject_p99_us}\nquarantined_count={quarantined}\n{}uid1000_skip={}\norigin={origin}\nnative_skip={native_skip}\ndaemon_pid={}\npid_hide={}\nupdated_at={}\n",
         if btf { 1 } else { 0 }, runtime_page_size(), if circuit { 1 } else { 0 }, telem_line(),
         seg_line, crate::monitor::uid1000_skip_count(),
         std::process::id(), crate::pid_hide::status_label(), unix_epoch()

@@ -1,5 +1,7 @@
 # ZLoader-Vega
 
+[![License: MITNC (MIT + Not Claude)](https://img.shields.io/badge/License-MITNC%20%28MIT%20%2B%20Not%20Claude%29-blue.svg)](LICENSE)
+
 简体中文 | [English](README_EN.md)
 
 ZLoader-Vega 是一套基于 **eBPF 的 Zygote 进程注入与兼容框架**。它通过
@@ -115,6 +117,12 @@ cargo run --manifest-path zloader/Cargo.toml -p xbuild --offline -- pack --src-r
 
 构建需要 Android NDK、Rust nightly 与 `bpf-linker`；模块包与源码包的
 SHA-256 随 Release 说明一并提供。
+
+## 协议
+
+本项目自研核心采用 **MITNC (MIT + Not Claude)** 单一协议，完整条款见根目录
+[`LICENSE`](LICENSE)。`third_party/aya` 目录保持原样隔离，作为独立第三方依赖
+适用其自身的许可，不纳入本项目主协议。
 
 ## 致谢
 

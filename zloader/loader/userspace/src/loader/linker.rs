@@ -52,6 +52,13 @@ fn system_linker_enabled() -> bool {
 fn remote_dlopen(wrapper: &mut TraceeWrapper, bridge: &str) -> Result<()> {
     debug!("remote dlopen: {bridge}");
 
+    // v0.6.3-119：linker 布局采用「特征定位 → 标准路径回退 → 安全降级」；
+    // compat::begin 已在启动期把非特征布局写入 linker_layout_fallback 事件，
+    // 这里只记录策略以便注入日志追溯，不阻断标准/回退加载链。
+    if let Some(detail) = crate::compat::linker_layout_degrade_detail() {
+        debug!("[{}] linker layout degraded: {detail}", wrapper.pid());
+    }
+
     // v0.2.6：默认私有 ELF loader；仅 use_system_linker.flag / 环境变量可回退。
     // 私有装载失败仍回退标准 linker，绝不能把一个实验性 loader 变成启动阻断器。
     if use_elf_loader_enabled() {
@@ -562,6 +569,120 @@ fn extract_trace_signal(line: &str) -> Option<String> {
     None
 }
 
+/// v0.6.3-119：module_status.state 中结构化事件行的上限。
+const MAX_STATUS_EVENTS: usize = 32;
+
+/// module_status.state 的统一写锁（模块条目录入与兼容层降级事件追加共用）。
+static MODULE_STATUS_LOCK: Mutex<()> = Mutex::new(());
+
+/// 清理事件字段：禁止破坏 `|` 分隔符与换行注入，并限制长度。
+fn sanitize_event_field(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '|' | '\n' | '\r' | '\0' => ' ',
+            c => c,
+        })
+        .collect();
+    cleaned.trim().chars().take(max_chars).collect()
+}
+
+/// 统一事件行：`@event|<kind>|<id>|<reason>|<detail>`。
+fn normalize_status_event(kind: &str, id: &str, reason: &str, detail: &str) -> String {
+    format!(
+        "@event|{}|{}|{}|{}",
+        sanitize_event_field(kind, 24),
+        sanitize_event_field(id, 48),
+        sanitize_event_field(reason, 32),
+        sanitize_event_field(detail, 120)
+    )
+}
+
+/// 解析目标进程 trace 中的结构化事件：`compat_event|<kind>|<id>|<reason>|<detail>`。
+fn parse_trace_compat_event(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let pos = trimmed.find("compat_event|")?;
+    let rest = &trimmed[pos + "compat_event|".len()..];
+    let mut parts = rest.splitn(4, '|');
+    let kind = parts.next()?.trim();
+    let id = parts.next()?.trim();
+    let reason = parts.next()?.trim();
+    let detail = parts.next().unwrap_or("").trim();
+    if kind.is_empty() || reason.is_empty() {
+        return None;
+    }
+    Some(normalize_status_event(kind, id, reason, detail))
+}
+
+/// 从既有 state 中捞出合法的 `@event|` 行，保序去重并保留最新 MAX_STATUS_EVENTS 条。
+fn collect_status_event_lines(old: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in old.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("@event|") else { continue };
+        let mut parts = rest.splitn(4, '|');
+        let (Some(kind), Some(id), Some(reason)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let detail = parts.next().unwrap_or("");
+        if kind.trim().is_empty() || reason.trim().is_empty() {
+            continue;
+        }
+        let normalized = normalize_status_event(kind, id, reason, detail);
+        if !out.iter().any(|x| x == &normalized) {
+            out.push(normalized);
+        }
+    }
+    if out.len() > MAX_STATUS_EVENTS {
+        out.drain(0..out.len() - MAX_STATUS_EVENTS);
+    }
+    out
+}
+
+fn push_status_event(events: &mut Vec<String>, event: String) {
+    if !events.iter().any(|x| x == &event) {
+        events.push(event);
+    }
+    if events.len() > MAX_STATUS_EVENTS {
+        events.drain(0..events.len() - MAX_STATUS_EVENTS);
+    }
+}
+
+/// v0.6.3-119：供 compat / linker / boot 等兼容层记录结构化降级事件。
+/// 与模块状态共用原子替换与锁，事件追加不会吞掉已有模块状态。
+pub(crate) fn append_module_status_event(kind: &str, id: &str, reason: &str, detail: &str) {
+    let event = normalize_status_event(kind, id, reason, detail);
+    if event.ends_with("||") {
+        return;
+    }
+    let _guard = MODULE_STATUS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = format!("{}/module_status.state", crate::monitor::state_dir());
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut events = collect_status_event_lines(&old);
+    push_status_event(&mut events, event);
+    let mut lines: Vec<String> = old
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with("@event|")
+        })
+        .map(|l| l.to_string())
+        .collect();
+    lines.extend(events);
+    if lines.is_empty() {
+        return;
+    }
+    let mut body = lines.join("\n");
+    body.push('\n');
+    if let Some(dir) = std::path::Path::new(&path).parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = format!("{path}.tmp");
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
 fn merge_module_status(old: &str, text: &str, primary_framework: &str, hit: Option<&str>) -> Option<String> {
     use std::collections::BTreeMap;
 
@@ -578,10 +699,14 @@ fn merge_module_status(old: &str, text: &str, primary_framework: &str, hit: Opti
 
     let mut map: BTreeMap<String, Entry> = BTreeMap::new();
     let old_was_nonempty = !old.trim().is_empty();
+    let mut events = collect_status_event_lines(old);
 
     // 只接受完整的 ok/fail 记录。旧版 `fail|` 的空原因记录属于脏数据，
     // 必须在合并阶段丢弃，否则升级后 WebUI 会继续显示 Unknown。
     for line in old.lines() {
+        if line.trim_start().starts_with("@event|") {
+            continue;
+        }
         let mut it = line.splitn(4, '|');
         let (Some(id), Some(state), Some(detail)) = (it.next(), it.next(), it.next()) else {
             continue;
@@ -626,6 +751,9 @@ fn merge_module_status(old: &str, text: &str, primary_framework: &str, hit: Opti
     }
 
     for line in text.lines() {
+        if let Some(event) = parse_trace_compat_event(line) {
+            push_status_event(&mut events, event);
+        }
         let Some(start) = line.find("mod[") else { continue };
         let rest = &line[start + 4..];
         let Some(end) = rest.find("]:") else { continue };
@@ -672,7 +800,7 @@ fn merge_module_status(old: &str, text: &str, primary_framework: &str, hit: Opti
         // 其他所有 mod[...]: 跟踪行一律不创建、不修改条目。
     }
 
-    if map.is_empty() {
+    if map.is_empty() && events.is_empty() {
         // 旧文件里可能只有历史 `fail|` 脏行。返回空串表示需要原子清空；
         // 旧文件本来就不存在/为空时返回 None，完全不做磁盘 I/O。
         return if old_was_nonempty { Some(String::new()) } else { None };
@@ -691,14 +819,15 @@ fn merge_module_status(old: &str, text: &str, primary_framework: &str, hit: Opti
             body.push_str(&format!("{id}|fail|{}{hits}\n", entry.reason));
         }
     }
+    for event in &events {
+        body.push_str(event);
+        body.push('\n');
+    }
     Some(body)
 }
 
 fn update_module_status(text: &str, pid: i32, pkg: Option<&str>, is_server: bool) {
-    use std::sync::Mutex;
-
-    static STATUS_LOCK: Mutex<()> = Mutex::new(());
-    let _guard = STATUS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = MODULE_STATUS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let primary_framework = active_primary_framework_id().unwrap_or_else(|| "vector_zd".to_string());
 
     let path = format!("{}/module_status.state", crate::monitor::state_dir());

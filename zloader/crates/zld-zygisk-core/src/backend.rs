@@ -212,8 +212,23 @@ pub trait RuntimeBackend: Send + Sync {
     }
 
     /// Zygisk `getFlags()` 的真实来源（root 授权 / DenyList）。
-    fn process_flags(&self, _ctx: &ProcessContext) -> u32 {
-        0
+    ///
+    /// v0.6.3：`PROCESS_GRANTED_ROOT` 仅在进程真实 uid==0 时置位；
+    /// `PROCESS_ON_DENYLIST` 来自共享策略页的真实 umount/denylist 作用域，
+    /// 不再恒返回 0，也绝不用“是否在注入作用域”冒充。
+    fn process_flags(&self, ctx: &ProcessContext) -> u32 {
+        let mut flags = 0u32;
+        if ctx.uid == 0 {
+            flags |= PROCESS_GRANTED_ROOT;
+        }
+        if ctx.uid != 0 {
+            let policy = self.global_policy_v2();
+            let name = ctx.process_name.as_deref().unwrap_or("");
+            if common::memfd::policy_should_denylist(&policy, name, name, ctx.uid) {
+                flags |= PROCESS_ON_DENYLIST;
+            }
+        }
+        flags
     }
 
     /// `zn_modules.list` 的正文（Zygisk Next 模块清单，核心只解析不拼路径）。
@@ -396,7 +411,12 @@ mod tests {
             elf_memfd: -1,
             module_dir_fd: -1,
         }), -1);
-        assert_eq!(b.process_flags(&ctx), 0);
+        // v0.6.3：真实 uid=0 才置 PROCESS_GRANTED_ROOT；普通 uid 且无 denylist 作用域为 0。
+        assert_eq!(b.process_flags(&ctx), PROCESS_GRANTED_ROOT);
+        let mut app = ctx.clone();
+        app.uid = 10123;
+        app.process_name = Some("com.example.app".into());
+        assert_eq!(b.process_flags(&app), 0);
         assert!(b.zn_module_list().is_none());
     }
 

@@ -51,6 +51,29 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
         if nested || child_zygote {
             crate::monitor::note_nested_zygote_skip();
         }
+        // v0.6.3：app_zygote / isolated_app 不注入但仍需清理 Scene 等泄漏到其
+        // 私有 mount namespace 的非标 /dev/** debugfs 挂载点（只做 debugfs，
+        // 不触碰普通模块卸载；共享 namespace 护栏拒绝时自动跳过）。
+        if crate::monitor::should_cleanup_nonstd_debugfs_uid(uid as i32) {
+        match crate::umount::umount_nonstd_debugfs_for_process(pid, uid) {
+            Ok(report) => {
+                let hits = report.nonstd_debugfs_hits;
+                if hits > 0 {
+                    crate::monitor::note_nonstd_debugfs_umount_hits(hits);
+                    crate::monitor::publish_runtime_state_for_umount();
+                }
+                tlog(format!(
+                    "[{pid}] nonstd debugfs cleanup (nested/child_zygote/isolated): uid={uid} outcome={:?} hits={hits}",
+                    report.outcome
+                ));
+            }
+            Err(err) => {
+                tlog(format!(
+                    "[{pid}] nonstd debugfs cleanup (nested/child_zygote/isolated) failed: uid={uid} {err:#}"
+                ));
+            }
+        }
+        }
         if let Err(err) = kill(Pid::from_raw(pid), Signal::SIGCONT) {
             tlog(format!("[{pid}] skip nested/child_zygote/isolated: SIGCONT failed: {err}"));
         }

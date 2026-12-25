@@ -5,7 +5,7 @@
 //! 绝不直接切 namespace。
 
 use std::collections::HashSet;
-use std::ffi::c_char;
+use std::ffi::{c_char, CString};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -21,7 +21,7 @@ const UMOUNT_TIMEOUT: Duration = Duration::from_millis(500);
 const UMOUNT_WORKER_FLAG: &str = "--umount-worker";
 const UMOUNT_WORKER_MAGIC: u32 = 0x5A4D_5531; // "ZMU1"
 const UMOUNT_WORKER_REQUEST_BYTES: usize = 8 + 4 * 16;
-const UMOUNT_WORKER_REPLY_BYTES: usize = 16;
+const UMOUNT_WORKER_REPLY_BYTES: usize = 20;
 const UMOUNT_WORKER_MAX_BASELINES: usize = 4;
 const UMOUNT_WORKER_SHUTDOWN_GRACE: Duration = Duration::from_millis(80);
 const UMOUNT_WORKER_ORIG_NS_FAILED: i32 = 2;
@@ -133,11 +133,18 @@ pub struct UmountReport {
     pub outcome: UmountOutcome,
     pub elapsed_us: u64,
     pub worker: UmountWorkerMode,
+    /// v0.6.3：本次隔离命名空间中动态卸载的非标 `/dev/**` debugfs 挂载点成功数。
+    pub nonstd_debugfs_hits: usize,
 }
 
 impl UmountReport {
-    fn new(outcome: UmountOutcome, elapsed_us: u64, worker: UmountWorkerMode) -> Self {
-        Self { outcome, elapsed_us, worker }
+    fn new(
+        outcome: UmountOutcome,
+        elapsed_us: u64,
+        worker: UmountWorkerMode,
+        nonstd_debugfs_hits: usize,
+    ) -> Self {
+        Self { outcome, elapsed_us, worker, nonstd_debugfs_hits }
     }
 }
 
@@ -354,6 +361,281 @@ pub fn select_safe_umount_targets(mountinfo: &str) -> Vec<String> {
     });
     selected.dedup();
     selected
+}
+
+/// v0.6.3：动态筛选非标 `/dev/**` debugfs 挂载点（Scene 等 Root 应用会在全局
+/// 命名空间的 `/dev/<random>/<random>` 下挂载 debugfs，泄漏给普通 App 与隔离进程）。
+///
+/// 只接受同时满足 `fstype == "debugfs"` 且 `mount_point` 以 `/dev/` 开头的条目，
+/// 因此天然避开标准 `/sys/kernel/debug`，也不会触碰 `/dev` 本身或 `/dev/block` 等。
+/// 返回顺序为 mountinfo 逆序（后挂载的子挂载点先卸载，避免嵌套挂载冲突）。
+/// 本函数只做纯解析，真正 `umount2(MNT_DETACH)` 必须在已经进入目标进程私有
+/// mount namespace 的 helper 子进程里执行，严禁在全局命名空间调用。
+pub fn select_nonstd_debugfs_targets(mountinfo: &str) -> Vec<String> {
+    let mut targets: Vec<String> = Vec::new();
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let fs_type = right.split_whitespace().next().unwrap_or("");
+        if fs_type != "debugfs" {
+            continue;
+        }
+        let Some(mp_raw) = left.split_whitespace().nth(4) else {
+            continue;
+        };
+        let mount_point = decode_mountinfo_escapes(mp_raw);
+        if !mount_point.starts_with("/dev/") || mount_point == "/dev/" || mount_point.contains('\0') {
+            continue;
+        }
+        targets.push(mount_point);
+    }
+    let mut seen = HashSet::new();
+    targets.retain(|mp| seen.insert(mp.clone()));
+    targets.reverse();
+    targets
+}
+
+/// v0.6.3-119：解析 mountinfo 行的 shared:<N> 传播组编号（可选字段区）。
+fn mountinfo_shared_id(left: &str) -> Option<u64> {
+    left.split_whitespace()
+        .skip(6)
+        .find_map(|field| field.strip_prefix("shared:"))
+        .and_then(|value| value.parse::<u64>().ok())
+}
+
+/// v0.6.3-119：筛选携带 `shared:<N>` 传播组的非标 `/dev/**` debugfs 挂载点。
+///
+/// 自动 MS_PRIVATE 隔离只处理仍挂在某共享传播组里的目标；已私有化（无
+/// `shared:` 标记）的挂载点天然跳过，保证幂等且不反复调用 mount。
+pub fn select_shared_nonstd_debugfs_targets(mountinfo: &str) -> Vec<String> {
+    let mut targets: Vec<String> = Vec::new();
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let fs_type = right.split_whitespace().next().unwrap_or("");
+        if fs_type != "debugfs" || mountinfo_shared_id(left).is_none() {
+            continue;
+        }
+        let Some(mp_raw) = left.split_whitespace().nth(4) else {
+            continue;
+        };
+        let mount_point = decode_mountinfo_escapes(mp_raw);
+        if !mount_point.starts_with("/dev/") || mount_point == "/dev/" || mount_point.contains('\0') {
+            continue;
+        }
+        if !targets.contains(&mount_point) {
+            targets.push(mount_point);
+        }
+    }
+    targets.reverse();
+    targets
+}
+
+/// v0.6.3-119：检测被夹在系统后段挂载中间的 debugfs 传播组空洞。
+///
+/// 解析 `/proc/1/mountinfo` 所有 `shared:<N>` 的最大编号；若存在携带
+/// `shared:<N>` 的非标 `/dev/**` debugfs 且 `N < max`，返回 `(N, max)`。
+/// 已私有化（无 shared 标记）或组号位于末尾（`N == max`）时返回 `None`。
+pub fn detect_nonstd_debugfs_peer_gap(mountinfo: &str) -> Option<(u64, u64)> {
+    let mut max_shared = 0u64;
+    let mut debugfs_shared: Vec<u64> = Vec::new();
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let Some(shared) = mountinfo_shared_id(left) else {
+            continue;
+        };
+        if shared > max_shared {
+            max_shared = shared;
+        }
+        let fs_type = right.split_whitespace().next().unwrap_or("");
+        if fs_type != "debugfs" {
+            continue;
+        }
+        let Some(mp_raw) = left.split_whitespace().nth(4) else {
+            continue;
+        };
+        let mount_point = decode_mountinfo_escapes(mp_raw);
+        if mount_point.starts_with("/dev/") && mount_point != "/dev/" && !mount_point.contains('\0') {
+            debugfs_shared.push(shared);
+        }
+    }
+    if max_shared == 0 {
+        return None;
+    }
+    debugfs_shared
+        .into_iter()
+        .find(|id| *id < max_shared)
+        .map(|id| (id, max_shared))
+}
+
+/// v0.6.3-119：把检测到的 peer group 空洞写入 module_status.state。
+/// 返回 `(id, max)` 便于 compat 诊断与 self-audit 共用。
+pub fn report_debugfs_peer_gap(mountinfo: &str) -> Option<(u64, u64)> {
+    let gap = detect_nonstd_debugfs_peer_gap(mountinfo)?;
+    crate::loader::append_module_status_event(
+        "compat_degrade",
+        "debugfs",
+        "peer_group_mid",
+        &format!("id={},max={}", gap.0, gap.1),
+    );
+    Some(gap)
+}
+
+/// 在目标 mount namespace 中对共享 debugfs 挂载点执行纯 libc `mount(MS_PRIVATE)`。
+/// 仅改变传播属性，不卸载挂载点；子进程只做异步信号安全系统调用，父进程回收。
+fn mount_private_in_namespace(ns_path: &str, targets: &[String]) -> usize {
+    let Ok(c_ns) = CString::new(ns_path) else { return 0 };
+    let c_targets: Vec<CString> = targets
+        .iter()
+        .filter_map(|t| CString::new(t.as_str()).ok())
+        .collect();
+    if c_targets.is_empty() {
+        return 0;
+    }
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return 0;
+    }
+    if pid == 0 {
+        let fd = unsafe { libc::open(c_ns.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            unsafe { libc::_exit(0) };
+        }
+        let entered = unsafe { libc::setns(fd, libc::CLONE_NEWNS) } == 0;
+        unsafe { libc::close(fd) };
+        if !entered {
+            unsafe { libc::_exit(0) };
+        }
+        let mut successes = 0usize;
+        for t in &c_targets {
+            if unsafe {
+                libc::mount(
+                    std::ptr::null::<c_char>(),
+                    t.as_ptr(),
+                    std::ptr::null::<c_char>(),
+                    libc::MS_PRIVATE,
+                    std::ptr::null::<libc::c_void>(),
+                )
+            } == 0
+            {
+                successes += 1;
+            }
+        }
+        let code = if successes == 0 { 1 } else { (successes.min(254) + 1) as i32 };
+        unsafe { libc::_exit(code) };
+    }
+    let mut status = 0i32;
+    loop {
+        let r = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if r < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return 0;
+        }
+        break;
+    }
+    if libc::WIFEXITED(status) {
+        let code = libc::WEXITSTATUS(status);
+        if code >= 2 { (code - 1) as usize } else { 0 }
+    } else {
+        0
+    }
+}
+
+fn is_zygote_process(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) else {
+        return false;
+    };
+    let comm = comm.trim();
+    if comm != "zygote" && comm != "zygote64" && comm != "zygote_ocomp" && comm != "main" {
+        return false;
+    }
+    if comm != "main" {
+        return true;
+    }
+    let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    let argv0 = cmdline.split(|b| *b == 0).next().unwrap_or(&[]);
+    argv0 == b"zygote" || argv0 == b"zygote64" || argv0 == b"zygote_ocomp"
+}
+
+/// v0.6.3-119：守护热路径自动隔离非标 debugfs 传播组。
+///
+/// 1. init (PID 1) mount namespace：对 `/dev/**` 非标 debugfs 且仍带
+///    `shared:<N>` 的挂载点执行 `mount(NULL, target, NULL, MS_PRIVATE, NULL)`；
+/// 2. zygote/zygote64 等 zygote 进程 mount namespace：同样按该 namespace 的
+///    mountinfo 筛选 shared debugfs 并执行 MS_PRIVATE，去重 ns 避免重复。
+///
+/// 不卸载任何挂载点；目标挂载点已无 shared 标记时选择器为空，天然幂等。
+/// 返回 `(isolated_targets, namespaces_touched)`。
+pub fn isolate_nonstd_debugfs_propagation() -> (usize, usize) {
+    let mut isolated = 0usize;
+    let mut touched = 0usize;
+
+    if let Ok(mi) = std::fs::read_to_string("/proc/1/mountinfo") {
+        let targets = select_shared_nonstd_debugfs_targets(&mi);
+        if !targets.is_empty() {
+            let n = mount_private_in_namespace("/proc/1/ns/mnt", &targets);
+            isolated += n;
+            if n > 0 {
+                touched += 1;
+                crate::loader::tlog(format!(
+                    "[debugfs-private] init ns isolated {n}/{} shared debugfs mount(s)",
+                    targets.len()
+                ));
+            }
+        }
+    }
+
+    let mut seen_ns: HashSet<String> = HashSet::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Ok(pid) = name.parse::<i32>() else { continue };
+            if !is_zygote_process(pid) {
+                continue;
+            }
+            let ns_path = format!("/proc/{pid}/ns/mnt");
+            let ns_key = std::fs::read_link(&ns_path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| ns_path.clone());
+            if !seen_ns.insert(ns_key) {
+                continue;
+            }
+            let Ok(mi) = std::fs::read_to_string(format!("/proc/{pid}/mountinfo")) else {
+                continue;
+            };
+            let targets = select_shared_nonstd_debugfs_targets(&mi);
+            if targets.is_empty() {
+                continue;
+            }
+            let n = mount_private_in_namespace(&ns_path, &targets);
+            isolated += n;
+            if n > 0 {
+                touched += 1;
+                crate::loader::tlog(format!(
+                    "[debugfs-private] zygote pid={pid} ns isolated {n}/{} shared debugfs mount(s)",
+                    targets.len()
+                ));
+            }
+        }
+    }
+
+    // 隔离失败或 mountinfo 仍显示中间空洞时，写入结构化诊断事件。
+    if let Ok(mi) = std::fs::read_to_string("/proc/1/mountinfo") {
+        let _ = report_debugfs_peer_gap(&mi);
+    }
+    (isolated, touched)
 }
 
 /// 清洗 umount.list：去注释/空行/重复，拒绝 `*` 通配符。
@@ -1072,16 +1354,19 @@ fn recv_worker_request(sock: i32) -> Result<Option<(Vec<MountBaseline>, i32)>> {
     Ok(Some((baselines, pidfd)))
 }
 
-fn encode_worker_reply(outcome: u32, attempted: usize, succeeded: usize, elapsed_us: u64) -> [u8; UMOUNT_WORKER_REPLY_BYTES] {
+fn encode_worker_reply(
+    outcome: u32, attempted: usize, succeeded: usize, elapsed_us: u64, debugfs_hits: usize,
+) -> [u8; UMOUNT_WORKER_REPLY_BYTES] {
     let mut buf = [0u8; UMOUNT_WORKER_REPLY_BYTES];
     put_u32_le(&mut buf, 0, outcome);
     put_u32_le(&mut buf, 4, attempted.min(u32::MAX as usize) as u32);
     put_u32_le(&mut buf, 8, succeeded.min(u32::MAX as usize) as u32);
     put_u32_le(&mut buf, 12, elapsed_us.min(u32::MAX as u64) as u32);
+    put_u32_le(&mut buf, 16, debugfs_hits.min(u32::MAX as usize) as u32);
     buf
 }
 
-fn decode_worker_reply(buf: &[u8]) -> Option<(u32, usize, usize, u64)> {
+fn decode_worker_reply(buf: &[u8]) -> Option<(u32, usize, usize, u64, usize)> {
     if buf.len() != UMOUNT_WORKER_REPLY_BYTES {
         return None;
     }
@@ -1090,11 +1375,14 @@ fn decode_worker_reply(buf: &[u8]) -> Option<(u32, usize, usize, u64)> {
         get_u32_le(buf, 4) as usize,
         get_u32_le(buf, 8) as usize,
         get_u32_le(buf, 12) as u64,
+        get_u32_le(buf, 16) as usize,
     ))
 }
 
-fn send_worker_reply(sock: i32, outcome: u32, attempted: usize, succeeded: usize, elapsed_us: u64) -> Result<()> {
-    let reply = encode_worker_reply(outcome, attempted, succeeded, elapsed_us);
+fn send_worker_reply(
+    sock: i32, outcome: u32, attempted: usize, succeeded: usize, elapsed_us: u64, debugfs_hits: usize,
+) -> Result<()> {
+    let reply = encode_worker_reply(outcome, attempted, succeeded, elapsed_us, debugfs_hits);
     let rc = unsafe {
         libc::send(sock, reply.as_ptr() as *const libc::c_void, reply.len(), libc::MSG_NOSIGNAL)
     };
@@ -1108,27 +1396,27 @@ fn send_worker_reply(sock: i32, outcome: u32, attempted: usize, succeeded: usize
 }
 
 /// 已在目标 namespace 内：读自己的 mountinfo，过共享 namespace 护栏，
-/// 再逐条 `umount2(MNT_DETACH)`。返回 `(outcome_code, attempted, succeeded)`。
+/// 再逐条 `umount2(MNT_DETACH)`。返回 `(outcome_code, attempted, succeeded, debugfs_hits)`。
 /// 0=共享拒绝，1=无目标，2=读取/setns 失败，3=已执行。
-fn umount_in_current_namespace(baselines: &[MountBaseline]) -> (u32, usize, usize) {
+fn umount_in_current_namespace(baselines: &[MountBaseline]) -> (u32, usize, usize, usize) {
     let mountinfo = match std::fs::read_to_string("/proc/self/mountinfo") {
         Ok(text) => text,
-        Err(_) => return (2, 0, 0),
+        Err(_) => return (2, 0, 0, 0),
     };
     // v0.6.0-R2：先选目标，0 目标直接返回，不再为"空转"多跑一遍全表
     // namespace 基线比对。护栏只在真要动手卸载时才需要。
     let targets = select_safe_umount_targets(&mountinfo);
-    if targets.is_empty() {
-        return (1, 0, 0);
+    // v0.6.3：动态非标 debugfs（仅 /dev/**，fstype=debugfs）独立筛选，
+    // 不复用 BLOCKED_PREFIXES 的 /dev 白名单，避免把 Scene 泄漏点误拒。
+    let debugfs_targets = select_nonstd_debugfs_targets(&mountinfo);
+    if targets.is_empty() && debugfs_targets.is_empty() {
+        return (1, 0, 0, 0);
     }
     if !mount_namespace_is_private(&mountinfo, baselines) {
-        return (0, 0, 0);
+        return (0, 0, 0, 0);
     }
-    let (commands, attempted) = encode_umount_commands(&targets);
-    if attempted == 0 {
-        return (1, 0, 0);
-    }
-    let mut succeeded = 0usize;
+    let (commands, attempted_safe) = encode_umount_commands(&targets);
+    let mut succeeded_safe = 0usize;
     let mut start = 0usize;
     for index in 0..commands.len() {
         if commands[index] != 0 {
@@ -1137,13 +1425,30 @@ fn umount_in_current_namespace(baselines: &[MountBaseline]) -> (u32, usize, usiz
         if index > start && commands[start] == b'/' {
             let path = unsafe { commands.as_ptr().add(start) } as *const c_char;
             if unsafe { libc::umount2(path, libc::MNT_DETACH) } == 0 {
-                succeeded += 1;
+                succeeded_safe += 1;
             }
         }
         start = index + 1;
     }
-    let count = attempted.min(UMOUNT_MAX_TARGETS);
-    (3, count, succeeded.min(count))
+    // 逆序逐个 MNT_DETACH；只影响当前目标私有 mount namespace。
+    let mut debugfs_hits = 0usize;
+    for mp in &debugfs_targets {
+        if let Ok(c_mp) = std::ffi::CString::new(mp.as_str()) {
+            if unsafe { libc::umount2(c_mp.as_ptr(), libc::MNT_DETACH) } == 0 {
+                debugfs_hits += 1;
+            }
+        }
+    }
+    let attempted = attempted_safe.saturating_add(debugfs_targets.len());
+    if attempted == 0 && debugfs_hits == 0 {
+        return (1, 0, 0, 0);
+    }
+    let succeeded_total = succeeded_safe.saturating_add(debugfs_hits);
+    let count = attempted
+        .saturating_add(succeeded_total.saturating_sub(attempted))
+        .min(UMOUNT_MAX_TARGETS)
+        .max(succeeded_total.min(UMOUNT_MAX_TARGETS));
+    (3, count, succeeded_total.min(count), debugfs_hits.min(count))
 }
 
 /// v0.6.2-r3 T1：全局卸载执行后端策略。
@@ -1305,24 +1610,24 @@ fn serve_umount_worker(ctrl_fd: i32, orig_mnt_ns: i32) -> i32 {
             if unsafe { libc::setns(fd, libc::CLONE_NEWNS) } != 0 {
                 close_fd(fd);
                 close_fd(pidfd);
-                let _ = send_worker_reply(ctrl_fd, 2, 0, 0, started.elapsed().as_micros() as u64);
+                let _ = send_worker_reply(ctrl_fd, 2, 0, 0, started.elapsed().as_micros() as u64, 0);
                 continue;
             }
             close_fd(fd);
         }
         let entered = unsafe { libc::setns(pidfd, libc::CLONE_NEWNS) } == 0;
         close_fd(pidfd);
-        let (outcome, attempted, succeeded) = if entered {
+        let (outcome, attempted, succeeded, debugfs_hits) = if entered {
             umount_in_current_namespace(&baselines)
         } else {
-            (2, 0, 0)
+            (2, 0, 0, 0)
         };
         // 无条件归位；失败绝不能在目标 namespace 里继续存活。
         if unsafe { libc::setns(orig_mnt_ns, libc::CLONE_NEWNS) } != 0 {
             unsafe { libc::_exit(UMOUNT_WORKER_ORIG_NS_FAILED) };
         }
         let elapsed_us = started.elapsed().as_micros() as u64;
-        if send_worker_reply(ctrl_fd, outcome, attempted, succeeded, elapsed_us).is_err() {
+        if send_worker_reply(ctrl_fd, outcome, attempted, succeeded, elapsed_us, debugfs_hits).is_err() {
             return 2;
         }
     }
@@ -1386,7 +1691,7 @@ fn open_process_pidfd(pid: i32) -> Result<i32> {
     Ok(pidfd)
 }
 
-fn recv_worker_reply(sock: i32, timeout: Duration) -> Result<Option<(u32, usize, usize, u64)>> {
+fn recv_worker_reply(sock: i32, timeout: Duration) -> Result<Option<(u32, usize, usize, u64, usize)>> {
     let deadline = Instant::now() + timeout;
     loop {
         let timeout_ms = remaining_millis(deadline);
@@ -1429,7 +1734,7 @@ fn recv_worker_reply(sock: i32, timeout: Duration) -> Result<Option<(u32, usize,
 
 /// 尝试常驻助手。返回 None 表示传输层失败，调用方必须回退到 fork；
 /// 返回 Some 表示拿到了助手的有效语义结果（共享/无目标/进入失败/已卸载）。
-fn try_persistent_umount(pid: i32, baselines: &[MountBaseline]) -> Option<(UmountOutcome, u64)> {
+fn try_persistent_umount(pid: i32, baselines: &[MountBaseline]) -> Option<(UmountOutcome, u64, usize)> {
     let pidfd = open_process_pidfd(pid).ok()?;
     let slot = worker_slot();
     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -1464,7 +1769,7 @@ fn try_persistent_umount(pid: i32, baselines: &[MountBaseline]) -> Option<(Umoun
             return None;
         }
     };
-    let (outcome_code, attempted, succeeded, elapsed_us) = reply;
+    let (outcome_code, attempted, succeeded, elapsed_us, debugfs_hits) = reply;
     let outcome = match outcome_code {
         0 => UmountOutcome::SkippedSharedNamespace,
         1 => UmountOutcome::NothingToUmount,
@@ -1483,7 +1788,8 @@ fn try_persistent_umount(pid: i32, baselines: &[MountBaseline]) -> Option<(Umoun
     } else {
         started.elapsed().as_micros() as u64
     };
-    Some((outcome, elapsed))
+    let debugfs_hits = debugfs_hits.min(succeeded).min(UMOUNT_MAX_TARGETS);
+    Some((outcome, elapsed, debugfs_hits))
 }
 
 /// 真实执行入口：父进程只用 pidfd_open 拿目标句柄，辅助子进程用
@@ -1492,7 +1798,7 @@ fn try_persistent_umount(pid: i32, baselines: &[MountBaseline]) -> Option<(Umoun
 pub fn umount_process_mounts(pid: i32, uid: u32) -> Result<UmountReport> {
     if !is_umount_eligible_uid(uid) {
         return Ok(UmountReport::new(
-            UmountOutcome::SkippedIneligibleUid, 0, umount_worker_mode(),
+            UmountOutcome::SkippedIneligibleUid, 0, umount_worker_mode(), 0,
         ));
     }
     if pid <= 0 {
@@ -1502,23 +1808,103 @@ pub fn umount_process_mounts(pid: i32, uid: u32) -> Result<UmountReport> {
     let baselines = cached_mount_baselines(pid);
     if baselines.is_empty() {
         return Ok(UmountReport::new(
-            UmountOutcome::SkippedSharedNamespace, 0, umount_worker_mode(),
+            UmountOutcome::SkippedSharedNamespace, 0, umount_worker_mode(), 0,
         ));
     }
 
-    if let Some((outcome, elapsed_us)) = try_persistent_umount(pid, baselines) {
-        return Ok(UmountReport::new(outcome, elapsed_us, UmountWorkerMode::Persistent));
+    if let Some((outcome, elapsed_us, debugfs_hits)) = try_persistent_umount(pid, baselines) {
+        return Ok(UmountReport::new(
+            outcome, elapsed_us, UmountWorkerMode::Persistent, debugfs_hits,
+        ));
     }
 
     set_worker_mode(UmountWorkerMode::Fork);
     let started = Instant::now();
-    let outcome = fork_umount_process_mounts(pid, baselines)?;
+    let (outcome, debugfs_hits) = fork_umount_process_mounts(pid, baselines)?;
     Ok(UmountReport::new(
-        outcome, started.elapsed().as_micros() as u64, UmountWorkerMode::Fork,
+        outcome, started.elapsed().as_micros() as u64, UmountWorkerMode::Fork, debugfs_hits,
     ))
 }
 
-fn fork_umount_process_mounts(pid: i32, baselines: &[MountBaseline]) -> Result<UmountOutcome> {
+/// v0.6.3：只做非标 debugfs 隔离卸载的专用入口（app_zygote / isolated_app）。
+///
+/// 不走普通 App 的 UID 白名单与 `should_umount_uid`，但同样只进入目标进程已
+/// 通过 Android Zygote `unshare(CLONE_NEWNS)` + `MS_SLAVE|MS_REC` 私有化的
+/// mount namespace；共享 namespace 护栏拒绝时绝不触碰全局挂载。
+pub fn umount_nonstd_debugfs_for_process(pid: i32, _uid: u32) -> Result<UmountReport> {
+    if pid <= 0 {
+        bail!("invalid pid: {pid}");
+    }
+    let baselines = cached_mount_baselines(pid);
+    if baselines.is_empty() {
+        return Ok(UmountReport::new(
+            UmountOutcome::SkippedSharedNamespace, 0, umount_worker_mode(), 0,
+        ));
+    }
+    let started = Instant::now();
+    // v0.6.3-119：冷启动快速通道——`/proc/<pid>/mountinfo` 本身就是目标 mount
+    // namespace 的视图；没有 /dev/** debugfs 目标时直接返回，避免高频派生进程
+    // 每次都 fork + setns + 读管道，减少冷启动耗时与瞬时子进程数量。
+    if let Ok(target_mi) = std::fs::read_to_string(format!("/proc/{pid}/mountinfo")) {
+        if select_nonstd_debugfs_targets(&target_mi).is_empty() {
+            return Ok(UmountReport::new(
+                UmountOutcome::NothingToUmount,
+                started.elapsed().as_micros() as u64,
+                UmountWorkerMode::Fork,
+                0,
+            ));
+        }
+    }
+    let (outcome, debugfs_hits) = fork_umount_process_mounts_mode(pid, baselines, true)?;
+    Ok(UmountReport::new(
+        outcome, started.elapsed().as_micros() as u64, UmountWorkerMode::Fork, debugfs_hits,
+    ))
+}
+
+/// 解码 fork 卸载子进程退出状态 + 2 字节 `(succeeded, debugfs_hits)` 结果管道。
+/// 抽成纯函数便于宿主单测：旧退出码语义保持不变，缺结果字节时 debugfs_hits 保守为 0。
+fn decode_fork_exit_status(
+    status: i32,
+    read_n: isize,
+    result: [u8; 2],
+    attempted: usize,
+) -> (UmountOutcome, usize) {
+    if !libc::WIFEXITED(status) {
+        return (UmountOutcome::Done { attempted, succeeded: 0 }, 0);
+    }
+    let code = libc::WEXITSTATUS(status);
+    match code {
+        0 => (UmountOutcome::NamespaceEnterFailed, 0),
+        1 => (UmountOutcome::Done { attempted, succeeded: 0 }, 0),
+        exit_code => {
+            let succeeded = (exit_code as usize - 1).min(attempted);
+            let debugfs_hits = if read_n == 2 {
+                (result[1] as usize).min(succeeded)
+            } else {
+                0
+            };
+            (UmountOutcome::Done { attempted, succeeded }, debugfs_hits)
+        }
+    }
+}
+
+fn fork_umount_process_mounts(pid: i32, baselines: &[MountBaseline]) -> Result<(UmountOutcome, usize)> {
+    fork_umount_process_mounts_mode(pid, baselines, false)
+}
+
+/// v0.6.3：统一 fork 隔离卸载入口。
+///
+/// * `debugfs_only=false`：普通 App 完整路径（安全模块目标 + 非标 debugfs）；
+/// * `debugfs_only=true`：app_zygote / isolated_app 仅清理 `/dev/**` debugfs。
+///
+/// 子进程进入目标进程私有 mount namespace 后执行 `umount2(MNT_DETACH)`；
+/// 父进程用 2 字节结果管道读取 `(succeeded, debugfs_hits)`，同时保留旧退出码
+/// 语义（0=setns 失败，1=0 成功/跳过，2..=255=成功数+1）。
+fn fork_umount_process_mounts_mode(
+    pid: i32,
+    baselines: &[MountBaseline],
+    debugfs_only: bool,
+) -> Result<(UmountOutcome, usize)> {
     let pidfd = open_process_pidfd(pid)?;
 
     let (mi_read, mi_write) = match create_pipe() {
@@ -1537,6 +1923,17 @@ fn fork_umount_process_mounts(pid: i32, baselines: &[MountBaseline]) -> Result<U
             return Err(err);
         }
     };
+    let (res_read, res_write) = match create_pipe() {
+        Ok(v) => v,
+        Err(err) => {
+            close_fd(mi_read);
+            close_fd(mi_write);
+            close_fd(cmd_read);
+            close_fd(cmd_write);
+            close_fd(pidfd);
+            return Err(err);
+        }
+    };
 
     let deadline = Instant::now() + UMOUNT_TIMEOUT;
     let child = unsafe { libc::fork() };
@@ -1545,6 +1942,8 @@ fn fork_umount_process_mounts(pid: i32, baselines: &[MountBaseline]) -> Result<U
         close_fd(mi_write);
         close_fd(cmd_read);
         close_fd(cmd_write);
+        close_fd(res_read);
+        close_fd(res_write);
         close_fd(pidfd);
         bail!("fork failed: {}", std::io::Error::last_os_error());
     }
@@ -1553,16 +1952,19 @@ fn fork_umount_process_mounts(pid: i32, baselines: &[MountBaseline]) -> Result<U
         // H：严格 async-signal-safe。不能分配、加锁、格式化或写日志。
         close_fd(mi_read);
         close_fd(cmd_write);
+        close_fd(res_read);
         let entered = unsafe { libc::setns(pidfd, libc::CLONE_NEWNS) } == 0;
         close_fd(pidfd);
         if !entered {
             close_fd(mi_write);
+            close_fd(res_write);
             unsafe { libc::_exit(0) };
         }
 
         let mi_fd = unsafe { libc::open(c"/proc/self/mountinfo".as_ptr(), libc::O_RDONLY) };
         if mi_fd < 0 {
             close_fd(mi_write);
+            close_fd(res_write);
             unsafe { libc::_exit(0) };
         }
         let mut mi_buf = [0u8; UMOUNT_READ_CHUNK];
@@ -1577,6 +1979,7 @@ fn fork_umount_process_mounts(pid: i32, baselines: &[MountBaseline]) -> Result<U
                 }
                 close_fd(mi_fd);
                 close_fd(mi_write);
+                close_fd(res_write);
                 unsafe { libc::_exit(0) };
             }
             if n == 0 {
@@ -1594,6 +1997,7 @@ fn fork_umount_process_mounts(pid: i32, baselines: &[MountBaseline]) -> Result<U
                 if w <= 0 {
                     close_fd(mi_fd);
                     close_fd(mi_write);
+                    close_fd(res_write);
                     unsafe { libc::_exit(0) };
                 }
                 off += w as usize;
@@ -1623,6 +2027,7 @@ fn fork_umount_process_mounts(pid: i32, baselines: &[MountBaseline]) -> Result<U
                     continue;
                 }
                 close_fd(cmd_read);
+                close_fd(res_write);
                 unsafe { libc::_exit(1) };
             }
             if n == 0 {
@@ -1632,10 +2037,12 @@ fn fork_umount_process_mounts(pid: i32, baselines: &[MountBaseline]) -> Result<U
         }
         close_fd(cmd_read);
         if total == 0 {
+            close_fd(res_write);
             unsafe { libc::_exit(1) };
         }
 
         let mut succeeded = 0usize;
+        let mut debugfs_hits = 0usize;
         let mut start = 0usize;
         for i in 0..total {
             if cmd_buf[i] != 0 {
@@ -1645,10 +2052,23 @@ fn fork_umount_process_mounts(pid: i32, baselines: &[MountBaseline]) -> Result<U
                 let ptr = unsafe { cmd_buf.as_ptr().add(start) as *const c_char };
                 if unsafe { libc::umount2(ptr, libc::MNT_DETACH) } == 0 {
                     succeeded += 1;
+                    let path = &cmd_buf[start..i];
+                    // 安全白名单永久拒绝 /dev，因此 /dev/ 前缀只可能是本次
+                    // 动态加入的非标 debugfs 挂载点。
+                    if path.len() >= 5 && &path[..5] == b"/dev/" {
+                        debugfs_hits += 1;
+                    }
                 }
             }
             start = i + 1;
         }
+        let mut result = [0u8; 2];
+        result[0] = succeeded.min(254) as u8;
+        result[1] = debugfs_hits.min(254) as u8;
+        unsafe {
+            libc::write(res_write, result.as_ptr() as *const libc::c_void, result.len());
+        }
+        close_fd(res_write);
         // 0=setns 失败；1=0 成功或跳过；2..=255=成功数+1（上限 254）。
         let code = if succeeded == 0 { 1 } else { (succeeded.min(254) + 1) as i32 };
         unsafe { libc::_exit(code) };
@@ -1657,18 +2077,21 @@ fn fork_umount_process_mounts(pid: i32, baselines: &[MountBaseline]) -> Result<U
     close_fd(mi_write);
     close_fd(cmd_read);
     close_fd(pidfd);
+    close_fd(res_write);
 
     let mountinfo = match read_mountinfo_pipe(mi_read, deadline) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => {
             close_fd(mi_read);
             close_fd(cmd_write);
+            close_fd(res_read);
             let _ = reap_child(child, deadline);
-            return Ok(UmountOutcome::Timeout { attempted: 0 });
+            return Ok((UmountOutcome::Timeout { attempted: 0 }, 0));
         }
         Err(err) => {
             close_fd(mi_read);
             close_fd(cmd_write);
+            close_fd(res_read);
             let _ = reap_child(child, deadline);
             return Err(err);
         }
@@ -1677,56 +2100,62 @@ fn fork_umount_process_mounts(pid: i32, baselines: &[MountBaseline]) -> Result<U
 
     if mountinfo.is_empty() {
         close_fd(cmd_write);
+        close_fd(res_read);
         let _ = reap_child(child, deadline);
-        return Ok(UmountOutcome::NamespaceEnterFailed);
+        return Ok((UmountOutcome::NamespaceEnterFailed, 0));
     }
     let mountinfo = String::from_utf8_lossy(&mountinfo).into_owned();
 
     if !mount_namespace_is_private(&mountinfo, baselines) {
         close_fd(cmd_write);
+        close_fd(res_read);
         let _ = reap_child(child, deadline);
-        return Ok(UmountOutcome::SkippedSharedNamespace);
+        return Ok((UmountOutcome::SkippedSharedNamespace, 0));
     }
 
-    let targets = select_safe_umount_targets(&mountinfo);
+    let targets = if debugfs_only {
+        select_nonstd_debugfs_targets(&mountinfo)
+    } else {
+        let mut all = select_safe_umount_targets(&mountinfo);
+        all.extend(select_nonstd_debugfs_targets(&mountinfo));
+        all
+    };
     if targets.is_empty() {
         close_fd(cmd_write);
+        close_fd(res_read);
         let _ = reap_child(child, deadline);
-        return Ok(UmountOutcome::NothingToUmount);
+        return Ok((UmountOutcome::NothingToUmount, 0));
     }
 
     let (commands, attempted) = encode_umount_commands(&targets);
     if attempted == 0 {
         close_fd(cmd_write);
+        close_fd(res_read);
         let _ = reap_child(child, deadline);
-        return Ok(UmountOutcome::NothingToUmount);
+        return Ok((UmountOutcome::NothingToUmount, 0));
     }
 
     let write_result = write_all_fd(cmd_write, &commands);
     close_fd(cmd_write);
     if let Err(err) = write_result {
+        close_fd(res_read);
         let _ = reap_child(child, deadline);
         crate::loader::tlog(format!(
             "[{pid}] umount child command pipe closed: {err}"
         ));
-        return Ok(UmountOutcome::NamespaceEnterFailed);
+        return Ok((UmountOutcome::NamespaceEnterFailed, 0));
     }
 
     let Some(status) = reap_child(child, deadline) else {
-        return Ok(UmountOutcome::Timeout { attempted });
+        close_fd(res_read);
+        return Ok((UmountOutcome::Timeout { attempted }, 0));
     };
-    if !libc::WIFEXITED(status) {
-        return Ok(UmountOutcome::Done { attempted, succeeded: 0 });
-    }
-    let code = libc::WEXITSTATUS(status);
-    match code {
-        0 => Ok(UmountOutcome::NamespaceEnterFailed),
-        1 => Ok(UmountOutcome::Done { attempted, succeeded: 0 }),
-        n => Ok(UmountOutcome::Done {
-            attempted,
-            succeeded: (n as usize - 1).min(attempted),
-        }),
-    }
+    let mut result = [0u8; 2];
+    let read_n = unsafe {
+        libc::read(res_read, result.as_mut_ptr() as *mut libc::c_void, result.len())
+    };
+    close_fd(res_read);
+    Ok(decode_fork_exit_status(status, read_n, result, attempted))
 }
 
 #[cfg(test)]
@@ -2200,9 +2629,9 @@ mod property_tests {
 
     #[test]
     fn worker_reply_is_fixed_16_bytes_and_clamps_counts() {
-        let reply = encode_worker_reply(3, 254, 254, 1234);
+        let reply = encode_worker_reply(3, 254, 254, 1234, 7);
         assert_eq!(reply.len(), UMOUNT_WORKER_REPLY_BYTES);
-        assert_eq!(decode_worker_reply(&reply), Some((3, 254, 254, 1234)));
+        assert_eq!(decode_worker_reply(&reply), Some((3, 254, 254, 1234, 7)));
         assert_eq!(decode_worker_reply(&reply[..8]), None);
     }
 
@@ -2223,14 +2652,14 @@ mod property_tests {
             assert_eq!(unsafe { libc::fstat(received_fd, &mut stat) }, 0,
                        "SCM_RIGHTS must deliver a live fd");
             close_fd(received_fd);
-            send_worker_reply(child_sock, 3, 1, 1, 77).expect("reply");
+            send_worker_reply(child_sock, 3, 1, 1, 77, 1).expect("reply");
             close_fd(child_sock);
         });
         send_worker_request(parent_sock, passed_fd, &baselines).expect("send request");
         close_fd(passed_fd);
         let reply = recv_worker_reply(parent_sock, Duration::from_millis(200))
             .expect("recv reply").expect("reply present");
-        assert_eq!(reply, (3, 1, 1, 77));
+        assert_eq!(reply, (3, 1, 1, 77, 1));
         worker.join().expect("worker thread");
         close_fd(parent_sock);
     }
@@ -2445,4 +2874,86 @@ mod prefilter_equivalence_tests {
         assert_eq!(UmountBackendPolicy::parse("bogus"), None);
     }
 
+
+    #[test]
+    fn nonstd_debugfs_targets_filter_reverse_and_skip_standard_debugfs() {
+        let mi = "10 1 0:1 / /dev rw - tmpfs tmpfs rw\n\
+20 10 0:2 / /dev/abc rw - tmpfs tmpfs rw\n\
+21 20 0:3 / /dev/abc/child rw - debugfs debugfs rw\n\
+22 20 0:4 / /dev/abc/parent rw - debugfs debugfs rw\n\
+23 10 0:5 / /dev/null rw - tmpfs tmpfs rw\n\
+24 1 0:6 / /sys/kernel/debug rw - debugfs debugfs rw\n\
+25 21 0:7 / /dev/abc/child/nested rw - debugfs debugfs rw\n";
+        let got = select_nonstd_debugfs_targets(mi);
+        assert_eq!(
+            got,
+            vec![
+                "/dev/abc/child/nested".to_string(),
+                "/dev/abc/parent".to_string(),
+                "/dev/abc/child".to_string(),
+            ]
+        );
+        assert!(select_safe_umount_targets(mi).iter().all(|p| !p.starts_with("/dev/")));
+    }
+
+    #[test]
+    fn shared_debugfs_targets_filter_only_shared_dev_debugfs() {
+        let mi = "10 1 0:1 / /dev rw shared:100 - tmpfs tmpfs rw\n\
+21 20 0:3 / /dev/abc/child rw shared:150 - debugfs debugfs rw\n\
+22 20 0:4 / /dev/abc/private rw - debugfs debugfs rw\n\
+23 1 0:5 / /sys/kernel/debug rw shared:160 - debugfs debugfs rw\n\
+24 10 0:6 / /dev/abc/tmp rw shared:170 - tmpfs tmpfs rw\n\
+25 1 0:7 / /data rw shared:200 - ext4 /dev/block/dm-1 rw\n";
+        assert_eq!(
+            select_shared_nonstd_debugfs_targets(mi),
+            vec!["/dev/abc/child".to_string()]
+        );
+        assert_eq!(detect_nonstd_debugfs_peer_gap(mi), Some((150, 200)));
+    }
+
+    #[test]
+    fn peer_group_gap_ignores_private_and_tail_debugfs() {
+        let tail = "21 20 0:3 / /dev/abc/child rw shared:300 - debugfs debugfs rw\n\
+25 1 0:7 / /data rw shared:200 - ext4 /dev/block/dm-1 rw\n";
+        assert_eq!(detect_nonstd_debugfs_peer_gap(tail), None);
+        assert!(select_shared_nonstd_debugfs_targets(tail).is_empty() == false);
+        let private = "21 20 0:3 / /dev/abc/child rw - debugfs debugfs rw\n\
+25 1 0:7 / /data rw shared:200 - ext4 /dev/block/dm-1 rw\n";
+        assert_eq!(detect_nonstd_debugfs_peer_gap(private), None);
+        assert!(select_shared_nonstd_debugfs_targets(private).is_empty());
+        let no_debugfs = "25 1 0:7 / /data rw shared:200 - ext4 /dev/block/dm-1 rw\n";
+        assert_eq!(detect_nonstd_debugfs_peer_gap(no_debugfs), None);
+        assert!(select_shared_nonstd_debugfs_targets(no_debugfs).is_empty());
+    }
+
+    #[test]
+    fn fork_result_decode_matches_legacy_and_debugfs_semantics() {
+        let exit = |code: i32| (code & 0xff) << 8;
+        assert_eq!(
+            decode_fork_exit_status(exit(0), 2, [0, 0], 3),
+            (UmountOutcome::NamespaceEnterFailed, 0)
+        );
+        assert_eq!(
+            decode_fork_exit_status(exit(1), 2, [0, 0], 3),
+            (UmountOutcome::Done { attempted: 3, succeeded: 0 }, 0)
+        );
+        assert_eq!(
+            decode_fork_exit_status(exit(3), 2, [2, 1], 5),
+            (UmountOutcome::Done { attempted: 5, succeeded: 2 }, 1)
+        );
+        assert_eq!(
+            decode_fork_exit_status(exit(3), 0, [2, 1], 5),
+            (UmountOutcome::Done { attempted: 5, succeeded: 2 }, 0)
+        );
+        assert_eq!(
+            decode_fork_exit_status(libc::SIGKILL, 2, [2, 1], 5),
+            (UmountOutcome::Done { attempted: 5, succeeded: 0 }, 0)
+        );
+    }
+
+    #[test]
+    fn nonstd_debugfs_rejects_invalid_pid_before_any_pipe_or_fork() {
+        assert!(umount_nonstd_debugfs_for_process(0, 0).is_err());
+        assert!(umount_nonstd_debugfs_for_process(-1, 0).is_err());
+    }
 }

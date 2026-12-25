@@ -7,8 +7,8 @@
 <title>z-loader</title>
 <style>
 :root{
-  --font:"MiSans","PingFang SC","HarmonyOS Sans SC","Noto Sans SC","Segoe UI",Roboto,sans-serif;
-  --mono:ui-monospace,"SFMono-Regular","JetBrains Mono",Menlo,Consolas,monospace;
+  --font:-apple-system,BlinkMacSystemFont,"HarmonyOS Sans","MiSans","PingFang SC","Noto Sans SC",system-ui,sans-serif;
+  --mono:"JetBrains Mono","SF Mono","Cascadia Mono",ui-monospace,Menlo,monospace;
   --bg:#0d1016;--surface:#161b24;--surface2:#1e2532;--surface3:#283142;
   --text:#f0f4f9;--text2:#94a1b5;--text3:#68758a;--line:rgba(255,255,255,.065);
   --accent:#4a8df8;--accent-soft:rgba(74,141,248,.16);
@@ -23,6 +23,7 @@
   --hero-ok-fg:#34d399;
   --glass-bg:rgba(22,27,36,.44);--glass-line:rgba(255,255,255,.16);
   --glass-active:rgba(255,255,255,.14);--glass-shadow:0 14px 36px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.16);
+  --glass-panel:rgba(22,27,36,.58);--glass-panel-line:rgba(255,255,255,.12);--edge-line:rgba(255,255,255,.12);
   --card-shadow:0 2px 10px rgba(0,0,0,.18);
   --r-lg:22px;--r-md:14px;--r-sm:11px;--tab-h:68px;
   color-scheme:dark;
@@ -40,10 +41,11 @@ html[data-theme="light"]{
   --hero-ok-fg:#1aa948;
   --glass-bg:rgba(255,255,255,.42);--glass-line:rgba(255,255,255,.82);
   --glass-active:rgba(255,255,255,.68);--glass-shadow:0 10px 28px rgba(15,23,42,.12),inset 0 1px 0 rgba(255,255,255,.95);
+  --glass-panel:rgba(255,255,255,.62);--glass-panel-line:rgba(15,23,42,.08);--edge-line:rgba(15,23,42,.08);
   --card-shadow:0 2px 8px rgba(15,23,42,.04);
 }
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-html,body{margin:0;padding:0;min-height:100%;background:var(--bg);color:var(--text);font-family:var(--font);font-size:14.5px;line-height:1.45;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+html,body{margin:0;padding:0;min-height:100%;background:var(--bg);color:var(--text);font-family:var(--font);font-size:14.5px;line-height:1.55;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
 button,input{font:inherit;color:inherit}
 button{cursor:pointer;border:0;background:none;padding:0;transition:transform .14s cubic-bezier(.2,.8,.2,1),background-color .16s ease,color .16s ease,opacity .16s ease}
 button:active{transform:scale(.965)}
@@ -111,12 +113,12 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
 .zv-btn.full{width:100%;padding:12px 16px}
 
 .zv-editor{position:fixed;inset:0;z-index:50;background:var(--bg);display:flex;flex-direction:column}
-.zv-editor-hd{display:flex;align-items:center;gap:10px;padding:calc(12px + env(safe-area-inset-top)) 14px 12px;background:var(--glass-bg);backdrop-filter:blur(20px) saturate(1.9);-webkit-backdrop-filter:blur(20px) saturate(1.9);border-bottom:1px solid var(--glass-line);flex-shrink:0;z-index:2}
+.zv-editor-hd{display:flex;align-items:center;gap:10px;padding:calc(12px + env(safe-area-inset-top)) 14px 12px;background:var(--glass-bg);backdrop-filter:blur(18px) saturate(160%);-webkit-backdrop-filter:blur(18px) saturate(160%);border-bottom:1px solid var(--glass-line);flex-shrink:0;z-index:2}
 .zv-editor-title{min-width:0;flex:1}
 .zv-editor-title b{display:block;font-size:16px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .zv-editor-title small{display:block;font-size:11.5px;color:var(--text2);font-family:var(--mono)}
 .zv-editor-body{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:14px 16px 106px;display:flex;flex-direction:column;gap:12px;max-width:720px;width:100%;margin:0 auto}
-.zv-editor-foot{position:fixed;left:0;right:0;bottom:0;z-index:55;display:flex;gap:10px;padding:12px 16px calc(12px + env(safe-area-inset-bottom));background:var(--glass-bg);backdrop-filter:blur(20px) saturate(1.9);-webkit-backdrop-filter:blur(20px) saturate(1.9);border-top:1px solid var(--glass-line)}
+.zv-editor-foot{position:fixed;left:0;right:0;bottom:0;z-index:55;display:flex;gap:10px;padding:12px 16px calc(12px + env(safe-area-inset-bottom));background:var(--glass-bg);backdrop-filter:blur(18px) saturate(160%);-webkit-backdrop-filter:blur(18px) saturate(160%);border-top:1px solid var(--glass-line)}
 .zv-confirm-mask{position:fixed;inset:0;z-index:80;background:rgba(0,0,0,.48);display:flex;align-items:center;justify-content:center;padding:22px}
 .zv-confirm-card{width:100%;max-width:380px;background:var(--surface);border:1px solid var(--line);border-radius:24px;padding:20px;display:flex;flex-direction:column;gap:12px;box-shadow:0 18px 48px rgba(0,0,0,.32)}
 .zv-confirm-title{font-size:17px;font-weight:700}
@@ -169,7 +171,7 @@ html[data-theme="light"] .zv-seg-btn.on{box-shadow:0 1px 4px rgba(15,23,42,.08)}
 .zv-footer{text-align:center;font-size:11.5px;color:var(--text3);padding:10px 16px 6px}
 
 .zv-tabs-wrap{position:fixed;left:0;right:0;bottom:calc(14px + env(safe-area-inset-bottom));z-index:30;display:flex;justify-content:center;padding:0 18px;pointer-events:none}
-.zv-tabs{pointer-events:auto;width:100%;max-width:420px;display:grid;grid-template-columns:repeat(4,1fr);padding:5px;border-radius:999px;background:var(--glass-bg);backdrop-filter:blur(20px) saturate(1.9);-webkit-backdrop-filter:blur(20px) saturate(1.9);border:1px solid var(--glass-line);box-shadow:var(--glass-shadow)}
+.zv-tabs{pointer-events:auto;width:100%;max-width:420px;display:grid;grid-template-columns:repeat(4,1fr);padding:5px;border-radius:999px;background:var(--glass-bg);backdrop-filter:blur(18px) saturate(160%);-webkit-backdrop-filter:blur(18px) saturate(160%);border:1px solid var(--glass-line);box-shadow:var(--glass-shadow)}
 .zv-tab{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;height:52px;border-radius:999px;font-size:11px;font-weight:500;color:var(--text2);transition:background .18s,color .18s}
 .zv-tab .ico{position:relative;display:grid;place-items:center;width:24px;height:22px}
 .zv-tab .num{position:absolute;top:-5px;right:-9px;min-width:16px;height:16px;padding:0 4px;border-radius:999px;background:var(--accent);color:#fff;font-size:9.5px;font-weight:700;font-style:normal;display:grid;place-items:center;line-height:1}
@@ -223,7 +225,7 @@ html[data-theme="light"] .zv-topbar{background:linear-gradient(180deg,#e9edf5 0%
 .zv-page-title{font-weight:700;letter-spacing:-.7px}
 @media (min-width:560px){.zv-m3-status-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.zv-m3-status-card:first-child{grid-column:1 / -1}}
 
-/* v0.6.2-114 R0-1: press feedback, busy spinner, toast status dot, ellipsis and safe-area nav */
+/* v0.6.3-119 R0-1: press feedback, busy spinner, toast status dot, ellipsis and safe-area nav */
 .zv-btn,.zv-seg-btn,.zv-icon-btn,.zv-tab,.zv-switch,.zv-chip,.zv-link-btn{touch-action:manipulation;transition:transform 0.12s ease, opacity 0.12s ease, background-color .16s ease}.zv-btn:active,.zv-seg-btn:active,.zv-icon-btn:active,.zv-tab:active,.zv-switch:active,.zv-chip:active,.zv-link-btn:active,.zv-app-row:active{transform:scale(0.97);opacity:.86;background-color:var(--glass-active)}.zv-btn[disabled],.zv-seg-btn[disabled],.zv-icon-btn[disabled],.zv-tab[disabled],.zv-switch[disabled],.zv-chip[disabled]{opacity:.62;pointer-events:none}
 .zv-icon-btn.busy{width:auto;height:40px;padding:0 13px;border-radius:999px;display:inline-flex;align-items:center;gap:6px;background:var(--surface2);font-size:12px;font-weight:600}.zv-spinner{width:13px;height:13px;border:2px solid currentColor;border-top-color:transparent;border-radius:50%;display:inline-block;flex-shrink:0;animation:zv-spin .75s linear infinite;vertical-align:-2px;margin-right:5px}@keyframes zv-spin{to{transform:rotate(360deg)}}
 .zv-switch.busy{width:auto;min-width:48px;padding:0 9px;display:inline-flex;align-items:center;justify-content:center;height:28px;border-radius:999px}.zv-switch.busy i{display:none}.zv-switch.busy .zv-spinner{width:10px;height:10px;margin-right:4px;border-width:1.5px}
@@ -232,6 +234,16 @@ html[data-theme="light"] .zv-topbar{background:linear-gradient(180deg,#e9edf5 0%
 .zv-toast.bad .zv-toast-dot{background:var(--bad);box-shadow:0 0 0 3px var(--bad-soft)}.zv-toast-msg{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:70vw}.zv-tabs-wrap{bottom:calc(10px + env(safe-area-inset-bottom));padding:0 14px}
 .zv-tabs{min-height:62px;padding:4px}.zv-tab{height:54px;min-height:54px;padding:4px 6px;border-radius:20px;transition:transform 0.12s ease, opacity 0.12s ease, background-color .24s var(--m3-motion), color .2s ease}.zv-tab .ico{transition:transform .18s var(--m3-motion)}
 .zv-tab.on .ico{transform:translateY(-1px) scale(1.06)}@media (max-width:380px){.zv-main{padding-left:12px;padding-right:12px}.zv-card,.zv-mod-card{padding-left:14px;padding-right:14px}.zv-info-row{gap:10px}.zv-row-item{gap:9px}.zv-row-txt b{font-size:13.5px}.zv-row-txt small{font-size:11.5px}.zv-btn{padding:8px 12px;font-size:12.5px}.zv-seg.cols4 .zv-seg-btn{font-size:12px;padding:8px 4px}.zv-tabs-wrap{padding:0 10px}.zv-tab{font-size:10.5px}.zv-card-sub{font-size:11.5px}}
+/* v0.6.3-119 glassmorphism, typography and diagnostics */ body::before{content:"";position:fixed;inset:0;z-index:-2;pointer-events:none;background:radial-gradient(58% 42% at 8% 0%,rgba(74,141,248,.20),transparent 70%),radial-gradient(46% 36% at 96% 10%,rgba(52,211,153,.14),transparent 70%),radial-gradient(52% 42% at 50% 100%,rgba(168,85,247,.12),transparent 72%)}
+body::after{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;background-image:linear-gradient(rgba(255,255,255,.024) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.024) 1px,transparent 1px);background-size:28px 28px;-webkit-mask-image:linear-gradient(to bottom,rgba(0,0,0,.6),transparent 72%);mask-image:linear-gradient(to bottom,rgba(0,0,0,.6),transparent 72%)} html[data-theme="light"] body::before{background:radial-gradient(58% 42% at 8% 0%,rgba(59,130,246,.14),transparent 70%),radial-gradient(46% 36% at 96% 10%,rgba(16,185,129,.10),transparent 70%),radial-gradient(52% 42% at 50% 100%,rgba(139,92,246,.09),transparent 72%)}
+html[data-theme="light"] body::after{background-image:linear-gradient(rgba(15,23,42,.035) 1px,transparent 1px),linear-gradient(90deg,rgba(15,23,42,.035) 1px,transparent 1px)} .zv-topbar{position:sticky;top:0;z-index:25;background:var(--glass-panel);-webkit-backdrop-filter:blur(18px) saturate(160%);backdrop-filter:blur(18px) saturate(160%);border-bottom:1px solid var(--edge-line);box-shadow:0 10px 30px rgba(0,0,0,.20),inset 0 1px 0 rgba(255,255,255,.10)}
+html[data-theme="light"] .zv-topbar{background:var(--glass-panel);border-bottom-color:rgba(15,23,42,.08);box-shadow:0 8px 24px rgba(15,23,42,.06),inset 0 1px 0 rgba(255,255,255,.75)} .zv-card,.zv-mod-card,.zv-m3-status-card,.zv-confirm-card,.zv-app-list{background:var(--glass-panel);-webkit-backdrop-filter:blur(18px) saturate(160%);backdrop-filter:blur(18px) saturate(160%);border:1px solid var(--glass-panel-line);box-shadow:0 10px 30px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.10)}
+html[data-theme="light"] .zv-card,html[data-theme="light"] .zv-mod-card,html[data-theme="light"] .zv-m3-status-card,html[data-theme="light"] .zv-confirm-card,html[data-theme="light"] .zv-app-list{border-color:rgba(15,23,42,.08);box-shadow:0 8px 26px rgba(15,23,42,.08),inset 0 1px 0 rgba(255,255,255,.75)} .zv-hero-card{background:linear-gradient(140deg,rgba(18,50,34,.74),rgba(15,36,25,.62));-webkit-backdrop-filter:blur(18px) saturate(160%);backdrop-filter:blur(18px) saturate(160%);border:1px solid var(--glass-panel-line);box-shadow:0 10px 30px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.10)}
+html[data-theme="light"] .zv-hero-card{background:linear-gradient(140deg,rgba(223,248,228,.78),rgba(206,242,214,.68));border-color:rgba(15,23,42,.08);box-shadow:0 8px 26px rgba(15,23,42,.08),inset 0 1px 0 rgba(255,255,255,.75)} .zv-page-title{font-weight:700;letter-spacing:-.02em;line-height:1.25}.zv-card-title,.zv-mod-name{letter-spacing:-.01em;line-height:1.35}.zv-card-sub,.zv-m3-k,.zv-app-pkg,.zv-info-txt small{color:var(--text2);line-height:1.5}
+.zv-stat-num,.zv-m3-v,.zv-kv-info b,.zv-hero-card .ver,.zv-diag-num,.zv-mono,.zv-num,.zv-toast,.zv-app-pkg{font-variant-numeric:tabular-nums}.zv-mono{font-family:var(--mono)}.zv-num{font-family:var(--mono);font-variant-numeric:tabular-nums} .zv-card-sub,.zv-diag-detail,.zv-diag-ev,.zv-kv-info b,.zv-row-txt small{overflow-wrap:anywhere}.zv-diag-card{gap:10px}.zv-diag-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.zv-diag-item{padding:10px 12px;border-radius:14px;background:rgba(255,255,255,.045);border:1px solid var(--glass-panel-line);display:flex;flex-direction:column;gap:2px;min-width:0}html[data-theme="light"] .zv-diag-item{background:rgba(255,255,255,.45);border-color:rgba(15,23,42,.06)} .zv-diag-k{font-size:11px;color:var(--text2);font-weight:600;line-height:1.4}.zv-diag-num{font-family:var(--mono);font-size:18px;font-weight:700;font-variant-numeric:tabular-nums;line-height:1.25}.zv-diag-detail{font-size:12px;color:var(--text2);line-height:1.5}.zv-diag-row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.zv-reason-tag{display:inline-flex;align-items:center;padding:2px 7px;border-radius:7px;font-size:10.5px;font-weight:650;font-family:var(--mono);background:var(--surface2);border:1px solid var(--line);color:var(--text2)}.zv-reason-tag.bad{color:var(--bad);background:var(--bad-soft);border-color:transparent}.zv-reason-tag.warn{color:var(--warn);background:var(--warn-soft);border-color:transparent} .zv-diag-events{display:flex;flex-direction:column;gap:6px}.zv-diag-ev{display:flex;align-items:flex-start;gap:8px;font-size:12px;line-height:1.45;padding:8px 10px;border-radius:12px;background:rgba(255,255,255,.035);border:1px solid var(--glass-panel-line)}
+.zv-app-row{background:transparent}
 </style>
 </head>
 <body>
@@ -246,6 +258,7 @@ html[data-theme="light"] .zv-topbar{background:linear-gradient(180deg,#e9edf5 0%
   var BIN = MODDIR + '/bin/zloader';
   var QQ_GROUP = '1136233660';
   var AUTHOR = 'wangxin3531 / Mufanc';
+  var LICENSE_NAME = 'MITNC (MIT + Not Claude)';
   var cbSeq = 0;
   var PROTECTED_PKGS = ['android', 'com.android.systemui', 'com.android.phone', 'com.android.settings', 'org.lsposed.manager', 'org.matrix.vector.manager'];
 
@@ -264,10 +277,11 @@ html[data-theme="light"] .zv-topbar{background:linear-gradient(180deg,#e9edf5 0%
   };
 
   var MOCK_DATA = {
-    meta: { moduleName: 'z-loader', version: window.ZLOADER_MOCK_VERSION || 'v0.6.2-114-00000-release', versionCode: 602, author: AUTHOR, qqGroup: QQ_GROUP },
+    meta: { moduleName: 'z-loader', version: window.ZLOADER_MOCK_VERSION || 'v0.6.3-119-00000-release', versionCode: 603, author: AUTHOR, qqGroup: QQ_GROUP },
     runtime: {
       running: true, daemonPid: 1089, daemonProcName: 'ZLoader code', lifecycle: 'active', ksuProtocol: 'unavailable', umountBackend: 'auto',
       counts: { core: 1, media: 2, app: 26, modules: 3 },
+      nonstdDebugfsUmountEnabled: true, nonstdDebugfsUmountHits: 59, modulesLoaded: 3, modulesSkipped: [], compatEvents: [],
       debug: { rssKb: 18432, p50Us: 112, p95Us: 340, crashCount: 0, quarantinedCount: 1, skipCount: 14, umountOk: 28 }
     },
     globalUmount: { mode: 'whitelist' },
@@ -345,7 +359,7 @@ html[data-theme="light"] .zv-topbar{background:linear-gradient(180deg,#e9edf5 0%
       diag_title: '生成诊断摘要', diag_desc: '调用 zloader --diag 导出当前状态快照并回显', btn_diag: '导出',
       diag_preview_title: '诊断摘要回显（最近 1800 字符）', btn_copy_diag: '一键复制',
       st_theme: '主题模式', th_sys: '跟随系统', th_light: '浅色', th_dark: '深色',
-      st_lang: '语言', st_about: '关于与交流', author: '作者', qq: 'QQ 讨论群', copy: '复制',
+      st_lang: '语言', st_about: '关于与交流', license: '协议', author: '作者', qq: 'QQ 讨论群', copy: '复制',
       open_repo: '打开项目仓库', open_qq: '打开 QQ 群',
       lang_zh_cn: '中文（简体）', lang_zh_tw: '中文（繁體）', lang_en: 'English', lang_ja: '日本語',
       ed_clear: '清空', selected_count: '已选 {0} 项',
@@ -376,7 +390,8 @@ html[data-theme="light"] .zv-topbar{background:linear-gradient(180deg,#e9edf5 0%
       reboot_engine_label: '引擎：{0}', reboot_engine_ksud: 'FinaSU ksud soft-reboot',
       reboot_engine_zygote: 'Zygote 兜底重启', reboot_engine_detecting: '检测中…',
       err_invalid_request: '请求无效：{0}', err_operation_failed: '操作失败：{0}',
-      err_umount_prohibited: '以下进程受保护，禁止加入全局卸载：{0}', err_umount_conflict: '以下包名与活跃模块冲突：{0}'
+      err_umount_prohibited: '以下进程受保护，禁止加入全局卸载：{0}', err_umount_conflict: '以下包名与活跃模块冲突：{0}',
+      diag_card_title: '兼容层诊断', diag_card_sub: '直接消费 module_status.state 与运行时遥测', diag_nonstd: '非标 debugfs 清理', diag_hits: '卸载命中次数', diag_loaded: '已加载模块', diag_skipped: '跳过模块', diag_skip_none: '无跳过模块', diag_on: '已启用', diag_off: '已停用', diag_peer_hint: '检测到 debugfs 传播组夹在系统组中间，请将该模块自启延后（如 sleep 30）', skip_symbol_missing: '缺符号', skip_dlopen_err: '加载失败', skip_entry_panic: '入口异常', skip_companion_timeout: 'Companion 超时', skip_other: '其他'
     },
     'zh-TW': {
       tab_ov: '總覽', tab_sc: '作用域', tab_tl: '工具', tab_st: '設定',
@@ -409,7 +424,7 @@ html[data-theme="light"] .zv-topbar{background:linear-gradient(180deg,#e9edf5 0%
       diag_title: '產生診斷摘要', diag_desc: '呼叫 zloader --diag 匯出目前狀態快照並回顯', btn_diag: '匯出',
       diag_preview_title: '診斷摘要回顯（最近 1800 字元）', btn_copy_diag: '一鍵複製',
       st_theme: '主題模式', th_sys: '跟隨系統', th_light: '淺色', th_dark: '深色',
-      st_lang: '語言', st_about: '關於與交流', author: '作者', qq: 'QQ 討論群', copy: '複製',
+      st_lang: '語言', st_about: '關於與交流', license: '協議', author: '作者', qq: 'QQ 討論群', copy: '複製',
       open_repo: '開啟專案倉庫', open_qq: '開啟 QQ 群',
       lang_zh_cn: '中文（簡體）', lang_zh_tw: '中文（繁體）', lang_en: 'English', lang_ja: '日本語',
       ed_clear: '清空', selected_count: '已選 {0} 項',
@@ -440,7 +455,8 @@ html[data-theme="light"] .zv-topbar{background:linear-gradient(180deg,#e9edf5 0%
       reboot_engine_label: '引擎：{0}', reboot_engine_ksud: 'FinaSU ksud soft-reboot',
       reboot_engine_zygote: 'Zygote 備援重啟', reboot_engine_detecting: '偵測中…',
       err_invalid_request: '請求無效：{0}', err_operation_failed: '操作失敗：{0}',
-      err_umount_prohibited: '以下程序受保護，禁止加入全域卸載：{0}', err_umount_conflict: '以下套件名與活躍模組衝突：{0}'
+      err_umount_prohibited: '以下程序受保護，禁止加入全域卸載：{0}', err_umount_conflict: '以下套件名與活躍模組衝突：{0}',
+      diag_card_title: '相容層診斷', diag_card_sub: '直接讀取 module_status.state 與執行時遙測', diag_nonstd: '非標準 debugfs 清理', diag_hits: '解除命中次數', diag_loaded: '已載入模組', diag_skipped: '略過模組', diag_skip_none: '無略過模組', diag_on: '已啟用', diag_off: '已停用', diag_peer_hint: '偵測到 debugfs 傳播群組夾在系統群組中間，請將該模組自啟延後（如 sleep 30）', skip_symbol_missing: '缺少符號', skip_dlopen_err: '載入失敗', skip_entry_panic: '入口異常', skip_companion_timeout: 'Companion 逾時', skip_other: '其他'
     },
     'en': {
       tab_ov: 'Overview', tab_sc: 'Scopes', tab_tl: 'Tools', tab_st: 'Settings',
@@ -473,7 +489,7 @@ html[data-theme="light"] .zv-topbar{background:linear-gradient(180deg,#e9edf5 0%
       diag_title: 'Generate Diagnostics', diag_desc: 'Run zloader --diag to export and preview a state snapshot', btn_diag: 'Export',
       diag_preview_title: 'Diagnostics Preview (last 1800 chars)', btn_copy_diag: 'Copy All',
       st_theme: 'Theme', th_sys: 'System', th_light: 'Light', th_dark: 'Dark',
-      st_lang: 'Language', st_about: 'About & Community', author: 'Author', qq: 'QQ Group', copy: 'Copy',
+      st_lang: 'Language', st_about: 'About & Community', license: 'License', author: 'Author', qq: 'QQ Group', copy: 'Copy',
       open_repo: 'Open Repository', open_qq: 'Open QQ Group',
       lang_zh_cn: '中文（簡體）', lang_zh_tw: '中文（繁體）', lang_en: 'English', lang_ja: '日本語',
       ed_clear: 'Clear', selected_count: '{0} selected',
@@ -504,7 +520,8 @@ html[data-theme="light"] .zv-topbar{background:linear-gradient(180deg,#e9edf5 0%
       reboot_engine_label: 'Engine: {0}', reboot_engine_ksud: 'FinaSU ksud soft-reboot',
       reboot_engine_zygote: 'Zygote fallback reboot', reboot_engine_detecting: 'Detecting…',
       err_invalid_request: 'Invalid request: {0}', err_operation_failed: 'Operation failed: {0}',
-      err_umount_prohibited: 'Protected processes cannot be added: {0}', err_umount_conflict: 'Packages conflicting with active modules: {0}'
+      err_umount_prohibited: 'Protected processes cannot be added: {0}', err_umount_conflict: 'Packages conflicting with active modules: {0}',
+      diag_card_title: 'Compatibility diagnostics', diag_card_sub: 'Directly reads module_status.state and runtime telemetry', diag_nonstd: 'Non-standard debugfs cleanup', diag_hits: 'Umount hits', diag_loaded: 'Modules loaded', diag_skipped: 'Modules skipped', diag_skip_none: 'No skipped modules', diag_on: 'Enabled', diag_off: 'Disabled', diag_peer_hint: 'debugfs peer group is mid-range; delay this module auto-start (e.g. sleep 30)', skip_symbol_missing: 'Symbol missing', skip_dlopen_err: 'Load failed', skip_entry_panic: 'Entry panic', skip_companion_timeout: 'Companion timeout', skip_other: 'Other'
     },
     'ja': {
       tab_ov: '概要', tab_sc: 'スコープ', tab_tl: 'ツール', tab_st: '設定',
@@ -537,7 +554,7 @@ html[data-theme="light"] .zv-topbar{background:linear-gradient(180deg,#e9edf5 0%
       diag_title: '診断サマリー生成', diag_desc: 'zloader --diag で現状スナップショットを出力・表示します', btn_diag: '出力',
       diag_preview_title: '診断サマリー表示（直近 1800 文字）', btn_copy_diag: '一括コピー',
       st_theme: 'テーマ', th_sys: 'システム', th_light: 'ライト', th_dark: 'ダーク',
-      st_lang: '言語', st_about: '情報とコミュニティ', author: '作者', qq: 'QQ グループ', copy: 'コピー',
+      st_lang: '言語', st_about: '情報とコミュニティ', license: 'ライセンス', author: '作者', qq: 'QQ グループ', copy: 'コピー',
       open_repo: 'リポジトリを開く', open_qq: 'QQ グループを開く',
       lang_zh_cn: '中文（簡體）', lang_zh_tw: '中文（繁體）', lang_en: 'English', lang_ja: '日本語',
       ed_clear: 'クリア', selected_count: '{0} 件選択',
@@ -568,7 +585,8 @@ html[data-theme="light"] .zv-topbar{background:linear-gradient(180deg,#e9edf5 0%
       reboot_engine_label: 'エンジン：{0}', reboot_engine_ksud: 'FinaSU ksud soft-reboot',
       reboot_engine_zygote: 'Zygote フォールバック再起動', reboot_engine_detecting: '検出中…',
       err_invalid_request: '無効なリクエスト：{0}', err_operation_failed: '操作に失敗しました：{0}',
-      err_umount_prohibited: '保護対象のため追加できません：{0}', err_umount_conflict: '有効モジュールと競合するパッケージ：{0}'
+      err_umount_prohibited: '保護対象のため追加できません：{0}', err_umount_conflict: '有効モジュールと競合するパッケージ：{0}',
+      diag_card_title: '互換層診断', diag_card_sub: 'module_status.state と実行時テレメトリを直接表示', diag_nonstd: '非標準 debugfs クリーンアップ', diag_hits: 'アンマウント命中数', diag_loaded: '読込済みモジュール', diag_skipped: 'スキップしたモジュール', diag_skip_none: 'スキップなし', diag_on: '有効', diag_off: '無効', diag_peer_hint: 'debugfs 伝播グループが中間にあります。このモジュールの自動起動を遅らせてください（例: sleep 30）', skip_symbol_missing: 'シンボル欠落', skip_dlopen_err: 'ロード失敗', skip_entry_panic: 'エントリ例外', skip_companion_timeout: 'Companion タイムアウト', skip_other: 'その他'
     }
   };
 
@@ -781,6 +799,12 @@ html[data-theme="light"] .zv-topbar{background:linear-gradient(180deg,#e9edf5 0%
       state.data.zygoteBlacklist = Array.isArray(st.zygoteBlacklist) ? st.zygoteBlacklist : [];
       if (st.globalUmount && st.globalUmount.mode) state.data.globalUmount.mode = st.globalUmount.mode;
       state.data.runtime.umountBackend = st.umountBackend || st.umount_backend || state.data.runtime.umountBackend || 'auto';
+      var rd = st.runtime || {};
+      state.data.runtime.nonstdDebugfsUmountEnabled = rd.nonstdDebugfsUmountEnabled !== undefined ? !!rd.nonstdDebugfsUmountEnabled : st.nonstd_debugfs_umount_enabled !== false;
+      state.data.runtime.nonstdDebugfsUmountHits = Number(rd.nonstdDebugfsUmountHits !== undefined ? rd.nonstdDebugfsUmountHits : (st.nonstd_debugfs_umount_hits || 0)) || 0;
+      state.data.runtime.modulesLoaded = Number(rd.modulesLoaded !== undefined ? rd.modulesLoaded : (st.modules_loaded || 0)) || 0;
+      state.data.runtime.modulesSkipped = Array.isArray(rd.modulesSkipped) ? rd.modulesSkipped : (Array.isArray(st.modules_skipped) ? st.modules_skipped : []);
+      state.data.runtime.compatEvents = Array.isArray(rd.compatEvents) ? rd.compatEvents : (Array.isArray(st.compat_events) ? st.compat_events : []);
       if (Array.isArray(st.umountScopeEntries)) state.data.umountScope = st.umountScopeEntries.slice();
     }
     if (um && Array.isArray(um.entries)) state.data.umountScope = um.entries.slice();
@@ -825,6 +849,7 @@ html[data-theme="light"] .zv-topbar{background:linear-gradient(180deg,#e9edf5 0%
   }
   function catLabel(c) { return tr('cat_' + (c === 'tee' || c === 'hma' || c === 'fusehide' ? c : c === 'core' ? 'core' : 'app')); }
   function reasonKindLabel(k) { return tr('reason_' + (['load','pre','entry','signal','timeout','panic'].indexOf(k) >= 0 ? k : 'other')); }
+  function skipReasonLabel(r) { var k = ['symbol_missing','dlopen_err','entry_panic','companion_timeout'].indexOf(r) >= 0 ? r : 'other'; return tr('skip_' + k); }
   function hueFor(s) { var h = 0; for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; }
   function copyText(txt, label) {
     var done = fmt('toast_copied', [label || txt]);
@@ -868,6 +893,19 @@ html[data-theme="light"] .zv-topbar{background:linear-gradient(180deg,#e9edf5 0%
     return '';
   }
 
+  function renderDiagnosticsCard() {
+    var rt = state.data.runtime || {}, enabled = rt.nonstdDebugfsUmountEnabled !== false, hits = rt.nonstdDebugfsUmountHits || 0, loaded = rt.modulesLoaded || 0;
+    var skipped = Array.isArray(rt.modulesSkipped) ? rt.modulesSkipped : [], events = Array.isArray(rt.compatEvents) ? rt.compatEvents : [];
+    var skipHtml = skipped.length ? skipped.map(function (x) { return '<span class="zv-reason-tag bad">' + esc(x.id) + ' · ' + esc(skipReasonLabel(x.reason)) + '</span>'; }).join('') : '<span class="zv-diag-detail">' + tr('diag_skip_none') + '</span>';
+    var evHtml = events.length ? events.slice(-3).map(function (e) { return '<div class="zv-diag-ev"><span class="zv-reason-tag warn">' + esc(e.reason || '-') + '</span><span class="zv-diag-detail"><b class="zv-mono">' + esc(e.id || '-') + '</b> · ' + esc(e.detail || '-') + (e.reason === 'peer_group_mid' || e.id === 'debugfs' ? ' · ' + esc(tr('diag_peer_hint')) : '') + '</span></div>'; }).join('') : '';
+    return '<section class="zv-card zv-diag-card"><div class="zv-card-hd"><div><div class="zv-card-title">' + tr('diag_card_title') + '</div><div class="zv-card-sub">' + tr('diag_card_sub') + '</div></div></div>' +
+      '<div class="zv-diag-grid"><div class="zv-diag-item"><span class="zv-diag-k">' + tr('diag_nonstd') + '</span><div class="zv-diag-row"><span class="zv-reason-tag ' + (enabled ? 'warn' : 'bad') + '">' + tr(enabled ? 'diag_on' : 'diag_off') + '</span></div></div>' +
+      '<div class="zv-diag-item"><span class="zv-diag-k">' + tr('diag_hits') + '</span><span class="zv-diag-num">' + hits + '</span></div>' +
+      '<div class="zv-diag-item"><span class="zv-diag-k">' + tr('diag_loaded') + '</span><span class="zv-diag-num">' + loaded + '</span></div>' +
+      '<div class="zv-diag-item"><span class="zv-diag-k">' + tr('diag_skipped') + '</span><div class="zv-diag-row">' + skipHtml + '</div></div></div>' +
+      (evHtml ? '<div class="zv-diag-events">' + evHtml + '</div>' : '') + '</section>';
+  }
+
   function renderOverview() {
     var rt = state.data.runtime, c = rt.counts, um = state.data.globalUmount.mode;
     var ub = rt.umountBackend || 'auto';
@@ -906,6 +944,7 @@ html[data-theme="light"] .zv-topbar{background:linear-gradient(180deg,#e9edf5 0%
       stCard('status_anon', tr(state.data.flags.anon ? 'status_on' : 'status_off'), state.data.flags.anon ? 'ok' : 'warn', esc(tr('flag_anon'))) +
       stCard('status_modules', String(c.modules), c.modules > 0 ? 'ok' : 'warn', fmt('count_active_modules', [c.modules])) +
     '</section>';
+    h += renderDiagnosticsCard();
     function infoRow(ico, title, sub) {
       return '<div class="zv-info-row"><div class="zv-info-ico">' + ico + '</div><div class="zv-info-txt"><b>' + title + '</b><small>' + esc(sub) + '</small></div></div>';
     }
@@ -1029,6 +1068,7 @@ html[data-theme="light"] .zv-topbar{background:linear-gradient(180deg,#e9edf5 0%
       '</div></section>' +
     '<section class="zv-card"><div class="zv-card-title">' + tr('st_about') + '</div>' +
       '<div class="zv-kv"><div class="zv-kv-info"><small>' + tr('author') + '</small><b>' + esc(AUTHOR) + '</b></div><button class="zv-btn" data-act="copy" data-val="' + esc(AUTHOR) + '">' + tr('copy') + '</button></div>' +
+      '<div class="zv-kv"><div class="zv-kv-info"><small>' + tr('license') + '</small><b>' + esc(LICENSE_NAME) + '</b></div></div>' +
       '<div class="zv-kv"><div class="zv-kv-info"><small>' + tr('qq') + '</small><b>' + QQ_GROUP + '</b></div><button class="zv-btn" data-act="copy" data-val="' + QQ_GROUP + '">' + tr('copy') + '</button></div>' +
       '<div class="zv-seg cols2"><button class="zv-btn full" data-act="open-repo">' + tr('open_repo') + '</button><button class="zv-btn pri full" data-act="open-qq">' + tr('open_qq') + '</button></div>' +
       '<div class="zv-hero-meta" style="text-align:center;margin-top:2px">' + esc(state.data.meta.version) + ' · v' + esc(state.data.meta.versionCode) + '</div>' +

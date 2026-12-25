@@ -29,9 +29,9 @@ mod self_audit;
 
 /// v0.6.1 正式版语义版本串（最终包名由打包器附加 5 位静态载荷摘要与 release 后缀）。
 #[cfg(feature = "zld-debug")]
-pub const ZL_VERSION: &str = "v0.6.2-114";
+pub const ZL_VERSION: &str = "v0.6.3-119-00000-debug";
 #[cfg(not(feature = "zld-debug"))]
-pub const ZL_VERSION: &str = "v0.6.2-114";
+pub const ZL_VERSION: &str = "v0.6.3-119-00000-release";
 
 #[cfg(feature = "zld-debug")]
 pub const ZL_DEBUG_BUILD: bool = true;
@@ -210,6 +210,15 @@ async fn async_main() -> Result<()> {
     // v0.5.9-R4：先自写权威 zloader.pid（消除 setsid 二次 fork 的短暂失配），
     // 再做一次有界 PID 隐藏登记；失败只告警，绝不阻断守护启动。
     pid_hide::on_daemon_start();
+
+    // v0.6.3-119：启动即巡检 init / zygote mount namespace，剥离非标
+    // `/dev/**` debugfs 的 shared 传播组（仅 MS_PRIVATE，不卸载 init 侧挂载）。
+    let (debugfs_isolated, debugfs_namespaces) = umount::isolate_nonstd_debugfs_propagation();
+    if debugfs_isolated > 0 || debugfs_namespaces > 0 {
+        log::info!(
+            "[debugfs-private] startup isolated={debugfs_isolated} namespaces={debugfs_namespaces}"
+        );
+    }
 
     // v0.2（ZLD-100）：把 root 侧卸挂能力注入 broker，供兼容层的
     // `setOption(FORCE_DENYLIST_UNMOUNT)` 走 0x04 命令真实联动。

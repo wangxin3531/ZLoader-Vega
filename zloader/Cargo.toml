@@ -3,6 +3,9 @@ resolver = "2"
 members = ["xbuild", "common", "loader/userspace", "loader/common", "api/bridge", "api/lsposed-loader", "companion", "crates/zld-zygisk-core"]
 exclude = ["loader/ebpf"]
 
+[workspace.package]
+license-file = "../LICENSE"
+
 [profile.dev]
 # 4 GB 构建机在 LTO 链接 zld-zygisk-core 的大型测试二进制时会 OOM；dev/test 关闭 LTO，
 # 成品仍走 [profile.release] 的 lto = true + opt-level = "z"。

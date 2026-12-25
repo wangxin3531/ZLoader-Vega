@@ -1,13 +1,15 @@
-//! v0.6.2 F8：`zloader --self-audit` 自审计 JSON。
+//! v0.6.3：`zloader --self-audit` 自审计 JSON。
 //!
-//! 输出字段固定：version / init_tracer_pid / android_in_umount_scope /
-//! sepolicy_active_rules / pass。兼容任务书默认路径、当前仓库真实路径与
-//! `ZLOADER_VARDIR` / `ZLOADER_MODDIR` 运行期覆盖路径。
+//! 输出字段：version / init_tracer_pid / android_in_umount_scope /
+//! sepolicy_active_rules / pass / ksu_protocol / umount_backend /
+//! nonstd_debugfs_umount_enabled / modules_loaded / modules_skipped。
+//! `version` 按 `v0.6.3-<build>-<sha5>-<debug|release>` 主线格式输出（运行期
+//! 优先读取已注入版本号的 module.prop，缺失时回退编译期占位版本）。
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const AUDIT_VERSION: &str = "v0.6.2-114";
+pub const AUDIT_VERSION: &str = crate::ZL_VERSION;
 
 fn read_tracer_pid(status_text: &str) -> i32 {
     status_text
@@ -100,6 +102,122 @@ fn read_ksu_protocol() -> String {
     read_ksu_protocol_in(Path::new(&default_vardir()))
 }
 
+/// v0.6.3：module_status.state 路径（与 WebUI 读取同一状态文件）。
+fn module_status_path() -> PathBuf {
+    Path::new(&default_vardir()).join("module_status.state")
+}
+
+fn normalize_skip_reason(reason: &str) -> String {
+    let t = reason.trim();
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("symbol_missing")
+        || lower.contains("zygisk_module_entry")
+        || (lower.contains("symbol") && lower.contains("missing"))
+    {
+        return "symbol_missing".to_string();
+    }
+    if lower.starts_with("dlopen_err")
+        || lower.contains("dlopen")
+        || lower.contains("no abi-compatible")
+        || lower.contains("elf loader")
+    {
+        return "dlopen_err".to_string();
+    }
+    if lower.contains("panic") {
+        return "entry_panic".to_string();
+    }
+    if lower.contains("companion_timeout")
+        || (lower.contains("companion") && (lower.contains("timeout") || lower.contains("disconnect")))
+    {
+        return "companion_timeout".to_string();
+    }
+    if t.is_empty() {
+        return "unknown".to_string();
+    }
+    // 其它失败原因保留可读前缀，限长避免 JSON 过长。
+    t.chars().take(64).collect()
+}
+
+/// v0.6.3-119：`module_status.state` 里的结构化事件。
+/// 行格式：`@event|<kind>|<id>|<reason>|<detail>`，与模块条目共用同一状态文件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusEvent {
+    pub kind: String,
+    pub id: String,
+    pub reason: String,
+    pub detail: String,
+}
+
+/// 解析状态文件中的 `@event|` 行（保序去重）。
+pub fn parse_status_events(text: &str) -> Vec<StatusEvent> {
+    let mut out: Vec<StatusEvent> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("@event|") else { continue };
+        let mut parts = rest.splitn(4, '|');
+        let (Some(kind), Some(id), Some(reason)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let detail = parts.next().unwrap_or("");
+        if kind.trim().is_empty() || reason.trim().is_empty() {
+            continue;
+        }
+        let ev = StatusEvent {
+            kind: kind.trim().chars().take(24).collect(),
+            id: id.trim().chars().take(48).collect(),
+            reason: reason.trim().chars().take(32).collect(),
+            detail: detail.trim().chars().take(120).collect(),
+        };
+        if !out.iter().any(|x| x == &ev) {
+            out.push(ev);
+        }
+    }
+    out
+}
+
+/// 解析 `module_status.state`（`id|ok|count[|hits=...]` / `id|fail|reason` / `@event|...`）。
+/// 返回 (成功加载模块数, 失败/跳过模块列表[(id, 规范原因)] 按 id 排序去重)。
+/// v0.6.3-119：`@event|...|comp...|companion_timeout|...` 若对应模块未加载成功，
+/// 也会归并进跳过列表，供 self-audit 与 WebUI 使用统一的四种规范原因。
+pub fn parse_module_load_summary(text: &str) -> (usize, Vec<(String, String)>) {
+    let mut loaded_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut skipped: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("@event|") {
+            continue;
+        }
+        let mut parts = line.splitn(3, '|');
+        let Some(id) = parts.next().map(str::trim).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let Some(state) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let detail = parts.next().unwrap_or("").trim();
+        match state {
+            "ok" => {
+                loaded_ids.insert(id.to_string());
+            }
+            "fail" => {
+                skipped
+                    .entry(id.to_string())
+                    .or_insert_with(|| normalize_skip_reason(detail));
+            }
+            _ => {}
+        }
+    }
+    for ev in parse_status_events(text) {
+        if normalize_skip_reason(&ev.reason) == "companion_timeout"
+            && !ev.id.is_empty()
+            && !loaded_ids.contains(&ev.id)
+        {
+            skipped.entry(ev.id).or_insert_with(|| "companion_timeout".to_string());
+        }
+    }
+    (loaded_ids.len(), skipped.into_iter().collect())
+}
+
 fn json_escape_simple(v: &str) -> String {
     v.chars().map(|c| match c {
         '"' => "\\\"".to_string(),
@@ -151,14 +269,54 @@ pub fn run_self_audit_with_protocol_and_backend(
     ksu_protocol: &str,
     umount_backend: &str,
 ) -> String {
+    run_self_audit_with_modules(
+        version, init_status_text, umount_text, sepolicy_text, ksu_protocol, umount_backend, "",
+    )
+}
+
+/// v0.6.3：可注入 module_status.state 文本的纯测试入口。
+pub fn run_self_audit_with_modules(
+    version: &str,
+    init_status_text: &str,
+    umount_text: &str,
+    sepolicy_text: &str,
+    ksu_protocol: &str,
+    umount_backend: &str,
+    module_status_text: &str,
+) -> String {
     let init_tracer_pid = read_tracer_pid(init_status_text);
     let android_in_umount = has_android_in_umount(umount_text);
     let sepolicy_active_rules = count_active_sepolicy_rules(sepolicy_text);
     let pass = init_tracer_pid == 0 && !android_in_umount && sepolicy_active_rules == 0;
+    let (modules_loaded, skipped) = parse_module_load_summary(module_status_text);
+    let status_events = parse_status_events(module_status_text);
+    let events_json: Vec<String> = status_events
+        .iter()
+        .map(|ev| {
+            format!(
+                "{{\"kind\":\"{}\",\"id\":\"{}\",\"reason\":\"{}\",\"detail\":\"{}\"}}",
+                json_escape_simple(&ev.kind),
+                json_escape_simple(&ev.id),
+                json_escape_simple(&ev.reason),
+                json_escape_simple(&ev.detail)
+            )
+        })
+        .collect();
+    let skipped_json: Vec<String> = skipped
+        .iter()
+        .map(|(id, reason)| {
+            format!(
+                "{{\"id\":\"{}\",\"reason\":\"{}\"}}",
+                json_escape_simple(id),
+                json_escape_simple(reason)
+            )
+        })
+        .collect();
     format!(
-        "{{\"version\":\"{}\",\"init_tracer_pid\":{},\"android_in_umount_scope\":{},\"sepolicy_active_rules\":{},\"pass\":{},\"ksu_protocol\":\"{}\",\"umount_backend\":\"{}\"}}",
+        "{{\"version\":\"{}\",\"init_tracer_pid\":{},\"android_in_umount_scope\":{},\"sepolicy_active_rules\":{},\"pass\":{},\"ksu_protocol\":\"{}\",\"umount_backend\":\"{}\",\"nonstd_debugfs_umount_enabled\":true,\"modules_loaded\":{},\"modules_skipped\":[{}],\"compat_events\":[{}]}}",
         json_escape_simple(version), init_tracer_pid, android_in_umount, sepolicy_active_rules, pass,
-        json_escape_simple(ksu_protocol), json_escape_simple(umount_backend)
+        json_escape_simple(ksu_protocol), json_escape_simple(umount_backend),
+        modules_loaded, skipped_json.join(","), events_json.join(",")
     )
 }
 
@@ -169,8 +327,26 @@ pub fn run_self_audit() -> String {
     let sepolicy_text = collect_existing(&sepolicy_rule_candidates());
     let ksu_protocol = read_ksu_protocol();
     let umount_backend = crate::umount::current_umount_backend_label();
-    run_self_audit_with_protocol_and_backend(
-        AUDIT_VERSION, &init_status, &umount_text, &sepolicy_text, &ksu_protocol, umount_backend,
+    // v0.6.3-119：self-audit 现场解析 /proc/1/mountinfo，若仍有 shared debugfs
+    // 传播组空洞则补写 peer_group_mid 事件，再统一从状态文件消费。
+    if let Ok(mi) = fs::read_to_string("/proc/1/mountinfo") {
+        let _ = crate::umount::report_debugfs_peer_gap(&mi);
+    }
+    let module_status_text = fs::read_to_string(module_status_path()).unwrap_or_default();
+    // module.prop 由打包器注入 `v0.6.3-<build>-<sha5>-<debug|release>`；读取不到时
+    // 回退编译期 ZL_VERSION 同格式占位串，保证 JSON version 永远符合主线格式。
+    let mut version = crate::monitor::runtime_version_label();
+    if version.trim().is_empty() {
+        version = AUDIT_VERSION.to_string();
+    }
+    if module_status_text.trim().is_empty() {
+        return run_self_audit_with_protocol_and_backend(
+            &version, &init_status, &umount_text, &sepolicy_text, &ksu_protocol, umount_backend,
+        );
+    }
+    run_self_audit_with_modules(
+        &version, &init_status, &umount_text, &sepolicy_text, &ksu_protocol, umount_backend,
+        &module_status_text,
     )
 }
 
@@ -189,25 +365,25 @@ mod tests {
 
     #[test]
     fn audit_pass_and_fail_matrix() {
-        let ok = run_self_audit_with("v0.6.2-114", "Name:\tinit\nTracerPid:\t0\n", "com.x\n", "# c\n\n");
+        let ok = run_self_audit_with("v0.6.3-119-abcde-debug", "Name:\tinit\nTracerPid:\t0\n", "com.x\n", "# c\n\n");
         assert!(ok.contains("\"init_tracer_pid\":0"), "{ok}");
         assert!(ok.contains("\"android_in_umount_scope\":false"), "{ok}");
         assert!(ok.contains("\"sepolicy_active_rules\":0"), "{ok}");
         assert!(ok.contains("\"pass\":true"), "{ok}");
-        assert!(ok.contains("\"version\":\"v0.6.2-114\""), "{ok}");
+        assert!(ok.contains("\"version\":\"v0.6.3-119-abcde-debug\""), "{ok}");
         assert!(ok.contains("\"umount_backend\":\"unknown\""), "{ok}");
 
-        let traced = run_self_audit_with("v0.6.2-114", "TracerPid:\t4242\n", "", "");
+        let traced = run_self_audit_with("v0.6.3-119-abcde-debug", "TracerPid:\t4242\n", "", "");
         assert!(traced.contains("\"init_tracer_pid\":4242") && traced.contains("\"pass\":false"), "{traced}");
-        let dirty = run_self_audit_with("v0.6.2-114", "TracerPid:\t0\n", "android\n", "");
+        let dirty = run_self_audit_with("v0.6.3-119-abcde-debug", "TracerPid:\t0\n", "android\n", "");
         assert!(dirty.contains("\"android_in_umount_scope\":true") && dirty.contains("\"pass\":false"), "{dirty}");
-        let rule = run_self_audit_with("v0.6.2-114", "TracerPid:\t0\n", "", "#comment\nallow a b:file read;\n");
+        let rule = run_self_audit_with("v0.6.3-119-abcde-debug", "TracerPid:\t0\n", "", "#comment\nallow a b:file read;\n");
         assert!(rule.contains("\"sepolicy_active_rules\":1") && rule.contains("\"pass\":false"), "{rule}");
     }
 
     #[test]
     fn tracer_pid_missing_is_minus_one_and_uid1000_counts_as_android() {
-        let j = run_self_audit_with("v0.6.2-114", "", "uid:1000\n", "");
+        let j = run_self_audit_with("v0.6.3-119-abcde-debug", "", "uid:1000\n", "");
         assert!(j.contains("\"init_tracer_pid\":-1"), "{j}");
         assert!(j.contains("\"android_in_umount_scope\":true"), "{j}");
     }
@@ -215,13 +391,58 @@ mod tests {
     #[test]
     fn self_audit_reports_both_umount_backend_labels() {
         let a = run_self_audit_with_protocol_and_backend(
-            "v0.6.2-114", "TracerPid:\t0\n", "", "", "ok", "susfs",
+            "v0.6.3-119-abcde-debug", "TracerPid:\t0\n", "", "", "ok", "susfs",
         );
         assert!(a.contains("\"umount_backend\":\"susfs\""), "{a}");
         let b = run_self_audit_with_protocol_and_backend(
-            "v0.6.2-114", "TracerPid:\t0\n", "", "", "ok", "ns_cache_fallback",
+            "v0.6.3-119-abcde-debug", "TracerPid:\t0\n", "", "", "ok", "ns_cache_fallback",
         );
         assert!(b.contains("\"umount_backend\":\"ns_cache_fallback\""), "{b}");
+    }
+
+    #[test]
+    fn self_audit_reports_debugfs_and_module_load_summary() {
+        let status = "alpha|ok|1\nbeta|fail|symbol_missing: zygisk_module_entry\ngamma|fail|dlopen_err: dlopen failed: no ABI-compatible .so\ndelta|ok|2|hits=3\n";
+        let j = run_self_audit_with_modules(
+            "v0.6.3-119-abcde-debug", "TracerPid:\t0\n", "", "", "ok", "ns_cache_fallback", status,
+        );
+        assert!(j.contains("\"version\":\"v0.6.3-119-abcde-debug\""), "{j}");
+        assert!(j.contains("\"nonstd_debugfs_umount_enabled\":true"), "{j}");
+        assert!(j.contains("\"modules_loaded\":2"), "{j}");
+        assert!(j.contains("{\"id\":\"beta\",\"reason\":\"symbol_missing\"}"), "{j}");
+        assert!(j.contains("{\"id\":\"gamma\",\"reason\":\"dlopen_err\"}"), "{j}");
+    }
+
+    #[test]
+    fn self_audit_consumes_structured_events_and_companion_timeout() {
+        let status = "alpha|ok|1\n@event|compat_degrade|beta|companion_timeout|connect_companion\n@event|compat_degrade|linker64|linker_fallback|vendor /vendor/bin/linker64\n";
+        let (loaded, skipped) = parse_module_load_summary(status);
+        assert_eq!(loaded, 1);
+        assert!(skipped.iter().any(|(id, reason)| id == "beta" && reason == "companion_timeout"));
+        let j = run_self_audit_with_modules(
+            "v0.6.3-119-abcde-debug", "TracerPid:\t0\n", "", "", "ok", "susfs", status,
+        );
+        assert!(j.contains("\"compat_events\":["), "{j}");
+        assert!(j.contains("\"reason\":\"companion_timeout\""), "{j}");
+        assert!(j.contains("\"reason\":\"linker_fallback\""), "{j}");
+        assert!(parse_status_events(status).len() == 2);
+    }
+
+    #[test]
+    fn self_audit_consumes_peer_group_mid_event() {
+        let status = "@event|compat_degrade|debugfs|peer_group_mid|id=150,max=200\n";
+        let j = run_self_audit_with_modules(
+            "v0.6.3-119-abcde-release", "TracerPid:\t0\n", "", "", "ok", "susfs", status,
+        );
+        assert!(j.contains("\"id\":\"debugfs\""), "{j}");
+        assert!(j.contains("\"reason\":\"peer_group_mid\""), "{j}");
+        assert!(j.contains("\"detail\":\"id=150,max=200\""), "{j}");
+    }
+
+    #[test]
+    fn audit_version_is_v063_mainline() {
+        assert!(AUDIT_VERSION.starts_with("v0.6.3-119-"), "{}", AUDIT_VERSION);
+        assert!(AUDIT_VERSION.ends_with("-debug") || AUDIT_VERSION.ends_with("-release"));
     }
 
 }

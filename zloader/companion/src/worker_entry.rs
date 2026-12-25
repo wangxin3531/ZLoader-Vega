@@ -302,9 +302,9 @@ fn serve_persistent_worker(path: &str, ctrl_fd: c_int) -> i32 {
 
 pub fn start() {
     #[cfg(feature = "zld-debug")]
-    const START_MSG: &str = "=== zloader companion start (v0.6.2-114 内置 broker + 临时 Root 单守护) ===";
+    const START_MSG: &str = "=== zloader companion start (v0.6.3-119 内置 broker + 临时 Root 单守护) ===";
     #[cfg(not(feature = "zld-debug"))]
-    const START_MSG: &str = "=== zloader companion start (v0.6.2-114 内置 broker + 临时 Root 单守护) ===";
+    const START_MSG: &str = "=== zloader companion start (v0.6.3-119 内置 broker + 临时 Root 单守护) ===";
     log(START_MSG);
     // 记下自己的域：万一 sockcreate 失败，排查 sepolicy 时需要知道 socket 实际落在哪个域
     if let Ok(ctx) = fs::read_to_string("/proc/self/context") {
