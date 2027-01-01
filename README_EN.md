@@ -19,7 +19,7 @@
 
 ---
 
-> **Release Status**: `v0.6.5-139-b4038-release` is the final stable release of the `0.6.5` series. The next-generation streamlined `ZLoader v2` architecture is currently under active rewrite.
+> **Release Status**: `v0.6.5-139-b4038-release` is the final stable release of the `0.6.5` series. The next-generation streamlined `ZLoader v1.0` architecture is currently under active rewrite.
 
 ## Key Features
 
