@@ -1,6 +1,6 @@
-# ZLoader-Vega 核心不变量清单（v0.5.2）
+# ZLoader-Vega 核心不变量清单（v0.6.5-139）
 
-本文件把散落在代码、测试与打包门禁中的隐含约束固化为 12 条可复核的不变量。每条均给出声明、前置条件与断言、证明/反例排查，以及至少一项自动化测试或静态门禁的 1-to-1 映射。测试名可在对应 Rust 文件中直接检索；门禁名可在 `tools/pack_zl_v020.py` 中直接检索。
+本文件把散落在代码、测试与打包门禁中的隐含约束固化为 12 条可复核的不变量。每条均给出声明、前置条件与断言、证明/反例排查，以及至少一项自动化测试或静态门禁的 1-to-1 映射。测试名可在对应 Rust 文件中直接检索；门禁名可在 `zloader/xbuild/src/pack/checks.rs` 与 `zloader/xbuild/src/pack/webui_checks.rs` 中直接检索。所有 `path::symbol` 引用由 `tools/check_invariants_refs.py` 只读核验。
 
 ## INV-01 eBPF 六键空间绝对不相交
 
@@ -36,8 +36,8 @@
 
 **1-to-1 自动化映射**：
 
-- `tools/pack_zl_v020.py::v0.5.0：eBPF 显式 #[map] 严格 4（含 aya-log 共 5）`
-- `tools/pack_zl_v020.py::v0.5.0 废弃 TraceProbe 链路已清理`
+- `zloader/xbuild/src/pack/checks.rs::v0.5.0：eBPF 显式 #[map] 严格 4（含 aya-log 共 5）`
+- `zloader/xbuild/src/pack/checks.rs::v0.5.0 废弃 TraceProbe 链路已清理`
 
 ## INV-03 `SIGSTOP → SIGCONT` 全路径必达性
 
@@ -56,7 +56,7 @@
 
 - `zloader/loader/userspace/src/loader/tests.rs::late_trace_is_server_only`（覆盖早退判定）
 - `zloader/loader/userspace/src/loader/tests.rs::uprobe_real_uid_from_x1_is_not_empty_dispatch`
-- `tools/pack_zl_v020.py::v0.5.0：SIGSTOP/SIGCONT 守卫与早退分支静态门禁`
+- `zloader/xbuild/src/pack/checks.rs::v0.5.0：SIGSTOP/SIGCONT 守卫与早退分支静态门禁`
 
 ## INV-04 内存隐匿严格 W^X + 原子替换
 
@@ -90,7 +90,7 @@
 
 **1-to-1 自动化映射**：
 
-- `zloader/api/lsposed-loader/src/elf_loader/tests/::property_exec_cache_ranges_are_aligned_monotonic_and_cover_only_x_pages`
+- `zloader/crates/zld-zygisk-core/src/elf_loader/tests/part_b.rs::property_exec_cache_ranges_are_aligned_monotonic_and_cover_only_x_pages`
 
 ## INV-06 安全版精准 Umount 四护栏零系统误杀
 
@@ -107,7 +107,7 @@
 
 **1-to-1 自动化映射**：
 
-- `zloader/loader/userspace/src/umount.rs::namespace_guard_requires_private_target`
+- `zloader/loader/userspace/src/umount.rs::namespace_guard_uses_root_and_data_mount_ids`
 - `zloader/loader/userspace/src/umount.rs::historical_rmx5060_mounts_are_all_rejected`
 - `zloader/loader/userspace/src/umount.rs::bare_partition_is_protected_even_for_overlay`
 - `zloader/loader/userspace/src/umount.rs::property_blacklist_zero_false_positive_and_empty_dispatch_never_misses`
@@ -152,8 +152,8 @@
 - `zloader/loader/userspace/src/monitor/tests.rs::module_scope_never_enters_base_entries_or_lsposed_uids`
 - `zloader/loader/userspace/src/monitor/tests.rs::module_scope_extras_only_accept_valid_entries`
 - `zloader/loader/userspace/src/monitor/tests.rs::property_scope_plan_flat_deny_and_extra_removal`
-- `zloader/api/lsposed-loader/src/bin/zl_scope_sync.rs::property_block_android_package_never_leaks_android_or_system_server`
-- `zloader/api/lsposed-loader/src/bin/zl_scope_sync.rs::keymint_injector_empty_contexts_does_not_fallback_to_system_server`
+- `zloader/loader/userspace/src/sync_scope.rs::property_block_android_package_never_leaks_android_or_system_server`
+- `zloader/loader/userspace/src/sync_scope.rs::keymint_injector_empty_contexts_does_not_fallback_to_system_server`
 
 ## INV-09 进程内缓存指纹失效单调性
 
@@ -180,30 +180,32 @@
 - `zloader/loader/userspace/src/loader/tests.rs::load_payload_cache_clears_on_delete_then_recovers`
 - `zloader/loader/userspace/src/loader/tests.rs::tlog_writer_reuses_fd_and_reopens_after_rename_rotation`
 
-## INV-10 升级零破坏与零静态 SELinux 污染
+## INV-10 升级零破坏与最小 SELinux 白名单
 
-**声明**：覆盖安装保留 `allow.list` / `deny.list` / `umount.list` / `enabled_modules.list` / `scopes/*`；`sepolicy.rule` 严格 0 条静态活跃规则；仅在非 Vector + 启用 HMA-OSS/ZygoteLoader 时按需动态 `ksud sepolicy patch`。
+**声明**：覆盖安装保留 `allow.list` / `deny.list` / `umount.list` / `enabled_modules.list` / `scopes/*`；覆盖升级自动从旧 `zygote_blacklist.list` 剔除精确匹配行 `usap64` / `usap32` 并保留 `zygote_ocomp`、注释、空行与用户自定义条目；`sepolicy.rule` 仅允许唯一最小白名单规则 `allow system_server system_server process execmem`（其余有效规则为 0）；zloader_core 任何脚本绝不写入 `/data/adb/modules/zygisk_lsposed/`；`execmem` 仅按需动态 `ksud sepolicy patch` 兜底。
 
 **前置条件与断言**：
 
-- `customize.sh` 对五类用户数据只做缺失补种，不截断已有内容。
+- `customize.sh` 对五类用户数据只做缺失补种，不截断已有内容；旧 `zygote_blacklist.list` 迁移只删除 `usap64` / `usap32` 整行精确匹配，其他手动 `.flag` 不改写。
 - `after_specialize` 的 `CompanionFdCloseGuard` 在空参数、空模块、非法 FD、重复调用与 panic 展开等所有退出路径关闭 `companion_fd`，确保 `companion_fd` 归零、FD 净增为 0。
-- `sepolicy.rule` 去掉注释与空行后有效规则数 = 0；`execmem` 字面量不得出现在有效规则中。
+- `sepolicy.rule` 去掉注释与空行后有效规则恒为 1 条且严格等于 `allow system_server system_server process execmem`；`customize.sh` / `post-fs-data.sh` 与 Rust 默认副 Zygote 黑名单均不含 `usap64` / `usap32` 且包含 `zygote_ocomp`。
+- `zloader_core` 脚本对 `/data/adb/modules/zygisk_lsposed/` 仅做只读探测，不得出现 `rm` / `cp` / `mv` / `mkdir` / `touch` / `chmod` / `tee` / `sed -i` 或重定向写入。
 - 动态补丁只在 `primary_framework.id` 非 Vector 且目标模块启用时触发；失败不阻断开机。
-- 断言：升级安装后五类文件仍存在且内容不被覆盖；静态规则计数为 0。
+- 断言：升级安装后五类文件仍存在且内容不被覆盖；静态规则白名单门禁与第三方目录零写入门禁通过。
 
-**证明要点 / 边界反例**：以“存在即保留、缺失才补种”的文件操作顺序证明；反例是升级时 `rm -rf $VARDIR`、`sepolicy.rule` 恢复旧 `execmem` 规则、`after_specialize` 空参数早退漏关 `companion_fd`、动态补丁无条件执行。
+**证明要点 / 边界反例**：以“存在即保留、缺失才补种 + 精确行迁移”的文件操作顺序证明；反例是升级时 `rm -rf $VARDIR`、恢复 `usap64`/`usap32` 默认行、向 `sepolicy.rule` 追加宽泛 `allow` 或 socket 规则、向 `/data/adb/modules/zygisk_lsposed/` 写入、`after_specialize` 空参数早退漏关 `companion_fd`、动态补丁无条件执行。
 
 **1-to-1 自动化映射**：
 
-- `tools/test_customize_preserve.sh` 用例：`覆盖安装：已有配置零改写，缺失项迁移，boot_guard 清理`
-- `tools/test_customize_preserve.sh` 用例：`vector_zd：跳过动态 execmem 补丁`
-- `tools/test_customize_preserve.sh` 用例：`zygisk_lsposed：按需补齐 system_server execmem`
-- `zloader/api/lsposed-loader/src/lib.rs::after_specialize_empty_args_closes_companion_fd`
-- `zloader/api/lsposed-loader/src/lib.rs::after_specialize_empty_modules_closes_companion_fd`
-- `zloader/api/lsposed-loader/src/lib.rs::after_specialize_invalid_and_repeated_close_is_idempotent`
-- `tools/pack_zl_v020.py::sepolicy 无 execmem（忽略注释行）`
-- `tools/pack_zl_v020.py::v0.5.0：升级保留与零静态 SELinux 门禁`
+- `tools/test_customize_preserve.sh::覆盖安装：已有配置零改写，缺失项迁移，boot_guard 清理`
+- `tools/test_customize_preserve.sh::v0.6.5-139 旧黑名单迁移`
+- `tools/test_customize_preserve.sh::vector_zd：跳过动态 execmem 补丁`
+- `tools/test_customize_preserve.sh::zygisk_lsposed：按需补齐 system_server execmem`
+- 待补证：`CompanionFdCloseGuard` / `after_specialize` 关闭 `companion_fd` 的单元测试在当前源码树（`zloader/api/lsposed-loader/src/lib.rs` 及全仓）未检出对应实现，本项暂标待补证，不编造符号。
+- `zloader/common/src/zygote.rs::default_blacklist_excludes_usap_and_keeps_zygote_ocomp`
+- `zloader/xbuild/src/pack/checks.rs::v0.6.5-139 任务A：默认 zygote 黑名单移除 usap64/usap32，customize.sh 覆盖升级精确清理旧条目并保留用户配置，Rust 默认回退仅含 zygote_ocomp`
+- `zloader/xbuild/src/pack/checks.rs::v0.6.5-139 任务B：sepolicy.rule 仅含唯一最小白名单规则 allow system_server system_server process execmem（允许注释/空行）且 zloader_core 脚本零写入 /data/adb/modules/zygisk_lsposed/`
+- `zloader/xbuild/src/pack/checks.rs::v0.5.0：升级保留与最小 SELinux 白名单门禁`
 
 ## INV-11 `ModuleQuarantine` 单模块隔离绝不连坐核心框架
 
@@ -220,28 +222,28 @@
 
 **1-to-1 自动化映射**：
 
-- `zloader/loader/userspace/src/quarantine.rs::core_framework_is_never_counted_or_quarantined`
-- `zloader/loader/userspace/src/quarantine.rs::threshold_three_latches_only_target_uid`
+- `zloader/loader/userspace/src/quarantine.rs::core_frameworks_are_accounted_separately_and_never_quarantined`
+- `zloader/loader/userspace/src/quarantine.rs::three_consecutive_failures_quarantine_one_uid_only`
 - `zloader/loader/userspace/src/quarantine.rs::filter_preserves_comments_order_and_other_modules`
 - `zloader/loader/userspace/src/quarantine.rs::reset_clears_latches_and_counters`
 
 ## INV-12 双清单分工：`verify.sha256` 锁常驻载荷，`verify.meta.sha256` 锁刷入期安装器
 
-**声明**：v0.6.1 模块包（27 条目）的 `verify.sha256` 以 `# salt:<32hex>` + 乱序盲化去路径格式覆盖 20 个常驻只读载荷（不含 Root 管理器安装后自动删除的 `customize.sh`）；`verify.meta.sha256` 覆盖 2 个 `META-INF` 引导文件与 `customize.sh` 共 3 条。两条清单均为纯 LF，哈希按 ZIP 实际解压字节计算，任一文件缺失、篡改或换行污染都必须被 `customize.sh` 与打包门禁双重拦截。
+**声明**：v0.6.5-139（`versionCode=605`）模块包（29 条目）的 `verify.sha256` 以 `# salt:<32hex>` + 乱序盲化去路径格式覆盖 22 个常驻只读载荷（不含 Root 管理器安装后自动删除的 `customize.sh`）；`verify.meta.sha256` 覆盖 2 个 `META-INF` 引导文件与 `customize.sh` 共 3 条。两条清单均为纯 LF，哈希按 ZIP 实际解压字节计算，任一文件缺失、篡改或换行污染都必须被 `customize.sh` 与打包门禁双重拦截。
 
 **前置条件与断言**：
 
-- 成品包条目数恒为 27（23 载荷 + 2 `META-INF` + `verify.sha256` + `verify.meta.sha256`）。
-- `verify.sha256` 共 21 行（1 行 salt + 20 行纯 64 位小写 hex）；`verify.meta.sha256` 共 3 行（`sha256  path`，含 `customize.sh`）。
-- `customize.sh` 在刷入期校验常驻 20 条，并从 `$ZIPFILE` 流式校验 3 条刷入期安装器；`customize.sh` 与 `config/scopes/*` 属于运行期可变白名单，缺失或补回均不触发误熔断。
+- 成品包条目数恒为 29（25 载荷 + 2 `META-INF` + `verify.sha256` + `verify.meta.sha256`）。
+- `verify.sha256` 共 23 行（1 行 salt + 22 行纯 64 位小写 hex）；`verify.meta.sha256` 共 3 行（`sha256  path`，含 `customize.sh`）。
+- `customize.sh` 在刷入期校验常驻 22 条，并从 `$ZIPFILE` 流式校验 3 条刷入期安装器；`customize.sh` 与 `config/scopes/*` 属于运行期可变白名单，缺失或补回均不触发误熔断。
 - 断言：任意一条哈希被替换、文件被追加 CR、条目缺失，安装器必须 `abort`；正常包全量比对通过；刷入通过后清理 `integrity.tripped` / `boot_guard.tripped` / `boot_guard.cnt` / `trying` / `zloader.exit`。
 
-**证明要点 / 边界反例**：以 ZIP 条目枚举 + 逐条哈希复算证明；反例是 `customize.sh` 被管理器删除后仍计入运行期 20 项导致 `protected_count_mismatch`、`META-INF` 被安装器解压后路径变化、用 mtime 代替内容哈希、清单自身被 `verify.sha256` 自引用。
+**证明要点 / 边界反例**：以 ZIP 条目枚举 + 逐条哈希复算证明；反例是 `customize.sh` 被管理器删除后仍计入运行期 22 项导致 `protected_count_mismatch`、`META-INF` 被安装器解压后路径变化、用 mtime 代替内容哈希、清单自身被 `verify.sha256` 自引用。
 
 **1-to-1 自动化映射**：
 
-- `xbuild/src/pack/checks.rs::v0.6.1 成品包条目数 = 27`
-- `xbuild/src/pack/checks.rs::v0.6.1 verify.sha256 纯 LF、首行 salt + 20 行纯 64 位小写 hex 盲化乱序，整包反验通过`
-- `xbuild/src/pack/checks.rs::v0.6.1 verify.meta.sha256 纯 LF、3 条刷入期清单（2 META-INF + customize.sh）`
-- `zloader/loader/userspace/src/integrity.rs::valid_20_and_variable_whitelist_not_fused`
-- `tools/test_customize_preserve.sh` 用例：`双清单 verify.sha256(20)/verify.meta.sha256(3) 自校验：合法/白名单/篡改/增删/坏盐/缺行/缺失/安装器拦截均正确`
+- `zloader/xbuild/src/pack/checks.rs::v0.6.1 成品包条目数 = 29（25 载荷 + 2 META-INF + verify.sha256 + verify.meta.sha256）`
+- `zloader/xbuild/src/pack/checks.rs::v0.6.1 verify.sha256 纯 LF、首行 salt + 22 行纯 64 位小写 hex 盲化乱序，整包反验通过`
+- `zloader/xbuild/src/pack/checks.rs::v0.6.1 verify.meta.sha256 纯 LF、3 条刷入期清单（2 META-INF + customize.sh）`
+- `zloader/loader/userspace/src/integrity.rs::valid_22_and_variable_whitelist_not_fused`
+- `tools/test_customize_preserve.sh::双清单 verify.sha256(22)/verify.meta.sha256(3) 自校验：合法/白名单/篡改/增删/坏盐/缺行/缺失/安装器拦截均正确`

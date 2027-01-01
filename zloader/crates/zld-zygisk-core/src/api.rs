@@ -22,6 +22,9 @@ pub struct ZygiskModule {
     /// v0.6.4-121：entry/pre 异常回滚后置位；之后 afterSpecialize 的 dlclose
     /// 阶段必须跳过本模块，禁止重复 dlclose 或再次访问已释放的 dir_fd/映射。
     rollback_done: bool,
+    /// v0.6.5-130：生命周期事件所需的进程/包名快照（不依赖已被回滚的 ctx）。
+    process_pkg: String,
+    process_pid: i32,
 }
 
 impl Debug for ZygiskModule {
@@ -60,6 +63,8 @@ impl ZygiskModule {
         };
         let entry_fn: fn(*const ApiAbi, JNIEnv) = unsafe { mem::transmute(sym) };
         let id = descriptor.module_id.clone();
+        let process_pkg = process.nice_name();
+        let process_pid = process.pid;
 
         Ok(Box::pin(Self {
             id,
@@ -67,6 +72,8 @@ impl ZygiskModule {
             api: Fragile::new(Box::pin(ApiAbi::new(descriptor, process))),
             handle,
             rollback_done: false,
+            process_pkg,
+            process_pid,
         }))
     }
 
@@ -113,6 +120,15 @@ impl ZygiskModule {
     #[allow(dead_code)]
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// v0.6.5-130：生命周期事件字段（module_id 由调用方 desc 提供）。
+    pub fn process_pkg(&self) -> &str {
+        &self.process_pkg
+    }
+
+    pub fn process_pid(&self) -> i32 {
+        self.process_pid
     }
     
     fn api(&self) -> &ApiAbi {

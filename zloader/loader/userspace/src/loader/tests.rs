@@ -535,6 +535,45 @@ mod module_scope_filter_tests {
     }
 
     #[test]
+    fn mixed_system_server_and_package_scope_keeps_server() {
+        let rule = parse_scope_rule("system_server\ncom.android.providers.media.module\n");
+        assert!(rule.matches("system_server", 1000, true));
+        assert!(!rule.matches("com.android.settings", 1000, false));
+        assert!(rule.matches("com.android.providers.media.module", 10056, false));
+        assert!(!rule.matches("com.example.unrelated", 10200, false));
+
+        // uid:1000 与具体包名混写时同样只放行 system_server，不放行同 uid 的其他进程。
+        let rule_uid = parse_scope_rule("uid:1000\ncom.android.providers.media.module\n");
+        assert!(rule_uid.matches("system_server", 1000, true));
+        assert!(!rule_uid.matches("com.android.settings", 1000, false));
+        assert!(rule_uid.matches("com.android.providers.media.module", 10056, false));
+        assert!(!rule_uid.matches("com.example.unrelated", 10200, false));
+    }
+
+    #[test]
+    fn mixed_scope_cache_matches_legacy_for_server_and_package() {
+        let dir = temp_scopes("mixed_cache");
+        put(&dir, "hma_web", "system_server\ncom.android.providers.media.module\n");
+        let enabled = "hma_web\n";
+        let enabled_path = dir.join("enabled_modules.list");
+        std::fs::write(&enabled_path, enabled).expect("enabled list");
+        let cache = build_module_scopes_cache(enabled, Some(enabled_path), &dir);
+        assert_eq!(cache.filter("system_server", 1000, true), "hma_web\n");
+        assert_eq!(cache.filter("com.android.settings", 1000, false), "");
+        assert_eq!(cache.filter("com.android.providers.media.module", 10056, false), "hma_web\n");
+        assert_eq!(cache.filter("com.example.unrelated", 10200, false), "");
+        for (pkg, uid, is_server) in [
+            ("system_server", 1000, true),
+            ("com.android.settings", 1000, false),
+            ("com.android.providers.media.module", 10056, false),
+            ("com.example.unrelated", 10200, false),
+        ] {
+            assert_eq!(cache.filter(pkg, uid, is_server), filter_modules_for_process(enabled, &dir, pkg, uid, is_server));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn package_and_uid_scopes_match_exact_process() {
         let dir = temp_scopes("match");
         put(&dir, "mod_pkg", "com.example.target\n");
@@ -655,18 +694,19 @@ mod late_inject_safety_tests {
     }
 
     #[test]
-    fn maps_path_leak_scanner_only_flags_disk_payload_paths() {
+    fn maps_path_leak_scanner_flags_payload_paths_and_empty_memfd() {
         let clean = "\
-7f0000000000-7f0000001000 r-xp 00000000 00:00 0 /memfd:liblsposed_loader.so (deleted)
-7f0000001000-7f0000002000 rw-p 00000000 00:00 0 [anon:zloader]
-7f0000002000-7f0000003000 rw-p 00000000 00:00 0 /memfd: (deleted)
+7f0000000000-7f0000001000 r-xp 00000000 00:00 0 [anon:dalvik-jit-code-cache]
+7f0000001000-7f0000002000 rw-p 00000000 00:00 0
+7f0000002000-7f0000003000 rw-p 00000000 00:00 0 /memfd:jit-cache (deleted)
 ";
         assert!(maps_path_leaks(clean).is_empty());
         let leaky = "\
 7f0000000000-7f0000001000 r-xp 00000000 00:00 0 /dev/.zloader/lsposed/liblsposed_loader.so
 7f0000001000-7f0000002000 rw-p 00000000 00:00 0 /data/adb/zloader-vector/payload.bin
+7f0000002000-7f0000003000 r-xp 00000000 00:00 0 /memfd: (deleted)
 ";
-        assert_eq!(maps_path_leaks(leaky).len(), 2);
+        assert_eq!(maps_path_leaks(leaky).len(), 3);
     }
 
     #[test]
@@ -973,6 +1013,134 @@ mod v057_export_tests {
         let syms = vec![sym("a", 1, 1), sym("b", 2, 1)];
         let out = collect_exported_syms(&syms, &[true]);
         assert_eq!(out, vec![("b".to_string(), 2)]);
+    }
+}
+
+/// v0.6.5-139 P0：tp_specialize 超时分档（App 3s / system_server 12s）与
+/// 按进程 VA 位宽（39/40/42/48 位）动态剥离 PAC 高位单测。
+#[cfg(test)]
+mod tp_timeout_and_pac_tests {
+    use super::{
+        infer_pac_va_mask_from_maps, is_exec_addr_in, pac_va_mask_for_max_end,
+        parse_entry_sp_delta, resolve_entry_sp, strip_pac_high_bits_for_map_check,
+        tp_specialize_timeout,
+    };
+    use common::platform::PacMode;
+
+    #[test]
+    fn tp_specialize_timeout_app_3s_and_system_server_12s() {
+        let app = tp_specialize_timeout(false).expect("app timeout");
+        let server = tp_specialize_timeout(true).expect("server timeout");
+        assert_eq!(app.as_millis(), 3_000);
+        assert_eq!(server.as_millis(), 12_000);
+    }
+
+    #[test]
+    fn pac_signed_orig_lr_hits_exec_map_after_high_bits_stripped() {
+        let maps = "7f1200000000-7f1200100000 r-xp 00000000 00:00 0 /system/lib64/libandroid_runtime.so\n";
+        let (va_mask, va_bits) = infer_pac_va_mask_from_maps(maps);
+        assert_eq!(va_bits, 48);
+        // 典型 ARM64 PAC 返回地址：高 16 位带签名（bit63..48），低 48 位才是真实偏移。
+        let raw = 0x4b1c_0000_0000_0000usize | 0x0000_7f12_0000_1234usize;
+        let clean = strip_pac_high_bits_for_map_check(raw, va_mask);
+        assert_ne!(clean, raw);
+        assert_eq!(clean, 0x7f12_0000_1234);
+        assert!(is_exec_addr_in(maps, clean), "stripped orig_lr must hit executable map");
+    }
+
+    #[test]
+    fn pac_signed_39bit_orig_lr_strips_to_real_va_and_hits_exec_map() {
+        // Redmi K60 Pro（SM8550 / 5.15.194）：39 位用户态 VA（上限 0x7f_ffff_ffff）
+        // + 硬件 PAC（pac_enabled_keys=0xf）；136 的固定 LOW48 会残留 bit39..47 签名。
+        let maps = "7eb0e90000-7eb0ea0000 r-xp 00000000 00:00 0 /system/lib64/libandroid_runtime.so\n";
+        let (va_mask, va_bits) = infer_pac_va_mask_from_maps(maps);
+        assert_eq!(va_bits, 39);
+        assert_eq!(va_mask as u64, 0x0000_007f_ffff_ffff);
+        // 实机样本：orig_lr=0xeb77eb0e9866c，真实地址=0x7eb0e9866c。
+        let raw: usize = 0xeb77eb0e9866c;
+        let clean = strip_pac_high_bits_for_map_check(raw, va_mask);
+        assert_ne!(clean, raw);
+        assert_eq!(clean, 0x7eb0e9866c);
+        assert!(is_exec_addr_in(maps, clean), "39-bit stripped orig_lr must hit executable map");
+        assert!(!is_exec_addr_in(maps, raw), "raw signed orig_lr must not hit executable map");
+        // write_boot_cfg 写入异步 post 跳板返回地址时复用同一剥离函数。
+        assert_eq!(strip_pac_high_bits_for_map_check(raw, va_mask), clean);
+    }
+
+    #[test]
+    fn pac_va_mask_covers_39_40_42_48_bit_maps() {
+        let cases: &[(u64, u8, u64)] = &[
+            // 档位边界（含）按任务书：<= 0x80_0000_0000 -> 39 位
+            (0x0000_0080_0000_0000, 39, 0x0000_007f_ffff_ffff),
+            // <= 0x100_0000_0000 -> 40 位
+            (0x0000_0100_0000_0000, 40, 0x0000_00ff_ffff_ffff),
+            // <= 0x400_0000_0000 -> 42 位
+            (0x0000_0400_0000_0000, 42, 0x0000_03ff_ffff_ffff),
+            // 其余 -> 48 位
+            (0x0000_0400_0000_0001, 48, 0x0000_ffff_ffff_ffff),
+            (0x0000_7f12_0000_1234, 48, 0x0000_ffff_ffff_ffff),
+        ];
+        for &(end, bits, mask) in cases {
+            let (got_mask, got_bits) = pac_va_mask_for_max_end(end);
+            assert_eq!((got_bits, got_mask as u64), (bits, mask), "max_end={end:#x}");
+            let maps = format!("0-{end:x} r-xp 00000000 00:00 0 [anon]\n");
+            let (inferred_mask, inferred_bits) = infer_pac_va_mask_from_maps(&maps);
+            assert_eq!((inferred_bits, inferred_mask as u64), (bits, mask), "maps end={end:#x}");
+        }
+        // maps 为空时保守回退 48 位，保持旧行为。
+        assert_eq!(infer_pac_va_mask_from_maps(""), (0x0000_ffff_ffff_ffffusize, 48));
+        // 真实 39 位映射上限 0x7f_ffff_ffff 命中 39 位掩码。
+        let (m39, b39) = infer_pac_va_mask_from_maps("0-7fffffffff r-xp 00000000 00:00 0 [anon]\n");
+        assert_eq!(b39, 39);
+        assert_eq!(m39 as u64, 0x0000_007f_ffff_ffff);
+    }
+
+    #[test]
+    fn entry_sp_delta_zero_when_prologue_keeps_fp_at_entry_sp() {
+        // mov x29, sp（无提前降栈）→ entry_sp == fp_spec
+        let words = [0xd503233f, 0x910003fd];
+        assert_eq!(parse_entry_sp_delta(&words), Some(0));
+        let fp_spec = 0x0000_007f_12ab_1000usize;
+        let (entry_sp, delta) = resolve_entry_sp(fp_spec, &words, PacMode::KeyA).unwrap();
+        assert_eq!(delta, 0);
+        assert_eq!(entry_sp, fp_spec);
+        // sub sp, sp, #0x40; add x29, sp, #0x40 → fp 回到 entry_sp（0 偏移组合）
+        let words = [0xd503233f, 0xd10103ff, 0x910103fd];
+        assert_eq!(parse_entry_sp_delta(&words), Some(0));
+    }
+
+    #[test]
+    fn entry_sp_delta_k60_prologue_paciasp_stp_add_x29_0x60() {
+        // K60 Pro Clang 序言形态：paciasp + stp x29,x30,[sp,#-0x80]! +
+        // 保存寄存器 + add x29, sp, #0x20 → fp = entry_sp - 0x60。
+        let words = [
+            0xd503233f, // paciasp
+            0xa9b87bfd, // stp x29, x30, [sp, #-0x80]!
+            0x910083fd, // add x29, sp, #0x20
+        ];
+        assert_eq!(parse_entry_sp_delta(&words), Some(0x60));
+        let fp_spec = 0x0000_007f_12ab_0f80usize;
+        let (entry_sp, delta) = resolve_entry_sp(fp_spec, &words, PacMode::KeyA).unwrap();
+        assert_eq!(delta, 0x60);
+        assert_eq!(entry_sp, fp_spec + 0x60);
+        // 直接 stp x29,x30,[sp,#-0x60]! + mov x29, sp 也是 0x60。
+        let direct = [0xd503233f, 0xa9ba7bfd, 0x910003fd];
+        assert_eq!(parse_entry_sp_delta(&direct), Some(0x60));
+        // 支持 bti c 前置 + sub sp 大栈分配（LSL #12 = 0x1000）
+        let bti_sub = [0xd503245f, 0xd503233f, 0xd14007ff, 0x910003fd];
+        assert_eq!(parse_entry_sp_delta(&bti_sub), Some(0x1000));
+    }
+
+    #[test]
+    fn entry_sp_delta_unrecognized_prologue_falls_back_safely() {
+        let garbage = [0xd503233f, 0x00000000, 0xffffffff];
+        assert_eq!(parse_entry_sp_delta(&garbage), None);
+        let fp_spec = 0x0000_007f_12ab_1000usize;
+        // PAC 开启但无法解析序言：拒绝签名，返回 None 让调用方安全回退同步 post。
+        assert_eq!(resolve_entry_sp(fp_spec, &garbage, PacMode::KeyA), None);
+        // 无 PAC：修饰因子不参与签名，保守回退 fp_spec（delta=0）。
+        assert_eq!(resolve_entry_sp(fp_spec, &garbage, PacMode::None), Some((fp_spec, 0)));
+        assert_eq!(parse_entry_sp_delta(&[]), None);
     }
 }
 

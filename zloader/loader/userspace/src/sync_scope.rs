@@ -134,9 +134,10 @@ fn valid_uid_entry(entry: &str) -> bool {
 
 const DEFAULT_MODULE_ROOT: &str = "/data/adb/modules/zloader_core";
 const SYSTEM_SCOPE_ENTRY: &str = "system_server";
-const MEDIA_PROVIDER_SCOPE_ENTRIES: [&str; 2] = [
+const MEDIA_PROVIDER_SCOPE_ENTRIES: [&str; 3] = [
     "com.android.providers.media.module",
     "com.google.android.providers.media.module",
+    "com.android.providers.media",
 ];
 const AUTO_HEADER_PREFIX: &str = "# auto-classified:";
 
@@ -537,10 +538,15 @@ fn bridge_external_module_scope(
     external_scope_entries(&meta)
 }
 
-fn auto_scope_content(category: common::scope::ModuleCategory, source: &str, entries: &[String]) -> String {
+fn auto_scope_content(
+    caps: common::scope::ModuleCapabilities,
+    manifest_used: bool,
+    source: &str,
+    entries: &[String],
+) -> String {
     format!(
         "# auto-classified: {}\n# source: {}\n{}\n",
-        category.as_str(),
+        caps.auto_header_tag(manifest_used),
         source,
         entries.join("\n")
     )
@@ -682,8 +688,22 @@ fn classify_and_bridge(
     runtime_scopes: &Path,
     dry_run: bool,
 ) -> Result<ModuleScopeState> {
-    let category = common::scope::classify_external_module(&meta.id, &meta.name, &meta.description)
-        .unwrap_or(common::scope::ModuleCategory::Generic);
+    let caps = common::scope::classify_external_module(&meta.id, &meta.name, &meta.description)
+        .unwrap_or(common::scope::ModuleCapabilities::GENERIC);
+    let category = caps.primary_category();
+    // v0.6.5-130 P0：安全自声明 packages/ 目录（只读文件名，不递归/不跟符号链接）。
+    let decl_scan = meta
+        .dir
+        .as_deref()
+        .map(|dir| common::scope::read_packages_declaration(&dir.join(common::scope::PACKAGES_DECL_DIR)))
+        .unwrap_or_default();
+    for (bad, reason) in &decl_scan.rejected {
+        eprintln!(
+            "SCOPE_MANIFEST_REJECT|{}|name={:?}|reason={}",
+            meta.id, bad, reason
+        );
+    }
+    let manifest_used = !decl_scan.entries.is_empty();
     let cfg_file = config_scopes.join(format!("{}.list", meta.id));
     let rt_file = runtime_scopes.join(format!("{}.list", meta.id));
 
@@ -703,7 +723,7 @@ fn classify_and_bridge(
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
             .collect();
         if let Some((expected, actual)) =
-            common::scope::scope_partition_conflict(category, &manual_entries)
+            common::scope::capabilities_scope_partition_conflict(caps, &manual_entries)
         {
             eprintln!(
                 "SCOPE_CONFLICT|{}|expected={}|actual={}",
@@ -713,7 +733,7 @@ fn classify_and_bridge(
             );
             // 只自动纠正"存储模块 + 列表全是 core_system 条目"这一种旧版残留；
             // 含任何自定义包名的手工微调一律原样保留，交给"一键重置"入口。
-            if common::scope::needs_auto_repair(category, &manual_entries) && !dry_run {
+            if common::scope::capabilities_needs_auto_repair(caps, &manual_entries) && !dry_run {
                 let _ = fs::remove_file(&cfg_file);
                 let _ = fs::remove_file(&rt_file);
                 eprintln!("SCOPE_REPAIRED|{}|reason=stale_core_only_list", meta.id);
@@ -753,37 +773,63 @@ fn classify_and_bridge(
         .and_then(|dir| read_file_if_regular(&dir.join(common::scope::META_SCOPE_PATH)))
         .and_then(|text| common::scope::parse_meta_scope(&text));
 
-    let (entries, source) = match meta_entries {
-        Some(entries) if category != common::scope::ModuleCategory::KeymintSystem => {
-            (entries, "module_meta".to_string())
+    let mut base_entries: Vec<String> = Vec::new();
+    let mut source = String::from("default");
+    match meta_entries {
+        Some(entries) if !caps.contains(common::scope::ModuleCapabilities::KEYMINT_SYSTEM) => {
+            base_entries = entries;
+            source = "module_meta".to_string();
         }
-        _ => match category {
-        common::scope::ModuleCategory::KeymintSystem => match keymint_injector_scope(meta) {
-            Some(entries) => (entries, "bridged:injector.toml".to_string()),
-            None => (vec![SYSTEM_SCOPE_ENTRY.to_string()], "default".to_string()),
-        },
-        common::scope::ModuleCategory::ApplistHide => {
-            (vec![SYSTEM_SCOPE_ENTRY.to_string()], "default".to_string())
+        _ => {
+            if caps.contains(common::scope::ModuleCapabilities::KEYMINT_SYSTEM) {
+                match keymint_injector_scope(meta) {
+                    Some(entries) => {
+                        base_entries = entries;
+                        source = "bridged:injector.toml".to_string();
+                    }
+                    None => base_entries.push(SYSTEM_SCOPE_ENTRY.to_string()),
+                }
+            } else {
+                if caps.contains(common::scope::ModuleCapabilities::APPLIST_HIDE) {
+                    base_entries.push(SYSTEM_SCOPE_ENTRY.to_string());
+                }
+                if caps.contains(common::scope::ModuleCapabilities::MEDIA_PROVIDER) {
+                    for entry in MEDIA_PROVIDER_SCOPE_ENTRIES {
+                        base_entries.push(entry.to_string());
+                    }
+                }
+                let needs_bridge =
+                    caps.contains(common::scope::ModuleCapabilities::SECCOMP_FILTER)
+                        || (!caps.contains(common::scope::ModuleCapabilities::APPLIST_HIDE)
+                            && !caps.contains(common::scope::ModuleCapabilities::MEDIA_PROVIDER));
+                if needs_bridge {
+                    match bridge_external_module_scope(&meta.id, meta.dir.as_deref(), category) {
+                        Some((entries, path)) => {
+                            base_entries.extend(entries);
+                            source = format!("bridged:{path}");
+                        }
+                        None if base_entries.is_empty() => base_entries.push("*".to_string()),
+                        None => {}
+                    }
+                }
+            }
         }
-        common::scope::ModuleCategory::MediaProvider => (
-            MEDIA_PROVIDER_SCOPE_ENTRIES
-                .iter()
-                .map(|entry| entry.to_string())
-                .collect(),
-            "default".to_string(),
-        ),
-        common::scope::ModuleCategory::SeccompFilter
-        | common::scope::ModuleCategory::Generic => match bridge_external_module_scope(
-            &meta.id,
-            meta.dir.as_deref(),
-            category,
-        ) {
-            Some((entries, path)) => (entries, format!("bridged:{path}")),
-            None => (vec!["*".to_string()], "default".to_string()),
-        },
+    }
+
+    // 合法自声明包名与分类结果取并集；仅当存在合法自声明条目时丢弃通配符，
+    // 避免 `*` 吞掉精确自声明。
+    let entries = if manifest_used {
+        common::scope::merge_scope_entries(&base_entries, &decl_scan.entries)
+    } else {
+        let mut deduped: Vec<String> = Vec::new();
+        for e in base_entries.drain(..) {
+            if !deduped.iter().any(|x| x == &e) {
+                deduped.push(e);
+            }
         }
+        deduped
     };
-    let content = auto_scope_content(category, &source, &entries);
+    let content = auto_scope_content(caps, manifest_used, &source, &entries);
 
     if !dry_run {
         ensure_dir_0755(config_scopes)?;
@@ -1628,7 +1674,7 @@ system_app_contexts = { "com.oplus.engineermode" = "u:r:engineermode_app:s0" }
     }
 
     #[test]
-    fn fusehide_defaults_to_two_media_provider_packages() {
+    fn fusehide_defaults_to_three_media_provider_packages() {
         let (root, meta) = write_module("fusehide_default", "zygisk_fusehide", Some("com.example.old\n"), None);
         let cfg = root.join("config_scopes");
         let rt = root.join("runtime_scopes");
@@ -1639,7 +1685,7 @@ system_app_contexts = { "com.oplus.engineermode" = "u:r:engineermode_app:s0" }
         let content = fs::read_to_string(cfg.join("zygisk_fusehide.list")).expect("cfg");
         assert_eq!(
             content,
-            "# auto-classified: media_provider\n# source: default\ncom.android.providers.media.module\ncom.google.android.providers.media.module\n"
+            "# auto-classified: media_provider\n# source: default\ncom.android.providers.media.module\ncom.google.android.providers.media.module\ncom.android.providers.media\n"
         );
         assert!(!content.contains("com.example.old"));
         assert!(!content.contains("\n*\n"));
@@ -1665,6 +1711,76 @@ system_app_contexts = { "com.oplus.engineermode" = "u:r:engineermode_app:s0" }
         assert!(content.contains("com.android.providers.media.module"));
         assert!(content.contains("com.google.android.providers.media.module"));
         assert!(!content.contains("\n*\n"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hma_web_multi_capability_merges_system_server_and_media_packages() {
+        let (root, meta) = write_module("hma_web_multi", "hma_web", None, None);
+        let cfg = root.join("config_scopes");
+        let rt = root.join("runtime_scopes");
+        let state = classify_and_bridge(&meta, &cfg, &rt, false).expect("hma_web");
+        assert_eq!(state.category, common::scope::ModuleCategory::ApplistHide);
+        assert_eq!(state.origin, "auto");
+        let content = fs::read_to_string(cfg.join("hma_web.list")).expect("cfg");
+        assert!(content.starts_with("# auto-classified: multi(applist_hide+media_provider)\n"));
+        for expect in [
+            "system_server",
+            "com.android.providers.media.module",
+            "com.google.android.providers.media.module",
+            "com.android.providers.media",
+        ] {
+            assert!(content.lines().any(|l| l == expect), "missing {expect} in {content}");
+        }
+        assert!(!content.lines().any(|l| l == "*"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn packages_manifest_union_and_wildcard_rejected() {
+        let (root, meta) = write_module("packages_manifest", "media_helper", None, None);
+        let pkg_dir = meta.dir.as_ref().unwrap().join("packages");
+        fs::create_dir_all(&pkg_dir).expect("packages dir");
+        for name in ["com.example.declared", "android", "*"] {
+            fs::write(pkg_dir.join(name), b"").expect("decl marker");
+        }
+        let cfg = root.join("config_scopes");
+        let rt = root.join("runtime_scopes");
+        let state = classify_and_bridge(&meta, &cfg, &rt, false).expect("manifest");
+        assert_eq!(state.category, common::scope::ModuleCategory::Generic);
+        let content = fs::read_to_string(cfg.join("media_helper.list")).expect("cfg");
+        assert!(content.starts_with("# auto-classified: manifest+generic\n"), "{content}");
+        assert!(content.lines().any(|l| l == "com.example.declared"));
+        assert!(content.lines().any(|l| l == "system_server"));
+        assert!(!content.lines().any(|l| l == "*"));
+        assert!(!content.contains("com.example.*"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_merges_with_multi_capability_and_manual_whitelist_wins() {
+        let (root, meta) = write_module("manifest_multi", "hma_web", None, None);
+        let pkg_dir = meta.dir.as_ref().unwrap().join("packages");
+        fs::create_dir_all(&pkg_dir).expect("packages dir");
+        fs::write(pkg_dir.join("com.example.extra"), b"").expect("decl");
+        let cfg = root.join("config_scopes");
+        let rt = root.join("runtime_scopes");
+        let state = classify_and_bridge(&meta, &cfg, &rt, false).expect("multi manifest");
+        assert_eq!(state.category, common::scope::ModuleCategory::ApplistHide);
+        let content = fs::read_to_string(cfg.join("hma_web.list")).expect("cfg");
+        assert!(content.starts_with("# auto-classified: manifest+multi(applist_hide+media_provider)\n"));
+        assert!(content.lines().any(|l| l == "com.example.extra"));
+        assert!(content.lines().any(|l| l == "system_server"));
+        assert!(content.lines().any(|l| l == "com.android.providers.media"));
+
+        // 手工白名单（没有 auto-classified 头）在已有 packages 声明时仍绝不被覆写。
+        let manual = "# 用户手工白名单\ncom.example.manual.only\n";
+        fs::write(cfg.join("hma_web.list"), manual).expect("manual");
+        let _ = fs::remove_file(rt.join("hma_web.list"));
+        let state2 = classify_and_bridge(&meta, &cfg, &rt, false).expect("manual wins");
+        assert_eq!(state2.origin, "manual");
+        assert_eq!(fs::read_to_string(cfg.join("hma_web.list")).expect("cfg"), manual);
+        assert!(!rt.join("hma_web.list").exists());
         let _ = fs::remove_dir_all(&root);
     }
 

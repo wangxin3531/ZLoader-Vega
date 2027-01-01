@@ -5,9 +5,10 @@ pub(crate) fn zygote_blacklist_path() -> String {
 }
 
 pub(crate) fn load_zygote_blacklist() -> Vec<String> {
-    std::fs::read_to_string(zygote_blacklist_path())
-        .map(|t| common::zygote::parse_zygote_blacklist(&t))
-        .unwrap_or_default()
+    match std::fs::read_to_string(zygote_blacklist_path()) {
+        Ok(t) => common::zygote::parse_zygote_blacklist(&t),
+        Err(_) => common::zygote::default_zygote_blacklist(),
+    }
 }
 
 pub(crate) fn is_zygote_blacklisted_name(name: &[u8]) -> bool {

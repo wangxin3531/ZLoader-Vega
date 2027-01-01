@@ -101,3 +101,46 @@ if [ -f "$STATE_DIR/circuit_open.state" ]; then
     rm "$STATE_DIR/circuit_open.state" 2>/dev/null || :
     echo "done; daemon will resume injection on next loop"
 fi
+
+# v0.6.5-139：无参 Action 在状态摘要/清熔断后自动生成完整诊断 ZIP：
+# /sdcard/Download/ZLoader-Vega-diag-<机型>-<时间戳>.zip；Download 不可用时
+# 由 zloader --diag 自动回退到 $VARDIR/（/data/adb/zloader-vector/）。
+if [ -z "${1:-}" ]; then
+    _zd_bin=""
+    for _zc in "$MODDIR/bin/zloader" /debug_ramdisk/zloader-builtin/zloader /dev/zloader-builtin/zloader; do
+        [ -x "$_zc" ] && { _zd_bin="$_zc"; break; }
+    done
+    if [ -n "$_zd_bin" ]; then
+        _zd_outdir="/sdcard/Download"
+        mkdir -p "$_zd_outdir" 2>/dev/null || _zd_outdir="$VARDIR"
+        echo "---"
+        echo "generating diagnostic package..."
+        _zd_out=$("$_zd_bin" --diag --outdir "$_zd_outdir" --vardir "$VARDIR" --moddir "$MODDIR" --modroot /data/adb/modules 2>&1)
+        _zd_rc=$?
+        printf '%s\n' "$_zd_out"
+        _zd_ok=$(printf '%s\n' "$_zd_out" | grep '^DIAG_OK|' | tail -n 1)
+        if [ -n "$_zd_ok" ]; then
+            _zd_path=$(printf '%s' "$_zd_ok" | cut -d'|' -f2)
+            _zd_size=$(printf '%s' "$_zd_ok" | cut -d'|' -f3)
+            case "$_zd_size" in
+                ''|*[!0-9]*) _zd_size=0 ;;
+            esac
+            if [ "$_zd_size" -ge 1048576 ]; then
+                _zd_mb=$(awk -v b="$_zd_size" 'BEGIN { printf "%.1f", b / 1048576 }' 2>/dev/null)
+                [ -n "$_zd_mb" ] || _zd_mb="?"
+                _zd_human="${_zd_mb} MB"
+            elif [ "$_zd_size" -ge 1024 ]; then
+                _zd_kb=$(awk -v b="$_zd_size" 'BEGIN { printf "%.1f", b / 1024 }' 2>/dev/null)
+                [ -n "$_zd_kb" ] || _zd_kb="?"
+                _zd_human="${_zd_kb} KB"
+            else
+                _zd_human="${_zd_size} B"
+            fi
+            echo "diag zip: $_zd_path ($_zd_human)"
+        else
+            echo "DIAG_FAIL|action diag failed rc=$_zd_rc"
+        fi
+    else
+        echo "DIAG_FAIL|zloader binary not found"
+    fi
+fi

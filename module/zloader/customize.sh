@@ -275,11 +275,82 @@ if [ "$_HARD" = "1" ]; then
     abort "! Installation blocked: kernel/environment does not meet ZLoader-Vega requirements"
 fi
 
+# 8.5) v0.6.5-139 安装期硬件画像：只读探测 SoC / PAC / BTI / 用户态 VA 位宽，
+# 输出适配提示并追加到 boot_plan.conf；不触碰、不覆盖任何用户手动 .flag。
+_zl_prop_val() { getprop "$1" 2>/dev/null | tr -d '\r'; }
+_zl_soc_man=$(_zl_prop_val ro.soc.manufacturer)
+SOC_MODEL=$(_zl_prop_val ro.soc.model)
+_zl_soc_plat=$(_zl_prop_val ro.board.platform)
+_zl_soc_hw=$(_zl_prop_val ro.hardware)
+_zl_soc_all=$(printf '%s %s %s %s' "$_zl_soc_man" "$_zl_soc_plat" "$_zl_soc_hw" "$SOC_MODEL" | tr 'A-Z' 'a-z')
+SOC_VENDOR=generic
+case "$_zl_soc_all" in
+    *qualcomm*|*qcom*|*snapdragon*|*kalama*|*taro*|*lahaina*|*waipio*|*pineapple*) SOC_VENDOR=qcom ;;
+    *mediatek*|*mtk*|*dimensity*|*helio*|*mt6*|*mt8*) SOC_VENDOR=mtk ;;
+    *exynos*|*samsung*) SOC_VENDOR=exynos ;;
+    *google*|*tensor*) SOC_VENDOR=tensor ;;
+    *kirin*|*hisilicon*|*huawei*) SOC_VENDOR=kirin ;;
+esac
+[ -n "$SOC_MODEL" ] || SOC_MODEL=${_zl_soc_plat:-${_zl_soc_hw:-unknown}}
+
+CPU_PAC=0
+CPU_BTI=0
+if [ -r /proc/cpuinfo ]; then
+    while IFS= read -r _zl_line; do
+        case "$_zl_line" in
+            Features*|features*)
+                for _zl_tok in $_zl_line; do
+                    case "$_zl_tok" in
+                        paca|pacg) CPU_PAC=1 ;;
+                        bti) CPU_BTI=1 ;;
+                    esac
+                done
+                ;;
+        esac
+    done < /proc/cpuinfo
+fi
+
+VA_BITS=48
+_zl_va_max=0
+if [ -r /proc/self/maps ]; then
+    while IFS= read -r _zl_map; do
+        _zl_end=${_zl_map#*-}
+        _zl_end=${_zl_end%% *}
+        case "$_zl_end" in ''|*[!0-9a-fA-F]*) continue ;; esac
+        [ "${#_zl_end}" -le 12 ] || continue
+        _zl_dec=$((0x$_zl_end)) 2>/dev/null || continue
+        if [ "$_zl_dec" -gt "$_zl_va_max" ]; then _zl_va_max=$_zl_dec; fi
+    done < /proc/self/maps
+fi
+if [ "$_zl_va_max" -gt 0 ]; then
+    if [ "$_zl_va_max" -le $((0x8000000000)) ]; then VA_BITS=39
+    elif [ "$_zl_va_max" -le $((0x10000000000)) ]; then VA_BITS=40
+    elif [ "$_zl_va_max" -le $((0x40000000000)) ]; then VA_BITS=42
+    else VA_BITS=48; fi
+fi
+
+if [ "$SOC_VENDOR" = "qcom" ] && [ "$CPU_PAC" = "1" ] && [ "$VA_BITS" = "39" ]; then
+    SOC_PROFILE=qcom_pac_va39
+    _zl_soc_hint="高通骁龙 39-bit VA + PAC：启用 39-bit 动态 VA 剥离 + entry_sp 序言签名 + 12s 冷开机超时兜底"
+elif [ "$SOC_VENDOR" = "qcom" ] && [ "$CPU_PAC" = "1" ] && [ "$VA_BITS" -ge 48 ]; then
+    SOC_PROFILE=qcom_pac_va48
+    _zl_soc_hint="高通骁龙 48-bit VA + PAC：启用 48-bit VA 剥离 + entry_sp 签名 + BTI 兼容"
+elif [ "$SOC_VENDOR" = "mtk" ]; then
+    SOC_PROFILE=mtk_dimensity
+    _zl_soc_hint="联发科天玑：按实测 PAC/VA 位宽自适应（无 PAC 零签名开销直通异步跳板，开启 PAC 自动走 entry_sp 签名链）"
+else
+    SOC_PROFILE=generic_arm64
+    _zl_soc_hint="其他 ARM64 平台：按实测硬件特性动态组合"
+fi
+ui_print "- SoC: vendor=$SOC_VENDOR model=$SOC_MODEL PAC=$CPU_PAC BTI=$CPU_BTI VA_BITS=$VA_BITS profile=$SOC_PROFILE"
+ui_print "- SoC profile: $SOC_PROFILE - $_zl_soc_hint"
+
 # 9) 预制启动方案；只写 boot_plan.conf，绝不覆盖任何用户手动配置文件
 mkdir -p "$PLAN_DIR" 2>/dev/null
 _PLAN_TMP="$PLAN_DIR/.boot_plan.conf.tmp"
-if printf 'ROOT_TYPE=%s\nKERNEL_VER=%s\nHAS_BPF=%s\nHAS_BTF=%s\nHAS_TRACEPOINT=%s\nHAS_UPROBE=%s\nRECOMMENDED_ENGINE=%s\nBOOT_STRATEGY=%s\nCONFLICT_WARN=%s\n' \
-    "$ROOT_TYPE" "${KVER:-unknown}" "$HAS_BPF" "$HAS_BTF" "$HAS_TRACEPOINT" "$HAS_UPROBE" "$RECOMMENDED_ENGINE" "$BOOT_STRATEGY" "$CONFLICT_WARN" > "$_PLAN_TMP" 2>/dev/null; then
+if printf 'ROOT_TYPE=%s\nKERNEL_VER=%s\nHAS_BPF=%s\nHAS_BTF=%s\nHAS_TRACEPOINT=%s\nHAS_UPROBE=%s\nRECOMMENDED_ENGINE=%s\nBOOT_STRATEGY=%s\nCONFLICT_WARN=%s\nSOC_VENDOR=%s\nSOC_MODEL=%s\nCPU_PAC=%s\nCPU_BTI=%s\nVA_BITS=%s\nSOC_PROFILE=%s\n' \
+    "$ROOT_TYPE" "${KVER:-unknown}" "$HAS_BPF" "$HAS_BTF" "$HAS_TRACEPOINT" "$HAS_UPROBE" "$RECOMMENDED_ENGINE" "$BOOT_STRATEGY" "$CONFLICT_WARN" \
+    "$SOC_VENDOR" "$SOC_MODEL" "$CPU_PAC" "$CPU_BTI" "$VA_BITS" "$SOC_PROFILE" > "$_PLAN_TMP" 2>/dev/null; then
     chmod 0644 "$_PLAN_TMP" 2>/dev/null
     mv -f "$_PLAN_TMP" "$PLAN_DIR/boot_plan.conf" 2>/dev/null
     ui_print "- boot_plan.conf: $PLAN_DIR/boot_plan.conf"
@@ -299,7 +370,7 @@ if [ "${ROOT_TYPE:-}" = "temp_root" ] && [ "${PLAN_DIR:-/data/adb/zloader-vector
     VAR_DIR=$PLAN_DIR
 fi
 
-# v0.6.1 双清单：verify.sha256 锁定 20 个常驻只读载荷（首行随机盐 + 20 行纯 hex
+# v0.6.1 双清单：verify.sha256 锁定 22 个常驻只读载荷（首行随机盐 + 22 行纯 hex
 # 盲化值 salt:rel:raw_sha256，无路径无空格）；verify.meta.sha256 流式校验
 # $ZIPFILE 内 3 条刷入期安装器（2 条 META-INF + customize.sh）。纯 mksh/toybox。
 verify_package_integrity() {
@@ -343,7 +414,7 @@ verify_package_integrity() {
         _zl_rows=$((_zl_rows + 1))
     done < "$MODPATH/verify.sha256"
     [ "$_zl_have_salt" = "1" ] || abort "! Integrity manifest malformed: no salt"
-    [ "$_zl_rows" -eq 20 ] || abort "! Integrity manifest malformed: expected 20 rows, got $_zl_rows"
+    [ "$_zl_rows" -eq 22 ] || abort "! Integrity manifest malformed: expected 22 rows, got $_zl_rows"
 
     _zl_checked=0
     _zl_found=$(find "$MODPATH" -type f 2>/dev/null)
@@ -364,8 +435,8 @@ verify_package_integrity() {
         esac
         _zl_checked=$((_zl_checked + 1))
     done
-    [ "$_zl_checked" -eq 20 ] \
-        || abort "! Integrity check FAILED: expected 20 protected files, got $_zl_checked"
+    [ "$_zl_checked" -eq 22 ] \
+        || abort "! Integrity check FAILED: expected 22 protected files, got $_zl_checked"
 
     # 再校验 $ZIPFILE 内 3 条刷入期安装器（2 条 META-INF + customize.sh）；
     # 该目录不会被安装器解压到 $MODPATH，必须直接从 ZIP 流式读取。
@@ -393,7 +464,7 @@ verify_package_integrity() {
             || abort "! Integrity check FAILED: expected 3 installer entries, got $_zl_meta_rows"
     fi
 
-    [ "$_zl_checked" -ge 20 ] \
+    [ "$_zl_checked" -ge 22 ] \
         || abort "! Integrity check FAILED: no files verified"
     ui_print "- Integrity check passed ($_zl_checked files verified)"
 }
@@ -524,6 +595,36 @@ _zl_prune_legacy_allow() {
     chmod 0644 "$_mf" 2>/dev/null
 }
 _zl_prune_legacy_allow
+# v0.6.5-139 任务A：覆盖升级自动从旧 zygote_blacklist.list 剔除精确匹配行
+# usap64/usap32（USAP 预派生池进程必须正常注入），保留 zygote_ocomp、注释、
+# 空行与用户自定义条目；不改写其他手动 flag。
+_zl_prune_legacy_usap_blacklist() {
+    _zb="$VAR_DIR/zygote_blacklist.list"
+    [ -f "$_zb" ] || return 0
+    _tmp="$_zb.tmp.$$"
+    : > "$_tmp" 2>/dev/null || return 0
+    _changed=0
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        case "$_line" in
+            usap64|usap32)
+                _changed=1 ;;
+            *)
+                printf '%s\n' "$_line" >> "$_tmp" 2>/dev/null ;;
+        esac
+    done < "$_zb"
+    if [ "$_changed" = 1 ]; then
+        chmod 0644 "$_tmp" 2>/dev/null
+        if mv -f "$_tmp" "$_zb" 2>/dev/null; then
+            _zl_migrated=$((_zl_migrated + 1))
+            ui_print "- zygote_blacklist.list: 已自动放行 USAP 预派生池（移除旧 usap64/usap32 默认条目）"
+        else
+            rm "$_tmp" 2>/dev/null || true
+        fi
+    else
+        rm "$_tmp" 2>/dev/null || true
+    fi
+}
+_zl_prune_legacy_usap_blacklist
 _zl_seed_default_text "$VAR_DIR/skip.list" <<'EOF'
 # ZLoader-Vega 默认跳过注入名单（仅 WebView/Chrome 隔离沙箱子进程；可按需自定义）
 com.android.webview:sandboxed_process
@@ -531,10 +632,8 @@ com.google.android.webview:sandboxed_process
 com.android.chrome:sandboxed_process
 EOF
 _zl_seed_default_text "$VAR_DIR/zygote_blacklist.list" <<'EOF'
-# 副 Zygote 默认跳过
+# 副 Zygote 默认跳过（USAP 预派生池保持注入）
 zygote_ocomp
-usap64
-usap32
 EOF
 _zl_seed_default_text "$VAR_DIR/umount.backend" <<'EOF'
 auto

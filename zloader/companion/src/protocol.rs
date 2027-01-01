@@ -206,7 +206,10 @@ fn close_client(fd: c_int, inode: Option<u64>) {
 /// vega101 W3：1.5s 收发超时常量。
 pub(crate) const SOCKET_GUARD_TIMEOUT_MS: i64 = 1_500;
 /// v0.6.2-114 P0-2：主伴随通道 pair_fd 硬超时，避免 lspd 重启间隙把应用拖到 AMS 10s 超时。
-pub(crate) const PRIMARY_COMPANION_TIMEOUT_MS: i64 = 3_000;
+/// v0.6.5-139 P0：HyperOS 3 冷开机时 system_server 首次拉起/握手 lspd 可达 ~4.3s，
+/// 3s 会强制关闭 pair_fd 导致 LSPosed/HMA 未激活；放宽到 12s 兜底，普通 App 仍由
+/// handler 侧 3s 的 tp_specialize 超时保护。
+pub(crate) const PRIMARY_COMPANION_TIMEOUT_MS: i64 = 12_000;
 
 /// vega101 W3：socket 号指向的 peercred UID 是否在基础 guard 白名单（root/系统）。
 /// 作用域内的普通 App UID 由 allow.list 的 peer_allowed 另行放行。

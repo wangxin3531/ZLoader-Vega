@@ -1,6 +1,6 @@
 //! v0.6.1 完整性守护：启动入口、开机完成后延迟复核、reload 前与后台周期巡检。
 //!
-//! 保护范围严格为模块目录内 20 个常驻只读静态载荷；跳过运行期可变白名单：
+//! 保护范围严格为模块目录内 22 个常驻只读静态载荷；跳过运行期可变白名单：
 //! `customize.sh`、`verify.sha256`、`verify.meta.sha256`、`module.prop`、
 //! `.module.prop.tmp`、`config/allow.list`、`config/scopes/*`、`disable`、`remove`、
 //! `update`、`skip_mount`。`customize.sh` 由刷入期 `verify.meta.sha256` 保护，
@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
-pub const EXPECTED_PROTECTED: usize = 20;
+pub const EXPECTED_PROTECTED: usize = 22;
 pub const FUSE_EXIT_CODE: i32 = 88;
 pub const FUSE_REASON: &str = "integrity_fuse_tripped";
 pub const BOOT_WAIT_MAX_SECS: u64 = 180;
@@ -326,8 +326,8 @@ mod tests {
     }
 
     #[test]
-    fn valid_20_and_variable_whitelist_not_fused() {
-        assert_eq!(EXPECTED_PROTECTED, 20);
+    fn valid_22_and_variable_whitelist_not_fused() {
+        assert_eq!(EXPECTED_PROTECTED, 22);
         let (moddir, vardir) = tmp("valid");
         fixture_valid_module(&moddir, &vardir);
         // 缺省无 customize.sh（模拟 KSU/SukiSU/Magisk 安装后删除）仍通过校验。

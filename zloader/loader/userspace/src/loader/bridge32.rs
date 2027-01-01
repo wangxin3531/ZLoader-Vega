@@ -77,7 +77,8 @@ fn load_bridge_32(tracee: &Tracee, config: &BridgeConfig) -> Result<()> {
     // v0.2.0：32 位同样走单批写入（结构字段定长，ABI 差异不影响布局）
     let gid32 = args32.get(2).copied().unwrap_or(0);
     let boot_pkg = boot_cfg_pkg(uid as u32, is_server);
-    write_boot_cfg(&wrapper, lib, true, is_server, uid as u32, gid32, &boot_pkg, config.return_addr)?;
+    // 32 位目标返回地址仅 32 位、无 ARM64 PAC；保留完整位宽，不做 48 位截断。
+    write_boot_cfg(&wrapper, lib, true, is_server, uid as u32, gid32, &boot_pkg, config.return_addr, usize::MAX)?;
 
     tlog(format!(
         "[{}] 32-bit symbols: cb={callback:#x} tramp={trampoline:#x} ret={:#x}",

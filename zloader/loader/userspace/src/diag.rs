@@ -23,8 +23,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use flate2::read::GzDecoder;
+use flate2::write::DeflateEncoder;
+use flate2::Compression;
 
 const DIAG_FLAG: &str = "--diag";
+/// v0.6.5-139：诊断 ZIP 内单个日志/系统文件的硬上限（超长保留头+尾）。
+const DIAG_LOG_CAP: usize = 512 * 1024;
+/// inject.log 不超过 1MB 时完整纳入 ZIP；超过时保留头 300 行 + 尾 2000 行。
+const INJECT_LOG_FULL_LIMIT: u64 = 1024 * 1024;
+const INJECT_HEAD_LINES: usize = 300;
+const INJECT_TAIL_LINES: usize = 2000;
 #[cfg(test)]
 const SECTIONS: &[&str] = &[
     "basic", "kernel_ebpf_env", "root_manager", "module_inventory", "zloader_files",
@@ -43,6 +51,12 @@ pub struct DiagOptions {
     pub proc_root: PathBuf,
     /// `none` 时完全不调用 dmesg（宿主单测/无 dmesg 环境）。
     pub dmesg_cmd: String,
+    /// LSPosed 框架 verbose_/modules_ 日志目录；不存在则跳过 `framework/`。
+    pub framework_log_dir: PathBuf,
+    /// `/data/adb/zloader-vector.log`，测试可指向临时文件。
+    pub vector_log: PathBuf,
+    /// `none` 时完全不调用 logcat（宿主单测/无 logcat 环境）。
+    pub logcat_cmd: String,
 }
 
 impl Default for DiagOptions {
@@ -55,6 +69,9 @@ impl Default for DiagOptions {
             packages: PathBuf::from("/data/system/packages.list"),
             proc_root: PathBuf::from("/proc"),
             dmesg_cmd: "dmesg".to_string(),
+            framework_log_dir: PathBuf::from("/data/adb/lspd/log"),
+            vector_log: PathBuf::from("/data/adb/zloader-vector.log"),
+            logcat_cmd: "logcat".to_string(),
         }
     }
 }
@@ -107,6 +124,9 @@ fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<DiagOptions> {
             "--packages" => o.packages = PathBuf::from(it.next().ok_or_else(|| anyhow!("--packages 缺值"))?),
             "--proc-root" => o.proc_root = PathBuf::from(it.next().ok_or_else(|| anyhow!("--proc-root 缺值"))?),
             "--dmesg-cmd" => o.dmesg_cmd = it.next().ok_or_else(|| anyhow!("--dmesg-cmd 缺值"))?,
+            "--framework-log-dir" => o.framework_log_dir = PathBuf::from(it.next().ok_or_else(|| anyhow!("--framework-log-dir 缺值"))?),
+            "--vector-log" => o.vector_log = PathBuf::from(it.next().ok_or_else(|| anyhow!("--vector-log 缺值"))?),
+            "--logcat-cmd" => o.logcat_cmd = it.next().ok_or_else(|| anyhow!("--logcat-cmd 缺值"))?,
             other => bail!("未知参数 {other}"),
         }
     }
@@ -125,12 +145,12 @@ pub fn run_diag(o: &DiagOptions) -> Result<DiagOutcome> {
     let model = sanitize_model_label(if market.is_empty() { "UnknownDevice" } else { &market });
     let market = if market.is_empty() { "(unknown)".to_string() } else { market };
     let stamp = stamp_filename();
-    let filename = format!("{model}诊断包-{stamp}.txt");
+    // v0.6.5-139：诊断输出升级为完整 ZIP 归档，沿用 ZLoader-Vega-diag-<机型>-<时间戳>.zip 命名。
+    let filename = format!("ZLoader-Vega-diag-{model}-{stamp}.zip");
 
     // 输出目录：先试默认目录，真实写一次探测；失败回落 vardir。
     let outdir = pick_outdir(o)?;
     let out = outdir.join(&filename);
-    let mut file = fs::File::create(&out).with_context(|| format!("创建诊断包 {}", out.display()))?;
 
     let mut doc = String::with_capacity(64 * 1024);
     let env = Env::collect(o, &market, &model)?;
@@ -174,12 +194,65 @@ pub fn run_diag(o: &DiagOptions) -> Result<DiagOutcome> {
     section(&mut doc, "logs");
     write_logs(&mut doc, o);
 
-    file.write_all(doc.as_bytes())?;
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    entries.push(("00_summary.txt".to_string(), doc.into_bytes()));
+    entries.push((
+        "logs/inject.log".to_string(),
+        read_inject_for_diag(&o.vardir.join("inject.log")),
+    ));
+    for (arc, file) in [
+        ("logs/companion.log", "companion.log"),
+        ("logs/compat_check.log", "compat_check.log"),
+        ("logs/zloader.out", "zloader.out"),
+        ("logs/seed.log", "seed.log"),
+        ("logs/recent_events.jsonl", "recent_events.jsonl"),
+    ] {
+        entries.push((
+            arc.to_string(),
+            read_log_capped(&o.vardir.join(file), DIAG_LOG_CAP),
+        ));
+    }
+    entries.push((
+        "logs/zloader-vector.log".to_string(),
+        read_log_capped(&o.vector_log, DIAG_LOG_CAP),
+    ));
+    let dmesg_text = if o.dmesg_cmd != "none" {
+        run_capture(&o.dmesg_cmd, &[], Duration::from_millis(1000))
+            .unwrap_or_else(|| "(dmesg unavailable)\n".to_string())
+    } else {
+        "(dmesg unavailable)\n".to_string()
+    };
+    entries.push((
+        "system/dmesg.txt".to_string(),
+        cap_bytes(dmesg_text.as_bytes(), DIAG_LOG_CAP),
+    ));
+    let logcat_text = if o.logcat_cmd != "none" {
+        match run_capture(
+            &o.logcat_cmd,
+            &["-d", "-b", "main,system,crash"],
+            Duration::from_millis(1500),
+        ) {
+            Some(text) => filter_logcat(&text),
+            None => "(logcat unavailable)\n".to_string(),
+        }
+    } else {
+        "(logcat unavailable)\n".to_string()
+    };
+    entries.push((
+        "system/logcat_filtered.txt".to_string(),
+        cap_bytes(logcat_text.as_bytes(), DIAG_LOG_CAP),
+    ));
+    collect_framework_logs(&o.framework_log_dir, &mut entries);
+
+    let zip_bytes = build_zip_archive(&entries)?;
+    let mut file = fs::File::create(&out).with_context(|| format!("创建诊断包 {}", out.display()))?;
+    file.write_all(&zip_bytes)?;
     file.flush()?;
+    drop(file);
     let _ = fs::set_permissions(&out, fs::Permissions::from_mode(0o644));
 
     prune_diag(&outdir, policy.diag_keep);
-    let size = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+    let size = zip_bytes.len() as u64;
 
     let rs = |k: &str| read_state(&o.vardir, k);
     let zl_ver = rs("version").filter(|v| !v.is_empty()).unwrap_or_else(|| {
@@ -220,6 +293,309 @@ fn partition_brief(vardir: &Path) -> String {
         .count();
     let early = if missed.trim().is_empty() { "ok" } else { "missed_early_boot" };
     format!("early={early} · conflict={n_conflict} · repaired={n_repaired}")
+}
+
+/// v0.6.5-139：inject.log 专用读取策略——<=1MB 全量，否则头 300 行 + 尾 2000 行。
+fn read_inject_for_diag(path: &Path) -> Vec<u8> {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return format!("(missing) {}\n", path.display()).into_bytes(),
+    };
+    if meta.len() <= INJECT_LOG_FULL_LIMIT {
+        return read_log_capped(path, INJECT_LOG_FULL_LIMIT as usize);
+    }
+    let head = head_lines(path, INJECT_HEAD_LINES).unwrap_or_default();
+    let tail = tail_lines(path, INJECT_TAIL_LINES).unwrap_or_default();
+    let mut out = String::new();
+    out.push_str(&format!(
+        "--- inject.log exceeds {} bytes: keep first {} lines + last {} lines (orig {} bytes) ---\n",
+        INJECT_LOG_FULL_LIMIT, INJECT_HEAD_LINES, INJECT_TAIL_LINES, meta.len()
+    ));
+    for line in &head {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "--- [truncated: middle omitted, {} bytes total] ---\n",
+        meta.len()
+    ));
+    for line in &tail {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.into_bytes()
+}
+
+fn head_lines(path: &Path, n: usize) -> Option<Vec<String>> {
+    let f = fs::File::open(path).ok()?;
+    let reader = BufReader::new(f);
+    let mut out = Vec::with_capacity(n.min(1024));
+    for line in reader.lines().take(n) {
+        match line {
+            Ok(s) => out.push(s),
+            Err(_) => break,
+        }
+    }
+    Some(out)
+}
+
+fn read_log_capped(path: &Path, cap: usize) -> Vec<u8> {
+    let mut f = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return format!("(missing) {}\n", path.display()).into_bytes(),
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0) as usize;
+    if len <= cap {
+        let mut buf = Vec::with_capacity(len);
+        if f.read_to_end(&mut buf).is_ok() {
+            return buf;
+        }
+        return b"(read failed)\n".to_vec();
+    }
+    let marker = format!(
+        "\n--- [truncated: {len} bytes -> head+tail capped at {cap} bytes] ---\n"
+    );
+    let avail = cap.saturating_sub(marker.len());
+    let head_len = avail / 2;
+    let tail_len = avail - head_len;
+    let mut head = vec![0u8; head_len];
+    let n_head = read_up_to(&mut f, &mut head);
+    head.truncate(n_head);
+    let mut tail = vec![0u8; tail_len];
+    let n_tail = if f.seek(SeekFrom::End(-(tail_len as i64))).is_ok() {
+        read_up_to(&mut f, &mut tail)
+    } else {
+        0
+    };
+    tail.truncate(n_tail);
+    let mut out = Vec::with_capacity(head.len() + marker.len() + tail.len());
+    out.extend_from_slice(&head);
+    out.extend_from_slice(marker.as_bytes());
+    out.extend_from_slice(&tail);
+    out
+}
+
+fn read_up_to(f: &mut fs::File, buf: &mut [u8]) -> usize {
+    let mut total = 0usize;
+    while total < buf.len() {
+        match f.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    total
+}
+
+fn cap_bytes(data: &[u8], cap: usize) -> Vec<u8> {
+    if data.len() <= cap {
+        return data.to_vec();
+    }
+    let marker = format!(
+        "\n--- [truncated: {} bytes -> head+tail capped at {} bytes] ---\n",
+        data.len(),
+        cap
+    );
+    let avail = cap.saturating_sub(marker.len());
+    let head_len = avail / 2;
+    let tail_len = avail - head_len;
+    let mut out = Vec::with_capacity(cap);
+    out.extend_from_slice(&data[..head_len]);
+    out.extend_from_slice(marker.as_bytes());
+    out.extend_from_slice(&data[data.len() - tail_len..]);
+    out
+}
+
+fn filter_logcat(text: &str) -> String {
+    const KEYS: &[&str] = &[
+        "zygote",
+        "system_server",
+        "zloader",
+        "lsposed",
+        "androidruntime",
+        "debug",
+    ];
+    let mut out = String::new();
+    for line in text.lines() {
+        let low = line.to_ascii_lowercase();
+        if KEYS.iter().any(|k| low.contains(k)) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if out.is_empty() {
+        out.push_str("(no matching logcat lines)\n");
+    }
+    out
+}
+
+fn collect_framework_logs(dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+    if !dir.is_dir() {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut verbose: Vec<(SystemTime, PathBuf, String)> = Vec::new();
+    let mut modules: Vec<(SystemTime, PathBuf, String)> = Vec::new();
+    for ent in rd.flatten() {
+        let path = ent.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()) else {
+            continue;
+        };
+        if !name.ends_with(".log") {
+            continue;
+        }
+        let mtime = ent
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(UNIX_EPOCH);
+        if name.starts_with("verbose_") {
+            verbose.push((mtime, path, name));
+        } else if name.starts_with("modules_") {
+            modules.push((mtime, path, name));
+        }
+    }
+    for mut list in [verbose, modules] {
+        list.sort_by(|a, b| b.0.cmp(&a.0));
+        if let Some((_, path, name)) = list.into_iter().next() {
+            out.push((
+                format!("framework/{name}"),
+                read_log_capped(&path, DIAG_LOG_CAP),
+            ));
+        }
+    }
+}
+
+fn push_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (y + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
+fn dos_time_date() -> (u16, u16) {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = (rem / 3_600) as u16;
+    let min = ((rem % 3_600) / 60) as u16;
+    let sec = ((rem % 60) / 2) as u16;
+    let (year, month, day) = civil_from_days(days);
+    let y = year.clamp(1980, 2107) as u16 - 1980;
+    let date = (y << 9) | ((month as u16) << 5) | day as u16;
+    let time = (hour << 11) | (min << 5) | sec;
+    (time, date)
+}
+
+fn raw_deflate(data: &[u8]) -> Result<Vec<u8>> {
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(data)?;
+    Ok(enc.finish()?)
+}
+
+/// v0.6.5-139：纯 Rust 标准 ZIP 归档（UTF-8 文件名、0644 权限、method 8/0 自适应）。
+/// 不依赖外部 `zip` 二进制；注释/摘要/全部日志统一打入单个 ZIP。
+fn build_zip_archive(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
+    let (dtime, ddate) = dos_time_date();
+    let mut out: Vec<u8> = Vec::new();
+    let mut central: Vec<u8> = Vec::new();
+    for (name, data) in entries {
+        let name_bytes = name.as_bytes();
+        if name_bytes.len() > u16::MAX as usize {
+            bail!("zip entry name too long: {}", name);
+        }
+        let crc = crc32(data);
+        let compressed = raw_deflate(data).unwrap_or_default();
+        let (method, body): (u16, &[u8]) = if compressed.len() < data.len() {
+            (8, &compressed)
+        } else {
+            (0, data)
+        };
+        if out.len() > u32::MAX as usize {
+            bail!("zip archive too large");
+        }
+        let offset = out.len() as u32;
+        // Local file header.
+        push_u32(&mut out, 0x0403_4b50);
+        push_u16(&mut out, 20);
+        push_u16(&mut out, 0x0800); // UTF-8 names
+        push_u16(&mut out, method);
+        push_u16(&mut out, dtime);
+        push_u16(&mut out, ddate);
+        push_u32(&mut out, crc);
+        push_u32(&mut out, body.len() as u32);
+        push_u32(&mut out, data.len() as u32);
+        push_u16(&mut out, name_bytes.len() as u16);
+        push_u16(&mut out, 0);
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(body);
+
+        // Central directory header.
+        push_u32(&mut central, 0x0201_4b50);
+        push_u16(&mut central, 0x0314); // made by Unix, version 2.0
+        push_u16(&mut central, 20);
+        push_u16(&mut central, 0x0800);
+        push_u16(&mut central, method);
+        push_u16(&mut central, dtime);
+        push_u16(&mut central, ddate);
+        push_u32(&mut central, crc);
+        push_u32(&mut central, body.len() as u32);
+        push_u32(&mut central, data.len() as u32);
+        push_u16(&mut central, name_bytes.len() as u16);
+        push_u16(&mut central, 0);
+        push_u16(&mut central, 0);
+        push_u16(&mut central, 0);
+        push_u16(&mut central, 0);
+        push_u32(&mut central, 0o100644u32 << 16);
+        push_u32(&mut central, offset);
+        central.extend_from_slice(name_bytes);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+    let count = entries.len() as u16;
+    push_u32(&mut out, 0x0605_4b50);
+    push_u16(&mut out, 0);
+    push_u16(&mut out, 0);
+    push_u16(&mut out, count);
+    push_u16(&mut out, count);
+    push_u32(&mut out, cd_size);
+    push_u32(&mut out, cd_offset);
+    push_u16(&mut out, 0);
+    Ok(out)
 }
 
 fn pick_outdir(o: &DiagOptions) -> Result<PathBuf> {
@@ -668,7 +1044,7 @@ fn write_perf_telemetry(d: &mut String, o: &DiagOptions, started: Instant) {
         d.push('\n');
     }
     d.push_str("--- recent stage perf (last 5) ---\n");
-    let vlog = Path::new("/data/adb/zloader-vector.log");
+    let vlog = o.vector_log.as_path();
     let lines = tail_lines(vlog, 400).unwrap_or_default();
     let hits: Vec<&String> = lines
         .iter()
@@ -684,7 +1060,7 @@ fn write_perf_telemetry(d: &mut String, o: &DiagOptions, started: Instant) {
         let last_err = read_state(&o.vardir, "last_error").unwrap_or_default();
         d.push_str("--- debug enhanced snapshot ---\n");
         d.push_str("debug_snapshot=1\n");
-        d.push_str("debug_version=v0.6.4-129-00000-debug\n");
+        d.push_str("debug_version=v0.6.5-139-00000-debug\n");
         d.push_str(&format!("inject_p99_us={}\n", if p99.is_empty() { "n/a" } else { &p99 }));
         d.push_str(&format!("last_error={}\n", if last_err.is_empty() { "none" } else { &last_err }));
         if let Ok(st) = std::fs::read_to_string(o.vardir.join("runtime_state")) {
@@ -711,7 +1087,7 @@ fn write_logs(d: &mut String, o: &DiagOptions) {
     if !inject.exists() {
         d.push_str("(missing)\n");
     }
-    tail_section(d, Path::new("/data/adb/zloader-vector.log"), 200);
+    tail_section(d, &o.vector_log, 200);
     tail_section(d, &o.vardir.join("zloader.out"), 200);
     tail_section(d, &o.vardir.join("seed.log"), 120);
 
@@ -998,7 +1374,7 @@ pub fn prune_diag(outdir: &Path, keep: usize) {
         .filter_map(|e| e.ok())
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
-            let hit = name.ends_with(".txt")
+            let hit = (name.ends_with(".zip") || name.ends_with(".txt"))
                 && (name.contains("诊断包-") || name.starts_with("ZLoader-Vega-diag-"));
             if !hit {
                 return None;
@@ -1191,6 +1567,9 @@ mod tests {
             packages: root.path().join("packages.list"),
             proc_root: root.path().join("proc"),
             dmesg_cmd: "none".into(),
+            framework_log_dir: root.path().join("lspd-log"),
+            vector_log: root.path().join("zloader-vector.log"),
+            logcat_cmd: "none".into(),
         }
     }
 
@@ -1211,7 +1590,65 @@ mod tests {
         touch(&o.packages, b"org.matrix.vector.manager 10123 0 /data/user/0/x default:targetSdkVersion=34 none 0 1\n");
         touch(&o.proc_root.join("mounts"), b"/dev/block/x /sys/fs/bpf bpf rw 0 0\n/dev/block/y /sys/kernel/debug debugfs rw 0 0\n");
         touch(&o.vardir.join("inject.log"), b"boot ok\nprivate ELF load ok: a maps=10 reloc=2 map=3 init=4 total=19\nERROR boom zloader\n");
-        touch(&Path::new("/tmp").join("zl-diag-vector.log"), b"");
+        touch(&o.vardir.join("companion.log"), b"companion boot ok\n");
+        touch(&o.vardir.join("compat_check.log"), b"compat check ok\n");
+        touch(&o.vardir.join("zloader.out"), b"zloader out ok\n");
+        touch(&o.vardir.join("seed.log"), b"seed ok\n");
+        touch(&o.vardir.join("recent_events.jsonl"), b"{\"kind\":\"boot\"}\n");
+        touch(&o.vector_log, b"vector log ok\n");
+    }
+
+    fn unzip_map(path: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let bytes = fs::read(path).unwrap();
+        unzip_entries(&bytes)
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>()
+    }
+
+    fn unzip_entries(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        while off + 30 <= bytes.len()
+            && u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) == 0x0403_4b50
+        {
+            let flags = u16::from_le_bytes(bytes[off + 6..off + 8].try_into().unwrap());
+            assert_eq!(flags & 0x0800, 0x0800, "UTF-8 flag");
+            let method = u16::from_le_bytes(bytes[off + 8..off + 10].try_into().unwrap());
+            let crc = u32::from_le_bytes(bytes[off + 14..off + 18].try_into().unwrap());
+            let comp_size = u32::from_le_bytes(bytes[off + 18..off + 22].try_into().unwrap()) as usize;
+            let uncomp_size = u32::from_le_bytes(bytes[off + 22..off + 26].try_into().unwrap()) as usize;
+            let nlen = u16::from_le_bytes(bytes[off + 26..off + 28].try_into().unwrap()) as usize;
+            let elen = u16::from_le_bytes(bytes[off + 28..off + 30].try_into().unwrap()) as usize;
+            let name = String::from_utf8(bytes[off + 30..off + 30 + nlen].to_vec()).unwrap();
+            let start = off + 30 + nlen + elen;
+            let body = &bytes[start..start + comp_size];
+            let data = match method {
+                0 => body.to_vec(),
+                8 => {
+                    let mut d = flate2::read::DeflateDecoder::new(body);
+                    let mut v = Vec::new();
+                    d.read_to_end(&mut v).unwrap();
+                    v
+                }
+                other => panic!("unexpected zip method {other}"),
+            };
+            assert_eq!(data.len(), uncomp_size);
+            assert_eq!(crc32(&data), crc, "crc mismatch for {name}");
+            out.push((name, data));
+            off = start + comp_size;
+        }
+        assert_eq!(
+            u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()),
+            0x0201_4b50,
+            "central directory signature"
+        );
+        let tail = &bytes[bytes.len() - 22..];
+        assert_eq!(
+            u32::from_le_bytes(tail[0..4].try_into().unwrap()),
+            0x0605_4b50,
+            "EOCD signature"
+        );
+        out
     }
 
     #[test]
@@ -1220,10 +1657,27 @@ mod tests {
         let o = opts(&root);
         seed(&o);
         let out = run_diag(&o).unwrap();
-        let text = fs::read_to_string(&out.out).unwrap();
+        let map = unzip_map(&out.out);
+        let text = String::from_utf8(map.get("00_summary.txt").expect("00_summary.txt").clone()).unwrap();
         for s in SECTIONS {
             assert!(text.contains(&format!("=== {s} ===")), "缺少 section {s}");
         }
+        for entry in [
+            "00_summary.txt",
+            "logs/companion.log",
+            "logs/compat_check.log",
+            "logs/inject.log",
+            "logs/zloader-vector.log",
+            "logs/zloader.out",
+            "logs/seed.log",
+            "logs/recent_events.jsonl",
+            "system/dmesg.txt",
+            "system/logcat_filtered.txt",
+        ] {
+            assert!(map.contains_key(entry), "ZIP 缺少条目 {entry}");
+        }
+        assert_eq!(String::from_utf8_lossy(map.get("logs/companion.log").unwrap()), "companion boot ok\n");
+        assert_eq!(String::from_utf8_lossy(map.get("logs/compat_check.log").unwrap()), "compat check ok\n");
         assert!(text.contains("id=alpha|name=Alpha/Mod|ver=1.2|disabled=1|zygisk=1"), "module_inventory 行不符");
         assert!(text.contains("id=beta|name=Beta|ver=2.0|disabled=0|zygisk=0"));
         assert_eq!(out.summary.len(), 8, "摘要行数变了要同步这里：契约/状态/分区各一行");
@@ -1236,7 +1690,9 @@ mod tests {
         let mode = fs::metadata(&out.out).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644);
         let name = out.out.file_name().unwrap().to_string_lossy().to_string();
-        assert!(name.ends_with(".txt") && name.contains("诊断包-"));
+        assert!(name.ends_with(".zip") && name.starts_with("ZLoader-Vega-diag-"), "name={name}");
+        assert!(out.summary.last().unwrap().contains(&name));
+        assert!(out.ok_line.contains(".zip|"));
     }
 
     #[test]
@@ -1253,14 +1709,18 @@ mod tests {
         let root = TempRoot::new("prune");
         let dir = root.path().join("out");
         fs::create_dir_all(&dir).unwrap();
-        for i in 0..7 {
-            let p = dir.join(format!("RMX5060诊断包-2026010{i}-000000.txt"));
+        let now = SystemTime::now();
+        for i in 0..5 {
+            let p = dir.join(format!("ZLoader-Vega-diag-RMX5060-2026010{i}-000000.zip"));
             fs::write(&p, b"x").unwrap();
-            let t = SystemTime::now() - Duration::from_secs((7 - i) as u64 * 60);
+            let t = now - Duration::from_secs((10 - i) as u64 * 60);
             let _ = filetime_set(&p, t);
         }
-        fs::write(dir.join("ZLoader-Vega-diag-old.txt"), b"x").unwrap();
+        let legacy = dir.join("RMX5060诊断包-20260109-000000.txt");
+        fs::write(&legacy, b"x").unwrap();
+        let _ = filetime_set(&legacy, now - Duration::from_secs(60));
         fs::write(dir.join("unrelated.txt"), b"x").unwrap();
+        fs::write(dir.join("unrelated.zip"), b"x").unwrap();
         prune_diag(&dir, 3);
         let left: Vec<String> = fs::read_dir(&dir)
             .unwrap()
@@ -1270,6 +1730,8 @@ mod tests {
         let diag = left.iter().filter(|n| n.contains("诊断包-") || n.starts_with("ZLoader-Vega-diag-")).count();
         assert_eq!(diag, 3, "应保留 3 份，实际 {left:?}");
         assert!(left.contains(&"unrelated.txt".to_string()));
+        assert!(left.contains(&"unrelated.zip".to_string()));
+        assert!(left.contains(&"RMX5060诊断包-20260109-000000.txt".to_string()));
     }
 
     fn filetime_set(path: &Path, t: SystemTime) -> std::io::Result<()> {
@@ -1338,10 +1800,96 @@ mod tests {
         let o = opts(&root);
         seed(&o);
         let out = run_diag(&o).unwrap();
-        let text = fs::read_to_string(&out.out).unwrap();
+        let map = unzip_map(&out.out);
+        let text = String::from_utf8(map.get("00_summary.txt").unwrap().clone()).unwrap();
         assert!(text.contains("inject_p50_us=8123"));
         assert!(text.contains("inject_p95_us=20111"));
         assert!(text.contains("private ELF load ok: a maps=10"));
         assert!(text.contains("diag_elapsed_ms="));
+    }
+
+    #[test]
+    fn diag_inject_log_keeps_head_and_tail_when_large() {
+        let root = TempRoot::new("inject");
+        let o = opts(&root);
+        seed(&o);
+        let mut big = String::new();
+        for i in 0..12_000 {
+            if i == 0 {
+                big.push_str("HEAD-MARKER-boot\n");
+            } else if i == 11_999 {
+                big.push_str("TAIL-MARKER-end\n");
+            } else if i == 6_000 {
+                big.push_str("MIDDLE-MARKER-drop\n");
+            } else {
+                big.push_str(&format!("line-{i:05}-{}\n", "x".repeat(100)));
+            }
+        }
+        assert!(big.len() > 1024 * 1024);
+        fs::write(o.vardir.join("inject.log"), big).unwrap();
+        let out = run_diag(&o).unwrap();
+        let map = unzip_map(&out.out);
+        let inject = String::from_utf8_lossy(map.get("logs/inject.log").unwrap()).to_string();
+        assert!(inject.contains("HEAD-MARKER-boot"), "头部保留");
+        assert!(inject.contains("TAIL-MARKER-end"), "尾部保留");
+        assert!(!inject.contains("MIDDLE-MARKER-drop"), "中段应被截断");
+        assert!(inject.contains("truncated"));
+    }
+
+    #[test]
+    fn diag_large_log_capped_and_framework_latest_only() {
+        let root = TempRoot::new("caps");
+        let o = opts(&root);
+        seed(&o);
+        let mut big = String::from("COMPANION-HEAD-MARKER\n");
+        for i in 0..9_000 {
+            big.push_str(&format!("pad-{i:05}-{}\n", "y".repeat(60)));
+        }
+        big.push_str("COMPANION-TAIL-MARKER\n");
+        assert!(big.len() > DIAG_LOG_CAP);
+        fs::write(o.vardir.join("companion.log"), &big).unwrap();
+
+        fs::create_dir_all(&o.framework_log_dir).unwrap();
+        let old_v = o.framework_log_dir.join("verbose_old.log");
+        let new_v = o.framework_log_dir.join("verbose_new.log");
+        let old_m = o.framework_log_dir.join("modules_old.log");
+        let new_m = o.framework_log_dir.join("modules_new.log");
+        fs::write(&old_v, b"OLD-VERBOSE").unwrap();
+        fs::write(&new_v, b"NEW-VERBOSE").unwrap();
+        fs::write(&old_m, b"OLD-MODULES").unwrap();
+        fs::write(&new_m, b"NEW-MODULES").unwrap();
+        let now = SystemTime::now();
+        filetime_set(&old_v, now - Duration::from_secs(300)).unwrap();
+        filetime_set(&new_v, now - Duration::from_secs(30)).unwrap();
+        filetime_set(&old_m, now - Duration::from_secs(240)).unwrap();
+        filetime_set(&new_m, now - Duration::from_secs(20)).unwrap();
+
+        let out = run_diag(&o).unwrap();
+        let map = unzip_map(&out.out);
+        let comp = map.get("logs/companion.log").unwrap();
+        assert!(comp.len() <= DIAG_LOG_CAP, "capped len {}", comp.len());
+        let ctext = String::from_utf8_lossy(comp);
+        assert!(ctext.contains("COMPANION-HEAD-MARKER"));
+        assert!(ctext.contains("COMPANION-TAIL-MARKER"));
+        assert!(!ctext.contains("pad-04500-"), "中段应被截断");
+        assert_eq!(String::from_utf8_lossy(map.get("framework/verbose_new.log").unwrap()), "NEW-VERBOSE");
+        assert_eq!(String::from_utf8_lossy(map.get("framework/modules_new.log").unwrap()), "NEW-MODULES");
+        assert!(!map.contains_key("framework/verbose_old.log"));
+        assert!(!map.contains_key("framework/modules_old.log"));
+    }
+
+    #[test]
+    fn diag_logcat_filter_keeps_target_keywords_only() {
+        let raw = "01-01 00:00:00.000 I/ActivityManager: zloader boot\n\
+01-01 00:00:00.001 D/Other: unrelated line\n\
+01-01 00:00:00.002 W/SystemServer: system_server ready\n\
+01-01 00:00:00.003 E/AndroidRuntime: FATAL EXCEPTION\n\
+01-01 00:00:00.004 D/DEBUG: debug marker\n";
+        let filtered = filter_logcat(raw);
+        assert!(filtered.contains("zloader boot"));
+        assert!(filtered.contains("system_server ready"));
+        assert!(filtered.contains("AndroidRuntime"));
+        assert!(filtered.contains("debug marker"));
+        assert!(!filtered.contains("unrelated line"));
     }
 }

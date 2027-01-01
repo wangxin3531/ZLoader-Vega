@@ -76,7 +76,7 @@ pub fn valid_uid_entry(entry: &str) -> bool {
 }
 
 pub fn is_media_provider(pkg: &str) -> bool {
-    matches!(pkg, "com.android.providers.media.module" | "com.google.android.providers.media.module")
+    matches!(pkg, "com.android.providers.media.module" | "com.google.android.providers.media.module" | "com.android.providers.media")
 }
 
 /// 作用域条目归一化：`system_server`/`uid:1000` → `uid:1000`；其它保持原样。
@@ -308,7 +308,7 @@ fn status_version(vd: &Path, st: &BTreeMap<String, String>) -> String {
 fn status_version_code(vd: &Path, st: &BTreeMap<String, String>) -> String {
     let pvc = prop_value(&module_prop_text(vd), "versionCode");
     if !pvc.is_empty() { return pvc; }
-    st.get("version_code").cloned().filter(|v| !v.is_empty()).unwrap_or_else(|| "604".to_string())
+    st.get("version_code").cloned().filter(|v| !v.is_empty()).unwrap_or_else(|| "605".to_string())
 }
 
 fn packages_list_path(vd: &Path) -> PathBuf {
@@ -346,7 +346,7 @@ pub fn app_display_i18n_key(pkg: &str) -> Option<&'static str> {
         "system_server" => Some("app_system_server"),
         "com.android.systemui" => Some("app_systemui"),
         "com.android.settings" => Some("app_settings"),
-        "com.android.providers.media.module" | "com.google.android.providers.media.module" => Some("app_media_storage"),
+        "com.android.providers.media.module" | "com.google.android.providers.media.module" | "com.android.providers.media" => Some("app_media_storage"),
         "com.android.shell" => Some("app_shell"),
         "com.android.phone" => Some("app_phone"),
         "com.android.bluetooth" => Some("app_bluetooth"),
@@ -497,6 +497,52 @@ fn read_env_probe_json(vd: &Path) -> String {
     }
 }
 
+
+/// v0.6.5-134：把 module_status.state 中 `@event|module_lifecycle|...` 转写为
+/// recent_events.jsonl 事件，字段含 module_id / pkg / pid / stage / reason。
+fn sync_lifecycle_events_to_recent(vd: &std::path::Path) {
+    let path = vd.join("module_status.state");
+    let Ok(text) = fs::read_to_string(&path) else { return };
+    let vd_s = vd.to_string_lossy();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("@event|module_lifecycle|") else { continue };
+        let mut parts = rest.splitn(3, '|');
+        let (Some(id), Some(reason), Some(detail)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let mut module_id = id.trim().to_string();
+        let mut pkg = String::new();
+        let mut pid = 0i32;
+        let mut stage = String::new();
+        for tok in detail.trim().split_whitespace() {
+            if let Some(v) = tok.strip_prefix("module_id=") {
+                if !v.is_empty() { module_id = v.to_string(); }
+            } else if let Some(v) = tok.strip_prefix("pkg=") {
+                pkg = v.to_string();
+            } else if let Some(v) = tok.strip_prefix("pid=") {
+                pid = v.parse().unwrap_or(0);
+            } else if let Some(v) = tok.strip_prefix("stage=") {
+                stage = v.to_string();
+            }
+        }
+        if module_id.is_empty() || stage.is_empty() || reason.trim().is_empty() {
+            continue;
+        }
+        let uid = if pid > 0 { crate::monitor::proc_uid_for_event(pid) } else { 0 };
+        crate::monitor::record_lifecycle_event_to(
+            &vd_s,
+            &module_id,
+            &pkg,
+            pid,
+            uid,
+            &stage,
+            reason.trim(),
+            detail.trim(),
+        );
+    }
+}
+
 fn action_status(vd: &Path) -> String {
     let started = std::time::Instant::now();
     let st = read_kv_map(&vd.join("runtime_state"));
@@ -538,7 +584,7 @@ fn action_status(vd: &Path) -> String {
     let missed_json = json_str_array(&missed);
     let ver = status_version(vd, &st);
     let vcode = status_version_code(vd, &st);
-    let vcode_num: i64 = vcode.parse().unwrap_or(604);
+    let vcode_num: i64 = vcode.parse().unwrap_or(605);
     let dv = debug_visible(vd);
     let gu = global_umount_mode(vd, &st);
     let uback = umount_backend_from_dir(vd);
@@ -621,8 +667,13 @@ fn action_status(vd: &Path) -> String {
     let manual_debugfs_hits = read_u64_file(&vd.join("manual_debugfs_hits.state")) as i64;
     let debugfs_hits = nonstd_hits.saturating_add(manual_debugfs_hits);
     let isolated_skip_count = read_isolated_skip_count(vd, &st);
+    // v0.6.5-134：WebUI 生成前把 module_status.state 中的模块生命周期事件同步进
+    // recent_events.jsonl（与 linker 实时写入同一去重键，绝不重复刷屏）。
+    sync_lifecycle_events_to_recent(vd);
     let recent_events_json = crate::monitor::recent_events_json(&vd.to_string_lossy());
     let env_probe_json = read_env_probe_json(vd);
+    // v0.6.5-134：WebUI 实验功能页「显示 XP 框架」读取真实主框架 ID（无框架时为空）。
+    let primary_framework_json = jstr(crate::monitor::active_primary_framework_id().as_deref().unwrap_or(""));
     let debug_runtime_json = if dv {
         format!(
             ",\"debug\":{{\"loaderInfo\":{},\"engineInfo\":{},\"rssKb\":{rss_kb},\"p50Us\":{p50},\"p95Us\":{p95},\"avgUs\":{iavg},\"samples\":{isamp},\"crashCount\":{crash},\"quarantinedCount\":{qcnt},\"skipCount\":{skip_total},\"missedEarlyBoot\":{missed_json},\"umountTelemetry\":{{\"mode\":{gu_json},\"checked\":{umchk},\"ok\":{umok},\"avgUs\":{umavg},\"worker\":{umworker_json},\"scopeCount\":{umscope},\"excludeCount\":{umexcl}}}}}",
@@ -635,12 +686,12 @@ fn action_status(vd: &Path) -> String {
         "{{\
 \"ok\":true,\
 \"meta\":{{\"moduleName\":\"z-loader\",\"project\":\"ZLoader-Vega\",\"version\":{ver_json},\"versionCode\":{vcode_num},\"ksuProtocol\":{ksu_protocol_json},\"author\":\"wangxin3531 / Mufanc\",\"qqGroup\":\"1136233660\"}},\
-\"runtime\":{{\"running\":{running},\"daemonDir\":{daemon_dir_json},\"daemonPid\":{pid},\"daemonProcName\":{proc_json},\"processName\":{proc_json},\"lifecycle\":{lifecycle_json},\"ksuProtocol\":{ksu_protocol_json},\"circuitOpen\":{circuit},\"counts\":{{\"core\":{core},\"media\":{media},\"app\":{app},\"modules\":{modules_loaded}}},\"nonstdDebugfsUmountEnabled\":{nonstd_enabled_json},\"nonstdDebugfsUmountHits\":{nonstd_hits},\"debugfsHits\":{debugfs_hits},\"isolatedSkipCount\":{isolated_skip_count},\"envProbe\":{env_probe_json},\"recentEvents\":{recent_events_json},\"modulesLoaded\":{modules_loaded},\"modulesSkipped\":{modules_skipped_json},\"sepolicyActiveRules\":{sepolicy_active_rules},\"compatEvents\":{compat_events_json}{debug_runtime_json}}},\
+\"runtime\":{{\"running\":{running},\"daemonDir\":{daemon_dir_json},\"daemonPid\":{pid},\"daemonProcName\":{proc_json},\"processName\":{proc_json},\"lifecycle\":{lifecycle_json},\"ksuProtocol\":{ksu_protocol_json},\"circuitOpen\":{circuit},\"counts\":{{\"core\":{core},\"media\":{media},\"app\":{app},\"modules\":{modules_loaded}}},\"nonstdDebugfsUmountEnabled\":{nonstd_enabled_json},\"nonstdDebugfsUmountHits\":{nonstd_hits},\"debugfsHits\":{debugfs_hits},\"isolatedSkipCount\":{isolated_skip_count},\"envProbe\":{env_probe_json},\"primaryFramework\":{primary_framework_json},\"recentEvents\":{recent_events_json},\"modulesLoaded\":{modules_loaded},\"modulesSkipped\":{modules_skipped_json},\"sepolicyActiveRules\":{sepolicy_active_rules},\"compatEvents\":{compat_events_json}{debug_runtime_json}}},\
 \"modules\":{modules_json},\
 \"apps\":{apps_json},\
 \"globalUmount\":{{\"mode\":{gu_json}}},\
 \"debugVisible\":{dv_json},\
-\"version\":{ver_json},\"versionCode\":{vcode_num},\"ksuProtocol\":{ksu_protocol_json},\"umountBackend\":{uback_json},\"umount_backend\":{uback_json},\"mode\":{mode_json},\"loader_mode\":{loader_json},\"origin\":{origin_json},\"pid\":{pid},\"rss_kb\":{rss_kb},\"btf\":{btf},\"page_size\":{ps},\"circuit_open\":{circuit},\"crash_count\":{crash},\"quarantined_count\":{qcnt},\"native_skip\":{native_skip},\"uid1000_skip\":{uid1000_skip},\"scope_count\":{scope_count},\"umount_mode\":{umode_json},\"umount_scope\":{umscope},\"umount_exclude_scope\":{umexcl},\"umountScopeEntries\":{umscope_entries_json},\"umountExcludeEntries\":{umexcl_entries_json},\"umount_checked\":{umchk},\"umount_ok\":{umok},\"umount_worker\":{umworker_json},\"umount_avg_us\":{umavg},\"inject_avg_us\":{iavg},\"inject_samples\":{isamp},\"inject_p50_us\":{p50},\"inject_p95_us\":{p95},\"inject_p99_us\":{p99},\"webui_json_us\":{webui_json_us},\"last_error\":{last_err_json},\"lifecycle\":{lifecycle_json},\"reload_count\":{reload},\"nested_zygote_skipped\":{nested},\"zygoteBlacklist\":{zblacklist_json},\"engineMode\":{eng_json},\"debugVisibleFlag\":{dv_json},\"flags\":{flags_json},\"zones\":{{\"core\":{core},\"media\":{media},\"app\":{app}}},\"nonstd_debugfs_umount_enabled\":{nonstd_enabled_json},\"nonstd_debugfs_umount_hits\":{nonstd_hits},\"debugfsHits\":{debugfs_hits},\"isolatedSkipCount\":{isolated_skip_count},\"envProbe\":{env_probe_json},\"recentEvents\":{recent_events_json},\"modules_loaded\":{modules_loaded},\"modules_skipped\":{modules_skipped_json},\"compat_events\":{compat_events_json},\"updated_at\":{updated}}}",
+\"version\":{ver_json},\"versionCode\":{vcode_num},\"ksuProtocol\":{ksu_protocol_json},\"umountBackend\":{uback_json},\"umount_backend\":{uback_json},\"mode\":{mode_json},\"loader_mode\":{loader_json},\"origin\":{origin_json},\"pid\":{pid},\"rss_kb\":{rss_kb},\"btf\":{btf},\"page_size\":{ps},\"circuit_open\":{circuit},\"crash_count\":{crash},\"quarantined_count\":{qcnt},\"native_skip\":{native_skip},\"uid1000_skip\":{uid1000_skip},\"scope_count\":{scope_count},\"umount_mode\":{umode_json},\"umount_scope\":{umscope},\"umount_exclude_scope\":{umexcl},\"umountScopeEntries\":{umscope_entries_json},\"umountExcludeEntries\":{umexcl_entries_json},\"umount_checked\":{umchk},\"umount_ok\":{umok},\"umount_worker\":{umworker_json},\"umount_avg_us\":{umavg},\"inject_avg_us\":{iavg},\"inject_samples\":{isamp},\"inject_p50_us\":{p50},\"inject_p95_us\":{p95},\"inject_p99_us\":{p99},\"webui_json_us\":{webui_json_us},\"last_error\":{last_err_json},\"lifecycle\":{lifecycle_json},\"reload_count\":{reload},\"nested_zygote_skipped\":{nested},\"zygoteBlacklist\":{zblacklist_json},\"engineMode\":{eng_json},\"debugVisibleFlag\":{dv_json},\"flags\":{flags_json},\"zones\":{{\"core\":{core},\"media\":{media},\"app\":{app}}},\"nonstd_debugfs_umount_enabled\":{nonstd_enabled_json},\"nonstd_debugfs_umount_hits\":{nonstd_hits},\"debugfsHits\":{debugfs_hits},\"isolatedSkipCount\":{isolated_skip_count},\"envProbe\":{env_probe_json},\"primaryFramework\":{primary_framework_json},\"recentEvents\":{recent_events_json},\"modules_loaded\":{modules_loaded},\"modules_skipped\":{modules_skipped_json},\"compat_events\":{compat_events_json},\"updated_at\":{updated}}}",
         ver_json = jstr(&ver),
         vcode_num = vcode_num,
         daemon_dir_json = daemon_dir_json,
@@ -651,6 +702,7 @@ fn action_status(vd: &Path) -> String {
         debugfs_hits = debugfs_hits,
         isolated_skip_count = isolated_skip_count,
         env_probe_json = env_probe_json,
+        primary_framework_json = primary_framework_json,
         recent_events_json = recent_events_json,
         loader_json = jstr(&loader_mode),
         mode_json = jstr(&mode),
@@ -1305,9 +1357,10 @@ fn action_repair_early_boot(vd: &Path) -> String {
 
 /// vega101 W5：读取副 Zygote 黑名单（状态透出）。
 fn read_zygote_blacklist_file(vd: &Path) -> Vec<String> {
-    fs::read_to_string(vd.join(common::zygote::ZYGOTE_BLACKLIST_FILE))
-        .map(|t| common::zygote::parse_zygote_blacklist(&t))
-        .unwrap_or_default()
+    match fs::read_to_string(vd.join(common::zygote::ZYGOTE_BLACKLIST_FILE)) {
+        Ok(t) => common::zygote::parse_zygote_blacklist(&t),
+        Err(_) => common::zygote::default_zygote_blacklist(),
+    }
 }
 
 /// vega101 W5：工具页按需开启/关闭某个副 Zygote 跳过策略。
@@ -2070,9 +2123,11 @@ mod tests {
     fn zone_classification() {
         assert_eq!(zone_of_entry("uid:1000"), "CoreSystem");
         assert_eq!(zone_of_entry("com.google.android.providers.media.module"), "MediaFuse");
+        assert_eq!(zone_of_entry("com.android.providers.media"), "MediaFuse");
         assert_eq!(zone_of_entry("com.example.app"), "App");
         assert_eq!(module_zone(&["com.a".into(), "uid:1000".into()]), "CoreSystem");
         assert_eq!(module_zone(&["com.google.android.providers.media.module".into()]), "MediaFuse");
+        assert_eq!(module_zone(&["com.android.providers.media".into()]), "MediaFuse");
         assert_eq!(module_zone(&["com.a".into()]), "App");
     }
 
@@ -2139,7 +2194,7 @@ mod tests {
     fn status_prefers_ksu_protocol_state_over_runtime_state() {
         let vd = tmpdir("ksustat");
         fs::create_dir_all(&vd).unwrap();
-        fs::write(vd.join("runtime_state"), "version=v0.6.4-129-abcde-debug\nksu_protocol=unknown\n").unwrap();
+        fs::write(vd.join("runtime_state"), "version=v0.6.5-134-debug\nksu_protocol=unknown\n").unwrap();
         assert!(action_status(&vd).contains("\"ksuProtocol\":\"unknown\""));
         fs::write(vd.join("ksu_protocol.state"), "protocol=unavailable\n").unwrap();
         assert!(action_status(&vd).contains("\"ksuProtocol\":\"unavailable\""));

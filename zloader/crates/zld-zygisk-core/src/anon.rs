@@ -36,7 +36,7 @@ const MREMAP_FIXED: libc::c_int = 2;
 /// 给空名 memfd / 匿名映射打上 ART JIT 风格的中性 VMA 名，避免裸匿名可执行段。
 const PR_SET_VMA: libc::c_int = 0x53564d41;
 const PR_SET_VMA_ANON_NAME: libc::c_ulong = 0;
-const ANON_VMA_NAME: &[u8] = b"dalvik-jit-code-cache\0";
+pub const ANON_VMA_NAME: &[u8] = b"dalvik-jit-code-cache\0";
 // 前缀由宿主后端提供（`RuntimeBackend::module_payload_prefix`），核心不写死路径。
 
 /// 开关是否打开（后端每次调用都重新判定，用户删 flag 即时生效）。
@@ -64,7 +64,7 @@ fn parse_prot(perms: &str) -> i32 {
 }
 
 /// T3：为空名 memfd 映射打上 `dalvik-jit-code-cache` VMA 名；失败保持匿名映射语义。
-unsafe fn name_anon_vma(addr: usize, len: usize) -> bool {
+pub unsafe fn name_anon_vma(addr: usize, len: usize) -> bool {
     let rc = libc::prctl(
         PR_SET_VMA,
         PR_SET_VMA_ANON_NAME,

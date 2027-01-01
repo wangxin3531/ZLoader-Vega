@@ -1,0 +1,5 @@
+# ZLoader-Vega sponsorship configuration template.
+# Sponsorship is voluntary and used only for real-device testing and maintenance.
+# Replace the placeholder below with the maintainer-approved sponsorship link
+# before publishing or enabling GitHub Sponsors.
+custom: ["https://example.invalid/sponsor/zloader-vega"]

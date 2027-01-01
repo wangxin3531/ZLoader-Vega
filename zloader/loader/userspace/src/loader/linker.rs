@@ -617,6 +617,37 @@ fn normalize_status_event(kind: &str, id: &str, reason: &str, detail: &str) -> S
     )
 }
 
+/// v0.6.5-130：解析模块生命周期事件并写入 recent_events.jsonl。
+/// 输入 `compat_event|module_lifecycle|<id>|<reason>|module_id=.. pkg=.. pid=.. stage=..`。
+fn parse_trace_lifecycle_fields(line: &str) -> Option<(String, String, String, i32, String, String)> {
+    let trimmed = line.trim();
+    let pos = trimmed.find("compat_event|module_lifecycle|")?;
+    let rest = &trimmed[pos + "compat_event|module_lifecycle|".len()..];
+    let mut parts = rest.splitn(3, '|');
+    let module_id = parts.next()?.trim().to_string();
+    let reason = parts.next()?.trim().to_string();
+    let detail = parts.next().unwrap_or("").trim().to_string();
+    if module_id.is_empty() || reason.is_empty() {
+        return None;
+    }
+    let mut pkg = String::new();
+    let mut pid = 0i32;
+    let mut stage = String::new();
+    for token in detail.split_whitespace() {
+        if let Some(v) = token.strip_prefix("pkg=") {
+            pkg = v.to_string();
+        } else if let Some(v) = token.strip_prefix("pid=") {
+            pid = v.parse().unwrap_or(0);
+        } else if let Some(v) = token.strip_prefix("stage=") {
+            stage = v.to_string();
+        }
+    }
+    if stage.is_empty() {
+        stage = "unknown".to_string();
+    }
+    Some((module_id, reason, pkg, pid, stage, detail))
+}
+
 /// 解析目标进程 trace 中的结构化事件：`compat_event|<kind>|<id>|<reason>|<detail>`。
 fn parse_trace_compat_event(line: &str) -> Option<String> {
     let trimmed = line.trim();
@@ -817,6 +848,25 @@ fn merge_module_status(old: &str, text: &str, primary_framework: &str, hit: Opti
             entry.reason = short;
         }
         // 其他所有 mod[...]: 跟踪行一律不创建、不修改条目。
+    }
+
+    // v0.6.5-130：把 trace 里的模块生命周期事件同步写入 recent_events.jsonl。
+    for line in text.lines() {
+        if let Some((module_id, reason, ev_pkg, ev_pid, stage, detail)) =
+            parse_trace_lifecycle_fields(line)
+        {
+            let uid = if ev_pid > 0 { crate::monitor::proc_uid_for_event(ev_pid) } else { 0 };
+            crate::monitor::record_lifecycle_event_to(
+                crate::monitor::state_dir(),
+                &module_id,
+                &ev_pkg,
+                ev_pid,
+                uid,
+                &stage,
+                &reason,
+                &detail,
+            );
+        }
     }
 
     if map.is_empty() && events.is_empty() {

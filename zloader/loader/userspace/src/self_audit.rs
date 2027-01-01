@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 
 pub const AUDIT_VERSION: &str = crate::ZL_VERSION;
 
+/// v0.6.5-139 任务B：zloader_core 允许写入的唯一最小 SELinux 白名单规则。
+pub(crate) const MINIMAL_EXECMEM_RULE: &str = "allow system_server system_server process execmem";
+
 fn read_tracer_pid(status_text: &str) -> i32 {
     status_text
         .lines()
@@ -34,6 +37,14 @@ pub(crate) fn count_active_sepolicy_rules(text: &str) -> usize {
             !t.is_empty() && !t.starts_with('#')
         })
         .count()
+}
+
+/// v0.6.5-139：仅允许 0 条（旧包/未落盘）或全部活跃规则均为最小 execmem 白名单。
+pub(crate) fn sepolicy_minimal_whitelist_ok(text: &str) -> bool {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .all(|l| l == MINIMAL_EXECMEM_RULE)
 }
 
 fn default_vardir() -> String {
@@ -287,12 +298,15 @@ pub fn run_self_audit_with_modules(
     let init_tracer_pid = read_tracer_pid(init_status_text);
     let android_in_umount = has_android_in_umount(umount_text);
     let sepolicy_active_rules = count_active_sepolicy_rules(sepolicy_text);
+    let sepolicy_whitelist_ok = sepolicy_minimal_whitelist_ok(sepolicy_text);
     let sepolicy_summary = if sepolicy_active_rules == 0 {
         "sepolicy_rules=0 (PASS)".to_string()
+    } else if sepolicy_whitelist_ok {
+        format!("sepolicy_rules={sepolicy_active_rules} (PASS: minimal whitelist)")
     } else {
-        format!("sepolicy_rules={sepolicy_active_rules} (FAIL: must be 0)")
+        format!("sepolicy_rules={sepolicy_active_rules} (FAIL: only minimal execmem rule permitted)")
     };
-    let pass = init_tracer_pid == 0 && !android_in_umount && sepolicy_active_rules == 0;
+    let pass = init_tracer_pid == 0 && !android_in_umount && sepolicy_whitelist_ok;
     let (modules_loaded, skipped) = parse_module_load_summary(module_status_text);
     let status_events = parse_status_events(module_status_text);
     let events_json: Vec<String> = status_events
@@ -370,27 +384,45 @@ mod tests {
 
     #[test]
     fn audit_pass_and_fail_matrix() {
-        let ok = run_self_audit_with("v0.6.4-129-abcde-debug", "Name:\tinit\nTracerPid:\t0\n", "com.x\n", "# c\n\n");
+        let ok = run_self_audit_with("v0.6.5-139-debug", "Name:\tinit\nTracerPid:\t0\n", "com.x\n", "# c\n\n");
         assert!(ok.contains("\"init_tracer_pid\":0"), "{ok}");
         assert!(ok.contains("\"android_in_umount_scope\":false"), "{ok}");
         assert!(ok.contains("\"sepolicy_active_rules\":0"), "{ok}");
         assert!(ok.contains("\"sepolicy_summary\":\"sepolicy_rules=0 (PASS)\""), "{ok}");
         assert!(ok.contains("\"pass\":true"), "{ok}");
-        assert!(ok.contains("\"version\":\"v0.6.4-129-abcde-debug\""), "{ok}");
+        assert!(ok.contains("\"version\":\"v0.6.5-139-debug\""), "{ok}");
         assert!(ok.contains("\"umount_backend\":\"unknown\""), "{ok}");
 
-        let traced = run_self_audit_with("v0.6.4-129-abcde-debug", "TracerPid:\t4242\n", "", "");
+        let traced = run_self_audit_with("v0.6.5-139-debug", "TracerPid:\t4242\n", "", "");
         assert!(traced.contains("\"init_tracer_pid\":4242") && traced.contains("\"pass\":false"), "{traced}");
-        let dirty = run_self_audit_with("v0.6.4-129-abcde-debug", "TracerPid:\t0\n", "android\n", "");
+        let dirty = run_self_audit_with("v0.6.5-139-debug", "TracerPid:\t0\n", "android\n", "");
         assert!(dirty.contains("\"android_in_umount_scope\":true") && dirty.contains("\"pass\":false"), "{dirty}");
-        let rule = run_self_audit_with("v0.6.4-129-abcde-debug", "TracerPid:\t0\n", "", "#comment\nallow a b:file read;\n");
-        assert!(rule.contains("\"sepolicy_active_rules\":1") && rule.contains("\"sepolicy_summary\":\"sepolicy_rules=1 (FAIL: must be 0)\""), "{rule}");
+        let rule = run_self_audit_with("v0.6.5-139-debug", "TracerPid:\t0\n", "", "#comment\nallow a b:file read;\n");
+        assert!(rule.contains("\"sepolicy_active_rules\":1") && rule.contains("\"sepolicy_summary\":\"sepolicy_rules=1 (FAIL: only minimal execmem rule permitted)\""), "{rule}");
         assert!(rule.contains("\"pass\":false"), "{rule}");
     }
 
     #[test]
+    fn minimal_execmem_whitelist_passes_and_extra_rule_fails() {
+        let allowed = run_self_audit_with(
+            "v0.6.5-139-debug", "TracerPid:\t0\n", "",
+            "# Required by LSPosed\nallow system_server system_server process execmem\n",
+        );
+        assert!(allowed.contains("\"sepolicy_active_rules\":1"), "{allowed}");
+        assert!(allowed.contains("\"sepolicy_summary\":\"sepolicy_rules=1 (PASS: minimal whitelist)\""), "{allowed}");
+        assert!(allowed.contains("\"pass\":true"), "{allowed}");
+        let extra = run_self_audit_with(
+            "v0.6.5-139-debug", "TracerPid:\t0\n", "",
+            "allow system_server system_server process execmem\nallow a b:file read;\n",
+        );
+        assert!(extra.contains("\"sepolicy_active_rules\":2"), "{extra}");
+        assert!(extra.contains("(FAIL: only minimal execmem rule permitted)"), "{extra}");
+        assert!(extra.contains("\"pass\":false"), "{extra}");
+    }
+
+    #[test]
     fn tracer_pid_missing_is_minus_one_and_uid1000_counts_as_android() {
-        let j = run_self_audit_with("v0.6.4-129-abcde-debug", "", "uid:1000\n", "");
+        let j = run_self_audit_with("v0.6.5-139-debug", "", "uid:1000\n", "");
         assert!(j.contains("\"init_tracer_pid\":-1"), "{j}");
         assert!(j.contains("\"android_in_umount_scope\":true"), "{j}");
     }
@@ -398,11 +430,11 @@ mod tests {
     #[test]
     fn self_audit_reports_both_umount_backend_labels() {
         let a = run_self_audit_with_protocol_and_backend(
-            "v0.6.4-129-abcde-debug", "TracerPid:\t0\n", "", "", "ok", "susfs",
+            "v0.6.5-139-debug", "TracerPid:\t0\n", "", "", "ok", "susfs",
         );
         assert!(a.contains("\"umount_backend\":\"susfs\""), "{a}");
         let b = run_self_audit_with_protocol_and_backend(
-            "v0.6.4-129-abcde-debug", "TracerPid:\t0\n", "", "", "ok", "ns_cache_fallback",
+            "v0.6.5-139-debug", "TracerPid:\t0\n", "", "", "ok", "ns_cache_fallback",
         );
         assert!(b.contains("\"umount_backend\":\"ns_cache_fallback\""), "{b}");
     }
@@ -411,9 +443,9 @@ mod tests {
     fn self_audit_reports_debugfs_and_module_load_summary() {
         let status = "alpha|ok|1\nbeta|fail|symbol_missing: zygisk_module_entry\ngamma|fail|dlopen_err: dlopen failed: no ABI-compatible .so\ndelta|ok|2|hits=3\n";
         let j = run_self_audit_with_modules(
-            "v0.6.4-129-abcde-debug", "TracerPid:\t0\n", "", "", "ok", "ns_cache_fallback", status,
+            "v0.6.5-139-debug", "TracerPid:\t0\n", "", "", "ok", "ns_cache_fallback", status,
         );
-        assert!(j.contains("\"version\":\"v0.6.4-129-abcde-debug\""), "{j}");
+        assert!(j.contains("\"version\":\"v0.6.5-139-debug\""), "{j}");
         assert!(j.contains("\"nonstd_debugfs_umount_enabled\":true"), "{j}");
         assert!(j.contains("\"modules_loaded\":2"), "{j}");
         assert!(j.contains("{\"id\":\"beta\",\"reason\":\"symbol_missing\"}"), "{j}");
@@ -427,7 +459,7 @@ mod tests {
         assert_eq!(loaded, 1);
         assert!(skipped.iter().any(|(id, reason)| id == "beta" && reason == "companion_timeout"));
         let j = run_self_audit_with_modules(
-            "v0.6.4-129-abcde-debug", "TracerPid:\t0\n", "", "", "ok", "susfs", status,
+            "v0.6.5-139-debug", "TracerPid:\t0\n", "", "", "ok", "susfs", status,
         );
         assert!(j.contains("\"compat_events\":["), "{j}");
         assert!(j.contains("\"reason\":\"companion_timeout\""), "{j}");
@@ -439,7 +471,7 @@ mod tests {
     fn self_audit_consumes_peer_group_mid_event() {
         let status = "@event|compat_degrade|debugfs|peer_group_mid|id=150,max=200\n";
         let j = run_self_audit_with_modules(
-            "v0.6.4-129-abcde-release", "TracerPid:\t0\n", "", "", "ok", "susfs", status,
+            "v0.6.5-139-release", "TracerPid:\t0\n", "", "", "ok", "susfs", status,
         );
         assert!(j.contains("\"id\":\"debugfs\""), "{j}");
         assert!(j.contains("\"reason\":\"peer_group_mid\""), "{j}");
@@ -448,7 +480,7 @@ mod tests {
 
     #[test]
     fn audit_version_is_v063_mainline() {
-        assert!(AUDIT_VERSION.starts_with("v0.6.4-129-"), "{}", AUDIT_VERSION);
+        assert!(AUDIT_VERSION.starts_with("v0.6.5-139-"), "{}", AUDIT_VERSION);
         assert!(AUDIT_VERSION.ends_with("-debug") || AUDIT_VERSION.ends_with("-release"));
     }
 

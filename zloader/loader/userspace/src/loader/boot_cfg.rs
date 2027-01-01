@@ -71,10 +71,12 @@ fn write_boot_cfg(
     target_gid: u32,
     pkg: &str,
     return_addr: usize,
+    va_mask: usize,
 ) -> Result<()> {
     let tracee = wrapper.tracee;
-    // PAC 闭环：事件里的 x30 可能带签名位，trampoline 的 ret/br 不做认证，必须剥离。
-    let clean_return = return_addr & LOW48;
+    // v0.6.5-139：按进程实际 VA 位宽剥离 PAC 签名高位（39/40/42/48 位），
+    // trampoline 的 ret/br 不做认证，39 位 VA 机型上固定 LOW48 会残留 bit39..47。
+    let clean_return = strip_pac_high_bits_for_map_check(return_addr, va_mask);
     if clean_return != return_addr {
         tlog(format!(
             "[{}] PAC strip: return_addr {:#x} -> {:#x}",
@@ -230,12 +232,20 @@ fn write_boot_cfg(
     }
 }
 
-/// v0.5.2：隐身 maps 审计。只允许匿名 / 空名 memfd 承载体；任何
-/// `/dev/.zloader/lsposed/` 或 `/data/adb/zloader-vector/` 都是可被扫描的路径残留。
+/// AppVis 6.8 检测面覆盖：maps 审计不得出现 ZLoader/LSPosed/载荷路径或空名载荷 memfd。
+/// ART 自身的 `/memfd:jit-cache (deleted)` 属于正常 JIT 映射，不在命中范围。
 fn maps_path_leaks(maps: &str) -> Vec<&str> {
     maps.lines()
-        .filter(|l| l.contains("/dev/.zloader/lsposed/") || l.contains("/data/adb/zloader-vector/"))
-        .take(3)
+        .filter(|l| {
+            l.contains("/dev/.zloader/lsposed/")
+                || l.contains("/data/adb/zloader-vector/")
+                || l.contains("/memfd: (deleted)")
+                || l.contains("liblsposed_loader.so")
+                || l.contains("/liblsposed.so")
+                || l.contains("/anon.so")
+                || l.contains("zloader")
+        })
+        .take(5)
         .collect()
 }
 
@@ -449,7 +459,9 @@ fn load_bridge(
     let target_uid = args.get(1).copied().unwrap_or(0) as u32;
     let target_gid = args.get(2).copied().unwrap_or(0) as u32;
     let boot_pkg = boot_cfg_pkg(target_uid, is_server);
-    write_boot_cfg(&wrapper, library, false, is_server, target_uid, target_gid, &boot_pkg, config.return_addr)?;
+    let boot_maps = std::fs::read_to_string(format!("/proc/{}/maps", tracee.pid)).unwrap_or_default();
+    let (boot_va_mask, _) = infer_pac_va_mask_from_maps(&boot_maps);
+    write_boot_cfg(&wrapper, library, false, is_server, target_uid, target_gid, &boot_pkg, config.return_addr, boot_va_mask)?;
 
     // call pre specialize hook
     // 用 call_ex 拿到参数副本在目标进程里的远程地址：模块在 pre{App,Server}Specialize

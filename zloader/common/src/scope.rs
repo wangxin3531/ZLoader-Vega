@@ -61,6 +61,122 @@ impl ModuleCategory {
     }
 }
 
+/// v0.6.5-130：模块能力并集（替代单分类短路）。
+///
+/// 一个融合模块可能同时承担隐藏应用列表（ApplistHide）与 MediaProvider 路径隐藏
+/// （FuseHide/HFS/HMA-Web），因此分类结果必须是多能力集合，不能命中 `hma` 后
+/// 直接丢弃 `media_provider`。Keymint 仍保持独占：密钥模块名称里夹带 applist /
+/// fusehide 等词时绝不因此被放宽到 MediaProvider 或普通 App。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ModuleCapabilities(u16);
+
+impl ModuleCapabilities {
+    pub const NONE: Self = Self(0);
+    pub const KEYMINT_SYSTEM: Self = Self(1 << 0);
+    pub const APPLIST_HIDE: Self = Self(1 << 1);
+    pub const SECCOMP_FILTER: Self = Self(1 << 2);
+    pub const MEDIA_PROVIDER: Self = Self(1 << 3);
+    pub const GENERIC: Self = Self(1 << 4);
+
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn single(category: ModuleCategory) -> Self {
+        match category {
+            ModuleCategory::KeymintSystem => Self::KEYMINT_SYSTEM,
+            ModuleCategory::ApplistHide => Self::APPLIST_HIDE,
+            ModuleCategory::SeccompFilter => Self::SECCOMP_FILTER,
+            ModuleCategory::MediaProvider => Self::MEDIA_PROVIDER,
+            ModuleCategory::Generic => Self::GENERIC,
+        }
+    }
+
+    /// 从低位到高位列出全部已命中类别；用于稳定生成 multi(...) 注释头。
+    pub fn categories(self) -> Vec<ModuleCategory> {
+        let mut out = Vec::new();
+        if self.contains(Self::KEYMINT_SYSTEM) {
+            out.push(ModuleCategory::KeymintSystem);
+        }
+        if self.contains(Self::APPLIST_HIDE) {
+            out.push(ModuleCategory::ApplistHide);
+        }
+        if self.contains(Self::SECCOMP_FILTER) {
+            out.push(ModuleCategory::SeccompFilter);
+        }
+        if self.contains(Self::MEDIA_PROVIDER) {
+            out.push(ModuleCategory::MediaProvider);
+        }
+        if self.contains(Self::GENERIC) {
+            out.push(ModuleCategory::Generic);
+        }
+        out
+    }
+
+    /// 兼容旧单分类视图：多能力时取安全优先的主分类（Keymint > Applist > Seccomp > Media > Generic）。
+    pub fn primary_category(self) -> ModuleCategory {
+        if self.contains(Self::KEYMINT_SYSTEM) {
+            ModuleCategory::KeymintSystem
+        } else if self.contains(Self::APPLIST_HIDE) {
+            ModuleCategory::ApplistHide
+        } else if self.contains(Self::SECCOMP_FILTER) {
+            ModuleCategory::SeccompFilter
+        } else if self.contains(Self::MEDIA_PROVIDER) {
+            ModuleCategory::MediaProvider
+        } else {
+            ModuleCategory::Generic
+        }
+    }
+
+    /// 命中两个及以上非 Generic 能力时视为 multi。
+    pub fn is_multi(self) -> bool {
+        self.categories()
+            .iter()
+            .filter(|c| **c != ModuleCategory::Generic)
+            .count()
+            > 1
+    }
+
+    fn tag(self) -> String {
+        if self.is_multi() {
+            let parts: Vec<&str> = self
+                .categories()
+                .into_iter()
+                .filter(|c| *c != ModuleCategory::Generic)
+                .map(|c| c.as_str())
+                .collect();
+            format!("multi({})", parts.join("+"))
+        } else {
+            self.primary_category().as_str().to_string()
+        }
+    }
+
+    /// 自动生成 `.list` 的 `# auto-classified:` 标签。
+    ///
+    /// `manifest_used` 表示 `packages/` 目录至少贡献了合法自声明条目；此时追加
+    /// `manifest+` 前缀，方便排障一眼识别来源。
+    pub fn auto_header_tag(self, manifest_used: bool) -> String {
+        let base = self.tag();
+        if manifest_used {
+            format!("manifest+{base}")
+        } else {
+            base
+        }
+    }
+}
+
 /// XP / 主载荷模块不由自动分类接管；这些 ID 永远跳过。
 pub const FRAMEWORK_MODULE_IDS: [&str; 8] = [
     "vector_zd",
@@ -84,16 +200,17 @@ fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| haystack.contains(needle))
 }
 
-/// 按任务书规则做纯分类，不访问文件系统。
+/// 按任务书规则做纯能力分类，不访问文件系统。
 ///
 /// `None` 表示这是 XP / 主载荷模块，自动分类必须跳过。
-/// 命中多个类别时按“密钥 > 隐藏列表 > Seccomp > MediaProvider”优先，保证密钥模块不会
-/// 因为名字里同时带 applist 等词而被错误放宽，也避免 FuseHide 落成 Generic 全量扩白。
+/// 命中多个能力时**合并**（例如 `hma_web` 同时命中 `hma` 与 `hma_web`，返回
+/// `APPLIST_HIDE | MEDIA_PROVIDER`），不再单分类短路。
+/// Keymint 仍保持独占，避免密钥模块因名字同时带 applist/fusehide 被放宽。
 pub fn classify_external_module(
     module_id: &str,
     name: &str,
     description: &str,
-) -> Option<ModuleCategory> {
+) -> Option<ModuleCapabilities> {
     if is_framework_module(module_id) {
         return None;
     }
@@ -111,12 +228,13 @@ pub fn classify_external_module(
         "tee_",
     ];
     if contains_any(&haystack, &keymint) {
-        return Some(ModuleCategory::KeymintSystem);
+        return Some(ModuleCapabilities::KEYMINT_SYSTEM);
     }
 
+    let mut caps = ModuleCapabilities::NONE;
     let applist = ["hma", "hidemyapplist", "hide_my_applist", "applist", "hideapp"];
     if contains_any(&haystack, &applist) {
-        return Some(ModuleCategory::ApplistHide);
+        caps = caps.union(ModuleCapabilities::APPLIST_HIDE);
     }
 
     let seccomp = [
@@ -128,17 +246,193 @@ pub fn classify_external_module(
         "native_hide",
     ];
     if contains_any(&haystack, &seccomp) {
-        return Some(ModuleCategory::SeccompFilter);
+        caps = caps.union(ModuleCapabilities::SECCOMP_FILTER);
     }
 
-    // Zygisk FuseHide 只负责 MediaProvider 的存储路径挂载；必须排在 Generic
-    // 之前，否则会落成 `*` 全量扩白，把普通 App 也拉进注入范围。
-    let media_provider = ["fusehide", "fuse_hide", "mediaprovider", "media_provider"];
+    // Zygisk FuseHide / MediaProvider / HFS / HMA-Web 都可能接管 MediaProvider
+    // 存储路径；与 ApplistHide 并集合并，避免融合模块漏注 media 进程。
+    let media_provider = [
+        "fusehide",
+        "fuse_hide",
+        "mediaprovider",
+        "media_provider",
+        "hfs",
+        "hma_web",
+    ];
     if contains_any(&haystack, &media_provider) {
-        return Some(ModuleCategory::MediaProvider);
+        caps = caps.union(ModuleCapabilities::MEDIA_PROVIDER);
     }
 
-    Some(ModuleCategory::Generic)
+    if caps.is_empty() {
+        caps = ModuleCapabilities::GENERIC;
+    }
+    Some(caps)
+}
+
+/// `packages/` 自声明目录名（相对模块目录）。
+pub const PACKAGES_DECL_DIR: &str = "packages";
+/// `android` 自声明固定映射到系统服务条目。
+pub const PACKAGE_DECL_ANDROID_ENTRY: &str = "system_server";
+/// 单个模块最多接受的自声明包名数量，防止恶意目录耗尽内存。
+pub const MAX_DECLARED_PACKAGES: usize = 256;
+
+/// 校验 `packages/` 下的文件名是否为合法 Android 包名或 `android`。
+///
+/// 仅接受 `[A-Za-z0-9._]`，并显式拒绝 `.` / `..` / 含 `..` 的路径穿越、
+/// 空白、通配符 `*`、斜杠与空段。
+pub fn valid_declared_package_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 255 || name == "." || name == ".." || name.contains("..") {
+        return false;
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+    {
+        return false;
+    }
+    name.split('.').all(|seg| !seg.is_empty())
+}
+
+/// 将合法自声明文件名映射成 `.list` 条目；`android` 映射为 `system_server`。
+pub fn declared_package_entry(name: &str) -> Option<String> {
+    if name == "android" {
+        return Some(PACKAGE_DECL_ANDROID_ENTRY.to_string());
+    }
+    if valid_declared_package_name(name) {
+        Some(name.to_string())
+    } else {
+        None
+    }
+}
+
+/// `packages/` 目录扫描结果。`rejected` 记录被丢弃的文件名及原因，供日志告警。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PackageDeclarationScan {
+    pub entries: Vec<String>,
+    pub rejected: Vec<(String, &'static str)>,
+    pub dir_present: bool,
+}
+
+fn reject_reason(name: &str) -> &'static str {
+    if name.contains('*') {
+        "wildcard"
+    } else if name.chars().any(|c| c.is_whitespace()) {
+        "whitespace"
+    } else if name.contains('/') || name.contains('\\') || name.contains("..") || name == "." {
+        "path_traversal"
+    } else if name.is_empty() {
+        "empty"
+    } else {
+        "invalid_package_name"
+    }
+}
+
+/// 读取模块 `packages/` 目录下的文件名声明。
+///
+/// 安全规则：只读取目录项文件名，不读取内容、不递归、不跟随符号链接；非法条目
+/// 直接丢弃并记录原因。`android` 映射为 `system_server`。
+pub fn read_packages_declaration(packages_dir: &Path) -> PackageDeclarationScan {
+    let mut out = PackageDeclarationScan::default();
+    let meta = match std::fs::symlink_metadata(packages_dir) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => m,
+        _ => return out,
+    };
+    let _ = meta;
+    out.dir_present = true;
+    let rd = match std::fs::read_dir(packages_dir) {
+        Ok(rd) => rd,
+        Err(_) => return out,
+    };
+    let mut names: Vec<std::ffi::OsString> = rd
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name())
+        .collect();
+    names.sort();
+    for raw in names {
+        let name = match raw.to_str() {
+            Some(n) => n.to_string(),
+            None => {
+                out.rejected.push(("<non-utf8>".to_string(), "non_utf8"));
+                continue;
+            }
+        };
+        let Some(entry) = declared_package_entry(&name) else {
+            let why = reject_reason(&name);
+            out.rejected.push((name, why));
+            continue;
+        };
+        if out.entries.len() >= MAX_DECLARED_PACKAGES {
+            out.rejected.push((name, "too_many"));
+            continue;
+        }
+        if !out.entries.iter().any(|e| e == &entry) {
+            out.entries.push(entry);
+        }
+    }
+    out
+}
+
+/// 合并分类条目与自声明条目，保序去重。
+pub fn merge_scope_entries(base: &[String], declared: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in base.iter().chain(declared.iter()) {
+        let item = item.trim();
+        if item.is_empty() || item.contains('*') {
+            continue;
+        }
+        if !out.iter().any(|x| x == item) {
+            out.push(item.to_string());
+        }
+    }
+    out
+}
+
+/// 针对多能力分类的分区错位检测。
+///
+/// 纯 MediaProvider 模块沿用旧版 `MediaFuse` 与 `CoreSystem` 互斥判定；
+/// ApplistHide + MediaProvider 融合模块允许同时出现 `system_server` 与
+/// MediaProvider，不算错位。只含普通 App/通配符时按缺失预期分区上报。
+pub fn capabilities_scope_partition_conflict(
+    caps: ModuleCapabilities,
+    entries: &[String],
+) -> Option<(ScopePartition, ScopePartition)> {
+    if caps.contains(ModuleCapabilities::KEYMINT_SYSTEM) {
+        return scope_partition_conflict(ModuleCategory::KeymintSystem, entries);
+    }
+    let media = caps.contains(ModuleCapabilities::MEDIA_PROVIDER);
+    let core = caps.contains(ModuleCapabilities::APPLIST_HIDE)
+        || caps.contains(ModuleCapabilities::SECCOMP_FILTER);
+    if media && core {
+        let has_media = entries
+            .iter()
+            .any(|e| entry_partition(e) == Some(ScopePartition::MediaFuse));
+        let has_core = entries
+            .iter()
+            .any(|e| entry_partition(e) == Some(ScopePartition::CoreSystem));
+        if has_media || has_core {
+            return None;
+        }
+        if entries.iter().any(|e| entry_partition(e) == Some(ScopePartition::App)) {
+            return Some((ScopePartition::MediaFuse, ScopePartition::App));
+        }
+        return None;
+    }
+    if media {
+        return scope_partition_conflict(ModuleCategory::MediaProvider, entries);
+    }
+    scope_partition_conflict(caps.primary_category(), entries)
+}
+
+/// 多能力版本的安全自动纠偏判定：仍只修“纯 media 模块被写成 core-only 旧残留”。
+pub fn capabilities_needs_auto_repair(caps: ModuleCapabilities, entries: &[String]) -> bool {
+    if !caps.contains(ModuleCapabilities::MEDIA_PROVIDER)
+        || caps.contains(ModuleCapabilities::APPLIST_HIDE)
+        || caps.contains(ModuleCapabilities::SECCOMP_FILTER)
+        || caps.contains(ModuleCapabilities::KEYMINT_SYSTEM)
+    {
+        return false;
+    }
+    needs_auto_repair(ModuleCategory::MediaProvider, entries)
 }
 
 /// 统一外部普通 App 扩白开关。默认不存在 = 关闭。
@@ -297,7 +591,7 @@ pub fn keymint_scope(expand: bool, toml_targets: &[String]) -> Vec<String> {
 pub enum ScopePartition {
     /// `system_server` / `uid:1000`
     CoreSystem,
-    /// `com.android.providers.media.module` / `com.google.android.providers.media.module`
+    /// 三个 MediaProvider 进程（AOSP module / Google module / legacy media）
     MediaFuse,
     /// 普通应用（按包名或 allow.list）
     App,
@@ -324,10 +618,11 @@ impl ModuleCategory {
     }
 }
 
-/// MediaProvider 的两个包名（AOSP 与 Google 版）。
-pub const MEDIA_FUSE_TARGETS: [&str; 2] = [
+/// MediaProvider 的三个包名（AOSP module、Google module 与 legacy media）。
+pub const MEDIA_FUSE_TARGETS: [&str; 3] = [
     "com.android.providers.media.module",
     "com.google.android.providers.media.module",
+    "com.android.providers.media",
 ];
 
 /// 把一条作用域条目归到分区。无法识别的条目返回 None（不影响判定）。
@@ -528,23 +823,23 @@ mod tests {
     #[test]
     fn external_classifier_prefers_keymint_over_other_keywords() {
         assert_eq!(
-            classify_external_module("tricky_store", "Tricky Store + AppList", ""),
+            classify_external_module("tricky_store", "Tricky Store + AppList", "").map(|c| c.primary_category()),
             Some(ModuleCategory::KeymintSystem)
         );
         assert_eq!(
-            classify_external_module("oh_my_keymint", "CustomMyKeymint", ""),
+            classify_external_module("oh_my_keymint", "CustomMyKeymint", "").map(|c| c.primary_category()),
             Some(ModuleCategory::KeymintSystem)
         );
         assert_eq!(
-            classify_external_module("play_integrity_fix", "PlayIntegrityFix", ""),
+            classify_external_module("play_integrity_fix", "PlayIntegrityFix", "").map(|c| c.primary_category()),
             Some(ModuleCategory::KeymintSystem)
         );
         assert_eq!(
-            classify_external_module("keybox_helper", "Keybox", "keystore attestation"),
+            classify_external_module("keybox_helper", "Keybox", "keystore attestation").map(|c| c.primary_category()),
             Some(ModuleCategory::KeymintSystem)
         );
         assert_eq!(
-            classify_external_module("vendor_tee_patch", "TEE Patch", ""),
+            classify_external_module("vendor_tee_patch", "TEE Patch", "").map(|c| c.primary_category()),
             Some(ModuleCategory::KeymintSystem)
         );
     }
@@ -552,23 +847,23 @@ mod tests {
     #[test]
     fn external_classifier_recognizes_applist_and_seccomp() {
         assert_eq!(
-            classify_external_module("hma_oss_zygisk", "HMA-OSS Zygisk", ""),
+            classify_external_module("hma_oss_zygisk", "HMA-OSS Zygisk", "").map(|c| c.primary_category()),
             Some(ModuleCategory::ApplistHide)
         );
         assert_eq!(
-            classify_external_module("hide_my_applist", "", ""),
+            classify_external_module("hide_my_applist", "", "").map(|c| c.primary_category()),
             Some(ModuleCategory::ApplistHide)
         );
         assert_eq!(
-            classify_external_module("seccomp_policy", "Seccomp Filter", ""),
+            classify_external_module("seccomp_policy", "Seccomp Filter", "").map(|c| c.primary_category()),
             Some(ModuleCategory::SeccompFilter)
         );
         assert_eq!(
-            classify_external_module("native_guard", "native_hide Guard", ""),
+            classify_external_module("native_guard", "native_hide Guard", "").map(|c| c.primary_category()),
             Some(ModuleCategory::SeccompFilter)
         );
         assert_eq!(
-            classify_external_module("random_module", "Random KSU Module", ""),
+            classify_external_module("random_module", "Random KSU Module", "").map(|c| c.primary_category()),
             Some(ModuleCategory::Generic)
         );
     }
@@ -576,15 +871,15 @@ mod tests {
     #[test]
     fn external_classifier_recognizes_media_provider_before_generic() {
         assert_eq!(
-            classify_external_module("zygisk_fusehide", "Zygisk - FuseHide", ""),
+            classify_external_module("zygisk_fusehide", "Zygisk - FuseHide", "").map(|c| c.primary_category()),
             Some(ModuleCategory::MediaProvider)
         );
         assert_eq!(
-            classify_external_module("storage_mount", "MediaProvider 路径隐藏", ""),
+            classify_external_module("storage_mount", "MediaProvider 路径隐藏", "").map(|c| c.primary_category()),
             Some(ModuleCategory::MediaProvider)
         );
         assert_eq!(
-            classify_external_module("fuse_hide_alt", "fuse_hide", ""),
+            classify_external_module("fuse_hide_alt", "fuse_hide", "").map(|c| c.primary_category()),
             Some(ModuleCategory::MediaProvider)
         );
         assert_eq!(ModuleCategory::MediaProvider.as_str(), "media_provider");
@@ -593,9 +888,77 @@ mod tests {
     #[test]
     fn external_classifier_keymint_wins_over_media_provider() {
         assert_eq!(
-            classify_external_module("keymint_fusehide", "Keymint + FuseHide MediaProvider", ""),
+            classify_external_module("keymint_fusehide", "Keymint + FuseHide MediaProvider", "").map(|c| c.primary_category()),
             Some(ModuleCategory::KeymintSystem)
         );
+    }
+
+    #[test]
+    fn external_classifier_merges_applist_and_media_capabilities() {
+        let caps = classify_external_module("hma_web", "HMA-Web", "").unwrap();
+        assert!(caps.contains(ModuleCapabilities::APPLIST_HIDE));
+        assert!(caps.contains(ModuleCapabilities::MEDIA_PROVIDER));
+        assert!(caps.is_multi());
+        assert_eq!(
+            caps.auto_header_tag(false),
+            "multi(applist_hide+media_provider)"
+        );
+        let media_only = classify_external_module("zygisk_fusehide", "FuseHide", "").unwrap();
+        assert_eq!(media_only, ModuleCapabilities::MEDIA_PROVIDER);
+        assert_eq!(media_only.auto_header_tag(true), "manifest+media_provider");
+        let seccomp_only = classify_external_module("seccomp_policy", "Seccomp", "").unwrap();
+        assert_eq!(seccomp_only, ModuleCapabilities::SECCOMP_FILTER);
+        let generic = classify_external_module("random_module", "Random", "").unwrap();
+        assert_eq!(generic, ModuleCapabilities::GENERIC);
+    }
+
+    #[test]
+    fn declared_package_validation_rejects_unsafe_names() {
+        assert_eq!(declared_package_entry("android").as_deref(), Some("system_server"));
+        assert_eq!(declared_package_entry("com.example.app").as_deref(), Some("com.example.app"));
+        for bad in ["*", " ", "com.example.*", "..", "../evil", "a/b", "bad name", "foo..bar", ""] {
+            assert_eq!(declared_package_entry(bad), None, "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn packages_declaration_scan_filters_and_dedupes() {
+        let dir = std::env::temp_dir().join(format!(
+            "zl130-packages-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["com.example.alpha", "com.example.alpha", "android", "*", "bad name"] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        let scan = read_packages_declaration(&dir);
+        assert_eq!(scan.entries, vec!["system_server".to_string(), "com.example.alpha".to_string()]);
+        assert_eq!(scan.rejected.len(), 2);
+        assert!(scan.rejected.iter().any(|(n, r)| n == "*" && *r == "wildcard"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let missing = read_packages_declaration(Path::new("/definitely/not/a/dir"));
+        assert!(!missing.dir_present && missing.entries.is_empty());
+    }
+
+    #[test]
+    fn capabilities_allow_fused_applist_media_scope() {
+        let caps = ModuleCapabilities::APPLIST_HIDE.union(ModuleCapabilities::MEDIA_PROVIDER);
+        let entries = vec![
+            "system_server".to_string(),
+            "com.android.providers.media.module".to_string(),
+            "com.android.providers.media".to_string(),
+            "com.google.android.providers.media.module".to_string(),
+        ];
+        assert_eq!(capabilities_scope_partition_conflict(caps, &entries), None);
+        assert!(!capabilities_needs_auto_repair(caps, &entries));
+        let media_only = ModuleCapabilities::MEDIA_PROVIDER;
+        let stale = vec!["system_server".to_string()];
+        assert_eq!(
+            capabilities_scope_partition_conflict(media_only, &stale),
+            Some((ScopePartition::MediaFuse, ScopePartition::CoreSystem))
+        );
+        assert!(capabilities_needs_auto_repair(media_only, &stale));
     }
 
     #[test]
@@ -618,6 +981,7 @@ mod tests {
         let correct = vec![
             "com.android.providers.media.module".to_string(),
             "com.google.android.providers.media.module".to_string(),
+            "com.android.providers.media".to_string(),
         ];
         assert_eq!(scope_partition_conflict(ModuleCategory::MediaProvider, &correct), None);
         assert!(!needs_auto_repair(ModuleCategory::MediaProvider, &correct));

@@ -57,6 +57,34 @@ pub(crate) fn isolate_debugfs_on_event(reason: &str) -> (usize, usize) {
     (isolated, namespaces)
 }
 
+
+/// v0.6.5-139 P0：熔断解除统一复位本地 `CircuitBreaker` 状态机与磁盘标记。
+///
+/// 冷却窗口到点由 `try_close_after_cooldown` 复位；手动删除 `circuit_open.state`
+/// 时 `cooled == false`，必须显式 `circuit.reset()`，否则内存 `circuit.is_open()`
+/// 恒为 true，后续事件循环会持续走熔断分支并无限刷屏解除日志。
+/// 返回 `Some(cooled)` 表示本次执行了解除；`None` 表示未触发。
+fn reset_open_circuit_if_needed(
+    circuit: &mut CircuitBreaker,
+    circuit_state_path: &std::path::Path,
+    now: Instant,
+) -> Option<bool> {
+    if !circuit.is_open() {
+        return None;
+    }
+    let cooled = circuit.try_close_after_cooldown(now);
+    let state_removed = !circuit_state_path.exists();
+    if cooled || state_removed {
+        if cooled {
+            let _ = std::fs::remove_file(circuit_state_path);
+        }
+        circuit.reset();
+        Some(cooled)
+    } else {
+        None
+    }
+}
+
 pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> Result<()> {
     bump_rlimit();
     // v0.5.3 R2：页大小只读一次，后续 runtime_state 直接取缓存。
@@ -663,25 +691,22 @@ pub async fn main(bridge: &str, filter: Option<&str>, late_inject_ss: bool) -> R
     loop {
         // v0.4.8：冷却窗口到点自动复位；WebUI / Action 删除 circuit_open.state
         // 仍可立即手动解除。两条路径都在下一轮恢复注入。
-        if circuit.is_open() {
-            let cooled = circuit.try_close_after_cooldown(Instant::now());
-            let state_removed = !std::path::Path::new(&circuit_state_path).exists();
-            if cooled || state_removed {
-                if cooled {
-                    let _ = std::fs::remove_file(&circuit_state_path);
-                }
-                CIRCUIT_OPEN.store(false, Ordering::Relaxed);
-                CRASH_COUNT.store(0, Ordering::Relaxed);
-                set_lifecycle(LIFECYCLE_ACTIVE);
-                publish_runtime_state();
-                if cooled {
-                    crate::loader::tlog(
-                        "[circuit] 冷却窗口已到点，自动复位，恢复注入".to_string()
-                    );
-                    crate::monitor::push_runtime_event("circuit", 0, 0, "", "cooldown_reset");
-                } else {
-                    crate::loader::tlog("[circuit] 状态文件已删除，熔断解除，恢复注入".to_string());
-                }
+        if let Some(cooled) = reset_open_circuit_if_needed(
+            &mut circuit,
+            std::path::Path::new(&circuit_state_path),
+            Instant::now(),
+        ) {
+            CIRCUIT_OPEN.store(false, Ordering::Relaxed);
+            CRASH_COUNT.store(0, Ordering::Relaxed);
+            set_lifecycle(LIFECYCLE_ACTIVE);
+            publish_runtime_state();
+            if cooled {
+                crate::loader::tlog(
+                    "[circuit] 冷却窗口已到点，自动复位，恢复注入".to_string()
+                );
+                crate::monitor::push_runtime_event("circuit", 0, 0, "", "cooldown_reset");
+            } else {
+                crate::loader::tlog("[circuit] 状态文件已删除，熔断解除，恢复注入".to_string());
             }
         }
 

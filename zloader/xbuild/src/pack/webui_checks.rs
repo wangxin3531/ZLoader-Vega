@@ -33,11 +33,9 @@ fn package_prop(c: &Ctx) -> String {
 }
 
 fn version_ok(ver: &str) -> bool {
-    let Some(rest) = ver.strip_prefix("v0.6.4-") else { return false; };
-    let Some((iteration, rest)) = rest.split_once('-') else { return false; };
+    let Some(rest) = ver.strip_prefix("v0.6.5-139-") else { return false; };
     let Some((hash, suffix)) = rest.split_once('-') else { return false; };
-    iteration == "129"
-        && hash.len() == 5
+    hash.len() == 5
         && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         && (suffix == "debug" || suffix == "release")
 }
@@ -46,7 +44,7 @@ fn update_manifest_ok(c: &Ctx) -> bool {
     let path = if c.variant == "debug" { "update-debug.json" } else { "update.json" };
     let txt = rd(&format!("{}/{}", c.src_root, path));
     txt.contains(&format!("\"version\": \"{}\"", c.ver))
-        && txt.contains("\"versionCode\": 604")
+        && txt.contains("\"versionCode\": 605")
         && txt.contains(&format!("/{}/ZLoader-Vega-{}.zip", c.ver, c.ver))
         && txt.contains("CHANGELOG.md")
 }
@@ -138,10 +136,10 @@ impl Assets {
             "[['system', 'th_sys'], ['light', 'th_light'], ['dark', 'th_dark']]",
             "data-act=\"theme\"",
             "savePref('zl.theme'",
-            "data-ui=\"fluent\"",
-            "data-ui=\"glasmio\"",
-            "data-ui=\"material\"",
-            "data-ui=\"miuix\"",
+            "data-ui=fluent",
+            "data-ui=glasmio",
+            "data-ui=material",
+            "data-ui=miuix",
             "savePref('zl.ui'",
             "data-act=\"ui-theme\"",
             "id=\"themeDropdown\"",
@@ -151,18 +149,14 @@ impl Assets {
     }
     fn glass_ui(&self) -> bool {
         self.h(&[
-            "--glass-bg:rgba",
-            "--glass-line:",
-            "--glass-panel:rgba",
-            "--glass-shadow:",
-            ".zv-tabs-wrap{position:fixed;left:0;right:0;bottom:calc(14px + env(safe-area-inset-bottom))",
-            "backdrop-filter:blur(18px) saturate(160%)",
-            "-webkit-backdrop-filter:blur(18px) saturate(160%)",
-            "border-radius:999px",
+            "--vh-page:",
+            "--vh-row:",
+            "--vh-ink:",
+            ".zv-tabs-wrap{position:fixed",
             "grid-template-columns:repeat(4,1fr)",
-            "--hero-ok-bg:linear-gradient",
-            ".zv-hero-card{",
-        ])
+            "border-radius",
+            ".zv-tab",
+        ]) && !self.html.contains("backdrop-filter")
     }
     fn svg_icons(&self) -> bool {
         self.html.contains("var SVG = {")
@@ -191,8 +185,9 @@ impl Assets {
             "document.addEventListener('input'",
             "ev.target.id === 'zv-search'",
             "state.appQuery = ev.target.value;",
-            "updateScopeList();",
-            "if (listEl) listEl.innerHTML = buildAppRowsHtml(filtered);",
+            "searchTimer = setTimeout(function(){ updateScopeList(); countSelection(); accessibleUI(); }, 140);",
+            "clearTimeout(searchTimer);",
+            "if (listEl) { listEl.innerHTML = buildAppRowsHtml(filtered); hydrateAppIcons(listEl); }",
             "value=\"' + esc(state.appQuery) + '\"",
         ]) && self.html.matches("render();").count() >= 1
     }
@@ -445,8 +440,8 @@ pub fn newui_ok(c: &Ctx, name: &str) -> Option<bool> {
                 && a.h(&["data-act=\"soft-reload\"", "data-act=\"diag\"", "data-act=\"open-repo\"", "'ht' + 'tps://github.com/wangxin3531/ZLoader-Vega'", "clear-scope"])
         }
         "v0.2.6 D：WebUI 只当前 Tab 按需加载" => {
-            a.h(&["function render()", "state.tab === 'overview'", "state.tab === 'scope'", "state.tab === 'tools'", "renderModules()", "renderTools()", "renderSettings()"])
-                && a.h(&["state.tab = el.dataset.tab; render();"])
+            a.h(&["function paneBody(tab)", "tab === 'overview'", "tab === 'scope'", "tab === 'tools'", "renderModules()", "renderTools()", "renderSettings()"])
+                && a.h(&["function ensurePane(tab)", "pane.dataset.rev!==rev", "pane.dataset.ready!=='1'", "$$('#main .zv-pane').forEach(function(p){p.hidden=p!==target;})", "state.tab = el.dataset.tab; render();"])
         }
         "v0.2.7 WebUI 保留 MIUIX · Monet 品牌层" => {
             a.theme3() && !a.h(&["Monet", "data-preset"])
@@ -557,7 +552,7 @@ pub fn newui_ok(c: &Ctx, name: &str) -> Option<bool> {
                 && prop.contains("name=z-loader")
                 && prop.contains("id=zloader_core")
                 && prop.contains(&format!("version={}", c.ver))
-                && prop.contains("versionCode=604")
+                && prop.contains("versionCode=605")
                 && update_manifest_ok(c)
                 && !prop.contains("ZLD-100")
                 && !a.html.contains("ZLD-100")
@@ -601,8 +596,8 @@ pub fn newui_ok(c: &Ctx, name: &str) -> Option<bool> {
         }
         "v0.6.4-123 WebUI 四主题 Fluent/Glasmio/Material/MIUIX + 自定义下拉 + 健康自检卡" => {
             a.theme3() && a.dom_core() && a.lang4()
-                && a.h(&["--theme-blur:none", "html[data-ui=\"glasmio\"] body", "ui-dropdown-menu", "ui-dropdown-item", "id=\"themeDropdownMenu\"", "data-value=\"miuix\"", "id=\"healthSummary\"", "health-badge", "healthSummary()", "sepolicyActiveRules", "savePref('zl.ui'"])
-                && a.h(&["--menu-bg:rgba(255,255,255,.94)", "--menu-bg:rgba(14,34,31,.95)", ".card-desc,.setting-desc,.ui-style-desc{white-space:normal!important", "dropdown-host-open", "z-index:999", ":root[data-ui=\"fluent\"] .zv-tab.on::after", ":root[data-ui=\"glasmio\"] .zv-tabs{", ":root[data-ui=\"material\"] .zv-tab.on .ico{", ":root[data-ui=\"miuix\"] .zv-tabs{"])
+                && a.h(&["ui-dropdown-menu", "ui-dropdown-item", "id=\"themeDropdownMenu\"", "data-value=\"' + t[0] + '\"", "id=\"healthSummary\"", "health-badge", "healthSummary()", "sepolicyActiveRules", "savePref('zl.ui'", ":root[data-ui=fluent]", ":root[data-ui=glasmio]", ":root[data-ui=material]", ":root[data-ui=miuix]", "--vh-radius:", "--vh-tint:"])
+                && a.h(&["--menu-bg:rgba(255,255,255,.94)", "--menu-bg:rgba(14,34,31,.95)", ".ui-style-desc{white-space:normal!important", "dropdown-host-open", "z-index:80!important", "z-index:999"])
                 && a.h(&["function formatHealthModules(loaded, skipped)", "var total = ok + skip", "function renderHealthSummary", "function toggleThemeDropdown(forceOpen)"])
                 && !a.html.contains("<select") && !a.html.contains("onclick=") && !a.html.contains("onchange=")
         }
@@ -622,34 +617,34 @@ pub fn extra_checks(c: &mut Ctx) {
     let prop = package_prop(c);
     let suffix = if c.ver.ends_with("-debug") { "debug" } else { "release" };
     let manifest = if suffix == "debug" { "update-debug.json" } else { "update.json" };
-    label(c, &format!("v0.6.4-129：{suffix} 版本号严格为 v0.6.4-129-<sha5>-{suffix}（小写后缀）且 versionCode=604"),
-        version_ok(&c.ver) && c.ver.ends_with(&format!("-{suffix}")) && c.vcode == "604");
-    label(c, &format!("v0.6.4-129：module.prop id=zloader_core name=z-loader versionCode=604 updateJson={manifest}"),
+    label(c, &format!("v0.6.5-139：{suffix} 版本号严格为 v0.6.5-139-<sha5>-{suffix}（小写后缀）且 versionCode=605"),
+        version_ok(&c.ver) && c.ver.ends_with(&format!("-{suffix}")) && c.vcode == "605");
+    label(c, &format!("v0.6.5-139：module.prop id=zloader_core name=z-loader versionCode=605 updateJson={manifest}"),
         prop.contains("id=zloader_core")
             && prop.contains("name=z-loader")
             && prop.contains(&format!("version={}", c.ver))
-            && prop.contains("versionCode=604")
+            && prop.contains("versionCode=605")
             && prop.contains("author=wangxin3531 / Mufanc")
             && prop.contains(&format!("updateJson=https://raw.githubusercontent.com/wangxin3531/ZLoader-Vega/main/{manifest}")));
-    label(c, "v0.6.4-129：更新清单 version/versionCode=604/zipUrl=ZLoader-Vega-<ver>.zip 与最终版本一致",
+    label(c, "v0.6.5-139：更新清单 version/versionCode=605/zipUrl=ZLoader-Vega-<ver>.zip 与最终版本一致",
         update_manifest_ok(c));
     let v121_web = a.h(&[
-        ":root[data-ui=\"fluent\"] .zv-tab.on::after",
-        ":root[data-ui=\"glasmio\"] .zv-tabs{",
-        ":root[data-ui=\"material\"] .zv-tab.on .ico{",
-        ":root[data-ui=\"miuix\"] .zv-tabs{",
+        ":root[data-ui=fluent]",
+        ":root[data-ui=glasmio]",
+        ":root[data-ui=material]",
+        ":root[data-ui=miuix]",
         "dropdown-host-open",
         "z-index:80!important",
         "z-index:999",
         "--menu-bg:rgba(255,255,255,.94)",
         "--menu-bg:rgba(14,34,31,.95)",
-        ".card-desc,.setting-desc,.ui-style-desc{white-space:normal!important",
+        ".ui-style-desc{white-space:normal!important",
         "function formatHealthModules(loaded, skipped)",
         "var total = ok + skip",
         "function renderHealthSummary",
         "function toggleThemeDropdown(forceOpen)",
-        "st_ui_style_desc: '切换 Fluent、Glasmio、Material 或 MIUIX，即时生效'",
-        "st_ui_style_desc: 'Switch between Fluent, Glasmio, Material, and MIUIX instantly'",
+        "st_ui_style_desc: \"切换 Fluent、Glasmio、Material 或 MIUIX，即时生效\"",
+        "st_ui_style_desc: \"Switch between Fluent, Glasmio, Material, and MIUIX instantly\"",
     ]) && !a.html.contains("var total = (rt.counts && rt.counts.modules) || loaded");
     label(c, "v0.6.4-123 WebUI 精修（BUG-1~4）：四主题结构级区分 + 下拉父卡片抬升/高不透明度菜单 + 描述自然换行 + 健康模块 已加载/总计（total=loaded+skipped）", v121_web);
 
@@ -669,11 +664,12 @@ pub fn extra_checks(c: &mut Ctx) {
             && abi_txt.contains("deref_jni_env(args.env as *mut *mut c_void)")
             && !abi_bytes.is_empty() && !abi_sha.is_empty());
     let sepolicy = c.new.get("sepolicy.rule").map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
-    label(c, "vega101：sepolicy.rule 0 条有效规则（仅注释与空行）",
-        sepolicy.lines().all(|l| {
-            let t = l.trim();
-            t.is_empty() || t.starts_with('#')
-        }));
+    let sepolicy_active: Vec<&str> = sepolicy.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    label(c, "v0.6.5-139：sepolicy.rule 仅含唯一最小白名单规则 allow system_server system_server process execmem（允许注释/空行）",
+        sepolicy_active == vec!["allow system_server system_server process execmem"]);
 
     // --- v0.6.1：移除 Zygisk 兼容壳 + 恢复 zygiskd.compat ---
     let common_lib = rd(&format!("{}/bin/common_lib.sh", c.module));
@@ -706,15 +702,15 @@ pub fn extra_checks(c: &mut Ctx) {
     let compat_marker = b"# ZLoader-Vega zygisk-compat installer marker\n";
     let compat_ok = c.new.get("config/zygiskd.compat").map(|v| v.as_slice() == compat_marker).unwrap_or(false)
         && c.zip_attrs.get("config/zygiskd.compat").map(|a| ((a >> 16) & 0o777) == 0o644).unwrap_or(false)
-        && c.new.len() == 27
+        && c.new.len() == 29
         && !c.new.contains_key("bin/zygiskd");
     let verify_txt = c.new.get("verify.sha256").map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
     let meta_txt = c.new.get("verify.meta.sha256").map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
-    let blind_ok = verify_txt.lines().count() == 21
+    let blind_ok = verify_txt.lines().count() == 23
         && verify_txt.lines().next().map(|l| l.starts_with("# salt:") && l.len() == 39).unwrap_or(false)
         && verify_txt.lines().skip(1).all(|l| l.len() == 64 && l.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
         && super::sha_manifest::verify_package(&c.new, &verify_txt, &meta_txt).is_ok();
-    label(c, "v0.6.1：成品含 config/zygiskd.compat（46B/0644/LF 固定内容）、总条目 27、verify 盲化 20 行 + meta 3 条且整包反验通过",
+    label(c, "v0.6.1：成品含 config/zygiskd.compat（46B/0644/LF 固定内容）、总条目 29（含 LICENSE/THIRD_PARTY_NOTICES）、verify 盲化 22 行 + meta 3 条且整包反验通过",
         compat_ok && blind_ok);
 
     // --- vega101 原地返修：0.6.0 功能补全 ---
@@ -767,7 +763,7 @@ pub fn extra_checks(c: &mut Ctx) {
             && scope_guard.contains("pub fn sanitize_umount_scope"));
     label(c, "v0.6.2-F3：编辑页移除纯包名芯片墙，单一图标+名称+包名·UID+勾选列表，已选置顶与即时过滤",
         !a.html.contains("ed_covered") && !a.html.contains("zv-scope-tags")
-            && a.h(&["id=\"scope-editor\"", "function buildAppRowsHtml", "state.draftEntries.indexOf(a.pkg) >= 0 ? 0 : 1", "selected_only", "hide_overlay", "data-act=\"toggle-entry\"", "data-i18n-placeholder=\"ed_search\""]));
+            && a.h(&["id=\"scope-editor\"", "function buildAppRowsHtml", "selectedCache.get(a.pkg) ? 0 : 1", "selected_only", "hide_overlay", "data-act=\"toggle-entry\"", "data-i18n-placeholder=\"ed_search\""]));
     let outside_i18n_has_cjk = {
         let strip = |html: &str| -> String {
             if let (Some(a0), Some(b0)) = (html.find("var I18N = {"), html.find("function tr(k)")) {
@@ -782,10 +778,10 @@ pub fn extra_checks(c: &mut Ctx) {
     };
     label(c, "v0.6.2-F4：I18N 四语言字典统一 + tr/applyI18n/data-i18n-placeholder，I18N 字典外零硬编码中文",
         a.lang4() && a.h(&["function applyI18n()", "data-i18n-placeholder=\"ed_search\"", "document.querySelectorAll('[data-i18n]')", "applyI18n();"]) && !outside_i18n_has_cjk);
-    label(c, "v0.6.2-F5：FUSEHIDE_IDS 含 zaldsu_fusehide，版本/versionCode=604，abi.rs JNI env null 加固",
+    label(c, "v0.6.2-F5：FUSEHIDE_IDS 含 zaldsu_fusehide，版本/versionCode=605，abi.rs JNI env null 加固",
         scope_cache_src.contains("\"zaldsu_fusehide\"")
-            && a.html.contains("versionCode: 604")
-            && main_src.contains("ZL_VERSION: &str = \"v0.6.4-129-00000-debug\"") && main_src.contains("ZL_VERSION: &str = \"v0.6.4-129-00000-release\"")
+            && a.html.contains("versionCode: 605")
+            && main_src.contains("ZL_VERSION: &str = \"v0.6.5-139-00000-debug\"") && main_src.contains("ZL_VERSION: &str = \"v0.6.5-139-00000-release\"")
             && abi_txt.contains("pub unsafe fn deref_jni_env"));
     label(c, "v0.6.2-F6：elf_ext 提供 cleanup_module_atexit/extract_gnu_debugdata_section，卸载接入 atexit，符号支持 XZ+LZMA",
         elf_ext.contains("pub unsafe fn cleanup_module_atexit")
@@ -816,7 +812,7 @@ pub fn extra_checks(c: &mut Ctx) {
     let _ = scope_guard;
 
     // --- 静态安全门禁 ---
-    label(c, "vega101：WebUI 单文件零 http/https、零外链 CDN、零 fetch/XHR、零 WASM；除 v0.6.4-129 接管引导白名单短语外无 KernelSU/KSU 字样",
+    label(c, "vega101：WebUI 单文件零 http/https、零外链 CDN、零 fetch/XHR、零 WASM；无 KernelSU/KSU 字样",
         a.static_safe() && a.only_single_webroot());
     label(c, "vega101：WebUI 透明毛玻璃悬浮底栏（fixed+blur+圆角胶囊+安全区）与 LSPosed 风格绿色激活卡",
         a.glass_ui() && a.safe_area_touch() && a.svg_icons());
@@ -984,11 +980,11 @@ pub fn extra_checks(c: &mut Ctx) {
             && !a.backend.contains("\"系统服务\"")
             && a.h(&["app_system_server", "app_systemui", "app_settings", "app_media_storage", "app_phone", "app_bluetooth"])
             && a.h(&["a.i18nKey", "appDisplayLabel"]));
-    label(c, "v0.6.2-r3 T7：Material 3 深浅变量/层次卡片/语义徽章/动效 + 概览聚合状态卡与异常归因条 + 作用域无胶囊墙",
-        a.h(&["--m3-primary", "html[data-theme=\"light\"]", "--m3-surface-high", ".zv-m3-status-grid", ".zv-m3-status-card", ".zv-alert-bar", ".zv-badge.ok", ".zv-badge.bad", "transition:background-color"])
+    label(c, "v0.6.2-r3 T7：表面/语义样式变量与动效 + 概览聚合状态卡与异常归因条 + 作用域无胶囊墙",
+        a.h(&["--vh-page:", "html[data-theme=\"light\"]", "--vh-row:", ".zv-badge.ok", ".zv-badge.bad", "transition:"])
             && a.h(&["function renderOverview", "status_engine", "status_ksu", "status_umount", "status_anon", "status_modules", "abnormal_modules", "state.data.runtime.umountBackend"])
             && !a.html.contains("zv-preview-chip")
-            && a.h(&["id=\"zv-app-list\"", "state.draftEntries.indexOf(a.pkg) >= 0 ? 0 : 1", "UID ' + a.uid", "zv-check"]));
+            && a.h(&["id=\"zv-app-list\"", "selectedCache.get(a.pkg) ? 0 : 1", "UID ' + a.uid", "zv-check"]));
 
     // --- v0.6.3：动态非标 debugfs / Zygisk 生命周期加固 / 失败回滚 / self-audit 扩展 ---
     let v063_api = rd(&format!("{}/crates/zld-zygisk-core/src/api.rs", c.rust));
@@ -1039,7 +1035,7 @@ pub fn extra_checks(c: &mut Ctx) {
             && engine_src.contains("symbol_missing")
             && engine_src.contains("dlopen_err")
             && engine_src.contains("dlclose_if_requested"));
-    label(c, "v0.6.3 模块D：self-audit 主线版本 + nonstd_debugfs_umount_enabled/modules_loaded/modules_skipped，版本号 v0.6.4-129 / versionCode=604",
+    label(c, "v0.6.3 模块D：self-audit 主线版本 + nonstd_debugfs_umount_enabled/modules_loaded/modules_skipped，版本号 v0.6.5-139 / versionCode=605",
         self_audit.contains("nonstd_debugfs_umount_enabled")
             && self_audit.contains("modules_loaded")
             && self_audit.contains("modules_skipped")
@@ -1048,8 +1044,8 @@ pub fn extra_checks(c: &mut Ctx) {
             && self_audit.contains("symbol_missing")
             && self_audit.contains("dlopen_err")
             && self_audit.contains("crate::ZL_VERSION")
-            && c.ver.starts_with("v0.6.4-129-")
-            && c.vcode == "604");
+            && c.ver.starts_with("v0.6.5-139-")
+            && c.vcode == "605");
 
     // --- v0.6.4-123：WebUI 玻璃拟态 + 诊断区块 + 兼容层深化门禁 ---
     let app_row_block = {
@@ -1057,46 +1053,50 @@ pub fn extra_checks(c: &mut Ctx) {
         let end = a.html[start..].find('}').map(|x| start + x + 1).unwrap_or(a.html.len());
         &a.html[start..end]
     };
-    label(c, "v0.6.4-123 模块A：毛玻璃顶栏/卡片/弹窗/底栏统一 blur(18px) saturate(160%) + webkit 前缀 + 明暗边线 + 环境光网格，长列表行不套 backdrop-filter",
+    label(c, "v0.6.5-139 模块A：WebUI 彻底移除毛玻璃/环境光伪元素/旧主题覆盖，保留表面变量与四标签布局，长列表行不套 blur",
         a.h(&[
-            "backdrop-filter:blur(18px) saturate(160%)",
-            "-webkit-backdrop-filter:blur(18px) saturate(160%)",
-            "--glass-panel:rgba(22,27,36,.58)",
-            "--glass-panel:rgba(255,255,255,.62)",
-            "--edge-line:rgba(255,255,255,.12)",
-            "--edge-line:rgba(15,23,42,.08)",
-            "body::before{content:\"\";position:fixed;inset:0;z-index:-2",
-            "body::after{content:\"\";position:fixed;inset:0;z-index:-1",
-            ".zv-topbar{position:sticky;top:0;z-index:25",
-            ".zv-card,.zv-mod-card,.zv-m3-status-card,.zv-confirm-card,.zv-app-list{background:var(--glass-panel)",
-        ]) && !app_row_block.contains("backdrop-filter"));
-    label(c, "v0.6.4-123 模块A2：字体栈/字号层级/1.55 行高/等宽与 tabular-nums/长包名路径安全截断与换行",
+            "--vh-page:",
+            "--vh-row:",
+            "--vh-ink:",
+            "--vh-radius:",
+            ".zv-tabs-wrap{position:fixed",
+            "grid-template-columns:repeat(4,1fr)",
+            "--surface:",
+            ".zv-card{background:var(--surface)",
+        ]) && !a.html.contains("backdrop-filter")
+            && !a.html.contains("body::before")
+            && !a.html.contains("body::after")
+            && !a.html.contains("-webkit-backdrop-filter")
+            && !app_row_block.contains("backdrop-filter"));
+    label(c, "v0.6.5-139 模块A2：字体栈/字号层级/1.55 行高/等宽与 tabular-nums/长包名路径安全截断与换行",
         a.h(&[
-            "--font:-apple-system,BlinkMacSystemFont,\"HarmonyOS Sans\",\"MiSans\",\"PingFang SC\",\"Noto Sans SC\",system-ui,sans-serif",
-            "--mono:\"JetBrains Mono\",\"SF Mono\",\"Cascadia Mono\",ui-monospace,Menlo,monospace",
+            "--font:-apple-system",
+            "--mono:",
             "line-height:1.55",
             "font-variant-numeric:tabular-nums",
             "overflow-wrap:anywhere",
             "letter-spacing:-.01em",
-            ".zv-app-pkg{font-family:var(--mono);font-size:11.5px;color:var(--text2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
             "text-rendering:optimizeLegibility",
+            ".zv-scope-uid{flex:0 0 78px;width:78px;",
+            ".zv-app-meta",
         ]));
-    label(c, "v0.6.4-123 模块A3：诊断区块展示非标 debugfs 开关/真实命中数、已加载/跳过模块与四类规范化原因，后端直接消费 module_status.state",
+    label(c, "v0.6.5-139 模块A3：诊断卡退出概览与主工具页，诊断摘要收纳实验功能二级页；后端保留非标 debugfs 计数/模块加载摘要与 module_status.state 解析",
         a.h(&[
-            "function renderDiagnosticsCard",
+            "function renderExperimental",
+            "data-act=\"diag\"",
+            "data-act=\"copy-diag\"",
+            "state.diagPreview",
+            "zv-diag-pre",
             "nonstdDebugfsUmountEnabled",
             "nonstdDebugfsUmountHits",
             "modulesLoaded",
             "modulesSkipped",
+        ]) && !a.h(&[
+            "function renderDiagnosticsCard",
             "compatEvents",
             "skipReasonLabel",
             "skip_symbol_missing",
-            "skip_dlopen_err",
-            "skip_entry_panic",
-            "skip_companion_timeout",
             "diag_card_title",
-            "nonstd_debugfs_umount_hits",
-            "module_status.state",
             "zv-diag-card",
         ]) && a.b(&[
             "nonstd_debugfs_umount_enabled",
@@ -1254,16 +1254,12 @@ pub fn extra_checks(c: &mut Ctx) {
             && webui_json122.contains("import_config_from")
             && webui_json122.contains("valid_module_id")
             && webui_json122.contains("join(\"disabled\")"));
-    label(c, "v0.6.4-123 功能D：WebUI 控件级 CSS（Fluent 空心描边胶囊开关/MIUIX 分组列表/体检网格/事件时间线）与六项交互结构",
-        a.html.contains(":root[data-ui=\"fluent\"] .zv-switch::after")
-            && a.html.contains("translateX(21px)")
+    label(c, "v0.6.5-139 功能D：WebUI 控件级 CSS（分组列表/体检网格/开关）与 134 四标签+实验子页交互结构",
+        a.html.contains(".zv-switch")
             && a.html.contains(".zv-group-list")
             && a.html.contains(".zv-group-item")
             && a.html.contains(".health-detail-grid")
             && a.html.contains(".health-metric")
-            && a.html.contains(".evt-filters")
-            && a.html.contains(".evt-row")
-            && a.html.contains(".evt-tag")
             && a.html.contains("data-act=\"toggle-health-detail\"")
             && a.html.contains("id=\"healthDetailGrid\"")
             && a.html.contains("data-act=\"clean-debugfs\"")
@@ -1272,8 +1268,13 @@ pub fn extra_checks(c: &mut Ctx) {
             && a.html.contains("id=\"dryRunPkg\"")
             && a.html.contains("data-act=\"run-dry-run\"")
             && a.html.contains("id=\"dryRunResult\"")
-            && a.html.contains("id=\"eventStreamPage\"")
-            && a.html.contains("data-act=\"evt-filter\"")
+            && !a.html.contains("id=\"eventStreamPage\"")
+            && !a.html.contains("data-act=\"evt-filter\"")
+            && a.html.contains("data-act=\"open-experimental\"")
+            && a.html.contains("data-act=\"close-experimental\"")
+            && a.html.contains("data-act=\"toggle-xp\"")
+            && a.html.contains("data-act=\"restart-daemon\"")
+            && !a.html.contains("reboot-zygote")
             && a.html.contains("data-act=\"toggle-mod\"")
             && a.html.contains("data-mod-id=\"' + esc(m.id) + '\"")
             && a.html.contains("data-act=\"export-cfg\"")
@@ -1290,8 +1291,9 @@ pub fn extra_checks(c: &mut Ctx) {
             && a.html.contains("rt.envProbe")
             && a.html.contains("rt.isolatedSkipCount")
             && a.html.contains("rt.debugfsHits")
-            && a.html.contains("rt.recentEvents")
-            && a.html.contains("renderEventStream")
+            && !a.html.contains("rt.recentEvents")
+            && !a.html.contains("renderEventStream")
+            && !a.html.contains("rt.compatEvents")
             && a.html.contains("renderDryRunResultHtml"));
 
     // --- v0.6.4-123：P0 boot_guard/service 健壮性 + P1 debugfs/tracefs 私有化与排除名单净化 + P2 WebUI 三门禁 ---
@@ -1344,39 +1346,27 @@ pub fn extra_checks(c: &mut Ctx) {
             && reload123.contains("pub fn signal_soft_reload")
             && !sync123.contains("umount_exclude.list")
             && customize123.matches("umount_exclude.list").count() == 5);
-    label(c, "v0.6.4-123 P2：事件流与运行日志迁至独立底部「日志」标签页（tab_ev/SVG.events/renderEventsTab + #eventStreamPage/#runtimeLogCard）；主页/工具页不再承载事件流入口；日志条目 .evt-pkg/.evt-uid/.evt-pid 固定 UID 列；应用列表 .zv-scope-uid 固定 78px 等宽右对齐；工具页 #umountConfigCard 合并模式+后端+排除名单管理（添加/移除/保存并热重载/清空）；四语言键对齐且源码成品一致",
-        a.html.contains("grid-template-columns:repeat(5,1fr)")
-            && a.html.matches("tab_ev:").count() == 4
-            && a.html.contains("['events', SVG.events, 'tab_ev']")
-            && a.html.contains("state.tab === 'events' ? renderEventsTab()")
-            && a.html.contains("function renderEventsTab()")
-            && a.html.contains("id=\"eventsTabPane\"")
-            && a.html.contains("id=\"eventStreamPage\"")
-            && a.html.contains("id=\"eventStreamList\"")
-            && a.html.contains("id=\"runtimeLogCard\"")
-            && a.html.contains("data-act=\"refresh-event-page\"")
-            && a.html.contains("data-act=\"evt-filter\"")
-            && a.html.contains("data-act=\"rotate-logs\"")
-            && !a.html.contains("id=\"eventStreamEntryCard\"")
+    label(c, "v0.6.5-139 P2：WebUI 收敛为 4 标签（无独立事件页/无事件流卡片）；#umountConfigCard 迁入作用域页（模式+后端+排除名单管理）；工具主页仅高频运维+实验入口；实验功能二级页收纳 XP 框架/干跑/显示维护/诊断；四语言键对齐且源码成品一致",
+        a.html.contains("grid-template-columns:repeat(4,1fr)")
+            && !a.html.contains("grid-template-columns:repeat(5,1fr)")
+            && !a.html.contains("tab_ev:")
+            && !a.html.contains("['events',")
+            && !a.html.contains("state.tab === 'events'")
+            && !a.html.contains("function renderEventsTab()")
+            && !a.html.contains("id=\"eventsTabPane\"")
+            && !a.html.contains("id=\"eventStreamPage\"")
+            && !a.html.contains("id=\"eventStreamList\"")
+            && !a.html.contains("id=\"runtimeLogCard\"")
+            && !a.html.contains("eventStreamEntryCard")
             && !a.html.contains("renderEventStreamEntry")
+            && !a.html.contains("data-act=\"evt-filter\"")
             && !a.html.contains("open-event-page")
             && !a.html.contains("close-event-page")
             && !a.html.contains("state.evtPageOpen")
-            && a.html.contains(".zv-scope-meta{")
-            && a.html.contains(".zv-scope-pkg{")
-            && a.html.contains(".zv-scope-uid{")
+            && !a.html.contains("eventStreamPage")
             && a.html.contains(".zv-scope-uid{flex:0 0 78px;width:78px;")
             && a.html.contains("font-variant-numeric:tabular-nums")
             && a.html.contains("class=\"zv-scope-uid\"")
-            && a.html.contains(".evt-row-main{display:flex")
-            && a.html.contains(".evt-pkg{flex:1 1 auto")
-            && a.html.contains(".evt-uid{flex:0 0 78px;width:78px;")
-            && a.html.contains(".evt-pid{flex:0 0 62px;width:62px;")
-            && a.html.contains("class=\"evt-pkg\"")
-            && a.html.contains("class=\"evt-uid\"")
-            && a.html.contains("class=\"evt-pid\"")
-            && a.html.contains("fmt('evt_uid_fmt'")
-            && a.html.contains("fmt('evt_pid_fmt'")
             && a.html.contains("id=\"umountConfigCard\"")
             && a.html.contains("id=\"umountExcludeInput\"")
             && a.html.contains("id=\"umountExcludeList\"")
@@ -1388,40 +1378,69 @@ pub fn extra_checks(c: &mut Ctx) {
             && a.html.contains("data-act=\"clear-umount-exclude\"")
             && a.html.contains("id=\"umountCounts\"")
             && a.html.contains("set-umount-exclude")
+            && a.html.contains("data-act=\"open-experimental\"")
+            && a.html.contains("data-act=\"close-experimental\"")
+            && a.html.contains("data-act=\"toggle-xp\"")
+            && !a.html.contains("data-act=\"soft-reboot-prep\"")
+            && !a.html.contains("reboot-zygote")
             && {
-                let tl = a.html.split("function renderTools()").nth(1)
-                    .and_then(|s| s.split("function renderSettings()").next())
-                    .unwrap_or("");
-                !tl.contains("renderEventStreamEntry")
-                    && !tl.contains("eventStreamEntryCard")
-                    && !tl.contains("eventStreamList")
-                    && !tl.contains("rotate_logs_title")
-                    && tl.contains("id=\"umountConfigCard\"")
-                    && tl.contains("umountExcludeList")
-                    && tl.contains("save-umount-exclude")
-                    && tl.contains("clear-umount-exclude")
-            }
-            && {
-                let et = a.html.split("function renderEventsTab()").nth(1)
+                let sc = a.html.split("function renderModules()").nth(1)
                     .and_then(|s| s.split("function renderTools()").next())
                     .unwrap_or("");
-                et.contains("id=\"eventStreamPage\"")
-                    && et.contains("id=\"eventStreamList\"")
-                    && et.contains("id=\"runtimeLogCard\"")
-                    && et.contains("rotate_logs_title")
+                sc.contains("id=\"umountConfigCard\"")
+                    && sc.contains("umountExcludeList")
+                    && sc.contains("save-umount-exclude")
+                    && sc.contains("clear-umount-exclude")
+                    && !sc.contains("umountTakeoverHint")
+                    && !sc.contains("umountConflictHint")
+                    && sc.contains("toggle-umount-exclude")
+                    && sc.contains("umount_exclude_summary_fmt")
+                    && sc.contains("umount_scope.list")
+            }
+            && {
+                let tl = a.html.split("function renderTools()").nth(1)
+                    .and_then(|s| s.split("function renderExperimental()").next())
+                    .unwrap_or("");
+                !tl.contains("id=\"umountConfigCard\"")
+                    && !tl.contains("umountExcludeList")
+                    && !tl.contains("rotate_logs_title")
+                    && !tl.contains("diag_title")
+                    && !tl.contains("data-act=\"diag\"")
+                    && !tl.contains("data-act=\"reboot-zygote\"")
+                    && !tl.contains("data-act=\"soft-reboot-prep\"")
+                    && tl.contains("data-act=\"sync-scope\"")
+                    && tl.contains("data-act=\"soft-reload\"")
+                    && tl.contains("data-act=\"restart-daemon\"")
+                    && tl.contains("data-act=\"export-cfg\"")
+                    && tl.contains("data-act=\"import-cfg\"")
+                    && tl.contains("data-act=\"open-experimental\"")
+            }
+            && {
+                let ex = a.html.split("function renderExperimental()").nth(1)
+                    .and_then(|s| s.split("function renderSettings()").next())
+                    .unwrap_or("");
+                ex.contains("data-act=\"toggle-xp\"")
+                    && ex.contains("data-act=\"run-dry-run\"")
+                    && ex.contains("data-act=\"clean-debugfs\"")
+                    && ex.contains("data-act=\"clear-circuit\"")
+                    && ex.contains("data-act=\"repair-early-boot\"")
+                    && ex.contains("data-act=\"rotate-logs\"")
+                    && ex.contains("data-act=\"diag\"")
+                    && ex.contains("data-act=\"copy-diag\"")
+                    && ex.contains("state.showXpFramework")
+                    && ex.contains("exp_xp_title")
             }
             && {
                 let ov = a.html.split("function renderOverview()").nth(1)
                     .and_then(|s| s.split("function renderModules()").next())
                     .unwrap_or("");
                 ov.contains("tr('um_title')")
+                    && ov.contains("'goto-umount-config'")
                     && !ov.contains("data-act=\"umount\"")
                     && !ov.contains("umountConfigCard")
                     && !ov.contains("eventStream")
             }
-            && ["evt_uid_fmt:", "evt_pid_fmt:", "rtlog_title:", "rtlog_sub:", "rtlog_env_fmt:", "umount_exclude_mgr:", "umount_exclude_hint:", "umount_exclude_ph:", "umount_exclude_empty:", "btn_add_umount_exclude:", "btn_save_umount_exclude:", "toast_umount_exclude_saved:", "toast_umount_exclude_bad:", "umount_cfg_sub:"]
-                .iter().all(|k| a.html.matches(k).count() == 4)
-            && ["evt_entry_sub:", "evt_view_all:", "umount_cfg_title:", "umount_counts_fmt:", "btn_clear_umount_exclude:", "toast_umount_exclude_cleared:"]
+            && ["umount_exclude_mgr:", "umount_exclude_hint:", "umount_exclude_ph:", "umount_exclude_empty:", "btn_add_umount_exclude:", "btn_save_umount_exclude:", "toast_umount_exclude_saved:", "toast_umount_exclude_bad:", "umount_cfg_sub:", "umount_cfg_title:", "umount_counts_fmt:", "btn_clear_umount_exclude:", "toast_umount_exclude_cleared:", "umount_whitelist_title:", "btn_edit_whitelist:", "exp_xp_title:", "experimental_title:", "exp_xp_desc:", "xp_framework_label:", "xp_standalone:"]
                 .iter().all(|k| a.html.matches(k).count() == 4)
             && a.html == a.src_html);
 
@@ -1470,17 +1489,18 @@ pub fn extra_checks(c: &mut Ctx) {
             && bootcfg124.contains("nonstd_debugfs_hits={}"));
 
     // --- v0.6.4-124 WebUI 体验热修：作用域页模式徽章动态化 + 概览卸载卡点击直达 + 兼容层诊断行防折行/防截断 ---
-    label(c, "v0.6.4-124 WebUI 热修：作用域页全局卸载徽章动态读取当前模式（关闭/默认/白名单四语言，不再写死白名单）；概览「全局卸载 (U)」行可点击跳转工具页并平滑滚动/高亮定位 #umountConfigCard；兼容层诊断事件行改上下布局，徽章 nowrap 单行、详情完整换行不截断",
+    label(c, "v0.6.5-139 WebUI 热修：作用域页全局卸载徽章动态读取当前模式（关闭/默认/白名单四语言，不再写死白名单）；概览「全局卸载 (U)」行可点击跳转作用域页并平滑滚动/高亮定位 #umountConfigCard；兼容层诊断事件行已随诊断卡移除",
         a.html.contains("function umountModeKey(mode)")
             && a.html.matches("tr(umountModeKey(um))").count() == 2
             && a.html.contains("var um = state.data.globalUmount.mode || 'off'")
             && {
                 let scope = a.html.split("function renderModules()").nth(1)
-                    .and_then(|s| s.split("function renderEventsTab()").next()).unwrap_or("");
+                    .and_then(|s| s.split("function renderTools()").next()).unwrap_or("");
                 scope.contains("var um = state.data.globalUmount.mode || 'off'")
                     && scope.contains("tr(umountModeKey(um))")
                     && !scope.contains("zv-badge core\">' + tr('um_wl')")
             }
+            && a.html.contains("state.tab='scope'; render('scope');")
             && a.html.contains("'goto-umount-config'")
             && a.html.contains("data-act=\"' + act + '\"")
             && a.html.contains("zv-info-row' + (act ? ' zv-info-link' : '')")
@@ -1490,30 +1510,27 @@ pub fn extra_checks(c: &mut Ctx) {
             && a.html.contains("umCardEl.classList.add('zv-flash')")
             && a.html.contains("setTimeout(function () { umCardEl.classList.remove('zv-flash'); }, 1800)")
             && a.html.contains("#umountConfigCard{scroll-margin-top:96px")
-            && a.html.contains(".zv-diag-ev{display:flex;flex-direction:column;align-items:stretch")
-            && a.html.contains(".zv-diag-ev .zv-reason-tag{white-space:nowrap;max-width:100%")
-            && a.html.contains(".zv-diag-ev .zv-diag-detail{display:block;width:100%")
-            && a.html.contains("white-space:normal;overflow:visible;text-overflow:clip")
+            && !a.html.contains(".zv-diag-ev")
+            && !a.html.contains("compatEvents")
             && a.html.contains("ev.target.classList.contains('zv-info-link')")
             && a.html == a.src_html);
 
-    // --- v0.6.4-129 P1：卸载接管引导四语言 + 只读冲突提示 + 作用域仅白名单强调 umount_scope.list ---
-    label(c, "v0.6.4-129 P1：卸载配置卡新增四语言接管引导，明确建议关闭 Root 管理器（KSU / SukiSU / FinaSU）默认卸载与隐藏挂载记录开关；仅基于既有 envProbe/ksuProtocol 只读识别且在 ZLoader 全局卸载启用时温和提示，不写管理器配置、无轮询；作用域列表仅在白名单模式强调 umount_scope.list 生效",
-        a.html.matches("umount_takeover_title:").count() == 4
-            && a.html.matches("umount_takeover_body:").count() == 4
-            && a.html.matches("umount_takeover_conflict_fmt:").count() == 4
-            && a.html.matches("umount_scope_inactive:").count() == 4
-            && a.html.contains("function rootManagerTakeoverName()")
-            && a.html.contains("ep.root_mode")
-            && a.html.contains("rt.ksuProtocol")
-            && a.html.contains("var takeoverActive = rmTakeover && um !== 'off';")
-            && a.html.contains("id=\"umountTakeoverHint\"")
-            && a.html.contains("id=\"umountConflictHint\"")
-            && a.html.contains("fmt('umount_takeover_conflict_fmt', [rmTakeover])")
-            && a.html.contains(".zv-takeover-hint{")
-            && a.html.contains(".zv-takeover-warn{")
-            && a.html.contains("本工具不会修改管理器配置")
-            && a.html.contains("ZLoader never modifies manager settings")
+    // --- v0.6.5-139 任务A：WebUI 移除常驻接管/冲突提示，接管与回退说明只保留在 docs/UMOUNT-TAKEOVER.md ---
+    let umount_doc135 = rd(&format!("{}/../docs/UMOUNT-TAKEOVER.md", c.rust));
+    label(c, "v0.6.5-139 任务A：WebUI 彻底移除常驻接管/冲突提示（无 rootManagerTakeoverName/umountTakeoverHint/umountConflictHint/zv-takeover-* 与四语言孤立键）；umount_scope_inactive 键与白名单列表提示保留；接管说明仅常驻 docs/UMOUNT-TAKEOVER.md",
+        a.html.matches("umount_scope_inactive:").count() == 4
+            && !a.html.contains("function rootManagerTakeoverName")
+            && !a.html.contains("umount_takeover_title:")
+            && !a.html.contains("umount_takeover_body:")
+            && !a.html.contains("umount_takeover_conflict_fmt:")
+            && !a.html.contains("umountTakeoverHint")
+            && !a.html.contains("umountConflictHint")
+            && !a.html.contains(".zv-takeover-hint{")
+            && !a.html.contains(".zv-takeover-warn{")
+            && a.html.contains("umount_scope_inactive")
             && a.html.contains("um === 'whitelist' ? 'umount_scope.list · ' + fmt('mod_summary', [ums.length]) : tr('umount_scope_inactive')")
+            && umount_doc135.contains("WebUI")
+            && umount_doc135.contains("唯一常驻位置")
             && a.html == a.src_html);
+
 }

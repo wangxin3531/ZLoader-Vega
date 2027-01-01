@@ -431,9 +431,18 @@ fn sysv_lookup_bytes(
 }
 
 /// 从磁盘字节切片解析符号；返回 `(st_value, st_type)`，不返回进程内绝对地址。
-/// `want_ver` 为 Some 时只接受 DT_VERDEF 中同名版本；None 时跳过隐藏历史版本。
+/// `want_ver` 为 Some 时只接受 DT_VERDEF 中同名版本；None 时默认跳过隐藏历史版本。
+#[allow(dead_code)]
 fn find_symbol_in_elf_bytes(
     bytes: &[u8], parsed: &Parsed, name: &str, want_ver: Option<&str>,
+) -> Option<(usize, u8)> {
+    find_symbol_in_elf_bytes_mode(bytes, parsed, name, want_ver, false)
+}
+
+/// v0.6.5-130：`allow_hidden` 仅供 Bionic 旧符号兼容回退（如 `__sF` / 版本化 libc
+/// 符号）；普通模块符号解析仍先走默认可见版本，绝不优先命中隐藏历史符号。
+fn find_symbol_in_elf_bytes_mode(
+    bytes: &[u8], parsed: &Parsed, name: &str, want_ver: Option<&str>, allow_hidden: bool,
 ) -> Option<(usize, u8)> {
     if parsed.syment == 0 { return None; }
     let symtab_off = vaddr_to_file_offset(parsed, parsed.symtab_vaddr, parsed.syment)?;
@@ -467,7 +476,7 @@ fn find_symbol_in_elf_bytes(
                 .and_then(|d| d.definitions.get(&(raw & VERSYM_VERSION_MASK)))
                 .map(|got| got == want)
                 .unwrap_or(false),
-            None => (raw & VERSYM_HIDDEN) == 0,
+            None => allow_hidden || (raw & VERSYM_HIDDEN) == 0,
         }
     };
     let candidate_ok = |idx: usize| -> Option<(usize, u8)> {
@@ -622,8 +631,56 @@ fn find_symbol_in_gnu_debugdata(
     find_symbol_in_mini_elf(mini, name, want_ver)
 }
 
-unsafe fn scan_library_symbol(
-    lib: &LoadedLib, name: &str, want_ver: Option<&str>,
+/// v0.6.5-130：Bionic 常见底层/版本化符号兼容列表。
+const BIONIC_LEGACY_SYMBOLS: &[&str] = &[
+    "stat", "fstat", "lstat", "__sF", "__errno", "__cxa_atexit",
+];
+
+fn is_bionic_legacy_symbol(name: &str) -> bool {
+    BIONIC_LEGACY_SYMBOLS.contains(&name)
+}
+
+/// 64 位 Bionic 上 `stat`/`fstat`/`lstat` 与 `stat64` 等价的兼容别名；
+/// 32 位 ABI 结构布局不同，不启用别名，避免把旧模块引到错误结构体。
+fn bionic_symbol_aliases(name: &str) -> &'static [&'static str] {
+    #[cfg(target_pointer_width = "64")]
+    {
+        match name {
+            "stat" => &["stat64"],
+            "fstat" => &["fstat64"],
+            "lstat" => &["lstat64"],
+            "__errno" => &["__errno_location"],
+            _ => &[],
+        }
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        let _ = name;
+        &[]
+    }
+}
+
+/// 从已解析的库内存扫描一个候选符号名。
+fn scan_parsed_library_symbol(
+    lib: &LoadedLib, bytes: &[u8], parsed: &Parsed,
+    name: &str, want_ver: Option<&str>, allow_hidden: bool,
+) -> Option<(usize, bool)> {
+    let bias = lib.base.wrapping_sub(min_load_vaddr(parsed));
+    let (value, sym_type) = match find_symbol_in_elf_bytes_mode(bytes, parsed, name, want_ver, allow_hidden) {
+        Some(hit) => hit,
+        None => find_symbol_in_gnu_debugdata(lib, bytes, name, want_ver)?,
+    };
+    let addr = bias.wrapping_add(value);
+    if sym_type == 10 /* STT_GNU_IFUNC */ {
+        // SAFETY: 仅在找到真实 IFUNC 定义时解析 resolver 地址（既有约定）。
+        unsafe { ifunc_addr(name, addr).map(|a| (a, true)) }
+    } else {
+        Some((addr, true))
+    }
+}
+
+unsafe fn scan_library_symbol_exact(
+    lib: &LoadedLib, name: &str, want_ver: Option<&str>, allow_hidden: bool,
 ) -> Option<(usize, bool)> {
     // 读不到 / 解析失败的库跳过即可；beta9 原版在这里用 `?`，一个库不可读
     // 就让整个符号查找失败，白白回退到系统 linker。
@@ -634,17 +691,102 @@ unsafe fn scan_library_symbol(
     }
     let borrow = lib.parsed.borrow();
     let (bytes, parsed) = borrow.as_ref()?;
-    let bias = lib.base.wrapping_sub(min_load_vaddr(parsed));
-    let (value, sym_type) = match find_symbol_in_elf_bytes(bytes, parsed, name, want_ver) {
-        Some(hit) => hit,
-        None => find_symbol_in_gnu_debugdata(lib, bytes, name, want_ver)?,
-    };
-    let addr = bias.wrapping_add(value);
-    if sym_type == 10 /* STT_GNU_IFUNC */ {
-        ifunc_addr(name, addr).map(|a| (a, true))
-    } else {
-        Some((addr, true))
+    scan_parsed_library_symbol(lib, bytes, parsed, name, want_ver, allow_hidden)
+}
+
+/// 扫描单个已加载库：先按精确版本名查找；Bionic 旧符号再尝试兼容别名与
+/// 隐藏/无版本导出，覆盖 `stat`/`fstat`/`lstat`/`__sF`/`__errno`/`__cxa_atexit`。
+unsafe fn scan_library_symbol(
+    lib: &LoadedLib, name: &str, want_ver: Option<&str>,
+) -> Option<(usize, bool)> {
+    if let Some(hit) = scan_library_symbol_exact(lib, name, want_ver, false) {
+        return Some(hit);
     }
+    if !is_bionic_legacy_symbol(name) {
+        return None;
+    }
+    // 先尝试同名无版本默认导出（仍跳过隐藏），再放宽到隐藏历史版本（仅白名单）。
+    if want_ver.is_some() {
+        if let Some(hit) = scan_library_symbol_exact(lib, name, None, false) {
+            return Some(hit);
+        }
+        if let Some(hit) = scan_library_symbol_exact(lib, name, None, true) {
+            return Some(hit);
+        }
+    }
+    for alias in bionic_symbol_aliases(name) {
+        if let Some(hit) = scan_library_symbol_exact(lib, alias, want_ver, false) {
+            return Some(hit);
+        }
+        if let Some(hit) = scan_library_symbol_exact(lib, alias, None, true) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+/// 解析模块自身的 DT_NEEDED，给出按声明顺序去重的系统库 soname 列表。
+/// 供 load.rs 预拉依赖以及符号解析按 `libc/libm/libdl/liblog` 顺序遍历。
+fn needed_library_names(bytes: &[u8], parsed: &Parsed) -> Vec<String> {
+    let Some(strtab_off) = vaddr_to_file_offset(
+        parsed, parsed.strtab_vaddr, parsed.strtab_size.max(1),
+    ) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for (tag, off) in &parsed.dynamic {
+        if *tag != DT_NEEDED {
+            continue;
+        }
+        let Some(name) = slice_cstr(bytes, strtab_off, parsed.strtab_size, *off) else {
+            continue;
+        };
+        if name.is_empty()
+            || name.contains('/')
+            || !name.ends_with(".so")
+            || name.starts_with("liblsposed")
+        {
+            continue;
+        }
+        if !out.iter().any(|x| x == name) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// 按 `preferred_soname` → 模块 `DT_NEEDED` 顺序 → 其余已加载库的顺序查找。
+unsafe fn external_symbol_with_deps(
+    libs: &[LoadedLib],
+    name: &str,
+    deps: &[String],
+    preferred_soname: Option<&str>,
+    want_ver: Option<&str>,
+) -> Option<(usize, bool)> {
+    let mut order: Vec<&str> = Vec::new();
+    if let Some(preferred) = preferred_soname {
+        if !order.contains(&preferred) {
+            order.push(preferred);
+        }
+    }
+    for dep in deps {
+        if !order.contains(&dep.as_str()) {
+            order.push(dep.as_str());
+        }
+    }
+    for lib in libs {
+        if !order.contains(&lib.soname.as_str()) {
+            order.push(lib.soname.as_str());
+        }
+    }
+    for so in order {
+        for lib in libs.iter().filter(|l| l.soname == so) {
+            if let Some(hit) = scan_library_symbol(lib, name, want_ver) {
+                return Some(hit);
+            }
+        }
+    }
+    None
 }
 
 unsafe fn external_symbol(
@@ -653,22 +795,7 @@ unsafe fn external_symbol(
     preferred_soname: Option<&str>,
     want_ver: Option<&str>,
 ) -> Option<(usize, bool)> {
-    if let Some(preferred) = preferred_soname {
-        for lib in libs.iter().filter(|l| l.soname == preferred) {
-            if let Some(hit) = scan_library_symbol(lib, name, want_ver) {
-                return Some(hit);
-            }
-        }
-    }
-    for lib in libs {
-        if preferred_soname == Some(lib.soname.as_str()) {
-            continue;
-        }
-        if let Some(hit) = scan_library_symbol(lib, name, want_ver) {
-            return Some(hit);
-        }
-    }
-    None
+    external_symbol_with_deps(libs, name, &[], preferred_soname, want_ver)
 }
 
 /// 仅接受无路径、非自身的 soname；`liblsposed*.so` 绝不能由系统 linker 再拉一次。

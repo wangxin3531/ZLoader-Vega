@@ -391,6 +391,7 @@ fn extra_scope_entries(modules: &[String], expand_external: bool) -> Vec<ScopeEx
         for p in [
             "com.android.providers.media.module",
             "com.google.android.providers.media.module",
+            "com.android.providers.media",
         ] {
             push_extra(&mut out, p.to_string(), ScopeOrigin::System, &fusehide);
         }

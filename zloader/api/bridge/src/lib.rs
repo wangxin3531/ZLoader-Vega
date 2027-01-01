@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 use ctor::ctor;
 use log::{debug, error};
-use common::logcfg::log_level;
 use common::zygote::SpecializeArgs;
 
 use common::lazy::{LateInit, Lazy};
@@ -282,10 +281,16 @@ pub extern "C" fn zlb_tp_specialize(
         let current_attr = std::fs::read_to_string("/proc/self/attr/current").ok();
         if should_defer_to_setcontext_hook(is_server, uid, current_attr.as_deref()) {
             if setcontext_hook::arm(uid, gid, datadir) {
-                log::info!("[{}] tp: setcontext hook armed uid={uid} gid={gid}", *PID);
+                trace_buf(&format!(
+                    "[{}] tp: setcontext hook armed uid={uid} gid={gid}",
+                    *PID
+                ));
                 return 0;
             }
-            log::error!("[{}] tp: setcontext hook 安装失败，回退同步 pre", *PID);
+            trace_buf(&format!(
+                "[{}] tp: setcontext hook 安装失败，回退同步 pre",
+                *PID
+            ));
         }
 
         let env = attach_env();
@@ -397,16 +402,16 @@ pub extern "C" fn zlb_tp_arm_setcontext(
     unsafe {
         let call_after = call_after != 0;
         if setcontext_hook::arm_with_after(uid, gid, datadir, call_after) {
-            log::info!(
+            trace_buf(&format!(
                 "[{}] tp: setcontext hook armed uid={uid} gid={gid} call_after={call_after}",
                 *PID
-            );
+            ));
             1
         } else {
-            log::error!(
+            trace_buf(&format!(
                 "[{}] tp: setcontext hook 安装失败 uid={uid} gid={gid} call_after={call_after}",
                 *PID
-            );
+            ));
             0
         }
     }
@@ -590,15 +595,11 @@ pub trait ApiBridge: Send + Sync {
     fn on_zygote(&self, _env: jni_sys::JNIEnv) {}
 }
 
+/// AppVis 6.8 日志面收敛：目标进程不再向 logcat/syslog/文件写 ZLoader 标识；
+/// 诊断信息只进入进程内 bridge trace 缓冲区，由 root 注入器经 ptrace 读取落盘。
 fn trace_zygote(msg: &str) {
-    use std::io::Write;
     let line = format!("[{}] {msg}", unsafe { libc::getpid() });
-    for path in ["/data/system/zloader_api.log", "/data/local/tmp/zloader_api.log"] {
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(f, "{line}");
-            break;
-        }
-    }
+    trace_buf(&line);
 }
 
 
@@ -765,18 +766,8 @@ pub extern "C" fn ZLB_ZYGOTE_INIT() {
         env = unsafe { env_from_vm(vm) } as jni_sys::JNIEnv;
     }
 
-    {
-        use std::io::Write;
-        let msg = format!("[{}] ZLB_ZYGOTE_INIT vm_rc={} n={} env_null={}",
-                          unsafe { libc::getpid() }, rc, n, env.is_null());
-        for path in ["/data/system/zloader_api.log", "/data/local/tmp/zloader_api.log"] {
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                let _ = writeln!(f, "{msg}");
-                break;
-            }
-        }
-        let _ = msg;
-    }
+    trace_zygote(&format!("ZLB_ZYGOTE_INIT vm_rc={} n={} env_null={}",
+                          rc, n, env.is_null()));
 
     G_BRIDGE.on_zygote(env);
 }
@@ -827,45 +818,18 @@ fn init() {
     // 构造器直接跳过，避免测试进程在 main 之前 abort。
     #[cfg(test)]
     return;
-    // 构造器第一行就打点：system_server 里如果这一行都没有，说明 .so 根本没被 dlopen 到
-    // 构造函数执行；如果有且 noload=true，说明被 ZLB_NOLOAD 挡掉了。
-    //
-    // 用 lsposed-loader 里的 trace_api（直接调 liblog），但 bridge 是独立 crate，
-    // 这里就地声明一次。
+    // 构造器第一行只写进程内 trace 缓冲区：不调用 liblog、不初始化带
+    // ZLoader 标识的 android_logger、不写任何目标进程文件日志。
+    // system_server / App 的排障仍由 root 注入器读取 ZLB_TRACE_BUF 落盘。
     {
-        use std::ffi::CString;
-        extern "C" {
-            fn __android_log_write(prio: i32, tag: *const std::os::raw::c_char,
-                                   text: *const std::os::raw::c_char) -> i32;
-        }
         let msg = format!("[{}] ctor: noload={}", unsafe { libc::getpid() },
                           env::var("ZLB_NOLOAD").is_ok());
-        if let (Ok(tag), Ok(text)) = (CString::new("ZLBAPI"), CString::new(msg.clone())) {
-            unsafe { __android_log_write(4, tag.as_ptr(), text.as_ptr()); }
-        }
-        // logcat 在开机早期会丢，必须落盘
-        {
-            use std::io::Write;
-            for path in ["/data/system/zloader_api.log", "/data/local/tmp/zloader_api.log",
-                         "/data/adb/zloader-vector/api.log"] {
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true).append(true).open(path) {
-                    let _ = writeln!(f, "{msg}");
-                    break;
-                }
-            }
-        }
+        trace_buf(&msg);
     }
 
     if env::var("ZLB_NOLOAD").is_ok() {
         return;
     }
-    
-    android_logger::init_once(
-        android_logger::Config::default()
-            .with_max_level(log_level())
-            .with_tag("ZLoader-Bridge")
-    );
 
     unsafe {
         ZLB_CALLBACK_PRE = on_specialize as usize;
@@ -1145,18 +1109,6 @@ mod setcontext_hook {
         }
     }
 
-    #[cfg(target_os = "android")]
-    extern "C" {
-        fn __android_log_write(
-            prio: libc::c_int,
-            tag: *const c_char,
-            text: *const c_char,
-        ) -> libc::c_int;
-    }
-
-    #[cfg(target_os = "android")]
-    const ANDROID_LOG_INFO: libc::c_int = 4;
-
     /// R20（P0-2）：把日志正文中的 NUL 替换为空格并保证永不返回空串，
     /// 防止 `CString::new` 失败丢日志，也保证传给 liblog 的文本安全。
     pub(super) fn sanitize_log_text(msg: &str) -> String {
@@ -1192,27 +1144,13 @@ mod setcontext_hook {
         }
     }
 
-    /// R19（P0-2）/ R20（P0-2）：把早捕关键节点写入
-    /// `/data/system/zloader_api.log`（回退 `/data/local/tmp/zloader_api.log`），
-    /// 同时经 Android liblog 以 tag `KernelSU`（prio=4）输出到 logcat，供
-    /// `u:r:zygote:s0` / `u:r:system_server_startup:s0` 等无法写文件的过渡域
-    /// 仍可观测；写入前后保存/恢复 errno，绝不让失败或 libc 调用污染调用方 errno。
+    /// AppVis 6.8 日志面收敛：不再写 `zloader_api.log`，不再以伪装系统 tag
+    /// 输出 logcat，也不再调用 liblog；关键节点只写进程内 trace 缓冲区，
+    /// 由 root 注入器经 ptrace 读取。写入前后保存/恢复 errno。
     unsafe fn trace_api(msg: &str) {
         let saved = *errno_ptr();
         let clean = sanitize_log_text(msg);
-        super::trace_zygote(&clean);
-        #[cfg(target_os = "android")]
-        {
-            let line = format!("[xloader-tp] [pid={}] {clean}", *PID);
-            if let Ok(c_line) = CString::new(line) {
-                let tag = b"KernelSU\0";
-                let _ = __android_log_write(
-                    ANDROID_LOG_INFO,
-                    tag.as_ptr() as *const c_char,
-                    c_line.as_ptr(),
-                );
-            }
-        }
+        super::trace_buf(&format!("[xloader-tp] [pid={}] {clean}", *PID));
         *errno_ptr() = saved;
     }
 
@@ -1946,16 +1884,15 @@ mod setcontext_hook {
             modified.as_ref(),
         );
 
-        log::info!(
-            "[{}] tp: setcontext uid={target_uid} is_server={is_server} real={:?} final={:?}",
-            *PID,
+        trace_api(&format!(
+            "tp: setcontext uid={target_uid} is_server={is_server} real={:?} final={:?}",
             real_pkg,
             if final_pkg.is_null() {
                 None
             } else {
                 CStr::from_ptr(final_pkg).to_str().ok()
             }
-        );
+        ));
 
         // R20（P0-1）：在 call_orig 之前、仍在 u:r:zygote:s0 域内预挂
         // startThreadPool GOT 钩子。此刻 write_ptr 读 maps/mprotect 可用；

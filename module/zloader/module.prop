@@ -1,7 +1,7 @@
 id=zloader_core
 name=z-loader
-version=v0.6.4-129-d53c7-release
-versionCode=604
+version=v0.6.5-139-b4038-release
+versionCode=605
 author=wangxin3531 / Mufanc
-description=eBPF-based Zygote process injection framework (no ZygiskNext/ReZygisk required)
+description=基于 eBPF 的 Zygote 进程注入框架，提供洁净室兼容层，稳定适配部分主流 Zygisk / ZN 原生模块
 updateJson=https://raw.githubusercontent.com/wangxin3531/ZLoader-Vega/main/update.json

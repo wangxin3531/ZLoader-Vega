@@ -1,9 +1,9 @@
 //! 防篡改双清单（v0.6.1 热修复）：
-//! - `verify.sha256`：20 个常驻只读静态载荷（加密盲化+随机盐+乱序+去路径）；
+//! - `verify.sha256`：22 个常驻只读静态载荷（加密盲化+随机盐+乱序+去路径）；
 //! - `verify.meta.sha256`：3 个刷入期安装器条目（2 个 META-INF 引导文件 + customize.sh）。
 //!
 //! 盲化公式：`sha256(f"{SALT}:{rel_path}:{raw_sha256}\n")`。清单本身不包含任何
-//! 路径、文件名或空格，只含首行 salt 与 20 行纯 64 位小写 hex。
+//! 路径、文件名或空格，只含首行 salt 与 22 行纯 64 位小写 hex。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -11,7 +11,7 @@ use std::io::Read;
 use sha2::{Digest, Sha256};
 
 /// 运行期常驻受保护只读静态载荷数量（定制脚本 customize.sh 归入刷入期 meta 清单）。
-pub const PROTECTED_COUNT: usize = 20;
+pub const PROTECTED_COUNT: usize = 22;
 /// 刷入期安装器保护条目数量（2 条 META-INF + customize.sh）。
 pub const META_PROTECTED_COUNT: usize = 3;
 
@@ -57,7 +57,7 @@ fn protected_items(entries: &BTreeMap<String, Vec<u8>>) -> Vec<(&String, &Vec<u8
         .collect()
 }
 
-/// 20 个常驻静态载荷按路径排序后，按字节流拼接计算 SHA-256 前 5 位。
+/// 22 个常驻静态载荷按路径排序后，按字节流拼接计算 SHA-256 前 5 位。
 pub fn version_hash(entries: &BTreeMap<String, Vec<u8>>) -> String {
     let mut h = Sha256::new();
     for (name, data) in protected_items(entries) {
@@ -67,10 +67,10 @@ pub fn version_hash(entries: &BTreeMap<String, Vec<u8>>) -> String {
     format!("{:x}", h.finalize()).chars().take(5).collect()
 }
 
-/// 单测用版本串：`v0.6.4-123-<5位sha256>-release`。
+/// 单测用版本串：v0.6.5-139 恢复 `v0.6.5-139-<sha5>-release`（sha5 为载荷前 5 位）。
 #[cfg(test)]
 pub fn version_string(entries: &BTreeMap<String, Vec<u8>>) -> String {
-    format!("v0.6.4-129-{}-release", version_hash(entries))
+    format!("v0.6.5-139-{}-release", version_hash(entries))
 }
 
 fn random_u16() -> u16 {
@@ -184,7 +184,7 @@ fn parse_manifest(text: &str) -> Result<Vec<(String, String)>, String> {
     Ok(rows)
 }
 
-/// 解析盲化 `verify.sha256`：首行 `# salt:<32hex>`，随后恰好 20 行纯 64 位小写 hex。
+/// 解析盲化 `verify.sha256`：首行 `# salt:<32hex>`，随后恰好 22 行纯 64 位小写 hex。
 pub fn parse_blinded_verify(text: &str) -> Result<(String, Vec<String>), String> {
     if text.contains('\r') {
         return Err("verify.sha256 contains CR".into());
@@ -217,7 +217,7 @@ pub fn parse_blinded_verify(text: &str) -> Result<(String, Vec<String>), String>
     Ok((salt.to_string(), rows))
 }
 
-/// 反向校验：盲化清单必须恰好覆盖 20 个常驻静态只读载荷且逐条盲化匹配；
+/// 反向校验：盲化清单必须恰好覆盖 22 个常驻静态只读载荷且逐条盲化匹配；
 /// 刷入期清单必须覆盖 3 条安装器条目并逐条明文匹配。任何篡改、CRLF、遗漏/新增受保护条目都会失败。
 pub fn verify_package(
     entries: &BTreeMap<String, Vec<u8>>,

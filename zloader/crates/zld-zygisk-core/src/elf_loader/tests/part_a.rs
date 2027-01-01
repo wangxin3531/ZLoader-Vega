@@ -1028,3 +1028,161 @@ const ELF_LOADER_PROD_SRC: &str = concat!(
         }
         let _ = std::fs::remove_file(&path);
     }
+
+/// v0.6.5-130：构造带任意 dynsym / DT_NEEDED 的最小 64 位 ELF，专供 Bionic
+/// 符号兼容与依赖遍历回归测试。
+#[cfg(target_pointer_width = "64")]
+fn minimal_elf64_symbol_bundle(
+    symbols: &[(&str, u8, u8)],
+    needed: &[&str],
+) -> (Vec<u8>, Parsed) {
+    let mut b = vec![0u8; 0x4000];
+    b[..4].copy_from_slice(b"\x7fELF");
+    b[4] = 2;
+    b[5] = 1;
+    b[6] = 1;
+    b[16..18].copy_from_slice(&3u16.to_le_bytes());
+    b[18..20].copy_from_slice(&reloc::MACHINE.to_le_bytes());
+    b[20..24].copy_from_slice(&1u32.to_le_bytes());
+    b[32..40].copy_from_slice(&64u64.to_le_bytes());
+    b[52..54].copy_from_slice(&64u16.to_le_bytes());
+    b[54..56].copy_from_slice(&56u16.to_le_bytes());
+    b[56..58].copy_from_slice(&2u16.to_le_bytes());
+    let mut ph = |i: usize, t: u32, fl: u32, off: usize, va: usize, fsz: usize, msz: usize| {
+        let o = 64 + i * 56;
+        b[o..o + 4].copy_from_slice(&t.to_le_bytes());
+        b[o + 4..o + 8].copy_from_slice(&fl.to_le_bytes());
+        b[o + 8..o + 16].copy_from_slice(&(off as u64).to_le_bytes());
+        b[o + 16..o + 24].copy_from_slice(&(va as u64).to_le_bytes());
+        b[o + 32..o + 40].copy_from_slice(&(fsz as u64).to_le_bytes());
+        b[o + 40..o + 48].copy_from_slice(&(msz as u64).to_le_bytes());
+        b[o + 48..o + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+    };
+    ph(0, PT_LOAD, 4, 0, 0, 0x4000, 0x4000);
+    ph(1, PT_DYNAMIC, 6, 0x200, 0x200, 0x100, 0x100);
+
+    let strtab = 0x1000usize;
+    let symtab = 0x800usize;
+    let mut str_off = 1usize;
+    b[strtab] = 0;
+    fn put_str(b: &mut [u8], str_off: &mut usize, s: &str) -> usize {
+        let start = *str_off;
+        b[0x1000 + start..0x1000 + start + s.len()].copy_from_slice(s.as_bytes());
+        *str_off += s.len() + 1;
+        start
+    }
+    let mut entries: Vec<(i64, u64)> = Vec::new();
+    entries.push((DT_STRTAB, strtab as u64));
+    entries.push((DT_SYMTAB, symtab as u64));
+    entries.push((DT_SYMENT, 24));
+    for n in needed {
+        let off = put_str(&mut b, &mut str_off, n);
+        entries.push((DT_NEEDED, off as u64));
+    }
+    entries.push((DT_STRSZ, 0x400));
+    entries.push((DT_NULL, 0));
+    assert!(entries.len() * 16 <= 0x100, "dynamic overflow");
+    for (k, (tag, val)) in entries.iter().enumerate() {
+        let o = 0x200 + k * 16;
+        b[o..o + 8].copy_from_slice(&tag.to_le_bytes());
+        b[o + 8..o + 16].copy_from_slice(&val.to_le_bytes());
+    }
+    for (i, (name, bind, typ)) in symbols.iter().enumerate() {
+        let idx = i + 1;
+        let noff = put_str(&mut b, &mut str_off, name);
+        let s = symtab + idx * 24;
+        b[s..s + 4].copy_from_slice(&(noff as u32).to_le_bytes());
+        b[s + 4] = (bind << 4) | (typ & 0x0f);
+        b[s + 6..s + 8].copy_from_slice(&1u16.to_le_bytes());
+        b[s + 8..s + 16].copy_from_slice(&(0x2000u64 + idx as u64 * 0x10).to_le_bytes());
+    }
+    let parsed = parse_elf(&b).expect("bundle ELF parse");
+    (b, parsed)
+}
+
+#[test]
+fn dt_needed_names_are_parsed_in_order_and_safe() {
+    let (bytes, parsed) = minimal_elf64_symbol_bundle(
+        &[("stat", 1, 2)],
+        &["libc.so", "libm.so", "libdl.so", "liblog.so", "../evil.so", "liblsposed_x.so"],
+    );
+    assert_eq!(
+        needed_library_names(&bytes, &parsed),
+        vec!["libc.so", "libm.so", "libdl.so", "liblog.so"]
+    );
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn bionic_legacy_symbols_resolve_from_dynsym_and_weak_is_soft() {
+    let symbols = [
+        ("stat", 1, 2),
+        ("fstat", 1, 2),
+        ("lstat", 1, 2),
+        ("__sF", 1, 1),
+        ("__errno", 1, 2),
+        ("__cxa_atexit", 1, 2),
+    ];
+    let (bytes, parsed) = minimal_elf64_symbol_bundle(&symbols, &["libc.so"]);
+    for (i, (name, _, _)) in symbols.iter().enumerate() {
+        assert_eq!(
+            find_symbol_in_elf_bytes(&bytes, &parsed, name, None),
+            Some((0x2000 + (i + 1) as usize * 0x10, if *name == "__sF" { 1 } else { 2 })),
+            "bionic symbol {name} must resolve"
+        );
+    }
+    for name in ["stat", "fstat", "lstat", "__sF", "__errno", "__cxa_atexit"] {
+        assert!(is_bionic_legacy_symbol(name), "{name} must be in whitelist");
+    }
+    assert!(bionic_symbol_aliases("stat").contains(&"stat64"));
+    assert!(weak_symbol_is_soft_zero(2));
+    assert!(!weak_symbol_is_soft_zero(1));
+    assert!(private_symbol("__cxa_atexit").is_some());
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn bionic_versioned_symbol_compat_falls_back_without_wrong_global() {
+    let symbols = [("stat", 1, 2), ("foo", 1, 2)];
+    let (mut bytes, mut parsed) = minimal_elf64_symbol_bundle(&symbols, &["libc.so"]);
+    // 版本名 "LIBC" 写入 dynstr 偏移 0x300；versym 在 0x1800，verdef 在 0x1900。
+    bytes[0x1000 + 0x300..0x1000 + 0x305].copy_from_slice(b"LIBC\0");
+    bytes[0x1800..0x1806].copy_from_slice(&[0, 0, 2, 0, 0, 0]);
+    let vd = 0x1900usize;
+    bytes[vd..vd + 2].copy_from_slice(&1u16.to_le_bytes());
+    bytes[vd + 2..vd + 4].copy_from_slice(&0u16.to_le_bytes());
+    bytes[vd + 4..vd + 6].copy_from_slice(&2u16.to_le_bytes());
+    bytes[vd + 6..vd + 8].copy_from_slice(&1u16.to_le_bytes());
+    bytes[vd + 8..vd + 12].copy_from_slice(&0u32.to_le_bytes());
+    bytes[vd + 12..vd + 16].copy_from_slice(&20u32.to_le_bytes());
+    bytes[vd + 16..vd + 20].copy_from_slice(&0u32.to_le_bytes());
+    bytes[vd + 20..vd + 24].copy_from_slice(&0x300u32.to_le_bytes());
+    bytes[vd + 24..vd + 28].copy_from_slice(&0u32.to_le_bytes());
+    parsed.versym_vaddr = Some(0x1800);
+    parsed.verdef_vaddr = Some(vd);
+    parsed.verdef_num = 1;
+    // 标成隐藏旧版本：精确 "LIBC_PRIVATE" 失败后，仅白名单符号可兼容回退。
+    bytes[0x1802..0x1804].copy_from_slice(&0x8002u16.to_le_bytes());
+    assert_eq!(find_symbol_in_elf_bytes(&bytes, &parsed, "stat", Some("LIBC_PRIVATE")), None);
+
+    let path = std::env::temp_dir().join(format!(
+        "zl130_bionic_compat_{}.so", std::process::id()));
+    std::fs::write(&path, &bytes).expect("write bionic fixture");
+    let lib = LoadedLib {
+        soname: "libc.so".to_string(),
+        base: 0,
+        path: path.to_string_lossy().into_owned(),
+        parsed: std::cell::RefCell::new(None),
+        minidebug_elf: std::cell::RefCell::new(None),
+    };
+    unsafe {
+        assert_eq!(
+            scan_library_symbol(&lib, "stat", Some("LIBC_PRIVATE")),
+            Some((0x2010, true)),
+            "Bionic whitelist symbol must fall back to compatible export"
+        );
+        assert!(scan_library_symbol(&lib, "foo", Some("LIBC_PRIVATE")).is_none(),
+            "non-whitelisted symbol must not bypass exact version mismatch");
+    }
+    let _ = std::fs::remove_file(path);
+}

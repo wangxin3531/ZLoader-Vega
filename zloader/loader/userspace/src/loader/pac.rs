@@ -80,7 +80,9 @@ fn spec_range_in(maps: &str, pid: i32) -> Option<(usize, usize)> {
 
 #[cfg(any(target_arch = "aarch64", test))]
 fn is_exec_addr_in(maps: &str, addr: usize) -> bool {
-    let a = addr & LOW48;
+    // v0.6.5-139：调用方已按进程实际 VA 位宽剥离 PAC 高位，这里不能再固定 & LOW48
+    //（否则 39 位 VA 的 bit39..47 签名会被留下）；直接按传入地址比对映射区间。
+    let a = addr;
     for line in maps.lines() {
         let mut it = line.split_whitespace();
         let (Some(range), Some(perm)) = (it.next(), it.next()) else { continue };
@@ -101,16 +103,113 @@ fn is_exec_addr_in(maps: &str, addr: usize) -> bool {
     false
 }
 
-/// 读 SpecializeCommon 首指令判断 PAC 形态（`paciasp` / `pacibsp`）。
+/// v0.6.5-139：fp_spec 相对函数入口 entry_sp 的差值解析（0.6.5-138 迁移到独立函数）。
+///
+/// 读取函数入口前 `max_insns` 条 AArch64 指令（小端）。用 8 字节对齐 peek 后按
+/// 4 字节位置拆分，兼容 4 字节对齐的函数入口。
+#[cfg(any(target_arch = "aarch64", test))]
+fn read_entry_words(tracee: &Tracee, start: usize, max_insns: usize) -> Vec<u32> {
+    let mut words = Vec::with_capacity(max_insns);
+    for i in 0..max_insns {
+        let addr = start.wrapping_add(i * 4);
+        let base = addr & !7usize;
+        let shift = (addr & 4) * 8;
+        match tracee.peek(base) {
+            Ok(v) => words.push((v >> shift) as u32),
+            Err(_) => break,
+        }
+    }
+    words
+}
+
+/// 读 SpecializeCommon 入口前 4 条指令判断 PAC 形态（`paciasp` / `pacibsp`）。
+/// 同时支持 `bti c; paciasp` 这种 BTI 前置序言。
 #[cfg(any(target_arch = "aarch64", test))]
 fn detect_pac_at(tracee: &Tracee, start: usize) -> PacMode {
-    let Some(w) = tracee.peek(start).ok() else {
-        return PacMode::None;
-    };
-    match (w & 0xFFFF_FFFF) as u32 {
-        0xD503_233F => PacMode::KeyA,
-        0xD503_237F => PacMode::KeyB,
-        _ => PacMode::None,
+    let words = read_entry_words(tracee, start, 4);
+    common::platform::detect_pac(&words)
+}
+
+/// ARM64 `imm7`（STP 的 8 字节缩放立即数）符号扩展。
+#[cfg(any(target_arch = "aarch64", test))]
+fn arm64_sext_imm7(raw: u32) -> i64 {
+    let v = (raw & 0x7F) as i64;
+    if v & 0x40 != 0 { v - 0x80 } else { v }
+}
+
+/// 把解析出的 `fp_off`（x29 相对 entry_sp 的有符号偏移）转换为
+/// `sp_delta = entry_sp - fp_spec`。合法栈帧 fp 只能在 entry_sp 下方或相等。
+#[cfg(any(target_arch = "aarch64", test))]
+fn sp_delta_from_fp_off(fp_off: i64) -> Option<usize> {
+    if fp_off <= 0 && fp_off >= -0x100_0000 {
+        Some((-fp_off) as usize)
+    } else {
+        None
+    }
+}
+
+/// 解析函数入口序言前 16 条 AArch64 指令，推导 `entry_sp` 相对 `fp_spec` 的偏移
+/// `sp_delta`（即 `entry_sp = fp_spec + sp_delta`）。
+///
+/// 同时跟踪当前 SP 相对 entry_sp 的偏移 `sp_off` 和 x29 被赋值时的位置：
+/// - `sub/add sp, sp, #imm`（含 LSL #12）更新 `sp_off`；
+/// - `stp ..., [sp, #-imm]!` / 后索引 `stp ..., [sp], #imm` 更新 `sp_off`；
+/// - `add x29, sp, #imm`（含 `mov x29, sp` 的 `#0` 别名）确定 `fp_off = sp_off + imm`，
+///   此时 `sp_delta = -fp_off`。
+/// 识别失败返回 `None`，由调用方按 PAC 状态决定安全回退（不硬编码 0x60）。
+#[cfg(any(target_arch = "aarch64", test))]
+fn parse_entry_sp_delta(words: &[u32]) -> Option<usize> {
+    let mut sp_off: i64 = 0; // current_sp = entry_sp + sp_off
+    for &w in words.iter().take(16) {
+        let op = w & 0xFF80_0000;
+        if op == 0x9100_0000 || op == 0xD100_0000 {
+            // ADD/SUB immediate (64-bit)：Rd, Rn, imm12(可 LSL #12)
+            let is_sub = op == 0xD100_0000;
+            let rn = ((w >> 5) & 0x1F) as u32;
+            let rd = (w & 0x1F) as u32;
+            let imm12 = ((w >> 10) & 0xFFF) as i64;
+            let imm = if (w & (1 << 22)) != 0 { imm12 << 12 } else { imm12 };
+            if rn == 31 && rd == 31 {
+                // sub sp, sp, #imm / add sp, sp, #imm
+                sp_off += if is_sub { -imm } else { imm };
+                continue;
+            }
+            if rn == 31 && rd == 29 {
+                // add x29, sp, #imm / mov x29, sp (imm=0) / sub x29, sp, #imm
+                let fp_off = if is_sub { sp_off - imm } else { sp_off + imm };
+                return sp_delta_from_fp_off(fp_off);
+            }
+            continue;
+        }
+        let stp_op = w & 0xFFC0_0000;
+        if stp_op == 0xA980_0000 || stp_op == 0xA880_0000 {
+            // STP (64-bit, pre/post-index) Rn=sp：按 imm7*8 更新 sp_off。
+            let rn = ((w >> 5) & 0x1F) as u32;
+            if rn == 31 {
+                let imm7 = arm64_sext_imm7((w >> 15) & 0x7F);
+                sp_off += imm7 * 8;
+            }
+            continue;
+        }
+        // 其余指令（paciasp/pacibsp/bti c/nop/stp 非写回等）不改变 SP/x29 关系，跳过。
+    }
+    None
+}
+
+/// 结合 PAC 模式解析签名修饰因子：
+/// - 序言可识别：返回 `(entry_sp, sp_delta)`；
+/// - 无法识别且需要 PAC 签名：返回 `None`（调用方拒绝武装跳板，安全回退同步 post，
+///   绝不拿错误的 `fp_spec` 签名导致 FEAT_FPAC 下 `retaa` SIGILL）；
+/// - 无法识别且无 PAC：修饰因子不参与签名，安全回退 `(fp_spec, 0)`。
+#[cfg(any(target_arch = "aarch64", test))]
+fn resolve_entry_sp(fp_spec: usize, words: &[u32], pac: PacMode) -> Option<(usize, usize)> {
+    if let Some(delta) = parse_entry_sp_delta(words) {
+        return Some((fp_spec.wrapping_add(delta), delta));
+    }
+    if pac.needs_signing() {
+        None
+    } else {
+        Some((fp_spec, 0))
     }
 }
 
@@ -122,6 +221,7 @@ fn arm_trampoline(
     library: &str,
     lr_slot: usize,
     pac: PacMode,
+    entry_start: usize,
 ) -> Result<bool> {
     let sym = match wrapper.find_symbol_addr(library, "ZLB_TRAMPOLINE") {
         Ok(v) => v,
@@ -136,13 +236,25 @@ fn arm_trampoline(
         return Ok(false);
     }
     let fp_spec = lr_slot.wrapping_sub(8);
-    let target = match sign_lr(wrapper, library, tramp, pac, fp_spec) {
+    let words = read_entry_words(tracee, entry_start, 16);
+    let (entry_sp, sp_delta) = match resolve_entry_sp(fp_spec, &words, pac) {
+        Some(v) => v,
+        None => {
+            tlog(format!(
+                "[{}] tp: prologue parse failed fp_spec={fp_spec:#x} sp_delta=0 entry_sp={fp_spec:#x} lr_slot={lr_slot:#x} pac={}; refuse trampoline, fallback sync post",
+                tracee.pid,
+                pac.label()
+            ));
+            return Ok(false);
+        }
+    };
+    let target = match sign_lr(wrapper, library, tramp, pac, entry_sp) {
         Some(t) => t,
         None => return Ok(false),
     };
     tracee.poke(lr_slot, target as u64)?;
     tlog(format!(
-        "[{}] tp: trampoline armed fp={fp_spec:#x} lr_slot={lr_slot:#x} -> {target:#x} (pac={})",
+        "[{}] tp: trampoline armed fp_spec={fp_spec:#x} sp_delta={sp_delta:#x} entry_sp={entry_sp:#x} lr_slot={lr_slot:#x} -> {target:#x} (pac={})",
         tracee.pid,
         pac.label()
     ));

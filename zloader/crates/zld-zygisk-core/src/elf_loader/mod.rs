@@ -3,9 +3,10 @@
 //! 设计目标：
 //!   * 模块与桥接库不走 `dlopen` / `android_dlopen_ext`，不进入 bionic 的 `soinfo`
 //!     链表，`solist` 枚举里看不到它们；
-//!   * 全部 `PT_LOAD` 先走一整块匿名 `PROT_NONE` 预留，独立非可写 PF_X 段再用
-//!     空名密封 memfd 做一次文件背书 r-xp 映射，避免 2.87 MB 匿名可执行段；其余段
-//!     `mprotect(RW)+fill_segment`，重定位后按 `PF_R/PF_W/PF_X` 收口；
+//!   * 全部 `PT_LOAD` 先走一整块匿名 `PROT_NONE` 预留；默认对 PF_X 段走
+//!     `mprotect(RW)+fill_segment` 后直接匿名 `r-xp` 收口（不再产生 `/memfd:` 映射），
+//!     仅当宿主拒绝匿名 execmem 时才回退到独立非可写 PF_X 段的密封 memfd 背书。
+//!     其余段同样 `mprotect(RW)+fill_segment`，重定位后按 `PF_R/PF_W/PF_X` 收口；
 //!   * 解析 `DT_VERSYM` / `DT_VERNEED` / `DT_VERNEEDNUM`，按版本要求定向查 soname；
 //!   * 私有模块表记录 base/phdr/phnum/TLS modid，模块导入的 `dl_iterate_phdr` 先遍历
 //!     私有表再委托系统 libc；`__cxa_atexit` / `__cxa_finalize` 走模块级私有队列，

@@ -131,6 +131,10 @@ pub(crate) fn ensure_state_dir() -> &'static str {
 // --webui-json / CLI 进程读取（跨进程无法共享 Rust 静态变量）。
 pub(crate) const MAX_RECENT_EVENTS: usize = 50;
 
+/// v0.6.5-134：debugfs 高频事件配额。总容量仍为 50，debugfs 最多占 20 条；
+/// lifecycle / circuit / inject 等关键事件不被瞬时 debugfs 风暴挤出 recent_events。
+pub(crate) const MAX_DEBUGFS_RECENT_EVENTS: usize = 20;
+
 #[derive(Clone, Debug)]
 pub(crate) struct RuntimeEvent {
     pub ts: u64,
@@ -139,6 +143,10 @@ pub(crate) struct RuntimeEvent {
     pub uid: u32,
     pub pkg: String,
     pub detail: String,
+    /// v0.6.5-130：模块生命周期事件结构化字段（普通事件为空，不写入 JSON）。
+    pub module_id: String,
+    pub stage: String,
+    pub reason: String,
 }
 
 static ISOLATED_SKIP_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -165,15 +173,66 @@ fn runtime_json_escape(s: &str) -> String {
 }
 
 fn runtime_event_to_json(e: &RuntimeEvent) -> String {
-    format!(
-        "{{\"ts\":{},\"kind\":\"{}\",\"pid\":{},\"uid\":{},\"pkg\":\"{}\",\"detail\":\"{}\"}}",
+    let mut out = format!(
+        "{{\"ts\":{},\"kind\":\"{}\",\"pid\":{},\"uid\":{},\"pkg\":\"{}\",\"detail\":\"{}\"",
         e.ts,
         runtime_json_escape(&e.kind),
         e.pid,
         e.uid,
         runtime_json_escape(&e.pkg),
         runtime_json_escape(&e.detail),
-    )
+    );
+    if !e.module_id.is_empty() || !e.stage.is_empty() || !e.reason.is_empty() {
+        out.push_str(&format!(
+            ",\"module_id\":\"{}\",\"stage\":\"{}\",\"reason\":\"{}\"",
+            runtime_json_escape(&e.module_id),
+            runtime_json_escape(&e.stage),
+            runtime_json_escape(&e.reason),
+        ));
+    }
+    out.push('}');
+    out
+}
+
+fn event_json_kind(line: &str) -> Option<&str> {
+    let marker = "\"kind\":\"";
+    let start = line.find(marker)? + marker.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+fn is_debugfs_json_line(line: &str) -> bool {
+    event_json_kind(line) == Some("debugfs")
+}
+
+/// 先压 debugfs 配额，再在总容量超限时优先淘汰最旧的 debugfs，最后才淘汰最旧事件。
+fn trim_recent_lines(lines: &mut Vec<String>) {
+    while lines.iter().filter(|l| is_debugfs_json_line(l)).count() > MAX_DEBUGFS_RECENT_EVENTS {
+        let Some(pos) = lines.iter().position(|l| is_debugfs_json_line(l)) else { break };
+        lines.remove(pos);
+    }
+    while lines.len() > MAX_RECENT_EVENTS {
+        if let Some(pos) = lines.iter().position(|l| is_debugfs_json_line(l)) {
+            lines.remove(pos);
+        } else {
+            lines.remove(0);
+        }
+    }
+}
+
+fn trim_recent_queue(q: &mut std::collections::VecDeque<RuntimeEvent>) {
+    while q.iter().filter(|e| e.kind == "debugfs").count() > MAX_DEBUGFS_RECENT_EVENTS {
+        let Some(pos) = q.iter().position(|e| e.kind == "debugfs") else { break };
+        q.remove(pos);
+    }
+    while q.len() > MAX_RECENT_EVENTS {
+        if let Some(pos) = q.iter().position(|e| e.kind == "debugfs") {
+            q.remove(pos);
+        } else {
+            q.pop_front();
+        }
+    }
 }
 
 fn write_event_file_unique(path: &str, body: &str) {
@@ -226,14 +285,15 @@ pub(crate) fn push_runtime_event(kind: &str, pid: i32, uid: u32, pkg: &str, deta
         uid,
         pkg: pkg.to_string(),
         detail: detail.to_string(),
+        module_id: String::new(),
+        stage: String::new(),
+        reason: String::new(),
     };
     let snapshot = {
         let ring = recent_events_ring();
         let mut q = ring.lock().unwrap_or_else(|e| e.into_inner());
-        if q.len() >= MAX_RECENT_EVENTS {
-            q.pop_front();
-        }
         q.push_back(ev);
+        trim_recent_queue(&mut q);
         q.iter().cloned().collect::<Vec<_>>()
     };
     persist_recent_events(&snapshot);
@@ -258,6 +318,9 @@ pub(crate) fn record_runtime_event_to(
         uid,
         pkg: pkg.to_string(),
         detail: detail.to_string(),
+        module_id: String::new(),
+        stage: String::new(),
+        reason: String::new(),
     };
     let path = format!("{vd}/recent_events.jsonl");
     let mut lines: Vec<String> = std::fs::read_to_string(&path)
@@ -268,11 +331,61 @@ pub(crate) fn record_runtime_event_to(
         .map(String::from)
         .collect();
     lines.push(runtime_event_to_json(&ev));
-    let max = MAX_RECENT_EVENTS;
-    if lines.len() > max {
-        let drain = lines.len() - max;
-        lines.drain(0..drain);
+    trim_recent_lines(&mut lines);
+    let body = format!("{}\n", lines.join("\n"));
+    write_event_file_unique(&path, &body);
+}
+
+/// v0.6.5-130：写入一条模块生命周期事件（kind=lifecycle），并与已有文件去重。
+/// 字段 module_id / pkg / pid / stage / reason 同时写入 JSON，实时事件流可高亮展示。
+pub(crate) fn record_lifecycle_event_to(
+    vd: &str,
+    module_id: &str,
+    pkg: &str,
+    pid: i32,
+    uid: u32,
+    stage: &str,
+    reason: &str,
+    detail: &str,
+) {
+    let mid = module_id.trim();
+    let stage = stage.trim();
+    let reason = reason.trim();
+    if mid.is_empty() || stage.is_empty() || reason.is_empty() {
+        return;
     }
+    if !matches!(reason, "dlclose_requested" | "init_failed") {
+        return;
+    }
+    let path = format!("{vd}/recent_events.jsonl");
+    let mut lines: Vec<String> = std::fs::read_to_string(&path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('{') && l.ends_with('}'))
+        .map(String::from)
+        .collect();
+    let esc = runtime_json_escape;
+    let sig = format!(
+        "\"kind\":\"lifecycle\",\"pid\":{pid},\"uid\":{uid},\"pkg\":\"{}\",\"detail\":\"{}\",\"module_id\":\"{}\",\"stage\":\"{}\",\"reason\":\"{}\"",
+        esc(pkg), esc(detail), esc(mid), esc(stage), esc(reason)
+    );
+    if lines.iter().any(|l| l.contains(&sig)) {
+        return;
+    }
+    let ev = RuntimeEvent {
+        ts: unix_epoch(),
+        kind: "lifecycle".to_string(),
+        pid,
+        uid,
+        pkg: pkg.to_string(),
+        detail: detail.to_string(),
+        module_id: mid.to_string(),
+        stage: stage.to_string(),
+        reason: reason.to_string(),
+    };
+    lines.push(runtime_event_to_json(&ev));
+    trim_recent_lines(&mut lines);
     let body = format!("{}\n", lines.join("\n"));
     write_event_file_unique(&path, &body);
 }
@@ -287,11 +400,7 @@ pub(crate) fn recent_events_json(vd: &str) -> String {
         .filter(|l| l.starts_with('{') && l.ends_with('}'))
         .map(String::from)
         .collect();
-    let max = MAX_RECENT_EVENTS;
-    if lines.len() > max {
-        let drain = lines.len() - max;
-        lines.drain(0..drain);
-    }
+    trim_recent_lines(&mut lines);
     format!("[{}]", lines.join(","))
 }
 
@@ -509,7 +618,14 @@ pub(crate) fn collect_shared_policy(vardir: &str) -> common::memfd::SharedPolicy
         skip = common::memfd::builtin_default_skip_entries();
     }
     // 副 Zygote 黑名单也并入共享跳过名单，派生侧一次查表即可。
-    for e in read_list_entries(&root.join("zygote_blacklist.list")) {
+    // v0.6.5-139：文件缺失时回退内置默认列表（仅 zygote_ocomp，不含 USAP）。
+    let zygote_list_path = root.join(common::zygote::ZYGOTE_BLACKLIST_FILE);
+    let zygote_entries = if zygote_list_path.exists() {
+        read_list_entries(&zygote_list_path)
+    } else {
+        common::zygote::default_zygote_blacklist()
+    };
+    for e in zygote_entries {
         if !skip.contains(&e) { skip.push(e); }
     }
     skip.sort();
@@ -897,6 +1013,40 @@ mod event_ring_tests {
         assert!(json.contains("\"pid\":59"), "newest kept");
         assert!(!json.contains("\"pid\":9,"), "oldest dropped");
         assert!(json.contains("\"kind\":\"isolated\""));
+        record_lifecycle_event_to(&vd, "hma_web", "com.demo.app", 4242, 10288, "postAppSpecialize", "dlclose_requested", "module_id=hma_web pkg=com.demo.app pid=4242 stage=postAppSpecialize");
+        record_lifecycle_event_to(&vd, "hma_web", "com.demo.app", 4242, 10288, "postAppSpecialize", "dlclose_requested", "module_id=hma_web pkg=com.demo.app pid=4242 stage=postAppSpecialize");
+        record_lifecycle_event_to(&vd, "fusehide", "com.demo.app", 4242, 10288, "onLoad", "init_failed", "module_id=fusehide pkg=com.demo.app pid=4242 stage=onLoad");
+        let json2 = recent_events_json(&vd);
+        assert_eq!(json2.matches("\"kind\":\"lifecycle\"").count(), 2, "dedup lifecycle: {json2}");
+        assert!(json2.contains("\"module_id\":\"hma_web\"") && json2.contains("\"reason\":\"dlclose_requested\""));
+        assert!(json2.contains("\"stage\":\"onLoad\"") && json2.contains("\"reason\":\"init_failed\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debugfs_burst_keeps_lifecycle_and_inject_events() {
+        let dir = std::env::temp_dir().join(format!("zl_event_quota_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vd = dir.to_str().unwrap().to_string();
+        record_lifecycle_event_to(
+            &vd, "hma_web", "com.demo.app", 4242, 10288,
+            "postAppSpecialize", "dlclose_requested",
+            "module_id=hma_web pkg=com.demo.app pid=4242 stage=postAppSpecialize",
+        );
+        record_runtime_event_to(&vd, "inject", 111, 10001, "com.demo.app", "kept-inject");
+        for i in 0..60 {
+            record_runtime_event_to(&vd, "debugfs", i, 0, "", &format!("burst-{i}"));
+        }
+        let json = recent_events_json(&vd);
+        assert!(json.contains("\"kind\":\"lifecycle\""), "{json}");
+        assert!(json.contains("\"module_id\":\"hma_web\""), "{json}");
+        assert!(json.contains("\"kind\":\"inject\"") && json.contains("\"pid\":111"), "{json}");
+        let dbg = json.matches("\"kind\":\"debugfs\"").count();
+        assert_eq!(dbg, MAX_DEBUGFS_RECENT_EVENTS, "debugfs quota enforced: {json}");
+        assert!(json.contains("burst-59"), "newest debugfs kept");
+        assert!(!json.contains("burst-39"), "older debugfs evicted");
+        assert_eq!(json.matches("\"kind\":").count(), MAX_DEBUGFS_RECENT_EVENTS + 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -37,6 +37,7 @@ pub(crate) enum ScopeRule {
     None,
     SystemOnly,
     Match {
+        include_server: bool,
         packages: HashSet<String>,
         uids: HashSet<u32>,
     },
@@ -48,7 +49,9 @@ impl ScopeRule {
             Self::Wildcard => true,
             Self::None => false,
             Self::SystemOnly => is_server,
-            Self::Match { packages, uids } => packages.contains(pkg) || uids.contains(&uid),
+            Self::Match { include_server, packages, uids } => {
+                (*include_server && is_server) || packages.contains(pkg) || uids.contains(&uid)
+            }
         }
     }
 }
@@ -89,7 +92,11 @@ fn parse_scope_rule(text: &str) -> ScopeRule {
     } else if packages.is_empty() && uids.is_empty() {
         if system_only { ScopeRule::SystemOnly } else { ScopeRule::None }
     } else {
-        ScopeRule::Match { packages, uids }
+        ScopeRule::Match {
+            include_server: system_only,
+            packages,
+            uids,
+        }
     }
 }
 
@@ -285,6 +292,8 @@ fn scope_uid_value(token: &str) -> Option<u32> {
 ///   * 含 `@none` → 不注入任何进程，剔除；
 ///   * 仅 `system_server` / `uid:1000` → 只给 `is_server`；
 ///   * 具体包名 / `uid:XXXX` → 只给命中的 `pkg` / `uid`；
+///   * `system_server` / `uid:1000` 与具体包名 / UID 混写 → `is_server` 与
+///     命中包名/UID 的并集（不得把 `system_server`/`1000` 塞进包名/UID 集合）；
 ///   * 注释、空行、原清单顺序与换行原样保留；不合法模块 ID 不读作用域文件。
 #[cfg(test)]
 pub(crate) fn filter_modules_for_process(

@@ -347,42 +347,22 @@ impl ModuleAbi {
 // ============================================================================
 
 
-/// 早期 / 高权限上下文里 android_logger 可能初始化失败（system_server 实测一条日志都没有），
-/// 所以直接调 liblog 的 __android_log_write —— 不依赖 logger 初始化。
+/// AppVis 6.8 日志面收敛：目标进程不再向 logcat/syslog/文件日志写任何
+/// ZLoader/LSPosed 标识或模块路径、耗时；诊断只进入进程内 bridge trace 缓冲区，
+/// 由 root 注入器读取落盘（普通 App 不可见）。
 pub(crate) fn trace_api(msg: &str) {
     trace_api_prio(4, msg);
 }
 
-/// 高优先级错误日志：`[elf-loader]` 失败必须能在 `logcat *:E` 直接看到。
+/// 高优先级错误日志同样仅进入进程内 trace 缓冲区，避免 logcat 暴露 tag。
 pub(crate) fn trace_api_err(msg: &str) {
     trace_api_prio(6, msg);
 }
 
-fn trace_api_prio(prio: i32, msg: &str) {
-    use std::io::Write;
-    extern "C" {
-        fn __android_log_write(prio: i32, tag: *const std::os::raw::c_char,
-                               text: *const std::os::raw::c_char) -> i32;
-    }
-    bridge::trace_buf(&format!("[{}] {}", std::process::id(), msg));
-    // P3-5：`CString::new(msg).unwrap()` 会在 msg 含内部 NUL 时 panic —— 而这段代码跑在
-    // **目标进程**里（system_server / 普通 App），一次 panic 就是一次进程死亡。msg 里带
-    // NUL 完全可能：模块名、包名、路径都来自外部（C 字符串）。这里把 NUL 转义成可见的
-    // `\0` 再转 CString，构造仍失败时退化为空串 —— 日志少一行，好过整个进程挂掉。
-    let tag = std::ffi::CString::new("ZLBAPI").unwrap_or_default();
-    let text = std::ffi::CString::new(msg.replace('\0', "\\0")).unwrap_or_default();
-    unsafe { __android_log_write(prio, tag.as_ptr(), text.as_ptr()); }
-
-    // logcat 在开机早期不可靠（实测整段丢失），所以同时落盘。
-    // 注意目标进程的 uid 不同：system_server(1000) 能写 /data/system，
-    // 普通 App 谁也写不了这些路径 —— 所以这份文件天然只记录高权限进程。
-    for path in ["/data/system/zloader_api.log", "/data/local/tmp/zloader_api.log",
-                 "/data/adb/zloader-vector/api.log"] {
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(f, "[{}] {}", std::process::id(), msg);
-            break;
-        }
-    }
+fn trace_api_prio(_prio: i32, msg: &str) {
+    // 目标进程可能来自 system_server / 普通 App；msg 含 NUL 时直接截断为可见文本，
+    // 不再构造 CString、不调用 liblog、不尝试打开任何日志文件。
+    bridge::trace_buf(&format!("[{}] {}", std::process::id(), msg.replace('\0', "\\0")));
 }
 
 const MAX_JNI_METHODS: usize = 4096;

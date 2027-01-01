@@ -194,6 +194,7 @@ pub fn reinject_pid(pid: i32, library: &str) -> Result<String> {
             1000,
             "system_server",
             0,
+            LOW48,
         )?;
         tlog(format!("[ss-reinject] [{pid}] boot cfg done (pkg=system_server uid=1000)"));
 

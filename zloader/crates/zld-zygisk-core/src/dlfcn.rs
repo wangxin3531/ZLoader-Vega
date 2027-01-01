@@ -256,10 +256,23 @@ pub fn dlopen_fd(fd: BorrowedFd, flags: libc::c_int) -> Result<LibraryHandle> {
                         .downcast_ref::<elf_loader::ElfLoadError>()
                         .map(|e| e.kind_tag())
                         .unwrap_or("Other");
-                    crate::abi::trace_api_err(&format!(
-                        "[elf-loader] private load failed, fallback to system linker [kind={kind}]: {err:#}"
-                    ));
-                    system_dlopen(fd, flags)
+                    // v0.6.5-130：私有 ELF 严格装载为默认路径；只有明确触发
+                    // 未定义符号时才按策略降级系统 linker，并输出完整符号名诊断，
+                    // 其它结构/重定位错误直接失败，禁止静默回退。
+                    match err.downcast_ref::<elf_loader::ElfLoadError>() {
+                        Some(elf_loader::ElfLoadError::MissingSymbol(symbol)) => {
+                            crate::abi::trace_api_err(&format!(
+                                "[elf-loader] unresolved undefined symbol `{symbol}` [kind=MissingSymbol]; fallback_to_system_linker_by_policy: {err:#}"
+                            ));
+                            system_dlopen(fd, flags)
+                        }
+                        _ => {
+                            crate::abi::trace_api_err(&format!(
+                                "[elf-loader] strict private ELF load failed, system fallback refused [kind={kind}]: {err:#}"
+                            ));
+                            Err(err)
+                        }
+                    }
                 }
             }
         }

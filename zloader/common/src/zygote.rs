@@ -511,6 +511,16 @@ pub fn inject_slots(sdk: i32, actual_argc: usize, is_32: bool) -> Option<usize> 
 /// vega101 W5：副 Zygote 黑名单文件名（位于 vardir）。
 pub const ZYGOTE_BLACKLIST_FILE: &str = "zygote_blacklist.list";
 
+/// v0.6.5-139 任务A：文件缺失时的内置默认副 Zygote 黑名单。
+/// 仅保留真正副 Zygote（zygote_ocomp）；USAP 预派生池（usap64/usap32）
+/// 必须正常注入，不得出现在默认回退列表中。
+pub const DEFAULT_ZYGOTE_BLACKLIST: &[&str] = &["zygote_ocomp"];
+
+/// 返回内置默认副 Zygote 黑名单（每次独立 Vec，供文件缺失场景回退）。
+pub fn default_zygote_blacklist() -> Vec<String> {
+    DEFAULT_ZYGOTE_BLACKLIST.iter().map(|s| (*s).to_string()).collect()
+}
+
 /// 解析副 Zygote 黑名单：每行一个进程名，忽略空行、`#` 注释与行尾注释；
 /// 仅接受 1–32 位安全进程名字符，保留首次出现顺序并去重。
 pub fn parse_zygote_blacklist(text: &str) -> Vec<String> {
@@ -958,5 +968,15 @@ mod zygote_blacklist_tests {
         assert!(!is_zygote_blacklisted(b"zygote64", &bl));
         assert!(!is_zygote_blacklisted(b"", &bl));
         assert!(!is_zygote_blacklisted(b"zygote_ocomp", &[]));
+    }
+
+    #[test]
+    fn default_blacklist_excludes_usap_and_keeps_zygote_ocomp() {
+        let bl = default_zygote_blacklist();
+        assert!(bl.iter().any(|x| x == "zygote_ocomp"));
+        assert!(!bl.iter().any(|x| x == "usap64" || x == "usap32"));
+        assert!(is_zygote_blacklisted(b"zygote_ocomp\0", &bl));
+        assert!(!is_zygote_blacklisted(b"usap64\0", &bl));
+        assert!(!is_zygote_blacklisted(b"/system/bin/usap32", &bl));
     }
 }

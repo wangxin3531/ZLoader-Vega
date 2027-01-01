@@ -1,0 +1,127 @@
+name: Source Validation (read-only)
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: source-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_JOBS: "1"
+      EBPF_TARGET: bpfel-unknown-none
+      PROFILE: release
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain report (read from repository rust-toolchain.toml files)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f zloader/rust-toolchain.toml
+          test -f zloader/loader/ebpf/rust-toolchain.toml
+          MAIN_TC=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' zloader/rust-toolchain.toml | head -n 1)
+          EBPF_TC=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' zloader/loader/ebpf/rust-toolchain.toml | head -n 1)
+          echo "Rust toolchain (main): $MAIN_TC"
+          echo "Rust toolchain (eBPF): $EBPF_TC"
+          rustup toolchain install "$MAIN_TC" --profile minimal --component rust-src
+          rustup default "$MAIN_TC"
+          rustc --version
+          cargo --version
+          NDK="${ZL_NDK:-${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            NDK=$(find /usr/local/lib/android/sdk/ndk -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -n "$NDK" ] && [ -d "$NDK" ]; then
+            echo "NDK path: $NDK"
+            if [ -f "$NDK/source.properties" ]; then
+              grep -E 'Pkg\.Desc|Pkg\.Revision' "$NDK/source.properties" || true
+            fi
+          else
+            echo "NDK: not found on runner (set ZL_NDK or ANDROID_NDK_LATEST_HOME)"
+          fi
+          if ! command -v bpf-linker >/dev/null 2>&1; then
+            cargo install bpf-linker --locked
+          fi
+          if bpf-linker --version >/tmp/bpf-linker-version.txt 2>&1; then
+            cat /tmp/bpf-linker-version.txt
+          else
+            echo "bpf-linker: $(command -v bpf-linker) (--version unsupported by this build)"
+            bpf-linker --help 2>&1 | head -n 3 || true
+          fi
+          echo "ZL_NDK=$NDK" >> "$GITHUB_ENV"
+
+      - name: Invariant reference checker (read-only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/check_invariants_refs.py
+          python3 -m unittest discover -s tools/tests -p 'test_check_invariants_refs.py'
+
+      - name: Cargo check
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd zloader
+          cargo check --workspace --offline -j1
+
+      - name: Rust unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd zloader
+          PROPTEST_CASES=512 cargo test --release --workspace --offline -j1 -- --test-threads=1
+
+      - name: Host tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          export RUSTUP_TOOLCHAIN="$(rustup show active-toolchain | awk '{print $1}')"
+          bash tools/run_host_tests.sh "$PWD/zloader"
+
+      - name: Installer preserve tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash tools/test_customize_preserve.sh "$PWD"
+
+      - name: Shell syntax checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh -n module/zloader/post-fs-data.sh
+          while IFS= read -r -d '' f; do
+            sh -n "$f"
+          done < <(find module/zloader -type f -name '*.sh' -print0)
+
+      - name: xbuild pack and audit (no publish)
+        shell: bash
+        env:
+          ZL_BASE_ZIP: ${{ secrets.ZL_BASE_ZIP }}
+        run: |
+          set -euo pipefail
+          BASE_ZIP="${ZL_BASE_ZIP:-$PWD/ZLoader-Vega-ZLD-100.zip}"
+          if [ ! -f "$BASE_ZIP" ]; then
+            echo "::error::base zip not found; provide ZL_BASE_ZIP for validation pack"
+            exit 1
+          fi
+          OUT_ZIP="$RUNNER_TEMP/ZLoader-Vega-validation.zip"
+          cargo run --release --offline --manifest-path zloader/Cargo.toml -p xbuild -- \
+            pack --src-root "$PWD" --base-zip "$BASE_ZIP" --out "$OUT_ZIP" --variant release
+          cargo run --release --offline --manifest-path zloader/Cargo.toml -p xbuild -- \
+            audit "$OUT_ZIP" --src-root "$PWD" --variant release
+
+      - name: Frozen boundary verification (LICENSE / umount.rs)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "2d27f9956068313b06d49760d289b641b949b2551f21493ae99e01848a781ca3  LICENSE" | sha256sum -c -
+          echo "099bbeddd2e3a6770c64e4c9a7454f1148ba264b0ea61d841f0323922fa008c2  zloader/loader/userspace/src/umount.rs" | sha256sum -c -

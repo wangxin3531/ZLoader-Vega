@@ -1,12 +1,6 @@
-# ZLoader-Vega v0.1-beta10 · 零 SELinux 策略污染版本（0 条规则）
-#
-# 本版已彻底移除全部自定义 SELinux 类型与 allow 规则：
-#   1. 去掉 system_server execmem：自研 elf_loader.rs 对可执行段使用文件背书映射，不触发 execmem；
-#   2. 去掉 lsposed_uids.list / enabled_modules.list 的 5 条 system_file 规则：
-#      zloader 在注入期直接写入内存符号 ZLB_WANT_LSPOSED 与 ZLB_ENABLED_MODS_BUF；
-#   3. 去掉 zloader_scope_sock 的 4 条规则：
-#      zloader 与 vectord 均处于 su 域，直接沿用原生 su 上下文 + 0660 root:root + SO_PEERCRED 双重校验；
-#   4. 去掉 zloader_companion_sock 的 16 条规则：
-#      改用目标进程内建匿名 socketpair + pidfd_getfd 经 root-only broker 转交 zl_companion。
-#
-# 保持本文件仅含注释（0 条策略行），不向内核 SELinux 策略注入任何规则。
+# ZLoader-Vega v0.6.5-139: minimal SELinux policy for system_server execmem.
+# Required by LSPosed (system_server check) & Zygisk native modules (e.g. HMA-WEB).
+# Least privilege: allow only system_server self process:execmem; no custom
+# types, no socket/file rules, and never write to third-party modules such as
+# /data/adb/modules/zygisk_lsposed/.
+allow system_server system_server process execmem

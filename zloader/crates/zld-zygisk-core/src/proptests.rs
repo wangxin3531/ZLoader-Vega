@@ -99,7 +99,7 @@ fn prop_a_xipc_header_and_frame_roundtrip() {
     assert!(encode_frame(XIPC_OPCODES[0], &vec![0u8; XIPC_MAX_PAYLOAD]).is_ok());
 }
 
-const MEDIA_NAMES: [&str; 2] = ["com.android.providers.media.module", "com.google.android.providers.media.module"];
+const MEDIA_NAMES: [&str; 3] = ["com.android.providers.media.module", "com.google.android.providers.media.module", "com.android.providers.media"];
 
 fn oracle_zone(is_ss: bool, uid: i32, name: Option<&str>) -> ScopeZone {
     if let Some(n) = name {
@@ -125,6 +125,8 @@ fn prop_b_classify_zone_three_way() {
         None,
         Some("com.android.providers.media.module"),
         Some("com.google.android.providers.media.module"),
+        Some("com.android.providers.media"),
+        Some("com.android.providers.media:remote"),
         Some("com.android.providers.media.module:remote"),
         Some("com.google.android.providers.media.module:sandbox"),
         Some("com.android.providers.media.module.evil"),

@@ -27,7 +27,7 @@ pub(crate) static FD_SENSITIVE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mute
 
 
 mod abi;
-mod anon;
+pub mod anon;
 mod api;
 mod dlfcn;
 mod elf_loader;

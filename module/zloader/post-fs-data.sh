@@ -52,7 +52,7 @@ EOF
     chmod 0644 "$VARDIR/skip.list" 2>/dev/null
 fi
 if [ ! -f "$VARDIR/zygote_blacklist.list" ]; then
-    printf 'zygote_ocomp\nusap64\nusap32\n' > "$VARDIR/zygote_blacklist.list"
+    printf 'zygote_ocomp\n' > "$VARDIR/zygote_blacklist.list"
     chmod 0644 "$VARDIR/zygote_blacklist.list" 2>/dev/null
 fi
 if [ ! -f "$VARDIR/umount.backend" ]; then
@@ -226,7 +226,7 @@ fi
 [ -n "$PAYLOAD_SRC" ] && echo "discovered payload: $PAYLOAD_SRC"
 
 # 4.5 v0.4.5-R4：HMA-OSS 在 LSPosed 2.2.2 下需要 system_server execmem。
-# 仅按当前主框架与已启用模块按需热补丁，sepolicy.rule 保持 0 静态规则。
+# 仅按当前主框架与已启用模块按需热补丁；最小 execmem 静态规则由 zloader_core/sepolicy.rule 自身提供。
 apply_sepolicy_compat || true
 
 # 5. v0.5.7：统一暂存入口。
@@ -644,7 +644,7 @@ fi
 #    companion_broker.sock 或让 ps 里继续出现第二个“守护”。
 for p in $(root_pids '[z]l_companion'); do kill -9 "$p" 2>/dev/null; done
 rm "$VARDIR/companion.pid" "$VARDIR/standalone_companion.pid" 2>/dev/null || :
-rm "$VARDIR/companion.skip" "$VARDIR/companion.out" "$VARDIR/companion.log" 2>/dev/null || :
+rm "$VARDIR/companion.skip" "$VARDIR/companion.out" "$VARDIR/companion.log" "$VARDIR/module_status.state" 2>/dev/null || :
 rm -f "$VARDIR/companion_broker.sock" "$LSPDIR/companion.sock" "$LSPDIR/scope.sock" /dev/.zloader/lsposed/scope.sock /dev/.zloader/lsposed/companion.sock /dev/.d/s /dev/.d/b /dev/.d/c 2>/dev/null || :
 
 _builtin_alive=0

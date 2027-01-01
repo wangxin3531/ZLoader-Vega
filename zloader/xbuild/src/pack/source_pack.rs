@@ -40,7 +40,7 @@ fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, String)>) {
 pub fn write_source_zip(src_root: &str, out_dir: &str, ver: &str) -> Result<(usize, u64, String), String> {
     let root = Path::new(src_root);
     let mut files: Vec<(String, String)> = Vec::new();
-    for base in ["module", "zloader", "third_party", "tools"] {
+    for base in ["module", "zloader", "third_party", "tools", "docs", ".github"] {
         let p = root.join(base);
         if p.is_dir() {
             walk(&p, root, &mut files);
@@ -48,7 +48,7 @@ pub fn write_source_zip(src_root: &str, out_dir: &str, ver: &str) -> Result<(usi
     }
     for rel in [
         "update.json", "update-debug.json", "CHANGELOG.md", "README.md", "README_EN.md", "LICENSE",
-        "docs/INVARIANTS.md", "docs/BUILTIN_CONTRACT.md",
+        "THIRD_PARTY_NOTICES.md",
     ] {
         files.push((rel.to_string(), root.join(rel).to_string_lossy().into_owned()));
     }

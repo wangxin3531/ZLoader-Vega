@@ -63,7 +63,7 @@ native_skip=<累计跳过数>
 
 内置模式与模块模式共用同一套边界：
 
-- `sepolicy.rule` 保持 0 条有效静态规则；
+- `sepolicy.rule` 仅允许唯一最小静态白名单规则 `allow system_server system_server process execmem`，其余非注释行一律禁止；
 - BPF Map 固定 5 张，不新增内核态 Map；
 - 不引入 LKM，不依赖内核模块；
 - 不改变 Android 12–17、ARM64/ARM32 的既有兼容范围；

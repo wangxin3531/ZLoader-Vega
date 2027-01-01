@@ -29,9 +29,9 @@ mod self_audit;
 
 /// v0.6.1 正式版语义版本串（最终包名由打包器附加 5 位静态载荷摘要与 release 后缀）。
 #[cfg(feature = "zld-debug")]
-pub const ZL_VERSION: &str = "v0.6.4-129-00000-debug";
+pub const ZL_VERSION: &str = "v0.6.5-139-00000-debug";
 #[cfg(not(feature = "zld-debug"))]
-pub const ZL_VERSION: &str = "v0.6.4-129-00000-release";
+pub const ZL_VERSION: &str = "v0.6.5-139-00000-release";
 
 #[cfg(feature = "zld-debug")]
 pub const ZL_DEBUG_BUILD: bool = true;

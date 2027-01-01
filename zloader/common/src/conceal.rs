@@ -218,6 +218,10 @@ unsafe fn anonymize_range(start: usize, end: usize, prot: libc::c_int, label: &s
 
 /// 扫描 /proc/self/maps，把路径含 `name_hint` 的所有段匿名化。
 /// 返回成功替换的段数。
+#[deprecated(
+    since = "0.6.5",
+    note = "主路径已改用私有 ELF 装载与 zld-zygisk-core::anon::anonymize_third_party，切勿在运行中 .text 调用"
+)]
 pub fn conceal_self(name_hint: &str) -> usize {
     if std::env::var_os("ZLB_NO_CONCEAL").is_some() {
         log::info!("conceal: 被 ZLB_NO_CONCEAL 关闭");
@@ -275,119 +279,4 @@ pub fn conceal_self(name_hint: &str) -> usize {
 
     log::info!("conceal: 共匿名化 {done} 段（hint={name_hint}）");
     done
-}
-
-// ---------------------------------------------------------------------------
-// solist / _r_debug 摘链
-// ---------------------------------------------------------------------------
-
-/// glibc 兼容的 link_map（bionic 的 `_r_debug.r_map` 也用它，ABI 公开且稳定）
-#[repr(C)]
-struct LinkMap {
-    l_addr: usize,
-    l_name: *const libc::c_char,
-    l_ld: *const libc::c_void,
-    l_next: *mut LinkMap,
-    l_prev: *mut LinkMap,
-}
-
-/// struct r_debug { int r_version; struct link_map* r_map; ElfW(Addr) r_brk; ... }
-/// 64 位上 r_version 占 4 字节 + 4 字节对齐填充，所以 r_map 在偏移 8。
-const R_DEBUG_R_MAP_OFFSET: usize = 8;
-
-static DONE_UNLINK: AtomicBool = AtomicBool::new(false);
-
-fn conceal_disabled() -> bool {
-    std::env::var_os("ZLB_NO_CONCEAL").is_some()
-}
-
-/// 从 `_r_debug.r_map`（link_map 双向链表）里摘掉本库节点。
-///
-/// 只改指针，**不 free**：link_map 由 linker 自己管理，释放它会破坏句柄池。
-/// 摘掉之后 `dladdr` / backtrace 不再把我们的地址解析成模块名，但已加载的代码
-/// 与符号不受影响（那两条链走的是 solist，不是这里）。
-unsafe fn unlink_from_r_debug(name_hint: &str) -> bool {
-    let sym = libc::dlsym(libc::RTLD_DEFAULT, b"_r_debug\0".as_ptr() as *const libc::c_char);
-    if sym.is_null() {
-        log::warn!("unlink: 找不到 _r_debug，跳过 r_map 摘链");
-        return false;
-    }
-
-    let r_map_slot = (sym as *mut usize).add(R_DEBUG_R_MAP_OFFSET / std::mem::size_of::<usize>());
-    let mut cur = *r_map_slot as *mut LinkMap;
-    if cur.is_null() {
-        log::warn!("unlink: _r_debug.r_map 为空");
-        return false;
-    }
-
-    let mut depth = 0usize;
-    while !cur.is_null() && depth < 4096 {
-        let name_ptr = (*cur).l_name;
-        if !name_ptr.is_null() {
-            let name = std::ffi::CStr::from_ptr(name_ptr).to_string_lossy();
-            if name.contains(name_hint) {
-                let prev = (*cur).l_prev;
-                let next = (*cur).l_next;
-                if prev.is_null() {
-                    // 它是链头，直接更新 r_map
-                    *r_map_slot = next as usize;
-                } else {
-                    (*prev).l_next = next;
-                }
-                if !next.is_null() {
-                    (*next).l_prev = prev;
-                }
-                // 断开自身（不 free）
-                (*cur).l_next = std::ptr::null_mut();
-                (*cur).l_prev = std::ptr::null_mut();
-                log::info!("unlink: r_map 已摘除 {name} (l_addr={:#x})", (*cur).l_addr);
-                return true;
-            }
-        }
-        cur = (*cur).l_next;
-        depth += 1;
-    }
-
-    log::warn!("unlink: r_map 里没找到 {name_hint}");
-    false
-}
-
-/// 探查 bionic solist 的两个内部符号是否存在。
-///
-/// **为什么只探查不摘除**：
-/// bionic 的 `soinfo->next` 偏移不是公开 ABI，Android 每个大版本都可能调整
-/// （Android 15 对 soinfo 做过重排）。release 版 linker64 是 stripped 的，
-/// `__dl__ZL6solist` / `__dl__ZL10g_dl_mutex` 这类内部符号通常根本不在
-/// `.dynsym` 里。拿不到确定偏移就去遍历链表，等于按猜测的步长读任意内存，
-/// 猜错一字节就是 SIGSEGV —— 而且崩在被注入的 App 里，很难归因。
-///
-/// 所以这里只报告可用性，交给上层日志判断；真正的 solist 摘除需要按具体
-/// Android 版本核对 soinfo 布局后再实现。
-unsafe fn probe_solist_symbols() -> (bool, bool) {
-    let solist = libc::dlsym(libc::RTLD_DEFAULT, b"__dl__ZL6solist\0".as_ptr() as *const libc::c_char);
-    let sonext = libc::dlsym(libc::RTLD_DEFAULT, b"__dl__ZL6sonext\0".as_ptr() as *const libc::c_char);
-    (!solist.is_null(), !sonext.is_null())
-}
-
-/// 摘链入口。返回摘掉的节点数（0 或 1）。
-///
-/// 调用时机极其关键：**必须等 Vector-ZD 的模块 entry 跑完、8 个导出符号都
-/// 已经 dlsym 完**再调。提前摘链会让后续 dlsym 找不到符号。
-pub fn unlink_solist(name_hint: &str) -> usize {
-    if conceal_disabled() {
-        log::info!("unlink: 被 ZLB_NO_CONCEAL 关闭");
-        return 0;
-    }
-    if DONE_UNLINK.swap(true, Ordering::SeqCst) {
-        return 0;
-    }
-
-    let (has_solist, has_sonext) = unsafe { probe_solist_symbols() };
-    log::info!(
-        "unlink: solist 符号可用={has_solist} sonext 符号可用={has_sonext}（偏移未知，本轮不摘 solist）"
-    );
-
-    let n = if unsafe { unlink_from_r_debug(name_hint) } { 1 } else { 0 };
-    log::info!("unlink: 完成，摘除 {n} 个节点（hint={name_hint}）");
-    n
 }

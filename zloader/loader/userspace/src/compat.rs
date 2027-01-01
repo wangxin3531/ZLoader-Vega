@@ -410,28 +410,98 @@ fn mapped_linker64_path() -> Option<String> {
     None
 }
 
+const LINKER_SOLIST_SYMBOL: &str = "__dl__ZL6solist";
+const LINKER_SONEXT_SYMBOL: &str = "__dl__ZL6sonext";
+
+fn dlsym_symbol_present(symbol: &str) -> bool {
+    let Ok(c_name) = std::ffi::CString::new(symbol) else {
+        return false;
+    };
+    unsafe { !libc::dlsym(libc::RTLD_DEFAULT, c_name.as_ptr()).is_null() }
+}
+
+/// v0.6.5-134：离线只读 ELF 特征探测。
+/// 1) 先查 `.dynsym`/`.symtab`（`symbols::resolve` 会遍历 dynamic_symbols + symbols，
+///    能读到 LOCAL 的 `__dl__ZL6solist` / `__dl__ZL6sonext`）；
+/// 2) 对 stripped ROM（`.symtab` 缺失或未命中）再解压 `.gnu_debugdata` 探测。
+/// 只读符号，绝不修改目标进程的 soinfo/solist 链表。
+fn probe_linker_elf_features(path: &str) -> (bool, bool) {
+    let solist = crate::symbols::resolve(path, LINKER_SOLIST_SYMBOL).is_ok();
+    let sonext = crate::symbols::resolve(path, LINKER_SONEXT_SYMBOL).is_ok();
+    if solist && sonext {
+        return (true, true);
+    }
+    #[cfg(any(target_arch = "aarch64", test))]
+    {
+        let mut solist = solist;
+        let mut sonext = sonext;
+        if !solist {
+            solist = crate::symbols::resolve_vaddr_and_size(path, LINKER_SOLIST_SYMBOL).is_ok();
+        }
+        if !sonext {
+            sonext = crate::symbols::resolve_vaddr_and_size(path, LINKER_SONEXT_SYMBOL).is_ok();
+        }
+        (solist, sonext)
+    }
+    #[cfg(not(any(target_arch = "aarch64", test)))]
+    {
+        (solist, sonext)
+    }
+}
+
+/// 可单测注入 ELF 探测器的布局判定：先采信 dlsym 结果；任一缺失时探测当前
+/// linker64 路径（mapped 优先，其次标准候选），同一条路径同时确认 solist+sonext
+/// 才升级为 Feature；否则仍按标准路径回退/安全降级。
+fn resolve_linker_layout<F>(
+    dlsym_solist: bool,
+    dlsym_sonext: bool,
+    mapped: Option<&str>,
+    candidate: Option<&str>,
+    elf_probe: F,
+) -> LinkerLayoutProbe
+where
+    F: Fn(&str) -> (bool, bool),
+{
+    let mut solist = dlsym_solist;
+    let mut sonext = dlsym_sonext;
+    if !(solist && sonext) {
+        let mut paths: Vec<&str> = Vec::new();
+        if let Some(p) = mapped {
+            paths.push(p);
+        }
+        if let Some(c) = candidate {
+            if !paths.contains(&c) {
+                paths.push(c);
+            }
+        }
+        for p in paths {
+            let (elf_solist, elf_sonext) = elf_probe(p);
+            if elf_solist && elf_sonext {
+                solist = true;
+                sonext = true;
+                break;
+            }
+        }
+    }
+    classify_linker_layout(solist, sonext, mapped, candidate)
+}
+
 fn probe_linker_layout() -> LinkerLayoutProbe {
-    let solist = unsafe {
-        !libc::dlsym(
-            libc::RTLD_DEFAULT,
-            b"__dl__ZL6solist\0".as_ptr() as *const libc::c_char,
-        )
-        .is_null()
-    };
-    let sonext = unsafe {
-        !libc::dlsym(
-            libc::RTLD_DEFAULT,
-            b"__dl__ZL6sonext\0".as_ptr() as *const libc::c_char,
-        )
-        .is_null()
-    };
+    let dlsym_solist = dlsym_symbol_present(LINKER_SOLIST_SYMBOL);
+    let dlsym_sonext = dlsym_symbol_present(LINKER_SONEXT_SYMBOL);
     let mapped = mapped_linker64_path();
     let candidate = LINKER_CANDIDATES
         .iter()
         .filter(|(kind, _, _)| matches!(*kind, "apex" | "system"))
         .find(|(_, p, _)| Path::new(p).exists())
         .map(|(_, p, _)| *p);
-    classify_linker_layout(solist, sonext, mapped.as_deref(), candidate)
+    resolve_linker_layout(
+        dlsym_solist,
+        dlsym_sonext,
+        mapped.as_deref(),
+        candidate,
+        probe_linker_elf_features,
+    )
 }
 
 /// 若当前 linker 布局不是特征定位（非标准/回退/缺失），返回可写入
@@ -550,9 +620,9 @@ pub fn begin() {
     );
 
     #[cfg(feature = "zld-debug")]
-    const PREFLIGHT_HEADER: &str = "=== z-loader v0.6.4-129 · Pre-flight 体检 ===";
+    const PREFLIGHT_HEADER: &str = "=== z-loader v0.6.5-139 · Pre-flight 体检 ===";
     #[cfg(not(feature = "zld-debug"))]
-    const PREFLIGHT_HEADER: &str = "=== z-loader v0.6.4-129 · Pre-flight 体检 ===";
+    const PREFLIGHT_HEADER: &str = "=== z-loader v0.6.5-139 · Pre-flight 体检 ===";
     let text = format!(
         "{PREFLIGHT_HEADER}\n\
          time          : {}\n\
@@ -876,6 +946,182 @@ mod tests {
         assert_eq!(kernel_compat_tier("5.4.210"), "fallback");
         assert_eq!(kernel_compat_tier("4.19.157"), "fallback");
         assert_eq!(kernel_compat_tier("unknown"), "fallback");
+    }
+
+    fn put16(b: &mut [u8], o: usize, v: u16) {
+        b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    fn put32(b: &mut [u8], o: usize, v: u32) {
+        b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn put64(b: &mut [u8], o: usize, v: u64) {
+        b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    fn push_cstr(buf: &mut Vec<u8>, s: &str) -> u32 {
+        let off = buf.len() as u32;
+        buf.extend_from_slice(s.as_bytes());
+        buf.push(0);
+        off
+    }
+
+    /// 最小 ELF64（仅节表，无程序头）：`syms` 写入 `.symtab`（含 LOCAL 符号），
+    /// 可选附带 `.gnu_debugdata` 节；专供 compat 离线探测单测使用。
+    fn elf64_fixture(syms: &[(&str, u8, u64)], debugdata: Option<&[u8]>) -> Vec<u8> {
+        let mut strtab = vec![0u8];
+        let mut name_offs = Vec::new();
+        for (name, _, _) in syms {
+            name_offs.push(push_cstr(&mut strtab, name));
+        }
+        let mut symtab = vec![0u8; 24];
+        for (i, (_, info, value)) in syms.iter().enumerate() {
+            let mut e = [0u8; 24];
+            put32(&mut e, 0, name_offs[i]);
+            e[4] = *info;
+            e[5] = 0;
+            put16(&mut e, 6, 1); // st_shndx = 1（已定义）
+            put64(&mut e, 8, *value);
+            put64(&mut e, 16, 8);
+            symtab.extend_from_slice(&e);
+        }
+        let mut shstr = vec![0u8];
+        let n_symtab = push_cstr(&mut shstr, ".symtab");
+        let n_strtab = push_cstr(&mut shstr, ".strtab");
+        let n_shstr = push_cstr(&mut shstr, ".shstrtab");
+        let n_extra = debugdata.map(|_| push_cstr(&mut shstr, ".gnu_debugdata"));
+
+        let shnum = if debugdata.is_some() { 5usize } else { 4usize };
+        let mut out = vec![0u8; 64];
+        let mut align_to = |out: &mut Vec<u8>, a: usize| {
+            while out.len() % a != 0 {
+                out.push(0);
+            }
+        };
+        align_to(&mut out, 8);
+        let off_symtab = out.len();
+        out.extend_from_slice(&symtab);
+        let off_strtab = out.len();
+        out.extend_from_slice(&strtab);
+        let off_shstr = out.len();
+        out.extend_from_slice(&shstr);
+        let mut off_extra = 0usize;
+        if let Some(data) = debugdata {
+            align_to(&mut out, 8);
+            off_extra = out.len();
+            out.extend_from_slice(data);
+        }
+        align_to(&mut out, 8);
+        let shoff = out.len();
+        let mut shdrs = vec![0u8; 64 * shnum];
+        let mut fill_sh = |idx: usize, name: u32, ty: u32, off: usize, size: usize, link: u32, info: u32, align: u64, entsize: u64| {
+            let base = idx * 64;
+            put32(&mut shdrs, base, name);
+            put32(&mut shdrs, base + 4, ty);
+            put64(&mut shdrs, base + 8, 0);
+            put64(&mut shdrs, base + 16, 0);
+            put64(&mut shdrs, base + 24, off as u64);
+            put64(&mut shdrs, base + 32, size as u64);
+            put32(&mut shdrs, base + 40, link);
+            put32(&mut shdrs, base + 44, info);
+            put64(&mut shdrs, base + 48, align);
+            put64(&mut shdrs, base + 56, entsize);
+        };
+        fill_sh(1, n_symtab, 2, off_symtab, symtab.len(), 2, 1 + syms.len() as u32, 8, 24);
+        fill_sh(2, n_strtab, 3, off_strtab, strtab.len(), 0, 0, 1, 0);
+        fill_sh(3, n_shstr, 3, off_shstr, shstr.len(), 0, 0, 1, 0);
+        if let Some(data) = debugdata {
+            fill_sh(4, n_extra.unwrap_or(0), 1, off_extra, data.len(), 0, 0, 1, 0);
+        }
+        out.extend_from_slice(&shdrs);
+
+        out[0..4].copy_from_slice(b"\x7fELF");
+        out[4] = 2; // ELF64
+        out[5] = 1; // little-endian
+        out[6] = 1; // version
+        put16(&mut out, 16, 3); // ET_DYN
+        put16(&mut out, 18, 183); // EM_AARCH64
+        put32(&mut out, 20, 1);
+        put64(&mut out, 40, shoff as u64);
+        put16(&mut out, 52, 64); // e_ehsize
+        put16(&mut out, 58, 64); // e_shentsize
+        put16(&mut out, 60, shnum as u16);
+        put16(&mut out, 62, 3); // e_shstrndx
+        out
+    }
+
+    fn temp_fixture(tag: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "zl_compat_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("linker64");
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+
+    #[test]
+    fn linker_probe_accepts_local_symtab_symbols() {
+        let p = temp_fixture(
+            "symtab",
+            &elf64_fixture(
+                &[
+                    ("__dl__ZL6solist", 0x01, 0x1200),
+                    ("__dl__ZL6sonext", 0x01, 0x2200),
+                ],
+                None,
+            ),
+        );
+        let ps = p.to_str().unwrap().to_string();
+        assert_eq!(probe_linker_elf_features(&ps), (true, true));
+        let std_path = Some("/apex/com.android.runtime/bin/linker64");
+        let probe = resolve_linker_layout(false, false, std_path, std_path, |_| probe_linker_elf_features(&ps));
+        assert_eq!(probe.tier, LinkerLayoutTier::Feature);
+        assert!(probe.solist && probe.sonext);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn linker_probe_accepts_gnu_debugdata_on_stripped_elf() {
+        let inner = elf64_fixture(
+            &[
+                ("__dl__ZL6solist", 0x01, 0x1200),
+                ("__dl__ZL6sonext", 0x01, 0x2200),
+            ],
+            None,
+        );
+        let mut xz = Vec::new();
+        lzma_rs::xz_compress(&mut std::io::Cursor::new(&inner), &mut xz).unwrap();
+        let outer = elf64_fixture(&[], Some(&xz));
+        let p = temp_fixture("debugdata", &outer);
+        let ps = p.to_str().unwrap().to_string();
+        // stripped 外层 ELF 无 .symtab 符号，必须走 .gnu_debugdata 解压命中。
+        assert!(crate::symbols::resolve(&ps, LINKER_SOLIST_SYMBOL).is_err());
+        assert_eq!(probe_linker_elf_features(&ps), (true, true));
+        let std_path = Some("/apex/com.android.runtime/bin/linker64");
+        let probe = resolve_linker_layout(false, false, std_path, std_path, |_| probe_linker_elf_features(&ps));
+        assert_eq!(probe.tier, LinkerLayoutTier::Feature);
+        assert!(probe.solist && probe.sonext);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn linker_probe_missing_symbols_falls_back_to_path() {
+        let p = temp_fixture(
+            "missing",
+            &elf64_fixture(&[("unrelated_symbol", 0x01, 0x1200)], None),
+        );
+        let ps = p.to_str().unwrap().to_string();
+        assert_eq!(probe_linker_elf_features(&ps), (false, false));
+        let std_path = Some("/apex/com.android.runtime/bin/linker64");
+        let probe = resolve_linker_layout(false, false, std_path, std_path, |_| probe_linker_elf_features(&ps));
+        assert_eq!(probe.tier, LinkerLayoutTier::PathFallback);
+        assert!(!probe.solist && !probe.sonext);
+        assert!(probe.detail.contains("path fallback"), "{}", probe.detail);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
     #[test]

@@ -118,7 +118,8 @@ probe_runtime_env() {
 }
 
 # ---------------------------------------------------------------------------
-# v0.6.4-121：--self-audit / 脚本侧 sepolicy.rule 零策略核验。
+# v0.6.5-139：--self-audit / 脚本侧 sepolicy.rule 最小白名单核验
+# （0 条兼容旧包，或仅 allow system_server system_server process execmem）。
 # ---------------------------------------------------------------------------
 audit_sepolicy_clean() {
     _zl_rule="${MODDIR:-/data/adb/modules/zloader_core}/sepolicy.rule"
@@ -132,8 +133,14 @@ audit_sepolicy_clean() {
         unset _zl_rule _zl_active
         return 0
     fi
-    echo "sepolicy_rules=${_zl_active} (FAIL: must be 0)"
-    unset _zl_rule _zl_active
+    _zl_bad="$(grep -Ev '^[ 	]*(#|$)' "$_zl_rule" 2>/dev/null | grep -vxF 'allow system_server system_server process execmem' | wc -l | tr -d ' ')"
+    if [ "${_zl_bad:-1}" -eq 0 ]; then
+        echo "sepolicy_rules=${_zl_active} (PASS: minimal whitelist)"
+        unset _zl_rule _zl_active _zl_bad
+        return 0
+    fi
+    echo "sepolicy_rules=${_zl_active} (FAIL: only minimal execmem rule permitted)"
+    unset _zl_rule _zl_active _zl_bad
     return 1
 }
 

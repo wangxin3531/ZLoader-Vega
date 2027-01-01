@@ -191,6 +191,52 @@ system_server
     }
 
     #[test]
+    fn circuit_reset_closes_in_memory_breaker_and_does_not_repeat() {
+        let dir = temp_scope_dir("circuit_reset136");
+        let state = dir.join("circuit_open.state");
+        let t0 = Instant::now();
+        let mut circuit = CircuitBreaker::new(Duration::from_secs(300), 3);
+
+        // 触发熔断 + 状态文件存在；删除文件后应走手动解除分支并复位内存状态机。
+        std::fs::write(&state, "3\n").expect("seed circuit state");
+        for i in 0..3 {
+            circuit.observe_crash_at(t0 + Duration::from_secs(i));
+        }
+        assert!(circuit.is_open());
+        std::fs::remove_file(&state).expect("delete circuit state");
+        assert_eq!(
+            reset_open_circuit_if_needed(&mut circuit, &state, t0 + Duration::from_secs(10)),
+            Some(false)
+        );
+        assert!(!circuit.is_open(), "circuit.reset() must close in-memory breaker");
+        assert_eq!(
+            reset_open_circuit_if_needed(&mut circuit, &state, t0 + Duration::from_secs(11)),
+            None,
+            "reset branch must not repeat after circuit is closed"
+        );
+
+        // 冷却到点自动解除：同样必须复位并清理状态文件，后续不再重复进入解除分支。
+        let t1 = t0 + Duration::from_secs(20);
+        std::fs::write(&state, "3\n").expect("seed circuit state");
+        for i in 0..3 {
+            circuit.observe_crash_at(t1 + Duration::from_secs(i));
+        }
+        assert!(circuit.is_open());
+        assert_eq!(
+            reset_open_circuit_if_needed(&mut circuit, &state, t1 + Duration::from_secs(305)),
+            Some(true)
+        );
+        assert!(!circuit.is_open());
+        assert!(!state.exists());
+        assert_eq!(
+            reset_open_circuit_if_needed(&mut circuit, &state, t1 + Duration::from_secs(306)),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn zygote_crash_pair_debounce_still_trips_on_third_counted_batch() {
         let t0 = Instant::now();
         assert!(!is_same_zygote_crash_batch(None, t0));

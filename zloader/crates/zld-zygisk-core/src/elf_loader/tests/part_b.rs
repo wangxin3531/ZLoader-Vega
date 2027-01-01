@@ -363,28 +363,100 @@
         assert_eq!(rc, -1, "OwnedFd drop 后 fd 必须已关闭");
     }
 
-    #[test]
-    fn load_minimal_elf_with_file_backed_pf_x_is_not_anonymous_exec() {
-        let _fd = crate::FD_SENSITIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _guard = MEMFD_TEST_LOCK.lock().unwrap();
-        let bytes = minimal_elf64(0x1000, 0x1000);
-        let before = memfd_fd_count();
-        let handle = load(&bytes).expect("file-backed minimal ELF load");
-        assert_eq!(memfd_fd_count(), before, "load 后不得残留 memfd FD");
-        let rx_addr = handle.base + 0x1000;
+    fn maps_line_for(addr: usize) -> String {
         let maps = fs::read_to_string("/proc/self/maps").expect("read maps");
-        let line = maps.lines()
+        maps.lines()
             .find(|l| {
                 l.split_whitespace().next()
                     .and_then(|r| r.split('-').next())
                     .and_then(|s| usize::from_str_radix(s, 16).ok())
-                    .map(|p| p == rx_addr)
+                    .map(|p| p == addr)
                     .unwrap_or(false)
             })
-            .expect("rx 页必须在 maps 里");
+            .unwrap_or("")
+            .to_string()
+    }
+
+    #[test]
+    fn load_minimal_elf_uses_anonymous_rx_without_payload_memfd() {
+        let _fd = crate::FD_SENSITIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = MEMFD_TEST_LOCK.lock().unwrap();
+        let bytes = minimal_elf64(0x1000, 0x1000);
+        let before = memfd_fd_count();
+        let handle = load(&bytes).expect("anonymous-first minimal ELF load");
+        assert_eq!(memfd_fd_count(), before, "load 后不得残留 memfd FD");
+        let rx_addr = handle.base + 0x1000;
+        let line = maps_line_for(rx_addr);
+        assert!(!line.is_empty(), "rx 页必须在 maps 里");
         assert!(line.split_whitespace().nth(1).unwrap_or("").contains("r-xp"),
                 "PF_X 段必须是 r-xp: {line}");
-        assert!(line.contains("memfd"), "PF_X 段必须由 memfd 文件背书，不能匿名: {line}");
+        assert!(!line.contains("memfd"), "正常路径不得出现载荷 memfd 映射: {line}");
+        unsafe { handle.unload() };
+    }
+
+    #[test]
+    fn forced_file_backed_fallback_still_maps_memfd_rx() {
+        let _fd = crate::FD_SENSITIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = MEMFD_TEST_LOCK.lock().unwrap();
+        let bytes = minimal_elf64(0x1000, 0x1000);
+        let handle = load_with_strategy(&bytes, false).expect("forced memfd fallback load");
+        let line = maps_line_for(handle.base + 0x1000);
+        assert!(line.split_whitespace().nth(1).unwrap_or("").contains("r-xp"),
+                "回退 PF_X 段必须是 r-xp: {line}");
+        assert!(line.contains("memfd"), "execmem 被拒绝时回退路径必须仍是 memfd 文件背书: {line}");
+        unsafe { handle.unload() };
+    }
+
+    struct SystemPhdrScan {
+        bases: Vec<usize>,
+        names: Vec<String>,
+    }
+
+    unsafe extern "C" fn system_phdr_cb(
+        info: *mut libc::dl_phdr_info, _size: usize, data: *mut c_void,
+    ) -> libc::c_int {
+        let scan = &mut *(data as *mut SystemPhdrScan);
+        scan.bases.push((*info).dlpi_addr as usize);
+        if !(*info).dlpi_name.is_null() {
+            scan.names.push(std::ffi::CStr::from_ptr((*info).dlpi_name)
+                .to_string_lossy().into_owned());
+        }
+        0
+    }
+
+    #[test]
+    fn private_module_not_visible_in_system_dl_iterate_or_auxv() {
+        let _fd = crate::FD_SENSITIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = MEMFD_TEST_LOCK.lock().unwrap();
+        let bytes = minimal_elf64(0x1000, 0x1000);
+        let aux_before = [
+            unsafe { libc::getauxval(libc::AT_SECURE) },
+            unsafe { libc::getauxval(libc::AT_PAGESZ) },
+            unsafe { libc::getauxval(libc::AT_HWCAP) },
+            unsafe { libc::getauxval(libc::AT_HWCAP2) },
+        ];
+        let handle = load(&bytes).expect("load private ELF");
+        let aux_after = [
+            unsafe { libc::getauxval(libc::AT_SECURE) },
+            unsafe { libc::getauxval(libc::AT_PAGESZ) },
+            unsafe { libc::getauxval(libc::AT_HWCAP) },
+            unsafe { libc::getauxval(libc::AT_HWCAP2) },
+        ];
+        assert_eq!(aux_before, aux_after, "私有 ELF 加载不得改动 auxv/getauxval 结果");
+        let mut scan = SystemPhdrScan { bases: Vec::new(), names: Vec::new() };
+        unsafe {
+            libc::dl_iterate_phdr(Some(system_phdr_cb), &mut scan as *mut _ as *mut c_void);
+        }
+        assert!(!scan.bases.contains(&handle.base),
+                "系统 dl_iterate_phdr 不得暴露私有装载模块 base={:#x}", handle.base);
+        assert!(!scan.names.iter().any(|n| {
+            n.contains("lsposed") || n.contains("zloader") || n.contains("private.so")
+        }), "系统 dl_iterate_phdr 不得出现 ZLoader/LSPosed/私有模块名");
+        let modules = PRIVATE_MODULES.lock().unwrap_or_else(|e| e.into_inner());
+        let m = modules.iter().find(|m| m.base == handle.base).expect("private module registered");
+        let private_name = m.name.to_str().unwrap_or("");
+        assert_eq!(private_name, "private.so", "私有表展示名必须中性，不得含 LSPosed 字样");
+        drop(modules);
         unsafe { handle.unload() };
     }
 

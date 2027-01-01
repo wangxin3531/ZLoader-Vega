@@ -20,6 +20,82 @@ fn wants_payload(uid: u32, is_server: bool, lsposed_uid: bool, pkg_explicitly_sc
     lsposed_uid
 }
 
+/// v0.6.5-139 P0：按进程类型区分 `tp_specialize` 远程调用超时。
+///
+/// 普通 App 维持 3s，保证日常应用启动不卡顿；system_server 冷开机高负载下
+/// lspd 首次握手可达 ~4.3s，单独放宽到 12s，避免 LSPosed/HMA 的 system_server
+/// 阶段被 3s 硬超时中断。
+#[cfg(any(target_arch = "aarch64", test))]
+const TP_SPECIALIZE_TIMEOUT_APP_MS: u64 = 3_000;
+#[cfg(any(target_arch = "aarch64", test))]
+const TP_SPECIALIZE_TIMEOUT_SERVER_MS: u64 = 12_000;
+
+#[cfg(any(target_arch = "aarch64", test))]
+fn tp_specialize_timeout(is_server: bool) -> Option<std::time::Duration> {
+    Some(std::time::Duration::from_millis(if is_server {
+        TP_SPECIALIZE_TIMEOUT_SERVER_MS
+    } else {
+        TP_SPECIALIZE_TIMEOUT_APP_MS
+    }))
+}
+
+/// v0.6.5-139 P0：按进程用户态 VA 位宽推导的 PAC 高位剥离掩码。
+///
+/// ARM64 硬件 PAC 把签名写入返回地址高位；不同机型用户态 VA 位宽不同：
+/// 39 位（如 Redmi K60 Pro / SM8550）、40 位、42 位与 48 位。固定 LOW48
+/// 在 39 位 VA 上会残留 bit39..47 签名，导致可执行映射校验误判。这里按
+/// `/proc/<pid>/maps` 最大用户态结束地址动态选择掩码：
+///   <= 0x0000_0080_0000_0000 -> 39 位 0x0000_007f_ffff_ffff
+///   <= 0x0000_0100_0000_0000 -> 40 位 0x0000_00ff_ffff_ffff
+///   <= 0x0000_0400_0000_0000 -> 42 位 0x0000_03ff_ffff_ffff
+///   其余                      -> 48 位 0x0000_ffff_ffff_ffff
+const VA_MASK_39_BIT: u64 = 0x0000_007f_ffff_ffff;
+const VA_MASK_40_BIT: u64 = 0x0000_00ff_ffff_ffff;
+const VA_MASK_42_BIT: u64 = 0x0000_03ff_ffff_ffff;
+const VA_MASK_48_BIT: u64 = 0x0000_ffff_ffff_ffff;
+
+/// VA 位宽分档边界（含）：按任务书定义分档，超界落入更宽掩码。
+fn pac_va_mask_for_max_end(max_end: u64) -> (usize, u8) {
+    if max_end <= 0x0000_0080_0000_0000 {
+        (VA_MASK_39_BIT as usize, 39)
+    } else if max_end <= 0x0000_0100_0000_0000 {
+        (VA_MASK_40_BIT as usize, 40)
+    } else if max_end <= 0x0000_0400_0000_0000 {
+        (VA_MASK_42_BIT as usize, 42)
+    } else {
+        (VA_MASK_48_BIT as usize, 48)
+    }
+}
+
+/// 从 `/proc/<pid>/maps` 快照推断该进程实际 VA 位宽掩码。
+/// maps 为空/不可解析时退回 48 位，保持旧行为。
+fn infer_pac_va_mask_from_maps(maps: &str) -> (usize, u8) {
+    let mut max_end: u64 = 0;
+    for line in maps.lines() {
+        let Some(range) = line.split_whitespace().next() else { continue };
+        let Some((_, end_hex)) = range.split_once('-') else { continue };
+        if let Ok(end) = u64::from_str_radix(end_hex, 16) {
+            if end > max_end {
+                max_end = end;
+            }
+        }
+    }
+    if max_end == 0 {
+        return (VA_MASK_48_BIT as usize, 48);
+    }
+    pac_va_mask_for_max_end(max_end)
+}
+
+/// v0.6.5-139 P0：按进程实际 VA 掩码剥离 ARM64 PAC 签名高位。
+///
+/// 用于 `orig_lr` 可执行映射区间校验，以及异步 post 跳板返回地址写入
+/// `ZLB_BOOT_CFG.return_addr`（trampoline 的 ret/br 不做认证）。写回/恢复
+/// 仍使用未剥离的原始 `orig_lr`（PAC 场景由既有签名链路处理），不能把剥离后的
+/// 裸地址写入需要认证的栈槽/LR。
+fn strip_pac_high_bits_for_map_check(addr: usize, va_mask: usize) -> usize {
+    addr & va_mask
+}
+
 /// v0.2.0 tracepoint 档注入入口。
 ///
 /// 与 uprobe 档的区别：
@@ -161,6 +237,7 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
         // 单次注入多出 2 次 open+read+解析（maps 通常 30–80 KB）。
         let t_spec = Instant::now();
         let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default();
+        let (va_mask, va_bits) = infer_pac_va_mask_from_maps(&maps);
         let spec = spec_range_in(&maps, pid);
         let mut decided: Option<(usize, usize)> = None; // (lr_slot, orig_lr)
         if let Some((lo, hi)) = spec {
@@ -178,18 +255,24 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
                         stack_lo,
                         stack_hi,
                     ) {
-                        Some((slot, orig)) if is_exec_addr_in(&maps, orig) => {
-                            tlog(format!(
-                                "[{pid}] tp: spec frame fp={:#x} lr_slot={:#x} orig_lr={:#x} range=[{lo:#x},{hi:#x}) stack=[{stack_lo:#x},{stack_hi:#x})",
-                                slot.wrapping_sub(8),
-                                slot,
-                                orig
-                            ));
-                            decided = Some((slot, orig));
+                        Some((slot, orig)) => {
+                            let map_lr = strip_pac_high_bits_for_map_check(orig, va_mask);
+                            if is_exec_addr_in(&maps, map_lr) {
+                                tlog(format!(
+                                    "[{pid}] tp: spec frame fp={:#x} lr_slot={:#x} orig_lr={:#x} map_lr={:#x} va_bits={va_bits} range=[{lo:#x},{hi:#x}) stack=[{stack_lo:#x},{stack_hi:#x})",
+                                    slot.wrapping_sub(8),
+                                    slot,
+                                    orig,
+                                    map_lr
+                                ));
+                                // 保留原始 orig_lr 供最终写回/恢复语义，仅区间校验使用剥离值。
+                                decided = Some((slot, orig));
+                            } else {
+                                tlog(format!(
+                                    "[{pid}] tp: orig_lr={orig:#x} map_lr={map_lr:#x} va_bits={va_bits} 不在可执行映射，退回同步 post"
+                                ));
+                            }
                         }
-                        Some((_, orig)) => tlog(format!(
-                            "[{pid}] tp: orig_lr={orig:#x} 不在可执行映射，退回同步 post"
-                        )),
                         None => tlog(format!(
                             "[{pid}] tp: x29 链未命中 SpecializeCommon（区间 [{lo:#x},{hi:#x}) stack=[{stack_lo:#x},{stack_hi:#x})），退回同步 post"
                         )),
@@ -228,6 +311,7 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
             uid,
             &pkg,
             decided.map(|(_, o)| o).unwrap_or(0),
+            va_mask,
         )?;
         crate::monitor::note_inject_seg(crate::monitor::SEG_BOOT, t_boot.elapsed().as_micros() as u64);
         tlog(format!(
@@ -246,9 +330,9 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
         ));
 
         let spec_fn = wrapper.find_symbol_addr(&library, "zlb_tp_specialize")?;
-        // v0.6.2-114 P0-2：spec_fn 同步远程调用硬超时 3s，避免模块阻塞拖死 system_server。
-        use std::time::Duration;
-        const TP_SPECIALIZE_TIMEOUT: Option<Duration> = Some(Duration::from_millis(3000));
+        // v0.6.2-114 P0-2 / v0.6.5-139 P0：普通 App 维持 3s 硬超时，system_server 冷开机
+        // 单独放宽至 12s；超时/失败路径仍恢复寄存器+detach+SIGCONT。
+        let tp_timeout = tp_specialize_timeout(is_server);
         let rc = match wrapper.call_timeout(
             spec_fn,
             args!(
@@ -260,7 +344,7 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
                 seinfo_addr as u64
             ),
             None,
-            TP_SPECIALIZE_TIMEOUT,
+            tp_timeout,
         ) {
             Ok(rc) => rc,
             Err(err) => {
@@ -268,12 +352,12 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
                 tlog(format!(
                     "[{pid}] WARN tp specialize {}: pkg={pkg} server={is_server} timeout_ms={} err={err}; restoring regs and detaching target",
                     if timed_out { "timeout" } else { "failed" },
-                    TP_SPECIALIZE_TIMEOUT.map(|d| d.as_millis()).unwrap_or(0)
+                    tp_timeout.map(|d| d.as_millis()).unwrap_or(0)
                 ));
                 return Err(err).with_context(|| format!(
                     "[{pid}] zlb_tp_specialize {} pkg={pkg} server={is_server} timeout_ms={} (regs restored, detaching)",
                     if timed_out { "timeout" } else { "failed" },
-                    TP_SPECIALIZE_TIMEOUT.map(|d| d.as_millis()).unwrap_or(0)
+                    tp_timeout.map(|d| d.as_millis()).unwrap_or(0)
                 ));
             }
         };
@@ -304,13 +388,14 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
 
         let mut armed = false;
         if let Some((slot, _)) = decided {
-            armed = arm_trampoline(&wrapper, &tracee, &library, slot, pac)?;
+            let entry_start = spec.map(|(lo, _)| lo).unwrap_or(0);
+            armed = arm_trampoline(&wrapper, &tracee, &library, slot, pac, entry_start)?;
         }
 
         if !armed {
             // 兜底：FP 链没找到 LR 槽时退回同步 post（不再有"无回退"）。
             let after = wrapper.find_symbol_addr(&library, "zlb_tp_after")?;
-            let unload = wrapper.call_timeout(after, args!(), None, TP_SPECIALIZE_TIMEOUT)?;
+            let unload = wrapper.call_timeout(after, args!(), None, tp_timeout)?;
             if unload as i32 == 1
                 && !is_server
                 && !std::path::Path::new("/dev/.zloader/lsposed/no_self_unload.flag").exists()
@@ -318,7 +403,7 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
                 let handle = wrapper.dyn_handle as u64;
                 if handle != 0 {
                     if let Ok(dlclose) = wrapper.find_symbol_addr("libdl.so", "dlclose") {
-                        wrapper.call_timeout(dlclose, args!(handle), None, TP_SPECIALIZE_TIMEOUT)?;
+                        wrapper.call_timeout(dlclose, args!(handle), None, tp_timeout)?;
                         tlog(format!("[{pid}] tp: self-unload done (fallback)"));
                     }
                 } else if wrapper.dyn_private
@@ -330,7 +415,7 @@ pub fn handle_proc_tp(pid: i32, uid: u32, config: &BridgeConfig, stop_ms: u32) -
                             munmap,
                             args!(wrapper.dyn_private_base, wrapper.dyn_private_len),
                             None,
-                            TP_SPECIALIZE_TIMEOUT,
+                            tp_timeout,
                         )?;
                         tlog(format!(
                             "[{pid}] tp: self-unload done (private munmap fallback) rc={rc}"

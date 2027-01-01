@@ -215,7 +215,7 @@ fn register_bootstrap_module(base: usize, size: usize, phoff: usize, phnum: usiz
     modules.push(PrivateModule {
         base, size, bias: base, phdr: base.saturating_add(phoff), phnum: phnum as u16,
         phdr_copy: None,
-        name: std::ffi::CString::new("liblsposed_loader.so").unwrap_or_default(),
+        name: std::ffi::CString::new("private.so").unwrap_or_default(),
         exports: Vec::new(), export_versions: Vec::new(), export_hidden: Vec::new(),
         tls_modid: 0, tls_memsz: 0, tls_align: 1, tls_init: Vec::new(),
         eh_frame_hdr: None, exidx: None,

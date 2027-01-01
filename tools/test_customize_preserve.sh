@@ -229,6 +229,8 @@ run_full_case() {
         -e "s#/sys/kernel/debug/tracing#$TMP/$_fc/trace#g" \
         -e "s#/sys/kernel/btf/vmlinux#$TMP/$_fc/btf#g" \
         -e "s#/proc/config.gz#$TMP/$_fc/config.gz#g" \
+        -e "s#/proc/cpuinfo#$TMP/$_fc/cpuinfo#g" \
+        -e "s#/proc/self/maps#$TMP/$_fc/maps#g" \
         "$SRC" > "$TMP/$_fc/run.sh"
     (
         API=33
@@ -242,6 +244,7 @@ run_full_case() {
         ui_print() { echo "$*" >&2; }
         abort() { echo "ABORT: $*" >&2; exit 1; }
         set_perm() { :; }
+        getprop() { grep -m1 "^$1=" "$TMP/$_fc/props" 2>/dev/null | cut -d= -f2-; }
         . "$TMP/$_fc/run.sh"
     ) > "$TMP/$_fc/out.log" 2>&1
     echo $? > "$TMP/$_fc/rc"
@@ -271,6 +274,41 @@ sha_force_after=$(sha256sum "$f1/var/force_uprobe.flag" | cut -d' ' -f1)
 [ "$sha_allow_before" = "$sha_allow_after" ] || fail "allow.list 被安装期改写"
 [ "$sha_force_before" = "$sha_force_after" ] || fail "force_uprobe.flag 被安装期改写"
 ok "完整内核：boot_plan 生成，用户文件零改写"
+
+# 新增 1b（v0.6.5-139）：K60 Pro（qcom + PAC + 39-bit VA）安装期画像写入 boot_plan，
+# 输出适配提示，且不破坏任何用户手动 .flag / 配置。
+f138="$TMP/soc_k60"
+mkdir -p "$f138/var"
+cat > "$f138/props" <<'PROPS'
+ro.soc.manufacturer=Qualcomm
+ro.soc.model=SM8550-AB
+ro.board.platform=kalama
+ro.hardware=qcom
+PROPS
+printf 'processor\t: 0\nFeatures\t: fp asimd paca pacg bti\n' > "$f138/cpuinfo"
+cat > "$f138/maps" <<'MAPS'
+7eb0e90000-7eb0ea0000 r-xp 00000000 00:00 0 /system/lib64/libandroid_runtime.so
+7eb2000000-7eb2100000 rw-p 00000000 00:00 0 [stack]
+MAPS
+: > "$f138/var/force_uprobe.flag"
+printf 'keep-me\n' > "$f138/var/use_system_linker.flag"
+printf 'com.example.manual\n' > "$f138/var/allow.list"
+sha138_flag_before=$(sha256sum "$f138/var/force_uprobe.flag" | cut -d' ' -f1)
+sha138_linker_before=$(sha256sum "$f138/var/use_system_linker.flag" | cut -d' ' -f1)
+sha138_allow_before=$(sha256sum "$f138/var/allow.list" | cut -d' ' -f1)
+run_full_case soc_k60 6.1.128 1 1 1
+[ "$(cat "$f138/rc")" = "0" ] || fail "K60 Pro 模拟安装应通过，rc=$(cat "$f138/rc")"
+! grep -Fq '[FAIL]' "$f138/out.log" || fail "K60 Pro 模拟安装出现硬失败"
+for _kv in 'SOC_VENDOR=qcom' 'SOC_MODEL=SM8550-AB' 'CPU_PAC=1' 'CPU_BTI=1' 'VA_BITS=39' 'SOC_PROFILE=qcom_pac_va39'; do
+    grep -qx "$_kv" "$f138/var/boot_plan.conf" || fail "boot_plan 缺少 $_kv"
+done
+grep -Fq 'SoC profile: qcom_pac_va39' "$f138/out.log" || fail "缺少 SoC 适配 ui_print 提示"
+grep -Fq 'entry_sp' "$f138/out.log" || fail "SoC 提示未说明 entry_sp 序言签名"
+[ "$(sha256sum "$f138/var/force_uprobe.flag" | cut -d' ' -f1)" = "$sha138_flag_before" ] || fail "138 探测改写了 force_uprobe.flag"
+[ "$(sha256sum "$f138/var/use_system_linker.flag" | cut -d' ' -f1)" = "$sha138_linker_before" ] || fail "138 探测改写了 use_system_linker.flag"
+[ "$(sha256sum "$f138/var/allow.list" | cut -d' ' -f1)" = "$sha138_allow_before" ] || fail "138 探测改写了 allow.list"
+[ "$(cat "$f138/var/use_system_linker.flag")" = "keep-me" ] || fail "use_system_linker.flag 内容被改写"
+ok "138 SoC 画像：qcom/PAC/39-bit boot_plan 写入 + 手动 flag 零改写"
 
 # 新增 2：Linux 5.7 → 硬失败，不生成 boot_plan。
 run_full_case old_kernel 5.7.0 1 1 1
@@ -806,7 +844,7 @@ grep -Fq '. "$MODDIR/bin/common_lib.sh"' "$SERVICE" || fail "service 未 source 
 sh -n "$SERVICE" || fail "service.sh 语法失败"
 ok "service 统一 source common_lib 且无重复 helper"
 
-# v0.6.1 用例 30：双清单刷入自校验（verify 20 条盲化 + meta 3 条安装器，跳过可变白名单）。
+# v0.6.1 用例 30：双清单刷入自校验（verify 22 条盲化 + meta 3 条安装器，跳过可变白名单）。
 sed -n '/^verify_package_integrity() {/,/^}/p' "$SRC" > "$TMP/verify_fn.sh"
 [ -s "$TMP/verify_fn.sh" ] || fail "无法提取 verify_package_integrity"
 gen_blind_manifest() {
@@ -837,7 +875,7 @@ PYGEN
 v30="$TMP/v30"
 mkdir -p "$v30/mp/config"
 i=1
-while [ "$i" -le 20 ]; do
+while [ "$i" -le 22 ]; do
     printf 'payload-%02d\n' "$i" > "$v30/mp/payload-$(printf '%02d' "$i").bin"
     i=$((i + 1))
 done
@@ -848,7 +886,7 @@ printf '#!/sbin/sh\n' > "$v30/mp/customize.sh"
 mkdir -p "$v30/mp/config/scopes"
 printf 'com.example.scope\n' > "$v30/mp/config/scopes/demo.list"
 gen_blind_manifest "$v30/mp"
-[ "$(wc -l < "$v30/mp/verify.sha256" | tr -d ' ')" = "21" ] || fail "夹具清单不是 salt+20 行"
+[ "$(wc -l < "$v30/mp/verify.sha256" | tr -d ' ')" = "23" ] || fail "夹具清单不是 salt+22 行"
 ( MODPATH="$v30/mp"; unset ZLOADER_SKIP_VERIFY; . "$TMP/verify_fn.sh"; verify_package_integrity ) > "$v30/a.log" 2>&1 \
     || fail "30-A 合法盲化清单未通过"
 grep -Fq 'Integrity check passed' "$v30/a.log" || fail "30-A 缺少通过回显"
@@ -876,11 +914,11 @@ fi
 printf 'payload-20\n' > "$v30/mp/payload-20.bin"
 cp "$v30/mp/verify.sha256" "$v30/good.verify"
 printf '# salt:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\n' > "$v30/mp/verify.sha256"
-tail -n 20 "$v30/good.verify" >> "$v30/mp/verify.sha256"
+tail -n 22 "$v30/good.verify" >> "$v30/mp/verify.sha256"
 if ( MODPATH="$v30/mp"; unset ZLOADER_SKIP_VERIFY; . "$TMP/verify_fn.sh"; verify_package_integrity ) > "$v30/b4.log" 2>&1; then
     fail "30-B4 坏 salt 未被拦截"
 fi
-head -n 20 "$v30/good.verify" > "$v30/mp/verify.sha256"
+head -n 22 "$v30/good.verify" > "$v30/mp/verify.sha256"
 if ( MODPATH="$v30/mp"; unset ZLOADER_SKIP_VERIFY; . "$TMP/verify_fn.sh"; verify_package_integrity ) > "$v30/b5.log" 2>&1; then
     fail "30-B5 缺一条盲化记录未被拦截"
 fi
@@ -895,7 +933,7 @@ grep -Fq 'Integrity manifest missing' "$v30/c.log" || fail "30-C 缺少缺失清
 v30d="$v30/d"
 mkdir -p "$v30d/mp" "$v30d/x/META-INF/com/google/android"
 i=1
-while [ "$i" -le 20 ]; do
+while [ "$i" -le 22 ]; do
     printf 'payload-%02d\n' "$i" > "$v30d/mp/payload-$(printf '%02d' "$i").bin"
     i=$((i + 1))
 done
@@ -947,7 +985,7 @@ if ( MODPATH="$v30d/mp"; ZIPFILE="$v30d/pkg.zip"; unset ZLOADER_SKIP_VERIFY; . "
     fail "30-D META-INF 单字节篡改未被拦截"
 fi
 grep -Fq 'update-binary' "$v30d/bad.log" || fail "30-D 未指出被篡改的 META-INF 文件"
-ok "双清单 verify.sha256(20)/verify.meta.sha256(3) 自校验：合法/白名单/篡改/增删/坏盐/缺行/缺失/安装器拦截均正确"
+ok "双清单 verify.sha256(22)/verify.meta.sha256(3) 自校验：合法/白名单/篡改/增删/坏盐/缺行/缺失/安装器拦截均正确"
 
 # v0.5.0 用例 29：不变量文档存在且编号完整（v0.5.2 扩至 12 条）。
 DOC="$ROOT/docs/INVARIANTS.md"
@@ -1097,5 +1135,44 @@ com.example.app
 '
 [ ! -f "$TMP/eb_none/var/missed_early_boot.state" ] || fail "无 MediaFuse 模块却生成告警"
 ok "早启动自检 4/4：无 MediaFuse 模块 → 不告警"
+
+# 新增 44（v0.6.5-139 任务A）：覆盖安装清理旧 zygote_blacklist.list 中精确匹配的
+# usap64/usap32，保留 zygote_ocomp、注释、空行与用户条目；其他手动 flag 不改写。
+f139="$TMP/usap_blacklist"
+mkdir -p "$f139/var"
+cat > "$f139/var/zygote_blacklist.list" <<'ZBL'
+# user comment line
+zygote_ocomp
+usap64
+usap32
+com.example.custom_zygote
+usap64_extra
+ZBL
+printf 'keep-force-uprobe\n' > "$f139/var/force_uprobe.flag"
+printf 'keep-linker\n' > "$f139/var/use_system_linker.flag"
+printf 'com.example.manual\n' > "$f139/var/allow.list"
+sha139_force_before=$(sha256sum "$f139/var/force_uprobe.flag" | cut -d' ' -f1)
+sha139_linker_before=$(sha256sum "$f139/var/use_system_linker.flag" | cut -d' ' -f1)
+sha139_allow_before=$(sha256sum "$f139/var/allow.list" | cut -d' ' -f1)
+run_full_case usap_blacklist 6.1.128 1 1 1
+[ "$(cat "$f139/rc")" = "0" ] || fail "139 旧黑名单迁移安装应通过，rc=$(cat "$f139/rc")"
+! grep -Fq '[FAIL]' "$f139/out.log" || fail "139 旧黑名单迁移出现硬失败"
+grep -qx 'zygote_ocomp' "$f139/var/zygote_blacklist.list" || fail "zygote_ocomp 未保留"
+grep -qx 'com.example.custom_zygote' "$f139/var/zygote_blacklist.list" || fail "用户自定义条目未保留"
+grep -qx 'usap64_extra' "$f139/var/zygote_blacklist.list" || fail "非精确匹配行被误删"
+grep -qx '# user comment line' "$f139/var/zygote_blacklist.list" || fail "注释行未保留"
+! grep -qx 'usap64' "$f139/var/zygote_blacklist.list" || fail "usap64 未从旧配置移除"
+! grep -qx 'usap32' "$f139/var/zygote_blacklist.list" || fail "usap32 未从旧配置移除"
+grep -Fq '已自动放行 USAP 预派生池' "$f139/out.log" || fail "缺少 USAP 放行 ui_print 提示"
+sha139_force_after=$(sha256sum "$f139/var/force_uprobe.flag" | cut -d' ' -f1)
+sha139_linker_after=$(sha256sum "$f139/var/use_system_linker.flag" | cut -d' ' -f1)
+sha139_allow_after=$(sha256sum "$f139/var/allow.list" | cut -d' ' -f1)
+[ "$sha139_force_before" = "$sha139_force_after" ] || fail "force_uprobe.flag 被改写"
+[ "$sha139_linker_before" = "$sha139_linker_after" ] || fail "use_system_linker.flag 被改写"
+[ "$sha139_allow_before" = "$sha139_allow_after" ] || fail "allow.list 被改写"
+[ -f "$f1/var/zygote_blacklist.list" ] || fail "全新安装未生成 zygote_blacklist.list"
+grep -qx 'zygote_ocomp' "$f1/var/zygote_blacklist.list" || fail "全新安装默认黑名单缺 zygote_ocomp"
+! grep -qE '^[[:space:]]*(usap64|usap32)[[:space:]]*$' "$f1/var/zygote_blacklist.list" || fail "全新安装默认黑名单仍包含 usap"
+ok "v0.6.5-139 旧黑名单迁移：精确移除 usap64/usap32，保留 zygote_ocomp/注释/用户条目与其他 flag，全新种子无 usap"
 
 echo "ALL PASS ($pass cases)"

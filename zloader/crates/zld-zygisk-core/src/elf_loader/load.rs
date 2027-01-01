@@ -1,6 +1,37 @@
 
+/// STB_WEAK 未定义符号按 ELF 语义解析为 0，不得当作硬缺失触发回退。
+fn weak_symbol_is_soft_zero(bind: u8) -> bool {
+    bind == 2
+}
+
+/// 匿名可执行页能力探测（每进程一次，结果缓存）。
+/// Android appdomain / system_server 的 SELinux 均允许 self:process execmem；
+/// 只有极少数收紧策略的宿主会拒绝，此时回退旧的文件背书 memfd 路径。
+fn anonymous_exec_allowed() -> bool {
+    static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        let ps = page_size();
+        let p = unsafe {
+            libc::mmap(ptr::null_mut(), ps, libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
+        };
+        if p == libc::MAP_FAILED {
+            return false;
+        }
+        let ok = unsafe { libc::mprotect(p, ps, libc::PROT_READ | libc::PROT_EXEC) } == 0;
+        unsafe { libc::munmap(p, ps); }
+        ok
+    })
+}
+
 /// 把 ELF 文件加载进**当前进程**，完全绕开系统 linker。
+/// 默认优先匿名 RX 映射，避免 `/proc/self/maps` 出现载荷 `/memfd: (deleted)`；
+/// 若匿名 execmem 被宿主策略拒绝则回退空名密封 memfd 文件背书。
 pub fn load(bytes: &[u8]) -> Result<CustomLibraryHandle> {
+    load_with_strategy(bytes, anonymous_exec_allowed())
+}
+
+fn load_with_strategy(bytes: &[u8], allow_anon_exec: bool) -> Result<CustomLibraryHandle> {
     let parsed = parse_elf(bytes)?;
     let ps = page_size();
 
@@ -30,10 +61,12 @@ pub fn load(bytes: &[u8]) -> Result<CustomLibraryHandle> {
     let base = base as usize;
     let bias = base - min_v;
 
-    // v0.2.2：先整块匿名 PROT_NONE 预留，防止段间空洞可执行；只有“独立、
-    // 非可写、无尾部空洞”的 PF_X 段改用一次空名密封 memfd 的文件背书
-    // r-xp 映射，其他段仍只 mprotect(RW) + fill_segment。共享页不做第二次
-    // MAP_FIXED，避免整页清零；重定位完成后按 PF_R/PF_W/PF_X 收口。
+    // v0.2.2：先整块匿名 PROT_NONE 预留，防止段间空洞可执行。
+    // AppVis 6.8 检测面覆盖：允许匿名 execmem 时所有段统一 mprotect(RW) +
+    // fill_segment，重定位后直接匿名 r-xp 收口，maps 不再出现 `/memfd:`；
+    // 仅当匿名 execmem 被拒绝时，才对“独立、非可写、无尾部空洞”的 PF_X 段
+    // 回退一次空名密封 memfd 的文件背书 r-xp 映射。共享页不做第二次 MAP_FIXED，
+    // 避免整页清零；重定位完成后按 PF_R/PF_W/PF_X 收口。
     struct Guard { base: usize, total: usize, active: bool }
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -44,7 +77,9 @@ pub fn load(bytes: &[u8]) -> Result<CustomLibraryHandle> {
     }
     let mut guard = Guard { base, total, active: true };
 
-    let exec_memfd = if loads.iter().any(|s| can_file_back_exec_segment(s, &loads, ps)) {
+    let use_file_exec = !allow_anon_exec
+        && loads.iter().any(|s| can_file_back_exec_segment(s, &loads, ps));
+    let exec_memfd = if use_file_exec {
         Some(create_sealed_exec_memfd(bytes, ps)?)
     } else {
         None
@@ -57,7 +92,7 @@ pub fn load(bytes: &[u8]) -> Result<CustomLibraryHandle> {
         let start = bias + align_down(s.vaddr, ps);
         let end = bias + align_up(s.vaddr + s.memsz.max(s.filesz), ps);
         let len = end - start;
-        if can_file_back_exec_segment(s, &loads, ps) {
+        if use_file_exec && can_file_back_exec_segment(s, &loads, ps) {
             let Some(fd) = exec_memfd.as_ref() else {
                 return Err(ElfLoadError::InvalidHeader.into());
             };
@@ -216,26 +251,16 @@ pub fn load(bytes: &[u8]) -> Result<CustomLibraryHandle> {
     // dlopen(RTLD_NOW|RTLD_GLOBAL) 拉入（目标模块本身仍由私有 loader 装载），
     // 成功后刷新一次 libs，保证 dlsym / external_symbol 都能看到这些依赖。
     let mut libs = loaded_libraries();
-    let needed_offsets: Vec<usize> = parsed.dynamic.iter()
-        .filter(|(tag, _)| *tag == DT_NEEDED)
-        .map(|(_, off)| *off)
-        .collect();
+    // v0.6.5-130：DT_NEEDED 统一解析并按声明顺序预拉依赖，同时传给符号解析器
+    // 优先遍历 libc.so / libm.so / libdl.so / liblog.so，避免只能靠 /proc/self/maps
+    // 偶然命中或错误回退系统 linker。
+    let deps = needed_library_names(bytes, &parsed);
     let mut opened_dependency = false;
-    for off in needed_offsets {
-        let Some(name) = bounded_cstr(strtab, parsed.strtab_size, off) else {
-            continue;
-        };
-        if name.is_empty() || name.contains('/') || !name.ends_with(".so") {
+    for name in &deps {
+        if libs.iter().any(|l| l.soname == *name || l.path.ends_with(&format!("/{name}"))) {
             continue;
         }
-        // 绝不把目标模块自己（或 bridge）交给系统 linker。
-        if name == "liblsposed.so" || name == "liblsposed_loader.so" {
-            continue;
-        }
-        if libs.iter().any(|l| l.soname == name || l.path.ends_with(&format!("/{name}"))) {
-            continue;
-        }
-        if let Ok(c_name) = CString::new(name) {
+        if let Ok(c_name) = CString::new(name.as_str()) {
             let h = unsafe { libc::dlopen(c_name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
             if !h.is_null() {
                 opened_dependency = true;
@@ -249,7 +274,7 @@ pub fn load(bytes: &[u8]) -> Result<CustomLibraryHandle> {
     unsafe fn sym_addr(
         idx: usize, symtab: usize, syment: usize,
         strtab: usize, strtab_size: usize,
-        bias: usize, libs: &[LoadedLib], sym_count: usize,
+        bias: usize, libs: &[LoadedLib], deps: &[String], sym_count: usize,
         versions: Option<&SymbolVersionTable>,
     ) -> Result<usize> {
         // 重定位项里的符号索引必须在 dynsym 范围内，否则 read_sym 读到别的页。
@@ -284,9 +309,27 @@ pub fn load(bytes: &[u8]) -> Result<CustomLibraryHandle> {
             }
             // 有精确版本要求但定向查找失败时，不能再用 RTLD_DEFAULT 撞默认版本。
             if required_ver.is_some() {
-                if let Some((addr, _)) = external_symbol(libs, &name, Some(soname), required_ver) {
+                if let Some((addr, _)) =
+                    external_symbol_with_deps(libs, &name, deps, Some(soname), required_ver)
+                {
                     return Ok(addr);
                 }
+                // Bionic 旧符号（stat/__sF/__errno 等）允许按 DT_NEEDED 依赖顺序回退
+                // 无版本导出；只对这个白名单放宽，不扩大到普通模块符号。
+                if is_bionic_legacy_symbol(&name) {
+                    if let Some((addr, _)) =
+                        external_symbol_with_deps(libs, &name, deps, Some(soname), None)
+                    {
+                        return Ok(addr);
+                    }
+                }
+                if weak_symbol_is_soft_zero(s.bind) {
+                    return Ok(0);
+                }
+                eprintln!(
+                    "[elf-loader] unresolved undefined symbol name={name} bind={} required_soname={soname} required_ver={required_ver:?}",
+                    s.bind
+                );
                 return Err(ElfLoadError::MissingSymbol(name.to_string()).into());
             }
         }
@@ -298,12 +341,25 @@ pub fn load(bytes: &[u8]) -> Result<CustomLibraryHandle> {
                 return Ok(p as usize);
             }
         }
-        if let Some((addr, _)) = external_symbol(libs, &name, required, required_ver) {
+        // v0.6.5-130：按 preferred → DT_NEEDED → 其余已加载库扫描；Bionic 白名单
+        // 在其内部完成别名与版本兼容。
+        if let Some((addr, _)) =
+            external_symbol_with_deps(libs, &name, deps, required, required_ver)
+        {
             return Ok(addr);
         }
-        if s.bind == 2 /* STB_WEAK */ {
+        if required_ver.is_some() && is_bionic_legacy_symbol(&name) {
+            if let Some((addr, _)) = external_symbol_with_deps(libs, &name, deps, required, None) {
+                return Ok(addr);
+            }
+        }
+        if weak_symbol_is_soft_zero(s.bind) {
             return Ok(0);
         }
+        eprintln!(
+            "[elf-loader] unresolved undefined symbol name={name} bind={} type={} required={required:?} required_ver={required_ver:?} deps={:?}",
+            s.bind, s.sym_type, deps
+        );
         Err(ElfLoadError::MissingSymbol(name.to_string()).into())
     }
 
@@ -434,7 +490,7 @@ pub fn load(bytes: &[u8]) -> Result<CustomLibraryHandle> {
                             return Ok(());
                         }
                     }
-                    sym_addr(sym_idx, symtab, parsed.syment, strtab, parsed.strtab_size, bias, &libs, sym_count, version_table.as_ref())?
+                    sym_addr(sym_idx, symtab, parsed.syment, strtab, parsed.strtab_size, bias, &libs, &deps, sym_count, version_table.as_ref())?
                 }
                 reloc::ABS => {
                     if sym_idx < sym_count {
@@ -450,7 +506,7 @@ pub fn load(bytes: &[u8]) -> Result<CustomLibraryHandle> {
                             return Ok(());
                         }
                     }
-                    let base_sym = sym_addr(sym_idx, symtab, parsed.syment, strtab, parsed.strtab_size, bias, &libs, sym_count, version_table.as_ref())?;
+                    let base_sym = sym_addr(sym_idx, symtab, parsed.syment, strtab, parsed.strtab_size, bias, &libs, &deps, sym_count, version_table.as_ref())?;
                     match addend {
                         Some(a) => (base_sym as isize).wrapping_add(a) as usize,
                         None => base_sym.wrapping_add(*(target as *const usize)),
@@ -617,6 +673,13 @@ pub fn load(bytes: &[u8]) -> Result<CustomLibraryHandle> {
     }
     for &(start, end) in &exec_ranges {
         unsafe { clear_cache(start, end); }
+    }
+    // 匿名 RX 段统一打上 ART JIT 风格的中性 VMA 名，避免 maps 出现裸匿名可执行段。
+    // PR_SET_VMA 在旧内核/容器可能返回 EINVAL，失败保持匿名语义，不影响执行。
+    if !use_file_exec {
+        for &(start, end) in &exec_ranges {
+            let _ = unsafe { crate::anon::name_anon_vma(start, end - start) };
+        }
     }
     // 第二步：统一执行 deferred IFUNC，把结果写回 GOT / IRELATIVE 槽。
     apply_deferred_ifuncs(

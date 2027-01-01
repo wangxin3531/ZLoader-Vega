@@ -32,15 +32,17 @@ mod tests {
 
     fn base_entries() -> BTreeMap<String, Vec<u8>> {
         let mut e = BTreeMap::new();
-        // 19 + webroot/index.html = 20 个常驻只读静态载荷（customize.sh 归入刷入期 3 条）。
+        // 19 + LICENSE + THIRD_PARTY_NOTICES.md + webroot/index.html = 22 个常驻只读静态载荷（customize.sh 归入刷入期 3 条）。
         for i in 0..19 {
             e.insert(format!("system/bin/tool{i}"), (0..(64 + i * 37)).map(|j| ((j * 13 + i * 7) & 0xff) as u8).collect());
         }
-        e.insert("module.prop".into(), b"id=zloader_core\nversion=v0.6.4-129-00000-release\n".to_vec());
+        e.insert("module.prop".into(), b"id=zloader_core\nversion=v0.6.5-139-00000-release\n".to_vec());
         e.insert("config/allow.list".into(), b"com.example.allow\n".to_vec());
         e.insert("customize.sh".into(), b"# v0.6.1 release\n".to_vec());
         e.insert("META-INF/com/google/android/update-binary".into(), b"#!/sbin/sh\n".to_vec());
         e.insert("META-INF/com/google/android/updater-script".into(), b"#MAGISK\n".to_vec());
+        e.insert("LICENSE".into(), b"MITNC fixture\n".to_vec());
+        e.insert("THIRD_PARTY_NOTICES.md".into(), b"third_party notices fixture\n".to_vec());
         e.insert("webroot/index.html".into(), b"<!doctype html><title>x</title>".to_vec());
         e
     }
@@ -180,10 +182,10 @@ mod tests {
     fn prop_c_packaging_manifest_tamper_detection() {
         let (clean, vtext, mtext) = with_manifests(base_entries());
         verify_package(&clean, &vtext, &mtext).expect("pristine package must verify");
-        // 清单基本形态：纯 LF；首行 salt + 20 行纯 64 位小写 hex，无路径/空格/斜杠。
+        // 清单基本形态：纯 LF；首行 salt + 22 行纯 64 位小写 hex，无路径/空格/斜杠。
         assert!(!vtext.contains('\r') && !mtext.contains('\r'));
         let vlines: Vec<&str> = vtext.lines().collect();
-        assert_eq!(vlines.len(), 21);
+        assert_eq!(vlines.len(), 23);
         assert_eq!(vlines[0].len(), 39);
         assert!(vlines[0].starts_with("# salt:"));
         assert!(vlines[0][7..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
@@ -204,7 +206,7 @@ mod tests {
             .filter(|k| !k.starts_with("META-INF/") && !is_variable_path(k))
             .cloned()
             .collect();
-        assert_eq!(payload_keys.len(), 20);
+        assert_eq!(payload_keys.len(), 22);
         let meta_keys: Vec<String> = clean.keys().filter(|k| (k.starts_with("META-INF/") && !k.starts_with("verify.")) || k.as_str() == "customize.sh").cloned().collect();
         assert_eq!(meta_keys.len(), 3);
         // 运行期可变字段修改不影响验签。
@@ -295,9 +297,11 @@ mod tests {
         }
         let mut rng = Sm64(0x7E51_0000_0009);
         let is_re = |s: &str| -> bool {
-            let Some(rest) = s.strip_prefix("v0.6.4-129-") else { return false };
-            let Some(h) = rest.strip_suffix("-release") else { return false };
-            h.len() == 5 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            let Some(rest) = s.strip_prefix("v0.6.5-139-") else { return false };
+            let Some((hash, suffix)) = rest.split_once('-') else { return false };
+            hash.len() == 5
+                && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && suffix == "release"
         };
         for step in 0..prop_cases(512) {
             let mut e = base_entries();
@@ -311,7 +315,7 @@ mod tests {
             assert!(h1.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
             let vs = version_string(&e);
             assert!(is_re(&vs), "step {step}: bad release version {vs}");
-            assert_eq!(vs, format!("v0.6.4-129-{h1}-release"));
+            assert_eq!(vs, format!("v0.6.5-139-{h1}-release"));
             // 修改 module.prop version= 行以及追加换行位置不影响哈希
             let variants = [
                 format!("id=zloader_core\nversion=vega101-{:010x}-debug\n", rng.next() & 0xffffffffff),
@@ -327,9 +331,9 @@ mod tests {
             ev.insert("config/allow.list".into(), vec![rng.next() as u8; 1 + rng.below(32)]);
             assert_eq!(version_hash(&ev), h1, "step {step}: allow.list affected hash");
         }
-        // 固定样例：v0.6.4-129-<5位>-release
+        // 固定样例：v0.6.5-139-<sha5>-release（动态 sha5 与载荷 hash 一致）
         let e = base_entries();
-        assert_eq!(version_string(&e), format!("v0.6.4-129-{}-release", version_hash(&e)));
+        assert_eq!(version_string(&e), format!("v0.6.5-139-{}-release", version_hash(&e)));
     }
 
 }

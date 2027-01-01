@@ -54,6 +54,52 @@ struct LoadedModule {
     fail_reason: Option<String>,
 }
 
+fn sanitize_lifecycle_field(raw: &str, max: usize) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '|' | '\n' | '\r' | '\0' => ' ',
+            c => c,
+        })
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max)
+        .collect()
+}
+
+/// v0.6.5-130：通过既有 compat_event 通道上报模块生命周期结构化事件。
+/// 字段：module_id、pkg、pid、stage、reason(dlclose_requested|init_failed)。
+pub(crate) fn lifecycle_event_line(
+    module_id: &str, pkg: &str, pid: i32, stage: &str, reason: &str,
+) -> String {
+    let mid = sanitize_lifecycle_field(module_id, 48);
+    let pkg = sanitize_lifecycle_field(pkg, 96);
+    let stage = sanitize_lifecycle_field(stage, 32);
+    let reason = sanitize_lifecycle_field(reason, 32);
+    let detail = format!("module_id={mid} pkg={pkg} pid={pid} stage={stage}");
+    format!("compat_event|module_lifecycle|{mid}|{reason}|{detail}")
+}
+
+fn emit_lifecycle_event(module: &LoadedModule, stage: &str) {
+    let reason = if module.failed {
+        Some("init_failed")
+    } else if module.module.dlclose_requested() {
+        Some("dlclose_requested")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        let line = lifecycle_event_line(
+            &module.desc.module_id,
+            module.module.process_pkg(),
+            module.module.process_pid(),
+            stage,
+            reason,
+        );
+        trace_api(&line);
+    }
+}
+
 /// T5：确定性模块优先级——核心隐蔽/HMA → TEE → FuseHide → 通用模块。
 pub(crate) fn module_priority(desc: &ModuleDescriptor) -> u8 {
     if desc.is_primary() {
@@ -174,6 +220,13 @@ impl ZygiskContext {
                         "mod[{}]: dlopen FAILED reason={} path={} err={err}",
                         desc.module_id, reason, desc.so_path
                     ));
+                    trace_api(&lifecycle_event_line(
+                        &desc.module_id,
+                        &process.nice_name(),
+                        process.pid,
+                        "load",
+                        "init_failed",
+                    ));
                     failed += 1;
                     backend::backend().report_module_status(&ModuleRuntimeStatus {
                         module_id: desc.module_id.clone(),
@@ -216,11 +269,13 @@ fn with_ctx<R>(f: impl FnOnce(&mut ZygiskContext) -> R) -> R {
 }
 
 /// `com.android.providers.media.module` / `com.google.android.providers.media.module`
-/// 以及它们的 `:remote` 子进程，统一归入 `ScopeZone::MediaFuse`。
+/// / `com.android.providers.media`（AOSP 旧包名）及它们的 `:remote` 子进程，
+/// 统一归入 `ScopeZone::MediaFuse`。
 pub fn is_media_fuse_process(name: &str) -> bool {
-    const MEDIA: [&str; 2] = [
+    const MEDIA: [&str; 3] = [
         "com.android.providers.media.module",
         "com.google.android.providers.media.module",
+        "com.android.providers.media",
     ];
     let base = name.trim().split(':').next().unwrap_or("");
     MEDIA.contains(&base)
@@ -327,6 +382,7 @@ impl ApiBridge for ZygiskCompat {
             } else {
                 trace_api(&format!("mod[{mid}]: entry ok"));
             }
+            emit_lifecycle_event(&lock.modules[i], "onLoad");
         }
 
         for i in 0..n {
@@ -375,6 +431,10 @@ impl ApiBridge for ZygiskCompat {
                 Ok(true) if is_server => trace_api(&format!("mod[{mid}]: prss ok")),
                 Ok(true) => trace_api(&format!("mod[{mid}]: pras ok")),
             }
+            emit_lifecycle_event(
+                &lock.modules[i],
+                if is_server { "preServerSpecialize" } else { "preAppSpecialize" },
+            );
         }
         trace_api(&format!("on_specialize: dispatched {n} module(s)"));
 
@@ -476,6 +536,10 @@ impl ApiBridge for ZygiskCompat {
                 lock.modules[i].failed = true;
                 lock.modules[i].fail_reason = Some("postAppSpecialize panic (isolated)".to_string());
             }
+            emit_lifecycle_event(
+                &lock.modules[i],
+                if is_server { "postServerSpecialize" } else { "postAppSpecialize" },
+            );
         }
         trace_api(&format!("after_specialize: ① dispatched {n} post callback(s)"));
 
@@ -701,12 +765,15 @@ mod tests {
         for name in [
             "com.android.providers.media.module",
             "com.google.android.providers.media.module",
+            "com.android.providers.media",
+            "com.android.providers.media:remote",
             "com.android.providers.media.module:remote",
         ] {
             assert_eq!(super::classify_zone(false, 1000, Some(name)), crate::backend::ScopeZone::MediaFuse, "{name}");
             assert_eq!(super::classify_zone(true, 1000, Some(name)), crate::backend::ScopeZone::MediaFuse, "{name}");
         }
-        assert!(!super::is_media_fuse_process("com.android.providers.media"));
+        assert!(super::is_media_fuse_process("com.android.providers.media"));
+        assert!(!super::is_media_fuse_process("com.android.providers.media.evil"));
         assert!(!super::is_media_fuse_process("com.example.media.module"));
     }
 

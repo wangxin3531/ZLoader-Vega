@@ -1,8 +1,8 @@
 //! `xbuild pack` / `xbuild audit`：纯 Rust Release 打包器与全量红队门禁。
 //!
-//! `--variant debug` 产出 `ZLoader-Vega-v0.6.4-123-<sha5>-debug.zip`
-//! （versionCode=604，Cargo 启用 `loader/zld-debug` feature；`<sha5>` 为 20 个常驻静态载荷
-//! 按路径排序拼接后的 SHA-256 前 5 位小写 hex，自动注入 module.prop / update*.json / 包名）。
+//! `--variant debug` 产出 `ZLoader-Vega-v0.6.5-139-<sha5>-debug.zip`
+//! （versionCode=605，Cargo 启用 `loader/zld-debug` feature；v0.6.5-139 恢复动态版本串，
+//! `<sha5>` 取载荷 SHA-256 前 5 位）。
 
 pub mod checks;
 pub mod dsl;
@@ -66,15 +66,16 @@ fn has_flag(args: &[String], name: &str) -> bool {
 /// (variant_key, placeholder_version, default_version_code)
 fn variant_spec(v: &str) -> Result<(&'static str, &'static str, &'static str), String> {
     match v {
-        "debug" => Ok(("debug", "v0.6.4-129-00000-debug", "604")),
-        "release" => Ok(("release", "v0.6.4-129-00000-release", "604")),
+        "debug" => Ok(("debug", "v0.6.5-139-00000-debug", "605")),
+        "release" => Ok(("release", "v0.6.5-139-00000-release", "605")),
         _ => Err(format!("unsupported --variant {v} (v0.6.2 supports debug|release)")),
     }
 }
 
-/// v0.6.2-114 R0-4：按 0.6.1 规范生成动态版本串（sha5 取打包载荷真实 SHA-256 前 5 位，后缀保持小写 debug/release）。
+/// v0.6.5-139：恢复动态版本串 `v0.6.5-139-<sha5>-<variant>`；
+/// sha5 取打包载荷 `version_hash()` 前 5 位小写 hex，后缀保持小写。
 fn dynamic_version(variant: &str, sha5: &str) -> String {
-    format!("v0.6.4-129-{sha5}-{}", variant.to_ascii_lowercase())
+    format!("v0.6.5-139-{sha5}-{}", variant.to_ascii_lowercase())
 }
 
 /// 同步更新仓库根 update.json / update-debug.json 与 module.prop，保证源码包与审计自洽。
@@ -305,6 +306,11 @@ fn assemble_payload(
         }
         new.insert(name.to_string(), data);
     }
+    for name in ["LICENSE", "THIRD_PARTY_NOTICES.md"] {
+        let p = root.join(name);
+        let data = std::fs::read(&p).map_err(|e| format!("read root notice {name} <- {}: {e}", p.display()))?;
+        new.insert(name.to_string(), data);
+    }
     Ok(new)
 }
 
@@ -443,7 +449,7 @@ fn cmd_pack(args: &[String]) -> Result<i32, String> {
         last_out_dir = out_dir_s.clone();
         last_ver = ver.clone();
         println!("[*] pack variant={variant} version={ver} versionCode={vcode} arch={target_arch} -> {out_zip}");
-        println!("[*] version hash source = sorted 20 resident static protected payload bytes sha256[..5]={payload_hash}");
+        println!("[*] version hash source = sorted 22 resident static protected payload bytes sha256[..5]={payload_hash}");
 
         zip_builder::write_zip(&out_zip, &entries, &|n| is_exec(n))?;
         let written = std::fs::read(&out_zip).map_err(|e| e.to_string())?;

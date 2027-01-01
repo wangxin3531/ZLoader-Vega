@@ -54,6 +54,7 @@ fn remote_elf_load(wrapper: &mut TraceeWrapper, bridge: &str, preinit: Option<&P
     let dlsym_addr = wrapper.find_symbol_addr("libdl.so", "dlsym")?;
     let memfd_addr = wrapper.find_symbol_addr("libc.so", "memfd_create").ok();
     let syscall_addr = wrapper.find_symbol_addr("libc.so", "syscall").ok();
+    let prctl_addr = wrapper.find_symbol_addr("libc.so", "prctl").ok();
     // ARM32 EABI 的 off64_t 需要 r2:r3 偶对齐，不能把 ftruncate64 的双参数直传给一个
     // 4 字节参数的 `ftruncate` 调用点；32 位目标只使用 libc 导出的 ftruncate。
     let ftruncate_addr = if img.is64 {
@@ -81,6 +82,25 @@ fn remote_elf_load(wrapper: &mut TraceeWrapper, bridge: &str, preinit: Option<&P
     let mut init_us: u128 = 0;
 
     let ps = common::conceal::page_size();
+    // AppVis 6.8 检测面覆盖：先探测目标进程是否允许匿名 execmem。
+    // 允许时 bridge 全程匿名 r-xp 并打中性 VMA 名，maps 不产生任何 `/memfd:`；
+    // 被极少数收紧 SELinux/OEM 策略拒绝时，才回退旧的密封 memfd 文件背书路径。
+    let anon_exec = {
+        let ret = wrapper.call(
+            mmap_addr,
+            args!(0u64, ps as u64, 3u64, (libc::MAP_PRIVATE | libc::MAP_ANONYMOUS) as u64, (-1i64) as u64, 0u64),
+            Some(libc_base),
+        )?;
+        let p = target_sys_ret(ret, img.is64);
+        if p <= 0 {
+            false
+        } else {
+            let ret = wrapper.call(mprotect_addr, args!(p as u64, ps as u64, 5u64), Some(libc_base))?;
+            let ok = target_sys_ret(ret, img.is64) == 0;
+            let _ = wrapper.call(munmap_addr, args!(p as u64, ps as u64), Some(libc_base));
+            ok
+        }
+    };
     let min_v = img.segments.iter().map(|s| page_down(s.vaddr, ps)).min().unwrap();
     let mut max_v = 0usize;
     for s in &img.segments {
@@ -236,25 +256,28 @@ fn remote_elf_load(wrapper: &mut TraceeWrapper, bridge: &str, preinit: Option<&P
         reloc_us = reloc_started.elapsed().as_micros();
 
         let map_started = std::time::Instant::now();
-        // 独立 PF_X 段：目标侧空名 memfd + 只读密封 + MAP_FIXED RX，映射后立即关闭 fd。
+        // 仅匿名 execmem 被拒绝时，才把独立 PF_X 段替换为目标侧空名密封 memfd
+        // 文件背书 r-xp；常规 Android appdomain / system_server 路径不创建 memfd。
         let mut file_backed_pages: Vec<usize> = Vec::new();
-        for s in &img.segments {
-            if !can_file_back_exec_segment(s, &img.segments, ps) { continue; }
-            let page_start = page_down(s.vaddr, ps);
-            let page_end = page_up(s.vaddr.checked_add(s.memsz.max(s.filesz))
-                .ok_or_else(|| anyhow!("remote-elf: PF_X 段尾溢出"))?, ps).min(max_v);
-            let page_len = page_end - page_start;
-            let local_off = page_start.checked_sub(min_v)
-                .ok_or_else(|| anyhow!("remote-elf: PF_X 页低于映射基址"))?;
-            let bytes = local.get(local_off..local_off + page_len)
-                .ok_or_else(|| anyhow!("remote-elf: PF_X 页本地越界"))?;
-            remote_file_back_page(
-                wrapper, libc_base, bias + page_start, page_len, bytes,
-                memfd_addr, syscall_addr, ftruncate_addr, write_addr,
-                fcntl_addr, close_addr, mmap_addr, img.is64,
-            )?;
-            for page in (page_start..page_end).step_by(ps) {
-                file_backed_pages.push(page);
+        if !anon_exec {
+            for s in &img.segments {
+                if !can_file_back_exec_segment(s, &img.segments, ps) { continue; }
+                let page_start = page_down(s.vaddr, ps);
+                let page_end = page_up(s.vaddr.checked_add(s.memsz.max(s.filesz))
+                    .ok_or_else(|| anyhow!("remote-elf: PF_X 段尾溢出"))?, ps).min(max_v);
+                let page_len = page_end - page_start;
+                let local_off = page_start.checked_sub(min_v)
+                    .ok_or_else(|| anyhow!("remote-elf: PF_X 页低于映射基址"))?;
+                let bytes = local.get(local_off..local_off + page_len)
+                    .ok_or_else(|| anyhow!("remote-elf: PF_X 页本地越界"))?;
+                remote_file_back_page(
+                    wrapper, libc_base, bias + page_start, page_len, bytes,
+                    memfd_addr, syscall_addr, ftruncate_addr, write_addr,
+                    fcntl_addr, close_addr, mmap_addr, img.is64,
+                )?;
+                for page in (page_start..page_end).step_by(ps) {
+                    file_backed_pages.push(page);
+                }
             }
         }
 
@@ -305,7 +328,8 @@ fn remote_elf_load(wrapper: &mut TraceeWrapper, bridge: &str, preinit: Option<&P
             }
             page_prots.push((v, want));
         }
-        for (start, len, want) in coalesce_page_prots(&page_prots, ps) {
+        let prot_ranges = coalesce_page_prots(&page_prots, ps);
+        for &(start, len, want) in &prot_ranges {
             let ret = wrapper.call(
                 mprotect_addr,
                 args!((bias + start) as u64, len as u64, want),
@@ -313,6 +337,27 @@ fn remote_elf_load(wrapper: &mut TraceeWrapper, bridge: &str, preinit: Option<&P
             )?;
             let r = target_sys_ret(ret, img.is64);
             if r != 0 { bail!("remote-elf: mprotect 收口返回 {r} start={start:#x} len={len:#x}"); }
+        }
+        // 匿名 RX 区间在目标进程打上 ART JIT 风格中性 VMA 名（旧内核/容器
+        // 不支持 PR_SET_VMA 时返回 EINVAL，保持匿名语义，不影响执行）。
+        if anon_exec {
+            if let Some(prctl) = prctl_addr {
+                for &(start, len, want) in &prot_ranges {
+                    if want == 5 {
+                        let _ = wrapper.call(
+                            prctl,
+                            args!(
+                                0x5356_4d41u64,
+                                0u64,
+                                (bias + start) as u64,
+                                len as u64,
+                                REMOTE_ANON_VMA_NAME
+                            ),
+                            Some(libc_base),
+                        );
+                    }
+                }
+            }
         }
 
         if let Some((v, m)) = img.relro {
@@ -419,6 +464,10 @@ fn bootstrap_override(name: &str) -> Option<&'static str> {
 
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
+
+/// 与 zld-zygisk-core::anon::ANON_VMA_NAME 保持同源文本：
+/// ART JIT 风格中性 VMA 名，用于匿名 RX 区间，避免 maps 暴露裸可执行匿名段。
+const REMOTE_ANON_VMA_NAME: &[u8] = b"dalvik-jit-code-cache\0";
 
 #[derive(Debug, Clone, Copy)]
 struct RSeg { offset: usize, vaddr: usize, filesz: usize, memsz: usize, flags: u32 }
