@@ -45,6 +45,11 @@
 2. 在 Root 管理器中刷入模块（若此前启用了其他 Zygisk 实现，请先关闭或卸载）并执行**完整冷重启**。
 3. 在管理器内打开 **WebUI** 配置作用域（`allow` / `deny`）与 Umount 策略；如需排障，点击模块 **Action** 按钮即可一键导出诊断包。
 
+## 社区与反馈
+
+- GitHub [Issues](https://github.com/wangxin3531/ZLoader-Vega/issues)
+- QQ 交流群：`1136233660`
+
 ## 致谢
 
 感谢以下开源项目与社区先驱为 Android Root、eBPF 与模块化生态奠定的基础：

@@ -45,6 +45,11 @@
 2. Flash the zip in your root manager (disable any other Zygisk implementation first) and perform a **full cold reboot**.
 3. Configure scope (`allow` / `deny`) and Umount mode via **WebUI**; tap the module **Action** button to export a diagnostic bundle if needed.
 
+## Community & Feedback
+
+- GitHub [Issues](https://github.com/wangxin3531/ZLoader-Vega/issues)
+- QQ group: `1136233660`
+
 ## Acknowledgements
 
 Special thanks to the following open-source projects and communities:
